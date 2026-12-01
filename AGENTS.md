@@ -28,7 +28,7 @@ Node ≥ 22.
 
 - Design próprio, inspirado no tema Hilton (pago). **Não copiar** HTML, CSS ou imagens do Hilton nem de outros temas.
 - Sem JavaScript por padrão. Interatividade e animação só quando ensinam algo (ex.: simulador num post de System Design). Toda animação respeita `prefers-reduced-motion`.
-- Cores e fontes só por variáveis de `global.css`; tema claro e escuro sempre funcionando.
+- Estilo minimalista em preto e branco (referência: Uber), **sem cor de destaque**. Cores e fontes só por variáveis de `global.css`; tema claro e escuro sempre funcionando.
 - Acessibilidade: HTML semântico, foco visível, contraste, `alt` real em imagens de conteúdo.
 - Imagens em `src/assets/` (otimizadas pelo Astro); `public/` só para arquivos servidos como estão.
 
