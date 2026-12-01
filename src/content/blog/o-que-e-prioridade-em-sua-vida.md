@@ -3,6 +3,8 @@ title: 'O que é Prioridade em sua Vida'
 description: 'Prioridade é o que vem primeiro. Como descobrir o que realmente ocupa esse lugar na sua vida e protegê-lo.'
 date: 2022-04-08
 tags: ['Vida']
+cover: ../../assets/blog/o-que-e-prioridade-em-sua-vida.jpeg
+coverPosition: center 72%
 draft: true
 ---
 <!--

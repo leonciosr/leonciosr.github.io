@@ -27,6 +27,7 @@ Node ≥ 22.
 ## Convenções
 
 - Design próprio, inspirado no tema Hilton (pago). **Não copiar** HTML, CSS ou imagens do Hilton nem de outros temas.
+- Tipografia: ao criar ou mudar telas, conferir sempre a escala de textos (leitura atrativa, nunca grande nem pequeno demais). Escala atual no desktop: corpo 18px (17 no tablet, 16 no celular), título do hero ≤ 48px, título de seção 36px, título de cartão 24px, meta e tags 10–12px em maiúsculas. O Hilton usa fonte mais compacta (Darker Grotesque), então copiar os mesmos px deixa o nosso maior.
 - Sem JavaScript por padrão. Interatividade e animação só quando ensinam algo (ex.: simulador num post de System Design). Toda animação respeita `prefers-reduced-motion`.
 - Estilo minimalista em preto e branco (referência: Uber), **sem cor de destaque**. Cores e fontes só por variáveis de `global.css`; tema claro e escuro sempre funcionando.
 - Acessibilidade: HTML semântico, foco visível, contraste, `alt` real em imagens de conteúdo.

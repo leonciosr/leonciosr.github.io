@@ -3,6 +3,8 @@ title: 'Conecte-se consigo mesmo'
 description: 'Como encontrar silêncio no meio do ruído e transformar autoconhecimento em um hábito simples de cinco minutos por dia.'
 date: 2022-04-01
 tags: ['Vida']
+cover: ../../assets/blog/conecte-se-consigo-mesmo.jpeg
+coverPosition: center 60%
 draft: true
 ---
 <!--

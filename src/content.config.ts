@@ -12,6 +12,8 @@ const blog = defineCollection({
       updated: z.coerce.date().optional(),
       tags: z.array(z.string()).default([]),
       cover: image().optional(),
+      /** Enquadramento da capa nos cortes (CSS object-position), ex.: "center 75%". */
+      coverPosition: z.string().default('center'),
       draft: z.boolean().default(false),
     }),
 });
