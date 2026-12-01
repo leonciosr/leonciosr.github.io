@@ -8,6 +8,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - Novo site em Astro (substitui o Jekyll): início com hero, grade de projetos e últimos posts; blog; projetos; tags; sobre; contato; 404; RSS e sitemap.
 - Post "Decidi criar um Blog" migrado do site antigo, com a capa exibida no topo do post.
 - Rascunhos (`draft: true`) de "Conecte-se consigo mesmo" e "O que é Prioridade em sua Vida", para revisão.
+- Página de post no estilo do Hilton: cabeçalho centralizado, capa larga, texto corrido, imagens mais largas que a coluna, citação em destaque e, no fim, "Continue lendo" com posts relacionados (por tags). Sem índice lateral.
 - Design System: tokens (`src/styles/tokens.css`), componentes em `src/components/ui/`, página `/design-system/` e conferência automática (`npm run check`).
 - Rodapé no estilo do Hilton: autor, redes em ícones, navegação e botão de voltar ao topo.
 - Fontes do Hilton: Darker Grotesque nos títulos e Inter no texto.

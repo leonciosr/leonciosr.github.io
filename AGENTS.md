@@ -8,14 +8,15 @@ Node ≥ 22.
 
 - `npm run dev`: servidor local (mostra rascunhos).
 - `npm run build`: regras do Design System + `astro check` + build. Deve passar antes de qualquer commit.
-- `npm run check`: só as conferências (Design System e tipos).
+- `npm run check`: testes (`npm test`), regras do Design System e tipos.
+- `npm test`: testes unitários da lógica pura em `src/lib/` (Node, sem dependências).
 - `npm run preview`: serve o `dist/`.
 
 ## Estrutura
 
 - `src/content/blog/` e `src/content/projects/`: um `.md`/`.mdx` por item. O nome do arquivo vira a URL (`/blog/<nome>/`, `/projetos/<nome>/`). Schema em `src/content.config.ts`.
 - `src/pages/`: rotas. `src/layouts/Base.astro`: layout único (tema, View Transitions, scripts globais).
-- `src/components/`: composições do site (Header, Footer, Hero, PostCard, ProjectCard). `src/lib/content.ts`: consultas, tags, tempo de leitura, datas.
+- `src/components/`: composições do site (Header, Footer, Hero, PostCard, ProjectCard). `src/lib/content.ts`: consultas, tags, tempo de leitura, datas. `src/lib/related.ts`: posts relacionados (testado).
 - `src/data/site.ts`: nome, menu e redes sociais.
 
 ## Design System
