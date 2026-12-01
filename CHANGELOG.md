@@ -1,0 +1,14 @@
+# Changelog
+
+Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
+
+## [Unreleased]
+
+### Added
+- Novo site em Astro (substitui o Jekyll): início com hero, grade de projetos e últimos posts; blog; projetos; tags; sobre; contato; 404; RSS e sitemap.
+- Tema claro e escuro, transições entre páginas, índice lateral nos posts e destaque de sintaxe nos dois temas.
+- Deploy pelo GitHub Actions (`.github/workflows/deploy.yml`).
+- `AGENTS.md` e `CLAUDE.md` com o contexto do projeto para agentes de IA.
+
+### Removed
+- Site Jekyll (tema Lokmont), com os posts e projetos placeholder. O conteúdo antigo continua no histórico da `main`.
