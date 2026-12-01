@@ -7,19 +7,27 @@ Site pessoal de Leôncio Rodrigues (https://leonciosr.github.io): blog e projeto
 Node ≥ 22.
 
 - `npm run dev`: servidor local (mostra rascunhos).
-- `npm run build`: `astro check` + build. Deve passar antes de qualquer commit.
+- `npm run build`: regras do Design System + `astro check` + build. Deve passar antes de qualquer commit.
+- `npm run check`: só as conferências (Design System e tipos).
 - `npm run preview`: serve o `dist/`.
 
 ## Estrutura
 
 - `src/content/blog/` e `src/content/projects/`: um `.md`/`.mdx` por item. O nome do arquivo vira a URL (`/blog/<nome>/`, `/projetos/<nome>/`). Schema em `src/content.config.ts`.
 - `src/pages/`: rotas. `src/layouts/Base.astro`: layout único (tema, View Transitions, scripts globais).
-- `src/components/`: componentes. `src/lib/content.ts`: consultas, tags, tempo de leitura, datas.
-- `src/data/site.ts`: nome, menu e redes sociais. `src/styles/global.css`: tokens de cor, tipografia e estilo de texto.
+- `src/components/`: composições do site (Header, Footer, Hero, PostCard, ProjectCard). `src/lib/content.ts`: consultas, tags, tempo de leitura, datas.
+- `src/data/site.ts`: nome, menu e redes sociais.
+
+## Design System
+
+- **Tokens:** `src/styles/tokens.css` é a única fonte de cor, escala de texto, espaçamento, forma, camadas e movimento. `src/styles/global.css`: base, classes de texto (`.t-display`, `.t-title`, `.t-card-title`, `.t-lead`, `.t-meta`) e texto longo (`.prose`).
+- **Primitivos:** `src/components/ui/` (Button, IconButton, Icon, Tag, TagList, TextLink, Section, PageHeader, CardGrid, Card, Cover, PostMeta, SocialLinks, ThemeToggle). Tela nova usa esses componentes; só cria um novo em `ui/` se o padrão se repetir.
+- **Vitrine:** `/design-system/` (noindex, fora do sitemap) mostra tokens e componentes. Componente novo ou alterado entra lá.
+- **Regra automática:** `npm run check` (também no `build`) falha se houver cor literal fora do `tokens.css`, `font-size` fora da escala ou `var(--x)` indefinido.
 
 ## Conteúdo
 
-- Frontmatter do post: `title`, `description`, `date`, `tags`, opcionais `updated`, `cover`, `draft`. Projeto: além disso `category`, opcionais `repo`, `url`.
+- Frontmatter do post: `title`, `description`, `date`, `tags`, opcionais `updated`, `cover` (+ `coverPosition` para o enquadramento), `draft`. Projeto: além disso `category`, opcionais `repo`, `url`.
 - `draft: true` aparece no `dev` e fica fora do build publicado. Os arquivos `exemplo-*` são rascunhos de demonstração: apagar quando houver conteúdo real.
 - Tags com a mesma grafia sem acento e caixa viram a mesma página (`/tags/<slug>/`).
 - Texto em português do Brasil, didático e aprofundado. Código, identificadores e commits em inglês.
@@ -27,9 +35,9 @@ Node ≥ 22.
 ## Convenções
 
 - Design próprio, inspirado no tema Hilton (pago). **Não copiar** HTML, CSS ou imagens do Hilton nem de outros temas.
-- Tipografia: ao criar ou mudar telas, conferir sempre a escala de textos (leitura atrativa, nunca grande nem pequeno demais). Escala atual no desktop: corpo 18px (17 no tablet, 16 no celular), título do hero ≤ 48px, título de seção 36px, título de cartão 24px, meta e tags 10–12px em maiúsculas. O Hilton usa fonte mais compacta (Darker Grotesque), então copiar os mesmos px deixa o nosso maior.
+- Tipografia: ao criar ou mudar telas, conferir sempre a escala de textos (leitura atrativa, nunca grande nem pequeno demais). Escala atual no desktop (mesma fonte do Hilton, então mesmos tamanhos): corpo 18px (17 no tablet, 16 no celular), título de página e hero 60px, título de seção 48px, título de cartão 32px, meta e tags 10–12px em maiúsculas. No celular os títulos caem para 36px.
 - Sem JavaScript por padrão. Interatividade e animação só quando ensinam algo (ex.: simulador num post de System Design). Toda animação respeita `prefers-reduced-motion`.
-- Estilo minimalista em preto e branco (referência: Uber), **sem cor de destaque**. Cores e fontes só por variáveis de `global.css`; tema claro e escuro sempre funcionando.
+- Estilo minimalista em preto e branco (referência: Uber), **sem cor de destaque**. Cores e fontes só por tokens de `tokens.css`; tema claro e escuro sempre funcionando.
 - Acessibilidade: HTML semântico, foco visível, contraste, `alt` real em imagens de conteúdo.
 - Imagens em `src/assets/` (otimizadas pelo Astro); `public/` só para arquivos servidos como estão.
 

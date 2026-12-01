@@ -7,6 +7,7 @@ export const SITE = {
   author: {
     name: 'Leôncio Rodrigues',
     role: 'Engenheiro de software · Staff Engineer · Empreendedor',
+    bio: 'Escrevo sobre System Design, arquitetura e liderança técnica, e compartilho os projetos em que acredito.',
   },
   nav: [
     { label: 'Início', href: '/' },
@@ -16,10 +17,10 @@ export const SITE = {
     { label: 'Contato', href: '/contato/' },
   ],
   social: [
-    { label: 'GitHub', href: 'https://github.com/leonciosr' },
-    { label: 'X', href: 'https://twitter.com/leonciosr' },
-    { label: 'Instagram', href: 'https://www.instagram.com/leonciosr' },
-    { label: 'Facebook', href: 'https://www.facebook.com/leonciosr' },
-    { label: 'Pinterest', href: 'https://pinterest.com/leonciodsr' },
+    { id: 'github', label: 'GitHub', href: 'https://github.com/leonciosr' },
+    { id: 'x', label: 'X', href: 'https://twitter.com/leonciosr' },
+    { id: 'instagram', label: 'Instagram', href: 'https://www.instagram.com/leonciosr' },
+    { id: 'facebook', label: 'Facebook', href: 'https://www.facebook.com/leonciosr' },
+    { id: 'pinterest', label: 'Pinterest', href: 'https://pinterest.com/leonciodsr' },
   ],
 } as const;

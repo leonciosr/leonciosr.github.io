@@ -5,7 +5,8 @@ Site pessoal de Leôncio Rodrigues, feito com [Astro](https://astro.build) e pub
 ```bash
 npm install
 npm run dev     # http://localhost:4321
-npm run build   # checagem de tipos + build em dist/
+npm run check   # regras do Design System + checagem de tipos
+npm run build   # check + build em dist/
 ```
 
 Convenções e estrutura do projeto: [AGENTS.md](AGENTS.md).

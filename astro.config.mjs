@@ -6,7 +6,7 @@ import sitemap from '@astrojs/sitemap';
 export default defineConfig({
   site: 'https://leonciosr.github.io',
   trailingSlash: 'always',
-  integrations: [mdx(), sitemap()],
+  integrations: [mdx(), sitemap({ filter: (page) => !page.includes('/design-system/') })],
   redirects: {
     '/projects/': '/projetos/',
     '/about/': '/sobre/',
