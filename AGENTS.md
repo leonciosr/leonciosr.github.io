@@ -29,7 +29,7 @@ Node ≥ 22.
 ## Conteúdo
 
 - Frontmatter do post: `title`, `description`, `date`, `tags`, opcionais `updated`, `cover` (+ `coverPosition` para o enquadramento), `draft`. Projeto: além disso `category`, opcionais `repo`, `url`.
-- `draft: true` aparece no `dev` e fica fora do build publicado. Os arquivos `exemplo-*` são rascunhos de demonstração: apagar quando houver conteúdo real.
+- `draft: true` aparece no `dev` e fica fora do build publicado.
 - Tags com a mesma grafia sem acento e caixa viram a mesma página (`/tags/<slug>/`).
 - Texto em português do Brasil, didático e aprofundado. Código, identificadores e commits em inglês.
 
