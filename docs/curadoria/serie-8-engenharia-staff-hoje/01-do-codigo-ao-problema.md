@@ -8,70 +8,89 @@ Por que engenheiros maduros começam pelo problema, e não pela solução?
 
 ## Tese (visão staff)
 
-**Código é custo; o valor está no problema resolvido.** Quando gerar código fica barato, o diferencial passa a ser enquadrar bem o problema e verificar se ele foi de fato resolvido (**análise própria**, coerente com o relato da LeadDev sobre a verificação virar o gargalo).
+**Código é custo; o valor está no problema resolvido.** Com a IA barateando a geração de código, o diferencial passa a ser enquadrar o problema, especificar o que é "correto" e verificar se foi resolvido.
+
+## O que as fontes dizem (lidas por inteiro)
+
+**Intercom, "Start with the problem" (Stephen Forbes, 2022).**
+- A qualidade da solução depende da compreensão do problema. Equipes pulam para uma solução que passam a amar e descobrem tarde que ninguém se importa.
+- Por que o problema é negligenciado: sistemas grandes tornam o diagnóstico ambíguo; as pessoas descrevem a solução que querem, e o problema real fica camadas abaixo; soluções são mais atraentes que pesquisa; stakeholders valorizam progresso visível.
+- Prática: cerca de um terço do esforço vai para entender e refinar o problema antes de qualquer design. Pode levar de uma hora a 10 semanas, conforme a escala.
+- O enunciado define quem tem o problema, a lacuna entre o esperado e o vivido, a severidade (quantos, quão forte) e as métricas de sucesso **antes** de começar. Enunciado vago não serve.
+- Ir e voltar entre problema e solução é aceito; o erro é se apegar a qualquer um dos dois. A compreensão é revista durante e depois do lançamento.
+
+**Gergely Orosz, "The Product-Minded Software Engineer" (2019, atualizado em 2022).**
+- Nove traços. Os mais ligados a este artigo: perguntar "por quê" e buscar a resposta antes de perguntar; oferecer trade-offs de produto e engenharia cedo, inclusive outra funcionalidade de impacto parecido e esforço muito menor; tratar edge cases com pragmatismo, às vezes com soluções sem código (suporte, retry do usuário); considerar o trabalho concluído só quando o efeito aparece nas métricas, semanas depois do lançamento.
+- Conselhos: entender como a empresa ganha dinheiro, aproximar-se do PM, participar de pesquisa com usuários e de suporte.
+
+**Maxime Najim, "How AI is changing my work as a staff+ engineer" (LeadDev, mar. 2026).** Distinguished engineer na Target.
+- A execução deixou de ser escassa; a **verificação** virou o gargalo humano. A especificação vira o produto: o que não pode mudar, o que precisa continuar verdadeiro quando algo falha, o que é proibido por compliance e o que significa "pronto" em produção (monitoramento, alertas, rollback, SLOs).
+- O staff passa da influência pela proposta para a influência pela demonstração: levar um protótipo funcionando ao time dono, que continua revisando e sendo dono do código.
 
 ## O que muda por nível
 
-- **S:** antes de codar, responder três perguntas. Qual problema? Para quem? Como vou saber que resolveu?
+- **S:** antes de codar, responder: qual problema, para quem e como saberei que resolveu.
 - **S+:**
   - Separar sintoma de causa.
-  - Definir critério de sucesso mensurável antes da solução.
-  - Considerar alternativas sem código: mudar um processo, uma configuração, ou não fazer.
+  - Medir severidade e definir a métrica de sucesso antes da solução.
+  - Propor alternativas mais baratas, inclusive sem código.
+  - Acompanhar o efeito depois do lançamento.
 - **Staff:**
-  - Enquadrar problemas que atravessam times.
-  - Escrever o problema antes da solução e fazer o time concordar com ele.
-  - Escolher explicitamente quais problemas o time **não** vai resolver agora.
-  - Conectar o problema à estratégia do negócio.
+  - Enquadrar problemas que atravessam times e fazer o time concordar com o enunciado antes da solução.
+  - Escolher o que **não** resolver agora.
+  - Proteger o tempo de entender o problema contra a pressão por progresso visível.
+  - Na era da IA, escrever a especificação como sistema de restrições e garantir que dá para verificar o resultado.
 
 ## Ferramenta prática: o enunciado do problema
 
-Uma página, antes de qualquer desenho de solução (**análise própria**):
+Uma página, antes de qualquer desenho de solução. Combina a Intercom com a "definição de pronto" de Najim:
 
-1. Quem sofre o problema.
-2. Qual é a dor, com evidência (dado, relato, incidente).
-3. Impacto se nada for feito.
-4. Critério de sucesso.
-5. Restrições.
-6. Não-objetivos: o que fica de fora.
+1. **Quem** tem o problema.
+2. **Lacuna:** o que esperam e o que vivem hoje.
+3. **Evidência e severidade:** quantos são afetados e quão forte.
+4. **Impacto** se nada for feito.
+5. **Sucesso:** que mudança de comportamento ou métrica prova que resolveu.
+6. **Restrições:** o que não pode mudar; compliance.
+7. **Não-objetivos:** o que fica de fora.
 
 ## Trade-offs
 
-- **Investigar demais atrasa a entrega.** O ponto de parada é quando o critério de sucesso está claro e as alternativas foram consideradas.
-- **Fronteira com produto.** Entender o problema não é tomar o papel de quem decide produto. É chegar à conversa com perguntas melhores.
-- **Custo de oportunidade.** Todo problema escolhido tira tempo de outro.
+- **Entender demais atrasa.** A Intercom afirma que o investimento inicial acelera a entrega, mas não mostra dados. Ponto de parada sugerido (**análise própria**): enunciado específico, severidade estimada e métrica de sucesso definida.
+- **Fronteira com produto.** Entender o problema não é tomar a decisão de produto; é chegar à conversa com perguntas melhores.
+- **Contexto de Orosz:** produtos voltados ao usuário com PM. Em plataforma e infraestrutura, o "usuário" é outro time, e o enunciado vale do mesmo jeito (**análise própria**).
+- **Custo de oportunidade:** todo problema escolhido tira tempo de outro.
 
 ## Como falha
 
-- Solução procurando problema: a tecnologia escolhida antes do porquê.
-- "O cliente pediu X" tratado ao pé da letra.
-- Critério de sucesso que mede atividade (entregamos), não resultado (resolveu).
-- Requisito tratado como verdade, sem pergunta.
-- Overengineering para um problema que não existe.
+- Solução procurando problema.
+- "O cliente pediu X" construído ao pé da letra, sem chegar ao problema real.
+- Métrica que mede atividade (entregamos), não resultado (resolveu).
+- Enunciado tão vago que não orienta solução nenhuma.
+- Declarar pronto no deploy, sem olhar o efeito depois.
+- Com IA: gerar muita solução rápido sobre um problema mal definido e sem como verificar.
 
 ## Análise crítica das fontes
 
-- As fontes sobre "foco no problema" são ensaios e blogs de empresa (Intercom, Pragmatic Engineer, PostHog), não pesquisa. Úteis como ilustração, fracas como evidência.
-- O alerta da Intercom é bom: não se apaixonar nem pela primeira solução nem pelo primeiro enunciado do problema.
-- Técnicas conhecidas como "5 porquês", Working Backwards (Amazon) e Jobs to be Done ajudam, mas não foram verificadas aqui. Se entrarem no artigo, ler a fonte primária antes e apontar os limites (os 5 porquês simplificam causas múltiplas).
+- As três são de praticantes, não pesquisa. Nenhuma traz dado de resultado: a Intercom descreve a si mesma; Orosz generaliza de experiência; Najim relata um caso pessoal (2 a 3 dias contra cerca de um mês), sem comparação controlada.
+- Orosz é de 2019; o núcleo segue válido, mas não considera IA. Najim complementa esse ponto.
+- Najim admite que "enviar código sem ler" só é razoável com testes, guardrails e observabilidade sólidos, e que a média das empresas ainda não chegou lá. O artigo deve repetir essa ressalva.
+- **Reilly (*The Staff Engineer's Path*) não pôde ser lido:** as páginas da O'Reilly bloqueiam leitura automática. Se você tiver o livro, o capítulo sobre a visão do todo (big picture) enriqueceria a camada staff.
 
 ## Referências
 
 | Fonte | Selo |
 |---|---|
-| [Pragmatic Engineer, The Product-Minded Software Engineer](https://blog.pragmaticengineer.com/the-product-minded-engineer/) | Não lido |
-| [Intercom, Start with the problem](https://www.intercom.com/blog/intercom-product-principles-start-with-the-problem/) | Não lido |
-| [LeadDev, How AI is changing my work as a staff engineer](https://leaddev.com/ai/how-ai-is-changing-my-work-as-a-staff-engineer) | Não lido |
-| Tanya Reilly, *The Staff Engineer's Path*, parte "Big Picture" | Não lido |
-
-Próximo passo da curadoria: ler as três primeiras fontes inteiras e o capítulo de Reilly.
+| [Intercom, Start with the problem](https://www.intercom.com/blog/intercom-product-principles-start-with-the-problem/) | **Lido** |
+| [Pragmatic Engineer, The Product-Minded Software Engineer](https://blog.pragmaticengineer.com/the-product-minded-engineer/) | **Lido** |
+| [LeadDev, How AI is changing my work as a staff+ engineer](https://leaddev.com/ai/how-ai-is-changing-my-work-as-a-staff-engineer) | **Lido** |
+| Tanya Reilly, *The Staff Engineer's Path*, parte "Big Picture" | Não lido (bloqueado) |
+| *Bulletproof Problem Solving* (Conn e McLean), citado pela Intercom | Não lido |
 
 ## Ilustração
 
-Diagrama de dois espaços: **problema** e **solução**. Uma seta mostra o atalho comum (pular direto para a solução) e outra o caminho maduro (abrir o problema, convergir no enunciado, só então abrir alternativas de solução).
+Diagrama de dois espaços, **problema** e **solução**. Uma seta mostra o atalho comum (direto para a solução); outra, o caminho maduro: abrir o problema, convergir no enunciado e só então abrir alternativas, com ida e volta permitida entre os dois.
 
 ## Perguntas para a sua vivência
-
-O artigo ganha força com um caso seu, anonimizado. Pense em:
 
 1. Uma vez em que o time construiu a coisa certa do jeito errado, ou a coisa errada do jeito certo.
 2. Uma pergunta que você fez e mudou o rumo de um projeto.
@@ -81,9 +100,9 @@ O artigo ganha força com um caso seu, anonimizado. Pense em:
 ## Esqueleto do artigo
 
 1. Caso real: o projeto que resolveu o problema errado.
-2. Por que isso acontece (o código como resposta-padrão).
+2. Por que isso acontece: as quatro razões (sistemas grandes, pedidos que já vêm como solução, solução é mais atraente, pressão por progresso visível).
 3. As três perguntas do sênior.
-4. O enunciado do problema, com modelo.
-5. Como falha.
-6. **Como decidir:** o que o staff faz diferente.
+4. O enunciado do problema, com o modelo de sete itens.
+5. Como falha, incluindo o risco novo com IA.
+6. **Como decidir:** o que o staff faz diferente, e a especificação como produto.
 7. Para aprofundar.
