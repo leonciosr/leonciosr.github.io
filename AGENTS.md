@@ -31,7 +31,7 @@ Node ≥ 22.
 
 - Frontmatter do post: `title`, `description`, `date`, `tags`, opcionais `updated`, `cover` (+ `coverPosition` para o enquadramento), `draft`, `series` (id da série; o post também precisa estar no roteiro dela).
 - Série (`src/content/series/<id>.md`): `title`, `description`, `items` (roteiro em ordem de leitura: `title`, `level` = `S` | `S+` | `Staff`, opcionais `summary` e `slug`) e opcionais `cover`, `draft`. Item sem `slug` aparece como "em breve". O texto do arquivo é a introdução da série. O build falha se post e roteiro se referenciarem de forma quebrada.
-- Cada artigo de série segue o molde: problema, padrão, quando usar e evitar, como falha, como decidir (visão staff). Conteúdo didático, objetivo e com trade-offs, para sênior, sênior maduro e staff.
+- Cada artigo de série segue o molde: problema, padrão, quando usar e evitar, como falha, como decidir (visão staff). Conteúdo didático, objetivo e com trade-offs, para sênior, sênior maduro e staff. **Profundidade acima de brevidade:** sem limite de palavras; corte o que não ensina, nunca o que ensina; se o tema pedir, divida em Parte 1 e Parte 2, cada uma com pergunta e fechamento próprios.
 - `draft: true` aparece no `dev` e fica fora do build publicado.
 - Tags com a mesma grafia sem acento e caixa viram a mesma página (`/tags/<slug>/`).
 - Texto em português do Brasil, didático e aprofundado. Código, identificadores e commits em inglês.

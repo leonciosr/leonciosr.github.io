@@ -4,7 +4,9 @@ Fonte de verdade das séries do site. Status: **aprovado** (você validou) ou **
 
 ## Princípios
 
-- Didático, objetivo e profundo; sem prolixidade. Cada artigo explora trade-offs.
+- **Profundidade acima de brevidade.** O tamanho é consequência do conteúdo: sem teto de palavras, sem encher. Cortar o que não ensina, nunca o que ensina. O leitor pode ler em partes, pensar e voltar; cada seção precisa se sustentar e agregar.
+- Quando o tema pede mais do que um artigo comporta, dividir em **Parte 1 e Parte 2**, cada parte com sua própria pergunta e fechamento (nunca cortar no meio de um argumento).
+- Didático, objetivo, sem prolixidade. Cada artigo explora trade-offs. O objetivo é que o leitor saia provocado e melhor profissional.
 - Público: sênior, sênior maduro e staff. Cada artigo tem um nível: **S** (Sênior), **S+** (Sênior+), **Staff**.
 - Molde de cada artigo: problema com cenário real, padrão com diagrama, quando usar e evitar, como falha em produção, **como decidir (visão staff)**, para aprofundar.
 - Régua de nível: sênior projeta e responde por um sistema e justifica trade-offs; staff pensa em vários times e em evolução de anos.
