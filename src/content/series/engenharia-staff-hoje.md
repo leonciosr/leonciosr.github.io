@@ -5,6 +5,7 @@ items:
   - title: Do código ao problema
     level: S
     summary: Entender o que se quer resolver antes de decidir como.
+    slug: do-codigo-ao-problema
   - title: Pensar como produto
     level: S
     summary: Valor, experiência e métricas como parte do trabalho de engenharia.
