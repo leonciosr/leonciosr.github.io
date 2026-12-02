@@ -26,8 +26,8 @@ Como deixar claro o que se espera de você, dizer o que você espera da empresa,
 ## O que as fontes dizem
 
 **Gallup, Brandon Rigoni e Bailey Nelson, "Do Employees Really Know What's Expected of Them?" (Gallup Business Journal, 27 set. 2016). Lido (via ferramenta de leitura da página).**
-- Expectativas claras talvez sejam "o elemento mais fundamental" dos 12 itens de engajamento da Gallup; nenhum item é sempre o mais importante.
-- Cerca de metade dos trabalhadores concorda fortemente que sabe o que se espera dele.
+- Expectativas claras talvez sejam "o elemento mais fundamental" dos 12 itens de engajamento da Gallup; nenhum item é sempre o mais importante. (No artigo: "item de base".)
+- Cerca de metade dos trabalhadores marca a concordância mais forte ("strongly") com saber o que se espera dele. Precisão: isso **não** equivale a "metade não sabe"; a outra metade apenas não concorda fortemente. O texto de 2019 diz "about half... don't know", mas o artigo usa a formulação mais precisa de 2016.
 - Quem concorda fortemente que o gestor o ajuda a estabelecer metas de desempenho tem quase oito vezes mais chance de estar engajado do que quem discorda fortemente.
 - Recomendações: expectativas construídas **em conjunto** (para gerar senso de dono), **ditas explicitamente**, **apontadas para a excelência** (o que os melhores fazem, não o mínimo do cargo) e **ajustadas às forças** de cada um. "Managers shouldn't make workers guess."
 - Também cita resultados de meta-análise de engajamento (quartil superior vs. inferior: 21% mais lucrativo, 17% mais produtivo etc.) e um estudo de intervenção de forças. Não usados no artigo: correlacionais, sobre engajamento em geral, e de uma empresa que vende consultoria sobre o tema.
@@ -39,17 +39,18 @@ Como deixar claro o que se espera de você, dizer o que você espera da empresa,
 - Conversa formal de expectativas **a cada transição** (novo time, novo projeto), sobretudo em organizações de baixa confiança, onde as pessoas escondem a dúvida em vez de perguntar o básico: "it's next to impossible to develop the performance of a person whose primary goal is avoiding detection."
 - O gestor também precisa entender as **próprias** expectativas: a liderança deve mostrar como as metas dele se ligam à estratégia.
 - Texto termina em chamada para cursos da Gallup (viés comercial).
+- Cuidado de atribuição: o texto **não** "aponta três causas". A síntese em três (plano muda sem reescrever a expectativa; quem tem dúvida não pergunta; o gestor também não tem a resposta) é **leitura própria** apoiada nesses pontos, e o artigo diz isso.
 
 **Lara Hogan, "Setting Expectations as a Manager" (larahogan.me, 24 jan. 2017). Lido.**
-- Depois que um engenheiro que ela contratou virou gestor, ela redefiniu expectativas em três blocos, iguais para todos os liderados: sua filosofia de gestão (coaching por perguntas; quem quiser conselho direto deve pedir), **o que ela espera dos gestores** (levantar preocupações cedo, 1:1 semanal, relação com stakeholders, rede de pares, aprender gestão, não mandar mensagem fora de hora) e **o que eles podem esperar dela** (1:1 semanal com contexto e feedback, compartilhar os problemas que ela enfrenta, resposta assíncrona com prazo, skip-levels).
+- Depois que um engenheiro que ela contratou virou gestor, ela redefiniu expectativas em três blocos, iguais para todos os liderados: sua filosofia de gestão (coaching por perguntas; quem quiser conselho direto deve pedir), **o que ela espera dos gestores** (levantar preocupações cedo, 1:1 semanal, relação com stakeholders, rede de pares, aprender gestão, não mandar mensagem fora de hora) e **o que eles podem esperar dela** (1:1 semanal com contexto e feedback, compartilhar os problemas que ela enfrenta, resposta assíncrona quando está em reunião, com aviso de quando virá a resposta completa, conversas com os liderados dos liderados).
 - Chama de "começo bem bruto" e pede feedback de cada liderado. Ponto útil: a expectativa é explícita **nos dois sentidos** e escrita.
 
 **Lara Hogan, "Questions for our first 1:1" (larahogan.me, 19 jul. 2016). Lido.**
 - Lista de perguntas do primeiro 1:1, anotadas num documento por pessoa. Relevantes aqui: "What are your goals for this year? And for the next 3 months?", "What do you need from your manager?", "From your team?", "From your peers?", e como a pessoa prefere receber feedback e reconhecimento.
-- Útil como prova de que perguntar o que o liderado espera do gestor é prática de gestão madura, não ousadia do liderado.
+- Quem pergunta é o gestor. Usar isso como licença para o liderado puxar a conversa é **leitura do autor**, e o artigo diz isso.
 
 **Will Larson, "Staying aligned with authority" (staffeng.com, guia do livro *Staff Engineer*). Lido.**
-- Até sênior, a promoção costuma ser um caminho previsível; em staff, a rede de segurança encolhe. A autoridade do título é "emprestada" por uma autoridade maior (em geral o gestor direto) e pode ser retirada; manter-se alinhado com quem patrocina é parte do papel.
+- Até sênior, a promoção costuma ser um caminho previsível, e muitas vezes o gestor conduz a chegada a staff; **depois** de chegar a staff, a rede de apoio encolhe (e continua encolhendo em senior staff e distinguished). A autoridade do título é "emprestada" por uma autoridade maior (em geral o gestor direto) e pode ser retirada. No artigo: "quem sustenta o seu mandato", em vez de "patrocinador"; patrocínio fica para *Carreira Staff+ e Principal*.
 - Caso de Rick Boone (Uber): atua como representante do seu patrocinador mesmo sem falar com ele por semanas, porque entende a visão de mundo dele a fundo.
 - Práticas: **nunca surpreenda o seu gestor** (trate cada surpresa como incidente); **não deixe o seu patrocinador surpreender você** (não dependa de ele repassar tudo; e-mail ou post semanal com o seu foco; no 1:1, pergunte em que mais deveria focar e como suas prioridades se encaixam nas dele); **alimente o contexto do gestor** (deixe claro que está informando, não entregando um problema).
 - "Managing up" no bom sentido: aumentar a banda e reduzir atrito com o gestor; uma parceria deliberada funciona melhor que ressentimento por ele não atender às suas expectativas.
@@ -57,24 +58,32 @@ Como deixar claro o que se espera de você, dizer o que você espera da empresa,
 
 **Gergely Orosz, "Performance Reviews for Software Developers: How I Do Them In a (Hopefully) Fair Way" (blog.pragmaticengineer.com, 6 jan. 2020, atualizado em 10 maio 2022). Lido.**
 - Pré-requisito de avaliação justa: níveis e expectativas bem definidos; sem eles, o feedback vira subjetivo. Para o gestor, ausência de definição é um bloqueio.
-- Seis tipos de avaliação ruim, entre eles a **avaliação surpresa** (sinal de que o feedback não foi contínuo; "muita informação nova, poucas surpresas"), a desconectada (gestor não conhece os projetos) e a injusta (fatos faltando, gestor na defensiva). Avaliação ruim costuma ser o momento em que a pessoa perde a confiança e decide sair.
+- Seis tipos de avaliação ruim, entre eles a **avaliação surpresa** (sinal de que o feedback não foi contínuo; "muita informação nova, poucas surpresas"), a desconectada (gestor não conhece os projetos) e a injusta (fatos faltando, gestor na defensiva).
+- O que é dele: várias avaliações ruins que ele recebeu foram o momento em que perdeu a confiança no gestor e decidiu sair; observa que avaliação ruim costuma iniciar a busca por outro emprego e que a confiança é a primeira vítima. A ligação disso com expectativas não ditas é **inferência do autor**, separada no artigo.
 - Papéis: o engenheiro é dono da própria carreira; o gestor deve feedback regular, oportunidades e mentoria, e o engenheiro deve cobrá-lo disso. Conhecer desde o primeiro dia os objetivos e motivações da pessoa. Separar crescimento de promoção.
 - Avaliação "baseada em expectativas definidas antes"; avisar antes da reunião qualquer ponto "abaixo do esperado" que a pessoa ainda não ouviu.
-- Cita Mackenzie, Wehner e Correll (HBR, 2019): avaliação sem estrutura ("caixa aberta") é enviesada; ambiguidade alimenta viés; rubricas e perguntas específicas tornam a avaliação mais consistente. (Artigo da HBR **não lido**: só cabeçalho acessível.)
+- Cita Mackenzie, Wehner e Correll (HBR, 2019): avaliação sem estrutura ("caixa aberta") é enviesada; ambiguidade alimenta viés; rubricas e perguntas específicas tornam a avaliação mais consistente. (Artigo da HBR **não lido**: só cabeçalho acessível. No artigo aparece como "citado por Orosz, não lido", e a régua explícita como "uma das formas de reduzir" o viés, não "a defesa".)
 
 ## O que muda por nível
 
-- **S:** expectativas de entrega claras com o gestor e o tech lead; perguntar e confirmar.
-- **S+:** traduz pedidos vagos em resultado e critério, propõe por escrito, percebe sozinho os gatilhos de realinhamento, declara as próprias expectativas ligadas à carreira.
-- **Staff:** boa parte das expectativas é autodefinida (problema a atacar, escopo); alinha com quem patrocina (Larson); alinha também as expectativas de quem ele influencia (times parceiros, PM, mentorados) e ajuda a organização a ter régua explícita.
+Progressão em três verbos: **receber** (S), **propor** (S+), **definir** (Staff).
+
+- **S:** recebe a expectativa e a traduz em resultado e critério; pergunta e confirma.
+- **S+:** propõe a expectativa por escrito, percebe sozinho os gatilhos de realinhamento, declara as próprias expectativas ligadas à carreira.
+- **Staff:** define boa parte das expectativas (problema, escopo, horizonte) com carta de iniciativa; negocia o que não cabe; alinha com quem sustenta o mandato (Larson); alinha as expectativas de quem influencia (times parceiros, gerente de produto, orientados) e ajuda a organização a ter régua explícita.
 
 ## Ferramentas práticas
 
+0. **Passo zero: saber o que você quer** (**análise própria**). Antes de perguntar ao outro, uma ou duas frases sobre o que quer deste ano. Pergunta final do artigo: "Se meu gestor me perguntasse o que eu quero deste ano, eu saberia responder?".
 1. **Expectativa em quatro partes** (**análise própria**, apoiada em Gallup e Orosz): resultado; critério de "bom" (como vamos saber); horizonte; o que não é prioridade. Mais a camada de nível ("como" se espera que seja feito, pela rubrica de carreira).
 2. **Três camadas de expectativa** (**análise própria**): do nível (rubrica, muda pouco), do ciclo (o que conta nos próximos meses) e do momento (desta entrega, agora). Frustração costuma nascer de a camada do momento mudar e a do ciclo não ser atualizada.
-3. **Resumo do 1:1** (**análise própria**, inspirado em Hogan e Orosz sobre registro): três a cinco linhas, "para ver se entendi", com pedido de correção. É registro do acordo, não ata.
-4. **Gatilhos de realinhamento** (Gallup: a cada transição; Larson: não ser surpreendido; demais itens **análise própria**): mudança de prioridade, de escopo, de gestor, reorganização, saída de pessoa-chave, incidente ou urgência que consome o período, o objetivo acordado perde sentido. Pergunta-chave: se isto entra, o que sai?
-5. **Declarar as próprias expectativas** (Hogan, Orosz; forma **análise própria**): objetivo + o que precisa + pergunta de viabilidade. Separar desejo, necessidade e condição.
+3. **Resumo do 1:1** (**análise própria**, inspirado em Hogan e Orosz sobre registro): três a cinco linhas, "para ver se entendi", com pedido de correção, guardado no documento compartilhado do 1:1. Sem resposta: "sigo com esta leitura até sexta, salvo orientação em contrário"; o silêncio vira **premissa datada**, não consentimento. Com correção: atualizar o mesmo documento com a data, sem disputar quem entendeu certo.
+4. **Gatilhos de realinhamento** (Gallup: a cada transição; Larson: não ser surpreendido; agrupamento **análise própria**): muda o rumo; muda a pessoa (gestor, pessoa-chave); muda a estrutura (reorganização); o plano perdeu o sentido; **você passou a operar acima do escopo combinado**. Pergunta-chave: se isto entra, o que sai?
+5. **Declarar as próprias expectativas** (Hogan, Orosz; forma **análise própria**): exemplo concreto de declaração sobre o trabalho ("quero decidir sozinho até X; acima disso, te aviso") e sobre a carreira (objetivo + o que precisa + pergunta de viabilidade + "quem decide?"). Separar desejo e condição.
+5a. **Quando perguntar custa caro** (**análise própria**; Gallup sobre baixa confiança): o custo não é igual para todos (gestor que reage mal, começo de nível, recém-chegado, quem já é visto com desconfiança). Baixar o risco: começar por escrito e com a sua leitura; enquadrar como "para priorizar melhor"; perguntar antes a pares.
+5b. **O que não se diz** (**análise própria**, salvo Orosz sobre crescimento vs. promoção): ambiguidade conveniente para os dois lados (gestor preserva flexibilidade e adia conversa de promoção; engenheiro evita ser medido); expectativas culturais nunca escritas (disponibilidade, horas); atender ao cargo ≠ estar pronto para o próximo nível ("o que falta para o próximo nível, e quem decide?"); expectativa implícita de volume com IA.
+5c. **Carta de iniciativa** (staff; **análise própria**, não é formato das fontes): uma página com problema, por que eu, critério de sucesso, o que não vou fazer, data de revisão, quem endossa. Instrumento de alinhar e realinhar trabalho autodefinido.
+5d. **Negociar, não só esclarecer** (staff; **análise própria**): "não cabe", escopo alternativo, evidência do que é possível, dependências explícitas.
 6. **Quando o gestor não esclarece** (**análise própria**, sem supor política de empresa): propor a sua versão por escrito e pedir confirmação explícita; ancorar em artefatos existentes (rubrica, metas do time, roadmap); perguntar a quem depende do trabalho como é o sucesso; buscar outra instância só se a empresa tiver esse caminho, com o pedido de clareza, não de queixa; ler a recusa persistente como informação sobre o ambiente.
 
 ## Trade-offs
@@ -82,17 +91,18 @@ Como deixar claro o que se espera de você, dizer o que você espera da empresa,
 - **Formalização vs. confiança.** Registrar tudo, com tom de "para constar", comunica desconfiança e vira burocracia. O resumo curto, com pedido de correção, é o ponto de equilíbrio (**análise própria**).
 - **Clareza vs. autonomia.** Expectativa clara demais vira lista de tarefas e transfere o julgamento de volta ao gestor. Gallup recomenda apontar para a excelência, não para o mínimo do cargo; clareza é sobre resultado e critério, não sobre passos.
 - **Previsibilidade.** Nem tudo dá para combinar antes. Em trabalho exploratório, alinha-se o critério de decisão e a frequência de checagem, não o resultado (**análise própria**, ponte com "Decidir sob incerteza").
-- **Agência vs. limites do indivíduo.** O foco do artigo é o que cabe ao engenheiro, mas ele não controla calibração, orçamento de promoção nem a qualidade de quem avalia. Intencionalidade melhora as chances e a informação; não garante o resultado. Dito explicitamente no artigo (seção "Os limites da intencionalidade") para não virar "a culpa é sempre sua".
+- **Agência vs. limites do indivíduo.** O foco do artigo é o que cabe ao engenheiro, mas ele não controla calibração, orçamento de promoção nem a qualidade de quem avalia. Intencionalidade melhora as chances e a informação; não garante o resultado. Dito explicitamente no artigo, cedo (fim de "O que cabe a mim"), para não virar "a culpa é sempre sua". A seção separada "Os limites da intencionalidade" foi cortada na revisão por repetir isso; os outros limites estão em "Quando perguntar custa caro" e no realinhamento.
+- **Custo desigual de perguntar.** A mesma pergunta custa mais para quem está em posição frágil (**análise própria**).
 
 ## Como falha (com sinal observável)
 
-- Surpresa na avaliação: o primeiro "abaixo do esperado" aparece no documento formal.
+Reduzido a cinco no artigo:
+- Espera passiva: você sabe o que se espera só porque o gestor disse, nunca porque perguntou.
 - Lista cumprida, avaliação ruim: as tarefas foram feitas, o resultado esperado era outro.
-- Plano mudou, meta não: as metas registradas no sistema descrevem um trimestre que não aconteceu.
-- Ata como arma: o resumo vira prova contra alguém, e as pessoas param de falar com franqueza.
-- Expectativa de mão única: só o gestor fala do que espera; a pessoa descobre, tarde, que a empresa nunca ia atender ao que ela queria.
-- Herança perdida: acordo feito com o gestor anterior que ninguém transferiu.
-- Microgestão disfarçada de clareza.
+- Plano mudou, meta não: as metas registradas descrevem um semestre que não aconteceu.
+- Registro como arma: o resumo vira prova contra alguém, e as conversas perdem a franqueza.
+- Clareza que vira microgestão: a "expectativa" é uma lista de passos.
+(Surpresa na avaliação, mão única e herança perdida foram absorvidas pelo texto: abertura, seção de declarar expectativas e gatilho "muda a pessoa".)
 
 ## Análise crítica das fontes
 
@@ -127,19 +137,25 @@ Linha do tempo de um ciclo de avaliação: em cima, o plano real (prioridade mud
 4. Você usa o resumo escrito depois do 1:1? Em que formato, e já sentiu que soou como desconfiança?
 5. Como você apresenta ao seu gestor o que espera dele e da empresa? Tem um caso em que isso mudou o seu plano de carreira?
 6. Como staff, como você alinha expectativas com times que influencia sem ter autoridade formal sobre eles?
+7. **Pedido da revisão:** a abertura descreve o padrão comum (plano que muda, gestor sem resposta, silêncio lido como aprovação) como hipótese, porque não há caso informado por você. Você tem um caso real, anonimizado, que possa substituir ou ancorar esse parágrafo? Idem para a leitura "atrito entre times nasce de promessas que um lado ouviu e o outro nunca fez" (hoje marcada como leitura própria).
+8. Você já usou algo parecido com a "carta de iniciativa" ou com o "sigo com esta leitura até sexta"? Se sim, como foi recebido?
 
 ## Esqueleto
 
-1. Abertura: "você não entregou o que se esperava"; gestor ruim em uma ou duas frases, como contexto; fala do autor sobre o que cabe a mim e a intencionalidade.
-2. Por que acontece (Gallup: metade não sabe; planos mudam; baixa confiança; o gestor também não sabe). Fecho: a premissa "o empregado não pergunta" é a parte que está na sua mão.
-3. O que cabe a mim: quatro movimentos (perguntar, registrar, realinhar, declarar) e o limite honesto.
-4. Expectativa não é lista de tarefas (quatro partes, três camadas, exemplo ilustrativo).
-5. Como alinhar na prática (perguntas, resumo escrito, ritmo).
-6. Realinhar quando o plano muda (gatilhos, "o que sai?", troca de gestor, imprevisível).
-7. O que você espera do gestor e da empresa; ligação com carreira; declarar vs. aceitar o que sobrar.
-8. Quando a resposta não vem (o que está ao seu alcance).
-9. Os limites da intencionalidade.
-10. Como falha (inclui "espera passiva").
-11. O que muda por nível.
-12. Como decidir: o que o staff faz diferente (inclui quem ele influencia) + perguntas.
-13. Ponte para "Tornar o trabalho visível"; Para aprofundar.
+Versão após a revisão crítica (nota 7):
+1. Abertura: "você não entregou o que se esperava"; gestor ruim em uma frase, como contexto; padrão comum descrito como hipótese, sem vivência inventada; fala do autor; "intencionalidade" definida em uma frase.
+2. Por que acontece (Gallup com formulação precisa; síntese das causas como leitura própria).
+3. O que cabe a mim: passo zero (saber o que quer), quatro movimentos, limite honesto.
+4. Expectativa não é lista de tarefas (quatro partes, exemplo com calendário coerente: semestre jul.–dez., plano até fim de agosto, revisão no fim de setembro, Black Friday em novembro; camadas encolhidas).
+5. O que não se diz sobre expectativas (ambiguidade conveniente, expectativas culturais, cargo vs. próximo nível, volume com IA).
+6. Como alinhar na prática (perguntas, resumo no documento do 1:1, premissa datada, correção, ritmo).
+7. Quando perguntar custa caro.
+8. Realinhar quando o plano muda (cinco grupos de gatilhos, exemplo de setembro, imprevisível).
+9. O que você espera do gestor e da empresa (Hogan corrigida; declaração concreta sobre o trabalho; carreira com "quem decide?"; Orosz separado da inferência).
+10. Quando a resposta não vem.
+11. Como falha (cinco itens).
+12. O que muda por nível (receber, propor, definir).
+13. Como decidir: o que o staff faz diferente (Larson corrigido; carta de iniciativa; negociar; não surpreender; quem influencia; régua) + seis perguntas.
+14. Ponte para "Tornar o trabalho visível"; Para aprofundar.
+
+Regra editorial aplicada: jargão explicado na primeira ocorrência (1:1, calibração, checkout) ou trocado (PM → gerente de produto, tech lead → líder técnico, roadmap → plano de produto, PRs → revisar o código, skip-level evitado).

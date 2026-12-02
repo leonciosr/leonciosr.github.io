@@ -38,6 +38,7 @@ items:
   - title: Alinhamento de expectativas
     level: S+
     summary: O que se espera de você, o que você espera da empresa, e realinhar quando o plano muda.
+    slug: alinhamento-de-expectativas
   - title: Tornar o trabalho visível
     level: S+
     summary: Tornar o impacto visível sem parecer arrogante.
