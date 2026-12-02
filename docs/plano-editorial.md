@@ -5,6 +5,7 @@ Fonte de verdade das séries do site. Status: **aprovado** (você validou) ou **
 ## Princípios
 
 - **O foco é a qualidade, não o tamanho.** Teste de cada artigo: um engenheiro que quer ser excelente no que faz gostaria de ouvir isto? Sai provocado, aprende algo que não acharia num texto raso? A voz é de quem tem experiência e compartilha vivências, dicas e curadoria, aprendendo junto.
+- **Falar do que não se diz.** Tratar o que o ambiente corporativo cala: quem não compartilha conhecimento por medo de perder espaço, quem fala pelas costas porque não sabe ter a conversa difícil, o que ninguém diz face a face. Com respeito e sem cinismo, mas sem rodeios.
 - **Profundidade acima de brevidade.** O tamanho é consequência do conteúdo: sem teto de palavras, sem encher. Cortar o que não ensina, nunca o que ensina. O leitor pode ler em partes, pensar e voltar; cada seção precisa se sustentar e agregar.
 - Quando o tema pede mais do que um artigo comporta, dividir em **Parte 1 e Parte 2**, cada parte com sua própria pergunta e fechamento (nunca cortar no meio de um argumento).
 - Didático, objetivo, sem prolixidade. Cada artigo explora trade-offs. O objetivo é que o leitor saia provocado e melhor profissional.
@@ -38,7 +39,7 @@ Avaliação, evals (S+) · Observabilidade de agentes (S+) · Guardrails e gover
 Contexto como produto (`AGENTS.md`) · Especificar antes de gerar · Revisar código gerado · Testes como rede de segurança · Quando não usar IA · Política para times. Nasce da prática do autor.
 
 ### 8. Engenharia Staff+ Hoje
-Do código ao problema (S) · Pensar como produto (S) · Decidir sob incerteza (S+) · Escrever para decidir (S+) · Influência sem autoridade (S+) · Priorização e ambiguidade (S+) · Verificação na era da IA (S+) · Tornar o trabalho visível (S+) · Liderança técnica entre times (Staff) · Impacto e negócio (Staff) · Multiplicar o time (Staff) · Carreira Staff+ e Principal (Staff). Nasce da experiência do autor, com casos reais anonimizados. Roteiro em `src/content/series/engenharia-staff-hoje.md` (rascunho).
+Do código ao problema (S) · Pensar como produto (S) · Decidir sob incerteza (S+) · Escrever para decidir (S+) · Influência sem autoridade (S+) · Priorização e ambiguidade (S+) · Verificação na era da IA (S+) · Conversas difíceis (S+) · Tornar o trabalho visível (S+) · Liderança técnica entre times (Staff) · Impacto e negócio (Staff) · Multiplicar o time (Staff) · Carreira Staff+ e Principal (Staff). Nasce da experiência do autor, com casos reais anonimizados. Roteiro em `src/content/series/engenharia-staff-hoje.md` (rascunho).
 
 ### Temas quentes incorporados
 - MCP e protocolos de agentes (série 5).

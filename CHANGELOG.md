@@ -5,6 +5,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Posts: "Neste artigo" no início (seções do texto, quando há 3 ou mais) e link por seção nos títulos, para ler em partes e compartilhar trechos.
 - Página da série termina com outras séries ou, se não houver, com "Continue lendo" (posts fora da série), no lugar do link "Todas as séries".
 - Série "Engenharia Staff+ Hoje" criada como rascunho (roteiro de 11 artigos), com curadoria inicial.
 - Convenção de divulgação: pasta local `divulgacao/` (não versionada) com prompt de imagem e texto de LinkedIn por artigo.

@@ -27,6 +27,9 @@ items:
   - title: Verificação na era da IA
     level: S+
     summary: Quando gerar código fica barato, julgar e verificar vira o trabalho.
+  - title: Conversas difíceis
+    level: S+
+    summary: Dizer de frente o que costuma ser dito pelas costas.
   - title: Tornar o trabalho visível
     level: S+
     summary: Tornar o impacto visível sem parecer arrogante.
@@ -39,7 +42,7 @@ items:
     summary: Custo, risco e retorno como linguagem da decisão técnica.
   - title: Multiplicar o time
     level: Staff
-    summary: Mentoria, padrões e elevar a barra sem virar gargalo.
+    summary: Mentoria, padrões e compartilhar conhecimento sem medo de perder espaço.
   - title: Carreira Staff+ e Principal
     level: Staff
     summary: Escopo, arquétipos, patrocínio e como o papel muda.
