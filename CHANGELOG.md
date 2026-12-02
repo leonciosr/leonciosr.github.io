@@ -5,6 +5,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Página da série termina com outras séries ou, se não houver, com "Continue lendo" (posts fora da série), no lugar do link "Todas as séries".
 - Série "Engenharia Staff+ Hoje" criada como rascunho (roteiro de 11 artigos), com curadoria inicial.
 - Convenção de divulgação: pasta local `divulgacao/` (não versionada) com prompt de imagem e texto de LinkedIn por artigo.
 - Plano editorial e curadoria em `docs/` (séries 1 a 7, mapa de referências e dossiê piloto da série de agentes de IA).
