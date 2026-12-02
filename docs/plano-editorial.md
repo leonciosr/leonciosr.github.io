@@ -35,7 +35,7 @@ Avaliação, evals (S+) · Observabilidade de agentes (S+) · Guardrails e gover
 Contexto como produto (`AGENTS.md`) · Especificar antes de gerar · Revisar código gerado · Testes como rede de segurança · Quando não usar IA · Política para times. Nasce da prática do autor.
 
 ### 8. Engenharia Staff+ Hoje
-Do código ao problema (S) · Pensar como produto (S) · Decidir sob incerteza (S+) · Escrever para decidir (S+) · Influência sem autoridade (S+) · Priorização e ambiguidade (S+) · Verificação na era da IA (S+) · Liderança técnica entre times (Staff) · Impacto e negócio (Staff) · Multiplicar o time (Staff) · Carreira Staff+ e Principal (Staff). Nasce da experiência do autor, com casos reais anonimizados. Roteiro em `src/content/series/engenharia-staff-hoje.md` (rascunho).
+Do código ao problema (S) · Pensar como produto (S) · Decidir sob incerteza (S+) · Escrever para decidir (S+) · Influência sem autoridade (S+) · Priorização e ambiguidade (S+) · Verificação na era da IA (S+) · Tornar o trabalho visível (S+) · Liderança técnica entre times (Staff) · Impacto e negócio (Staff) · Multiplicar o time (Staff) · Carreira Staff+ e Principal (Staff). Nasce da experiência do autor, com casos reais anonimizados. Roteiro em `src/content/series/engenharia-staff-hoje.md` (rascunho).
 
 ### Temas quentes incorporados
 - MCP e protocolos de agentes (série 5).

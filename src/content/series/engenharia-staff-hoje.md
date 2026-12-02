@@ -27,6 +27,10 @@ items:
   - title: Verificação na era da IA
     level: S+
     summary: Quando gerar código fica barato, julgar e verificar vira o trabalho.
+  - title: Tornar o trabalho visível
+    level: S+
+    summary: Tornar o impacto visível sem parecer arrogante.
+    slug: tornar-o-trabalho-visivel
   - title: Liderança técnica entre times
     level: Staff
     summary: Alinhamento, visão técnica e o trabalho de cola que ninguém vê.
