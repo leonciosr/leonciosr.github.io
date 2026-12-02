@@ -72,6 +72,12 @@ Artigo próprio, "Liderança técnica dentro do time" (S+), antes de "Liderança
 4. **O modelo, completo:** quem recebe a demanda desenha; debate e consenso no time; o time pode decidir sem a presença do gestor, que se alinha depois e corrige o rumo se algo estiver muito fora; sem consenso, o gestor dá o parecer final. Alinhamento depois e desempate coexistem.
 5. Trade-off (leitura do texto, não do autor): corrigir depois só funciona para decisão reversível; para decisão difícil de reverter, combinar antes o que exige alinhamento prévio.
 
+### Respostas complementares (2026-12-02)
+
+- **Staff depois do modelo:** continuou sendo a principal referência. O time entendeu que a decisão final muitas vezes era do autor, pelo parecer dele, mas que podiam trocar ideias e chegar a consenso com o staff.
+- **Cargo:** era staff no cargo. O time tinha três devs: um staff e dois plenos (além do autor).
+- **Caminho crítico:** as atividades do autor não bloqueavam as dos outros. Cada um pegava frentes e demandas distintas e as conduzia até o fim. O autor não pegava nada que pudesse ficar no caminho dos outros nem com prazo crítico, porque sabia que outras responsabilidades concorriam em paralelo.
+
 ### Tema ligado: autonomia
 
 Um pleno disse sentir que não tinha autonomia. Autonomia era uma das competências da matriz usada na avaliação de desempenho, e a descrição do cargo dizia que o engenheiro tinha autonomia. Para ele, autonomia era poder fazer o que quisesse. O autor fez uma reunião com o time e explicou: autonomia não é fazer o que se quer. Está ligada a ser intencional: autonomia para analisar um problema, estruturar uma ideia, propor uma solução e trazer a proposta à mesa, sem esperar ser mandado. "Se vocês têm ciência de um problema, têm autonomia para estruturar uma solução e trazer a proposta." E as decisões eram tratadas em time, não individualmente.
