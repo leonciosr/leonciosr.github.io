@@ -1,7 +1,15 @@
 import { getCollection, type CollectionEntry } from 'astro:content';
+import {
+  positionOf,
+  progress,
+  resolveItems,
+  seriesProblems,
+  type Position,
+  type ResolvedItem,
+} from './series';
 
 export type Post = CollectionEntry<'blog'>;
-export type Project = CollectionEntry<'projects'>;
+export type Series = CollectionEntry<'series'>;
 
 const visible = ({ data }: { data: { draft: boolean } }) =>
   import.meta.env.PROD ? !data.draft : true;
@@ -9,12 +17,54 @@ const visible = ({ data }: { data: { draft: boolean } }) =>
 const byDateDesc = (a: { data: { date: Date } }, b: { data: { date: Date } }) =>
   b.data.date.valueOf() - a.data.date.valueOf();
 
+let consistency: Promise<void> | undefined;
+
+/** Falha o build se posts e séries se referenciarem de forma quebrada. */
+function ensureSeriesConsistent(): Promise<void> {
+  consistency ??= (async () => {
+    const [series, posts] = await Promise.all([getCollection('series'), getCollection('blog')]);
+    const problems = seriesProblems(series, posts);
+    if (problems.length > 0) throw new Error(`Séries inconsistentes:\n- ${problems.join('\n- ')}`);
+  })();
+  return consistency;
+}
+
 export async function getPosts(): Promise<Post[]> {
+  await ensureSeriesConsistent();
   return (await getCollection('blog', visible)).sort(byDateDesc);
 }
 
-export async function getProjects(): Promise<Project[]> {
-  return (await getCollection('projects', visible)).sort(byDateDesc);
+export interface SeriesView {
+  series: Series;
+  items: ResolvedItem[];
+  progress: { published: number; total: number };
+}
+
+/** Séries visíveis, com o roteiro cruzado com os posts publicados. */
+export async function getSeriesViews(): Promise<SeriesView[]> {
+  await ensureSeriesConsistent();
+  const publishedIds = new Set((await getPosts()).map((post) => post.id));
+  const all = await getCollection('series', visible);
+  return all
+    .map((series) => {
+      const items = resolveItems(series.data.items, publishedIds);
+      return { series, items, progress: progress(items) };
+    })
+    .sort((a, b) => a.series.data.title.localeCompare(b.series.data.title, 'pt-BR'));
+}
+
+export interface PostSeries {
+  view: SeriesView;
+  position: Position;
+}
+
+/** A série do post e a posição dele no roteiro, se ele pertencer a uma série visível. */
+export async function getPostSeries(post: Post): Promise<PostSeries | undefined> {
+  const seriesId = post.data.series?.id;
+  if (!seriesId) return undefined;
+  const view = (await getSeriesViews()).find((v) => v.series.id === seriesId);
+  const position = view && positionOf(view.items, post.id);
+  return view && position ? { view, position } : undefined;
 }
 
 export function slugify(text: string): string {
@@ -41,7 +91,13 @@ const dateFormat = new Intl.DateTimeFormat('pt-BR', {
 
 export const formatDate = (date: Date): string => dateFormat.format(date);
 
-/** Tags de posts e projetos, com a contagem de cada uma. */
+const monthsShort = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+
+/** Data curta para cartões, ex.: "1 dez 2026". */
+export const formatDateShort = (date: Date): string =>
+  `${date.getUTCDate()} ${monthsShort[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
+
+/** Tags dos posts, com a contagem de cada uma. */
 export function collectTags(items: { data: { tags: string[] } }[]) {
   const map = new Map<string, { label: string; count: number }>();
   for (const { data } of items) {

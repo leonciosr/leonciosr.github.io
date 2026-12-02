@@ -5,7 +5,8 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Added
-- Novo site em Astro (substitui o Jekyll): início com hero, grade de projetos e últimos posts; blog; projetos; tags; sobre; contato; 404; RSS e sitemap.
+- Séries: conjuntos de artigos com roteiro, nível (Sênior, Sênior+, Staff), progresso, "Parte N de M" e navegação anterior/próximo. O menu e a home só mostram Séries quando existe ao menos uma.
+- Novo site em Astro (substitui o Jekyll): início com hero, séries e últimos posts; blog; séries; tags; sobre; contato; 404; RSS e sitemap.
 - Post "Decidi criar um Blog" migrado do site antigo, com a capa exibida no topo do post.
 - Rascunhos (`draft: true`) de "Conecte-se consigo mesmo" e "O que é Prioridade em sua Vida", para revisão.
 - Página de post no estilo do Hilton: cabeçalho centralizado, capa larga, texto corrido, imagens mais largas que a coluna, citação em destaque e, no fim, "Continue lendo" com posts relacionados (por tags). Sem índice lateral.
@@ -22,4 +23,5 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - `AGENTS.md` e `CLAUDE.md` com o contexto do projeto para agentes de IA.
 
 ### Removed
+- Seção Projetos, substituída por Séries.
 - Site Jekyll (tema Lokmont), com os posts e projetos placeholder. O conteúdo antigo continua no histórico da `main`.

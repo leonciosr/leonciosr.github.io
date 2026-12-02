@@ -8,7 +8,6 @@ export default defineConfig({
   trailingSlash: 'always',
   integrations: [mdx(), sitemap({ filter: (page) => !page.includes('/design-system/') })],
   redirects: {
-    '/projects/': '/projetos/',
     '/about/': '/sobre/',
     '/contact/': '/contato/',
   },

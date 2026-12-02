@@ -7,11 +7,11 @@ export const SITE = {
   author: {
     name: 'Leôncio Rodrigues',
     role: 'Engenheiro de software · Staff Engineer · Empreendedor',
-    bio: 'Escrevo sobre System Design, arquitetura e liderança técnica, e compartilho os projetos em que acredito.',
+    bio: 'Escrevo sobre System Design, arquitetura e liderança técnica, e compartilho o que aprendo no caminho.',
   },
   nav: [
     { label: 'Início', href: '/' },
-    { label: 'Projetos', href: '/projetos/' },
+    { label: 'Séries', href: '/series/', requires: 'series' },
     { label: 'Blog', href: '/blog/' },
     { label: 'Sobre', href: '/sobre/' },
     { label: 'Contato', href: '/contato/' },

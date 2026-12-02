@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Site pessoal de Leôncio Rodrigues (https://leonciosr.github.io): blog e projetos, em **pt-BR**, com foco em System Design, arquitetura e liderança técnica. Astro estático, publicado no GitHub Pages (user site, `base` = `/`).
+Site pessoal de Leôncio Rodrigues (https://leonciosr.github.io): blog e séries, em **pt-BR**, com foco em System Design, arquitetura e liderança técnica. Astro estático, publicado no GitHub Pages (user site, `base` = `/`).
 
 ## Comandos
 
@@ -14,21 +14,23 @@ Node ≥ 22.
 
 ## Estrutura
 
-- `src/content/blog/` e `src/content/projects/`: um `.md`/`.mdx` por item. O nome do arquivo vira a URL (`/blog/<nome>/`, `/projetos/<nome>/`). Schema em `src/content.config.ts`.
+- `src/content/blog/` e `src/content/series/`: um `.md`/`.mdx` por item. O nome do arquivo vira a URL (`/blog/<nome>/`, `/series/<nome>/`). Schema em `src/content.config.ts`.
 - `src/pages/`: rotas. `src/layouts/Base.astro`: layout único (tema, View Transitions, scripts globais).
-- `src/components/`: composições do site (Header, Footer, Hero, PostCard, ProjectCard). `src/lib/content.ts`: consultas, tags, tempo de leitura, datas. `src/lib/related.ts`: posts relacionados (testado).
+- `src/components/`: composições do site (Header, Footer, Hero, PostCard, ProjectCard). `src/lib/content.ts`: consultas, tags, tempo de leitura, datas. `src/lib/related.ts`: posts relacionados (testado). `src/lib/series.ts`: roteiro, progresso e navegação das séries (testado). `src/lib/nav.ts`: menu ("Séries" só aparece se existir série visível).
 - `src/data/site.ts`: nome, menu e redes sociais.
 
 ## Design System
 
 - **Tokens:** `src/styles/tokens.css` é a única fonte de cor, escala de texto, espaçamento, forma, camadas e movimento. `src/styles/global.css`: base, classes de texto (`.t-display`, `.t-title`, `.t-card-title`, `.t-lead`, `.t-meta`) e texto longo (`.prose`).
-- **Primitivos:** `src/components/ui/` (Button, IconButton, Icon, Tag, TagList, TextLink, Section, PageHeader, CardGrid, Card, Cover, PostMeta, SocialLinks, ThemeToggle). Tela nova usa esses componentes; só cria um novo em `ui/` se o padrão se repetir.
+- **Primitivos:** `src/components/ui/` (Button, IconButton, Icon, Tag, TagList, TextLink, Section, PageHeader, CardGrid, Card, Cover, PostMeta, Progress, SeriesRoadmap, SeriesNav, SocialLinks, ThemeToggle). Tela nova usa esses componentes; só cria um novo em `ui/` se o padrão se repetir.
 - **Vitrine:** `/design-system/` (noindex, fora do sitemap) mostra tokens e componentes. Componente novo ou alterado entra lá.
 - **Regra automática:** `npm run check` (também no `build`) falha se houver cor literal fora do `tokens.css`, `font-size` fora da escala ou `var(--x)` indefinido.
 
 ## Conteúdo
 
-- Frontmatter do post: `title`, `description`, `date`, `tags`, opcionais `updated`, `cover` (+ `coverPosition` para o enquadramento), `draft`. Projeto: além disso `category`, opcionais `repo`, `url`.
+- Frontmatter do post: `title`, `description`, `date`, `tags`, opcionais `updated`, `cover` (+ `coverPosition` para o enquadramento), `draft`, `series` (id da série; o post também precisa estar no roteiro dela).
+- Série (`src/content/series/<id>.md`): `title`, `description`, `items` (roteiro em ordem de leitura: `title`, `level` = `S` | `S+` | `Staff`, opcionais `summary` e `slug`) e opcionais `cover`, `draft`. Item sem `slug` aparece como "em breve". O texto do arquivo é a introdução da série. O build falha se post e roteiro se referenciarem de forma quebrada.
+- Cada artigo de série segue o molde: problema, padrão, quando usar e evitar, como falha, como decidir (visão staff). Conteúdo didático, objetivo e com trade-offs, para sênior, sênior maduro e staff.
 - `draft: true` aparece no `dev` e fica fora do build publicado.
 - Tags com a mesma grafia sem acento e caixa viram a mesma página (`/tags/<slug>/`).
 - Texto em português do Brasil, didático e aprofundado. Código, identificadores e commits em inglês.
