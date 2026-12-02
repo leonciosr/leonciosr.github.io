@@ -4,6 +4,7 @@ Fonte de verdade das séries do site. Status: **aprovado** (você validou) ou **
 
 ## Princípios
 
+- **O foco é a qualidade, não o tamanho.** Teste de cada artigo: um engenheiro que quer ser excelente no que faz gostaria de ouvir isto? Sai provocado, aprende algo que não acharia num texto raso? A voz é de quem tem experiência e compartilha vivências, dicas e curadoria, aprendendo junto.
 - **Profundidade acima de brevidade.** O tamanho é consequência do conteúdo: sem teto de palavras, sem encher. Cortar o que não ensina, nunca o que ensina. O leitor pode ler em partes, pensar e voltar; cada seção precisa se sustentar e agregar.
 - Quando o tema pede mais do que um artigo comporta, dividir em **Parte 1 e Parte 2**, cada parte com sua própria pergunta e fechamento (nunca cortar no meio de um argumento).
 - Didático, objetivo, sem prolixidade. Cada artigo explora trade-offs. O objetivo é que o leitor saia provocado e melhor profissional.
