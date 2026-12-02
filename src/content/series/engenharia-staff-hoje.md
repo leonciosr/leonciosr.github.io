@@ -45,7 +45,7 @@ items:
     slug: tornar-o-trabalho-visivel
   - title: Liderança técnica dentro do time
     level: S+
-    summary: Gestor técnico, staff e tech lead: quem decide, quem é procurado e o que é autonomia.
+    summary: 'Gestor técnico, staff e tech lead: quem decide, quem é procurado e o que é autonomia.'
   - title: Liderança técnica entre times
     level: Staff
     summary: Alinhamento, visão técnica e o trabalho de bastidores que ninguém vê.
