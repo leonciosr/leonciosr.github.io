@@ -7,17 +7,19 @@ series: engenharia-staff-hoje
 draft: true
 ---
 
-Quando cheguei a uma equipe, encontrei um engenheiro experiente que tinha desenvolvido muitos dos sistemas do produto. Foi um dos primeiros engenheiros dali. O sentimento de dono era muito forte, assim como o apreço pelo que tinha construído e pelo próprio código.
+Quando cheguei a uma equipe como gestor, encontrei um engenheiro experiente que tinha desenvolvido muitos dos sistemas do produto. Foi um dos primeiros engenheiros dali. O sentimento de dono era muito forte, assim como o apreço pelo que tinha construído e pelo próprio código. A minha função era mista: eu geria o time e também desenvolvia. Era, ao mesmo tempo, gestor dele e par no código.
 
 Com a chegada de gente nova, eu incluído, ficou nítida a resistência dele às propostas de melhoria. Ele era muito apegado às próprias ideias, como se tudo tivesse de passar pelo crivo dele e estar de acordo com ele. Houve muito desgaste. E havia outra dificuldade: ele falava muito e exercia pouco a escuta.
 
-Precisei de muita paciência. Deixei que ele falasse à vontade. E, nas nossas conversas individuais periódicas (os 1:1), disse a ele diretamente: você precisa ouvir mais. É importante ouvir a opinião do outro e entender o que ele quer dizer. Não podemos ter apego a uma ideia; temos que explorar as ideias para entender o que faz mais sentido. Às vezes estamos equivocados, às vezes com a ideia errada por falta de conhecimento.
+Precisei de muita paciência. Como eu era novo na área, quis primeiro construir confiança com ele, e isso levou tempo. Deixei que ele falasse à vontade. Quando a relação permitiu, nas nossas conversas individuais periódicas (os 1:1), disse a ele diretamente: você precisa ouvir mais. É importante ouvir a opinião do outro e entender o que ele quer dizer. Não podemos ter apego a uma ideia; temos que explorar as ideias para entender o que faz mais sentido. Às vezes estamos equivocados, às vezes com a ideia errada por falta de conhecimento. Disse isso como gestor e também como colega, porque o ponto valia nos dois papéis.
+
+Como a história terminou, conto ao longo do texto, onde ela ensina alguma coisa.
 
 Antes de seguir, um reconhecimento que essa história exige. Quem esteve num produto desde o começo carrega coisas que ninguém mais tem: a memória de por que cada decisão foi tomada, os incidentes que só essa pessoa viveu, o mapa dos lugares onde o sistema quebra. Em muitos momentos, foi esse tipo de pessoa que segurou o produto em pé. Nada do que vem a seguir diminui isso.
 
 Este artigo é sobre a conversa que todo mundo sabe que precisa acontecer e que quase ninguém tem. Esta primeira parte trata de por que ela é evitada, do que está em jogo e de como prepará-la, conduzi-la e escutar. A [segunda parte](/blog/conversas-dificeis-parte-2/) trata do que muda quando há diferença de poder ou de história, de como tirar o veto da mão de uma pessoa só e do que fazer quando a conversa não resolve.
 
-Um aviso único: onde falo do que se passa na cabeça do outro lado, é leitura minha, não algo que ele me disse.
+Um aviso único: onde falo do que se passa na cabeça do outro lado sem dizer que ele me contou, é leitura minha.
 
 ## Por que a conversa vira comentário pelas costas
 
@@ -55,6 +57,8 @@ Duas distinções do livro, segundo o resumo, mudam o jeito de entrar nessas con
 
 **Intenção não é impacto.** Tendemos a ler a nossa mágoa como prova da má intenção do outro. A hipótese fácil, num caso como o meu, é "ele barra as propostas porque não quer perder poder". É uma hipótese, não um fato. O impacto, como o desgaste, é observável; a intenção, não.
 
+No meu caso, a intenção se revelou outra. As provocações dele, na maioria das vezes, eram boas: instigavam o time a pensar mais antes de mudar. O problema era o excesso e a forma. Convivendo com ele, passei a enxergar o cuidado por trás de cada questionamento, mesmo quando ele não se expressava bem. Isso me fez um profissional mais cuidadoso e mais reflexivo. Se eu tivesse agido pela hipótese fácil, teria tratado como obstáculo o cuidado que o time precisava ouvir, só que dito de outro jeito.
+
 **Contribuição no lugar de culpa.** Heen faz questão de dizer que não é só uma palavra mais gentil. Culpa pergunta quem errou e quem deve pagar. Contribuição pergunta o que cada um fez, ou deixou de fazer, que levou até aqui. Num caso como o meu, a pergunta honesta para quem chegou é: propusemos mudar o que ainda não entendíamos por inteiro? Isso não absolve a resistência. Mas você passa a entrar na conversa com algo seu para reconhecer, e não só com algo do outro para corrigir.
 
 ## Como preparar
@@ -65,6 +69,8 @@ Duas distinções do livro, segundo o resumo, mudam o jeito de entrar nessas con
 
 > Na reunião de arquitetura de terça, a proposta de cache foi interrompida duas vezes antes de terminar de ser explicada.
 
+No meu caso, a frase funcionou: ele reagiu bem e contou que já tinha ouvido algo parecido antes, inclusive de outro gestor. Havia confiança entre nós, e o ponto não era novidade para ele. Sem essas duas condições, um rótulo costuma provocar defesa.
+
 Scott dá o exemplo de quando ouviu de Sheryl Sandberg que dizer "hum" a cada três palavras a fazia *soar* pouco inteligente, e não que ela *era*. Dois ou três comportamentos bastam. Uma lista de dez vira julgamento.
 
 **Diga qual é o impacto.** O comportamento só importa pelo efeito. No meu caso, o efeito que vivi foi o desgaste. Outros efeitos possíveis, ilustrativos: a mesma discussão repetida em três reuniões, um trabalho refeito porque a objeção veio depois da entrega, gente que deixou de propor. Escolha o que você viu, não o que imagina.
@@ -74,6 +80,8 @@ Scott dá o exemplo de quando ouviu de Sheryl Sandberg que dizer "hum" a cada tr
 **Prepare a abertura, não o diálogo.** Heen alerta que ensaiar a conversa inteira, com as respostas do outro, prepara você para falar muito e ouvir pouco. Saiba como vai começar e quais pontos não podem ficar de fora.
 
 **Em particular, em pessoa, cedo.** Scott pede crítica em particular, em pessoa e imediata, e elogio em público. Acrescento uma razão prática: quanto mais tempo passa, mais o assunto vira uma pilha, e uma pilha não se discute, se despeja.
+
+Aqui há uma tensão real, e eu caí nela. Confiança importa: um gestor recém-chegado que abre com crítica pode não ser ouvido. Por isso adiei a minha conversa até a relação estar construída. Se fosse hoje, não adiaria tanto. A confiança também se constrói tendo a conversa com cuidado, e cada mês de espera foi mais um mês de desgaste.
 
 ## Como conduzir
 
@@ -118,6 +126,8 @@ Por trás das quatro está a regra que o resumo chama de mais importante: a conv
 
 Uma conversa difícil raramente se resolve numa reunião. A paciência, nesse tipo de situação, é parte do método, não um intervalo entre tentativas. Retome o combinado, observe se algo mudou e, quando mudar, diga. Reconhecer a mudança importa tanto quanto ter apontado o problema: mostra que a conversa era sobre o trabalho, e não sobre ganhar uma discussão.
 
+No meu caso, o combinado foi trabalhar a comunicação dele em duas frentes: falar de forma mais objetiva e, no lugar de longas explicações, agir mais como mentor, fazendo perguntas que levassem as pessoas a refletir. Disse a ele que o conteúdo das provocações era bom; faltava estruturá-lo melhor. E ele mesmo me pediu que o interrompesse, com discrição, quando passasse do ponto. Com o tempo, percebi melhora: ele passou a se conter mais. Em alguns momentos ainda precisei cortá-lo, como combinado. A conversa não mudou a pessoa de um dia para o outro; abriu um trabalho que seguiu ao longo do tempo.
+
 ## Escutar de verdade, não para ganhar a vez
 
 No meu caso há uma ironia. Para pedir a alguém que ouvisse mais, precisei primeiro deixar que ele falasse à vontade. Deixar alguém falar não é ceder; costuma ser o que torna possível dizer o resto.
@@ -142,7 +152,7 @@ Eles propõem um teste para discussões que esquentam: antes de dar a sua opini�
 4. Mostre as três coisas a alguém de confiança e pergunte se soam como julgamento.
 5. Marque a conversa para esta semana, em particular.
 
-A primeira parte termina aqui, com a conversa entre duas pessoas que, apesar da diferença, falam de igual para igual. A [segunda parte](/blog/conversas-dificeis-parte-2/) trata do que muda quando não é assim: quem construiu o sistema, quem tem poder sobre a sua carreira, e o que fazer quando a conversa acontece e nada muda.
+A primeira parte termina aqui, com o que vale para qualquer conversa difícil. A [segunda parte](/blog/conversas-dificeis-parte-2/) trata do que a torna mais pesada: quem construiu o sistema, a diferença de poder entre os dois lados, e o que fazer quando a conversa acontece e nada muda.
 
 ## Para aprofundar
 

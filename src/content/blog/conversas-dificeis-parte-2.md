@@ -7,13 +7,15 @@ series: engenharia-staff-hoje
 draft: true
 ---
 
-Na [primeira parte](/blog/conversas-dificeis/), contei o caso de um engenheiro experiente, um dos primeiros do produto, que resistia às propostas de quem chegou depois, eu incluído, e da conversa que tive com ele. Ali tratei da conversa entre duas pessoas que falam de igual para igual: por que ela é evitada, como prepará-la, conduzi-la e escutar.
+Na [primeira parte](/blog/conversas-dificeis/), contei o caso de um engenheiro experiente, um dos primeiros do produto, que resistia às propostas de quem chegou depois, eu incluído, e da conversa que tive com ele como gestor e colega. Ali tratei do que vale para qualquer conversa difícil: por que ela é evitada, como prepará-la, conduzi-la e escutar.
 
-Esta parte trata do que torna a conversa mais pesada do que isso. O outro lado pode ter construído o sistema que você quer mudar. Pode ter poder sobre a sua carreira. E a conversa pode acontecer, bem feita, e nada mudar. Para cada caso, a pergunta é a mesma: o que fazer além de conversar?
+Esta parte trata do que torna a conversa mais pesada. O outro lado pode ter construído o sistema que você quer mudar. Pode haver diferença de poder, para um lado ou para o outro. E a conversa pode acontecer, bem feita, e nada mudar. Para cada caso, a pergunta é a mesma: o que fazer além de conversar?
 
 ## Quando o outro lado construiu o sistema
 
-A minha leitura, e é leitura minha, é que comportamentos como o do meu caso costumam vir de duas fontes misturadas. Uma é legítima: quem construiu o sistema conhece a história de cada decisão e os riscos que os novos não enxergam. A outra é o medo de perder relevância: se o sistema passa a ser de todos, o que me torna importante aqui? A conversa precisa reconhecer a primeira sem aceitar a segunda.
+A minha leitura, e é leitura minha, é que a resistência de quem construiu o sistema costuma vir de duas fontes misturadas. Uma é legítima: quem construiu conhece a história de cada decisão e os riscos que os novos não enxergam. A outra é o medo de perder relevância: se o sistema passa a ser de todos, o que me torna importante aqui? A conversa precisa reconhecer a primeira sem aceitar a segunda.
+
+No meu caso, como contei na primeira parte, pesava muito mais a primeira: as provocações dele eram, quase sempre, cuidado mal comunicado. Por isso trate a segunda fonte como hipótese a conferir, nunca como diagnóstico de entrada. Quem parte do medo do outro tende a ouvir só o medo, e perde o cuidado.
 
 ### Por que proposta de melhoria dói, dos dois lados
 
@@ -57,6 +59,13 @@ Daí tiro três coisas:
 
 E o trade-off na outra direção: uma conversa mal feita quase sempre pode ser consertada no dia seguinte, com um pedido de desculpas e uma segunda tentativa. Meses de silêncio, não. Por isso Scott diz que desafiar sem cuidado, o que ela chama de **agressividade odiosa** (*obnoxious aggression*), ainda é melhor que não desafiar. Não é meta, mas o silêncio também não é neutro.
 
+### Quando o poder está do seu lado
+
+O meu caso era o inverso: eu era o gestor. Quem tem o poder corre outro risco. O que você diz como observação pode ser ouvido como sentença, e a pessoa pode concordar na sala só porque você decide a avaliação dela. Duas práticas do meu caso valem aqui:
+
+- **Diga em que papel você fala.** Eu disse "você precisa ouvir mais" como gestor e também como colega de código, porque o ponto valia nos dois. Quando o papel fica implícito, o outro tende a ouvir só o do chefe.
+- **Prefira o combinado que vem do outro.** O pedido para que eu o interrompesse quando passasse do ponto veio dele. Um combinado proposto pela própria pessoa tem mais chance de ser dela de verdade do que um imposto por quem tem poder.
+
 ## E se nada mudar?
 
 A conversa aconteceu, foi bem feita, houve combinado, e semanas depois o padrão continua. A paciência precisa de um limite, senão vira permissividade. A sequência que proponho:
@@ -77,6 +86,7 @@ Qualquer um de nós, com anos no mesmo sistema, pode virar a pessoa do meu caso.
 - **Reformule antes de se defender,** até ouvir "isso, exato".
 - **Peça tempo, se precisar.** "Quero pensar nisso e te respondo amanhã." E responda.
 - **Pergunte o que você não está vendo.** A mesma pergunta que você faria, agora apontada para você.
+- **Transforme a crítica num combinado seu.** O engenheiro do meu caso fez isso: pediu que eu o interrompesse, com discrição, quando passasse do ponto. Em vez de prometer "vou falar menos", criou um sinal que os dois podiam acompanhar.
 
 Stone e Heen escreveram um livro inteiro sobre receber críticas, *Thanks for the Feedback*. Não o li; fica como sugestão de leitura.
 
