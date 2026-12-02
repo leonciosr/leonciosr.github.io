@@ -1,6 +1,12 @@
 # Conversas difíceis
 
-Série 8, item "Conversas difíceis" (slug `conversas-dificeis`). Nível: **S+** (com camada Staff). Vem antes de "Tornar o trabalho visível".
+Série 8, item "Conversas difíceis". Nível: **S+** (com camada Staff). Vem antes de "Tornar o trabalho visível".
+
+**Dividido em duas partes** depois da revisão crítica (nota 6,5), porque o conteúdo novo pedido (reação do outro, segurança de quem fala, veto estrutural, "e se não mudar?", receber a conversa) levou o total a cerca de 4.900 palavras, todas ensinando:
+- Parte 1 (`conversas-dificeis`): por que se evita, as três conversas, preparar, conduzir, lidar com a reação, escutar. Pergunta: como ter de frente, entre pares, a conversa que se tem pelas costas?
+- Parte 2 (`conversas-dificeis-parte-2`): quem construiu o sistema, tirar o veto de uma pessoa só, quando falar custa caro, e se nada mudar, receber a conversa, níveis e visão staff. Pergunta: o que fazer além de conversar quando há história, poder ou nenhuma mudança?
+
+Regra editorial aplicada: termo que o leitor brasileiro pode não conhecer é explicado em meia frase na primeira ocorrência (terceira história, escada de inferência, empatia ruinosa, diplomacia de vaivém, agressividade odiosa, segurança psicológica, 1:1, ADR).
 
 Enquadramento pedido pelo autor: falar do que o ambiente corporativo cala. As pessoas falam pelas costas porque não conseguem ter a conversa difícil frente a frente. Com respeito, sem cinismo, sem rodeios. Caso central: o staff que construiu quase todo o produto e resiste às propostas dos que chegaram depois.
 
@@ -30,6 +36,14 @@ Leitura (**análise**, marcada como tal no artigo): o comportamento costuma vir 
 
 Lacunas: desfecho, relação hierárquica, o que o autor faria diferente (ver perguntas ao fim). O artigo não afirma resultado.
 
+Anonimização reforçada no artigo (revisão I3): sem "no início eram três, os outros dois saíram"; abertura sem marcador de tempo atual ("Quando cheguei a uma equipe"), confirmada pelo autor; "staff" virou "engenheiro experiente"; "praticamente todos os sistemas" virou "muitos dos sistemas". Acrescentado um parágrafo genérico de reconhecimento do valor desse perfil (memória das decisões, incidentes vividos, mapa de onde o sistema quebra), sem afirmar fatos sobre a pessoa.
+
+Afirmações retiradas ou marcadas por não terem base no caso (revisão C2): "as pessoas pararam de propor" (agora só o desgaste, que o autor relatou, e efeitos ilustrativos); a cena da reunião de terça (marcada como ilustrativa); "ele barrou porque não quer perder poder" (agora "a hipótese fácil é..."); a tabela das três conversas (sem aspas, colunas "como cada um pode contar a história", como hipótese); "a paciência foi parte do método" e "foi o que tornou possível" (viraram afirmações gerais, sem atribuir reflexão ao autor); "costumam vir de duas fontes" (marcado como leitura do autor). Aviso único no início da parte 1: o que se passa na cabeça do outro lado é leitura do autor.
+
+### Proposta pendente (C1), depende do autor
+
+A revisão aponta que a frase real "você precisa ouvir mais" é um veredito sobre traço, o que contraria o método do próprio artigo (comportamento observável no lugar de rótulo), e sugere uma passagem de reflexão do autor: "o que eu diria hoje", com o comportamento e o efeito no lugar do traço. **Não foi escrita**, porque seria pôr palavras na boca do autor. O artigo hoje ensina, em termos gerais, que "você precisa ouvir mais" é rótulo e mostra como descer para o comportamento, sem dizer que o autor errou. Se o autor quiser, a passagem entra no fim da seção "Como preparar" ou no "Depois" da parte 1.
+
 ## O que as fontes dizem
 
 **Beyond Intractability (Conflict Research Consortium), resumo de *Difficult Conversations*, de Douglas Stone, Bruce Patton e Sheila Heen (Harvard Negotiation Project; Viking Penguin, 1999). Lido (o resumo; o livro não foi lido).**
@@ -54,12 +68,13 @@ Lacunas: desfecho, relação hierárquica, o que o autor faria diferente (ver pe
 - Abrir de uma "terceira posição", nomeando a diferença compartilhada. Usar "e", não "mas", porque o "mas" apaga a primeira parte.
 - Muitas perguntas são "afirmações mal disfarçadas"; a pergunta útil é "o que eu não estou vendo?".
 - Roteirizar a conversa prepara você para falar muito e ouvir pouco.
-- Escada de inferência: de dado a dado selecionado, interpretação e conclusão.
+- Escada de inferência (ideia de Chris Argyris, usada por Heen): de dado a dado selecionado, interpretação e conclusão.
 - Admite que o medo de ficar como vilã a faz evitar conversas. Conflito é sinal de que as pessoas se importam.
 
 **Kim Scott, "Radical Candor: The Surprising Secret to Being a Good Boss" (First Round Review, nov. 2015, a partir de palestra dela). Lido.**
 - Dois eixos: importar-se pessoalmente e desafiar diretamente. Quadrantes: franqueza radical; agressividade odiosa (desafia sem se importar); insinceridade manipuladora (nem um nem outro); empatia ruinosa (se importa, mas não desafia).
-- "A grande maioria dos erros de gestão acontece" na empatia ruinosa. Caso dela: poupou um funcionário de críticas por cerca de dez meses; ao ser demitido, ele perguntou: "Por que você não me disse?".
+- "A grande maioria dos erros de gestão acontece" na empatia ruinosa: afirmação dela, pela experiência, sem dados. Caso dela: poupou um funcionário de críticas por cerca de dez meses; ao ser demitido, ele perguntou: "Por que você não me disse?". (O artigo não diz que foi "o erro de que mais se arrepende", por não ter sido conferido literalmente.)
+- Termos usados no artigo, com o original na primeira vez: empatia ruinosa (*ruinous empathy*), agressividade odiosa (*obnoxious aggression*), diplomacia de vaivém (*shuttle diplomacy*). "Vira uma pilha" é do autor, não de Scott.
 - Caso Sandberg: o elogio veio com a observação do "hum"; Scott ignorou até ouvir de forma clara. Recado indireto demais não chega.
 - Crítica humilde, útil, imediata, em pessoa; em particular (elogio em público); sobre comportamento, não personalidade ("você soou..." e não "você é...").
 - **"Tornar impossível falar pelas costas"**: o gestor não deve ser intermediário ("diplomacia de ponte aérea" gerou ambiente tóxico); colegas resolvem diretamente primeiro, e o gestor entra só com as duas partes presentes. Evitar conflito real leva a cultura passivo-agressiva.
@@ -72,23 +87,35 @@ Lacunas: desfecho, relação hierárquica, o que o autor faria diferente (ver pe
 - Tentativas diretas de mudar alguém ameaçam a autoimagem e geram rigidez; é preciso remover "a ameaça de mim mesmo como seu potencial modificador".
 - Evitar: julgar (inclusive positivamente), aconselhar, querer mudar o outro para ver o mundo como nós.
 - Fazer: ouvir o significado total (conteúdo e sentimento), responder ao sentimento, notar sinais não verbais.
-- Escuta é contagiosa. "Esperar a vez" do outro falhar. "Quem escuta com compreensão de forma consistente é quem tem mais chance de ser ouvido."
+- Escuta é contagiosa: escuta *pode* ser respondida com escuta, como raiva com raiva. A atitude de "esperar o outro terminar" falha. "Quem escuta com compreensão de forma consistente é quem tem mais chance de ser ouvido."
+- Interesse fingido aparece ("vivemos em casas de vidro"); a pessoa percebe e deixa de se expressar. Tensão tratada no artigo: escutar *para* ser ouvido vira tática; a saída é aceitar o risco de ser mudado. Título da seção ajustado para "Escutar de verdade, não para ganhar a vez".
 - Regra de discussão: antes de dar a própria opinião, reformular a posição do outro até ele se dar por satisfeito.
 - Escutar tem risco pessoal: o de ser mudado; exige segurança interna e coragem.
 
 **Jeff Atwood, "The Ten Commandments of Egoless Programming" (Coding Horror, maio 2006). Lido.**
 - Atribui os mandamentos ao livro *The Psychology of Computer Programming*, de Jerry Weinberg (1971). **Proveniência incerta:** a busca indicou que a redação da lista não é de Weinberg (um dos itens, "the guy in the room", é de Jim McCarthy). No artigo, citar como "a lista popularizada por Atwood, inspirada em Weinberg".
-- Itens úteis: "você não é o seu código"; sempre haverá quem saiba mais; não reescrever código sem consulta; "a única autoridade verdadeira vem do conhecimento, não da posição"; "lute pelo que acredita, mas aceite a derrota com elegância"; critique o código, não a pessoa.
+- Itens que pesam contra quem construiu: "você não é o seu código"; "lute pelo que acredita, mas aceite a derrota com elegância"; trate com respeito e paciência quem sabe menos.
+- Itens que dão razão a quem construiu: não reescrever código sem consulta; sempre haverá quem saiba mais (vale para os novos também).
+- Corta dos dois lados: "a única autoridade verdadeira vem do conhecimento, não da posição". No artigo: "lista atribuída a Weinberg", sem afirmar a origem da redação.
 
 **Baer e Brown, "Blind in one eye: How psychological ownership of ideas affects the types of suggestions people adopt" (Organizational Behavior and Human Decision Processes 118(1), 2012). Abstract + nota de imprensa da Washington University (jun. 2012).**
 - Dois experimentos. Sentir uma ideia como "sua" faz aceitar sugestões que **acrescentam** e rejeitar as que **subtraem**. No estudo 2, sensação de perda pessoal e afeto negativo explicam o efeito, em sequência.
 - Segundo a nota de imprensa: quem tem pouco investimento na ideia mostra o padrão oposto. Propriedade é "uma faca de dois gumes".
 - Não lido o artigo completo: desenho, amostra e tamanho de efeito não verificados.
+- No artigo: estudo de laboratório sobre ideias em geral; a ponte para código é do autor; "muitas" (não "quase todas") propostas de recém-chegados são subtração; o viés dos recém-chegados (aceitar subtração, resistir a adição) aparece explicitamente.
+
+**Amy Edmondson, "Psychological Safety and Learning Behavior in Work Teams" (Administrative Science Quarterly 44(2), 1999). Lido parcialmente: resumo, introdução, seção teórica sobre segurança psicológica, discussão, limitações e conclusão (métodos e tabelas não lidos).**
+- Segurança psicológica do time: crença compartilhada de que o time é seguro para riscos interpessoais; não é permissividade nem afeto sempre positivo, é confiança de que ninguém será constrangido, rejeitado ou punido por falar.
+- Pedir ajuda, admitir erro e buscar crítica têm custo de imagem (parecer incompetente) e, às vezes, custo concreto, quando a impressão chega a quem decide promoções, aumentos e projetos.
+- Para o time aprender, é preciso testar premissas e discutir diferenças de opinião abertamente, "em vez de em privado ou fora do grupo".
+- Times de pouco aprendizado mostraram um padrão que se fecha sobre si: preocupações privadas sobre o ambiente, pensamentos retidos, dificuldade de sair da situação sem intervenção.
+- Coaching do líder e apoio do contexto se associam a mais segurança psicológica.
+- Limites declarados pela autora: 51 times de uma única empresa industrial; desenho transversal, sem demonstrar causalidade; construto ainda não separado com clareza de confiança.
 
 ## O que muda por nível
 
 - **S+:** tem a conversa com pares sobre código, desenho e comportamento; recusa a fofoca ("você já falou com ele?"); pede crítica sobre si.
-- **Staff:** a palavra dele pesa mais, então a forma pesa mais; tem conversas com gente mais antiga, mais sênior ou fundadora; cria a norma no time (o gestor ou o staff não vira mensageiro); e precisa estar disposto a ser o alvo da conversa: o staff do caso pode ser qualquer um de nós com tempo de casa (**análise própria**).
+- **Staff:** a palavra dele pesa mais, então a forma pesa mais; tem conversas com gente mais antiga no sistema, como o engenheiro pioneiro que o construiu; cria a norma no time (o gestor ou o staff não vira mensageiro); e precisa estar disposto a ser o alvo da conversa: o staff do caso pode ser qualquer um de nós com tempo de casa (**análise própria**).
 
 ## Ferramentas práticas
 
@@ -98,6 +125,13 @@ Lacunas: desfecho, relação hierárquica, o que o autor faria diferente (ver pe
 4. **Evitar:** rótulo de personalidade; "você sempre/nunca"; pergunta que é afirmação; falar "em nome do time" (**análise própria**: é a fofoca entregue em mãos, sem dono).
 5. **Depois:** combinado concreto, acompanhamento, reconhecer a mudança quando vier; tratar como série, não evento (**análise própria**, coerente com o caso: "muita paciência").
 6. **Com quem construiu o sistema** (**análise própria**, apoiada em Baer e Brown e em Stone): reconhecer o legado de forma específica; pedir a história antes de propor; perceber que muita proposta de melhoria é subtração (remover, substituir, reescrever) do que ele fez, e que subtração é sentida como perda; separar quem conhece de quem decide (ponte com "Decidir sob incerteza": decisor e prazo, discordar e se comprometer).
+7. **Terceira história com resposta provável** (revisão I4): abertura, resposta defensiva ilustrativa ("as propostas chegam sem entender o sistema"), e o seguimento: não rebater, pedir um caso, reformular, só então fato e impacto.
+8. **Lidar com a reação** (**análise própria**, síntese das fontes): defesa, silêncio, contra-ataque ("e você, que também não ouve?"), "o time todo está contra mim?". Movimento comum: não rebater, nomear, voltar à terceira história; a conversa não anda até o outro se sentir ouvido (Stone e colegas).
+9. **Sinal de entendimento** (Rogers e Farson, aplicado): pode falar depois de ouvir "isso, exato"; se ouvir "não é bem isso", perguntar o que faltou e tentar de novo.
+10. **Veto estrutural** (**análise própria**, com pontes para "Escrever para decidir" e "Decidir sob incerteza"): proposta escrita lida antes; decisor e prazo combinados antes; ordem de fala (quem propõe termina, a voz mais experiente fala por último).
+11. **Quando falar custa caro** (Edmondson + **análise própria**): calar pode ser racional com pouca segurança psicológica e poder sobre a carreira; falar com o gestor antes, para preparar e não substituir; o custo de ser quem fala; o staff costuma ter mais proteção (leitura do autor).
+12. **E se nada mudar?** (**análise própria**): limite combinado com data; escalar com a pessoa sabendo; registrar decisões (ADR); mudar o processo.
+13. **Receber a conversa** (**análise própria**, síntese das fontes): agradecer antes de responder; pedir exemplo concreto; reformular antes de se defender; pedir tempo e voltar; perguntar o que não está vendo.
 
 ## Trade-offs
 
@@ -105,7 +139,9 @@ Lacunas: desfecho, relação hierárquica, o que o autor faria diferente (ver pe
 - **Paciência versus permissividade** (**análise própria**): deixar falar é ferramenta; deixar o veto por padrão continuar é omissão. A paciência precisa de um limite combinado.
 - **Escutar e mudar de ideia** (Rogers e Farson): o risco de ser mudado é real. Se você não está disposto a mudar, a escuta é de fachada.
 - **Reenquadrar sugestões como adição** (inferido de Baer e Brown): reduz a reação de perda, mas vira manipulação se esconder que algo vai sair. Dizer o que sai, e por quê.
-- **Assimetria de poder:** gestor dizendo é diferente de par dizendo; staff dizendo a um júnior é diferente de dizer a um fundador (**análise própria**).
+- **Assimetria de poder:** gestor dizendo é diferente de par dizendo; staff dizendo a um júnior é diferente de dizer ao engenheiro pioneiro do sistema (**análise própria**).
+- **Silêncio versus conversa mal feita:** conversa mal feita se conserta no dia seguinte; meses de silêncio, não (Scott: agressividade ainda é melhor que não desafiar). Mas, com pouca segurança psicológica e poder sobre a carreira, calar pode ser racional (Edmondson); o caminho passa a ser o gestor, não o heroísmo.
+- **Conversa versus estrutura:** conversa resolve comportamento; veto por padrão pede processo de decisão (**análise própria**).
 
 ## Como falha (com sinal observável)
 
@@ -136,7 +172,9 @@ Lacunas: desfecho, relação hierárquica, o que o autor faria diferente (ver pe
 | [Carl Rogers e Richard Farson, Active Listening (trecho, Gordon Training International)](https://www.gordontraining.com/wp-content/uploads/Active_Listening.pdf) | **Lido** (o trecho de 1987, inteiro) |
 | [Jeff Atwood, The Ten Commandments of Egoless Programming](https://blog.codinghorror.com/the-ten-commandments-of-egoless-programming/) | **Lido** |
 | [Baer e Brown, Blind in one eye (OBHDP, 2012), abstract](https://ideas.repec.org/a/eee/jobhdp/v118y2012i1p60-71.html) e [nota de imprensa da WashU](https://source.washu.edu/2012/06/let-it-go-a-strong-bond-to-an-idea-makes-collaboration-more-challenging/) | **Abstract** (+ nota de imprensa lida) |
+| [Amy Edmondson, Psychological Safety and Learning Behavior in Work Teams (ASQ, 1999), PDF hospedado no MIT](https://web.mit.edu/curhan/www/docs/Articles/15341_Readings/Group_Performance/Edmondson%20Psychological%20safety.pdf) | **Lido parcialmente** (resumo, introdução, teoria, discussão, limitações, conclusão) |
 | Stone, Patton e Heen, *Difficult Conversations* (livro) | Não lido |
+| Stone e Heen, *Thanks for the Feedback* (livro); citado na parte 2 só como leitura sugerida | Não lido |
 | Jerry Weinberg, *The Psychology of Computer Programming* (1971) | Não lido |
 | Patterson, Grenny, McMillan e Switzler, *Crucial Conversations* | Não lido (não citado no artigo) |
 
@@ -152,18 +190,31 @@ Tabela das três conversas aplicada ao caso: para cada camada (o que aconteceu, 
 4. **Antes da conversa:** o time falava disso entre si, sem ele? Houve comentários pelas costas que motivaram você a ter a conversa? (Hoje o artigo trata isso como padrão comum, não como fato do seu caso.)
 5. **O legítimo:** houve alguma vez em que a resistência dele estava certa, por um risco que vocês, novos, não viam? Um exemplo anonimizado fortaleceria a seção sobre respeitar o legado.
 6. **O que faria diferente:** se começasse de novo, o que faria antes, depois ou de outro jeito?
-7. **Você do outro lado:** já recebeu uma conversa difícil parecida, sobre apego a uma ideia sua? Como foi?
+7. **Você do outro lado:** já recebeu uma conversa difícil parecida, sobre apego a uma ideia sua? Como foi? (Enriqueceria "Do outro lado da mesa", na parte 2.)
+8. **Reflexão sobre a própria frase (C1):** hoje, você diria "você precisa ouvir mais" do mesmo jeito, ou trocaria por um comportamento e um efeito? Se quiser, escreva a passagem "o que eu diria hoje" com as suas palavras; o artigo não a inventa.
+9. **A pessoa deveria ler antes da publicação?** Mesmo anonimizado, quem conviveu com vocês pode reconhecer o caso.
+10. **Paciência:** você combinou algum limite ou prazo com ele, ou escalou o assunto em algum momento? Isso alimentaria "E se nada mudar?" com um fato real em vez de só recomendação.
 
 ## Esqueleto
 
-1. Abertura com o caso real.
-2. Por que a conversa vira comentário pelas costas (o que se ganha e o que se perde).
-3. O que está em jogo: três conversas, aplicadas ao caso (tabela).
-4. Por que proposta de melhoria dói: ideia como posse (Baer e Brown).
-5. Como preparar e conduzir: antes, durante, depois; frases ilustrativas; o que evitar.
-6. Escutar como ferramenta, não como concessão (Rogers e Farson).
-7. Quando a pessoa é sênior ou fundadora: respeitar o legado sem ceder o futuro.
-8. Como falha, dos dois lados.
-9. O que muda por nível.
-10. Como decidir: o que o staff faz diferente, com perguntas.
-11. Para aprofundar.
+**Parte 1 (`conversas-dificeis`)**
+1. Abertura com o caso real (anonimizado) e reconhecimento do valor desse perfil; aviso único de que a leitura do outro lado é do autor.
+2. Por que a conversa vira comentário pelas costas.
+3. O que está em jogo: três conversas, tabela como hipótese; intenção e impacto; contribuição.
+4. Como preparar: objetivo, rótulo para comportamento (escada de inferência), impacto, contribuição, abertura, em particular e cedo.
+5. Como conduzir: terceira história com resposta provável; fato, impacto, pergunta; "e" e não "mas"; nomear a dinâmica; combinado. Quando vem a reação. O que evitar. Depois.
+6. Escutar de verdade, não para ganhar a vez (Rogers e Farson), com a tensão do uso instrumental e o sinal "isso, exato".
+7. Para levar à próxima conversa (ações).
+8. Para aprofundar.
+
+**Parte 2 (`conversas-dificeis-parte-2`)**
+1. Retomada e pergunta da parte.
+2. Quando o outro lado construiu o sistema: Baer e Brown dos dois lados; respeitar o legado; Atwood dos dois lados.
+3. Tirar o veto da mão de uma pessoa só.
+4. Quando falar custa caro (Edmondson); trade-off silêncio versus conversa mal feita.
+5. E se nada mudar?
+6. Do outro lado da mesa: receber a conversa.
+7. Como falha (só erros de estratégia; os de forma ficaram na parte 1).
+8. O que muda por nível.
+9. Como decidir: o que o staff faz diferente, com perguntas.
+10. Para aprofundar.

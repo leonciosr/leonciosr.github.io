@@ -27,9 +27,14 @@ items:
   - title: Verificação na era da IA
     level: S+
     summary: Quando gerar código fica barato, julgar e verificar vira o trabalho.
-  - title: Conversas difíceis
+  - title: 'Conversas difíceis, parte 1: preparar, conduzir e escutar'
     level: S+
     summary: Dizer de frente o que costuma ser dito pelas costas.
+    slug: conversas-dificeis
+  - title: 'Conversas difíceis, parte 2: história, poder e quando nada muda'
+    level: S+
+    summary: Quem construiu o sistema, o veto de uma pessoa só e o que fazer quando a conversa não basta.
+    slug: conversas-dificeis-parte-2
   - title: Alinhamento de expectativas
     level: S+
     summary: O que se espera de você, o que você espera da empresa, e realinhar quando o plano muda.
