@@ -9,12 +9,15 @@ items:
   - title: Pensar como produto
     level: S
     summary: Valor, experiência e métricas como parte do trabalho de engenharia.
+    slug: pensar-como-produto
   - title: Decidir sob incerteza
     level: S+
     summary: Trade-offs, reversibilidade, ADRs e RFCs.
+    slug: decidir-sob-incerteza
   - title: Escrever para decidir
     level: S+
     summary: Documentos que alinham times e destravam decisões.
+    slug: escrever-para-decidir
   - title: Influência sem autoridade
     level: S+
     summary: Mover decisões com evidência, clareza e confiança.
