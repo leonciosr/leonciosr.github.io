@@ -30,13 +30,16 @@ items:
   - title: Conversas difíceis
     level: S+
     summary: Dizer de frente o que costuma ser dito pelas costas.
+  - title: Alinhamento de expectativas
+    level: S+
+    summary: O que se espera de você, o que você espera da empresa, e realinhar quando o plano muda.
   - title: Tornar o trabalho visível
     level: S+
     summary: Tornar o impacto visível sem parecer arrogante.
     slug: tornar-o-trabalho-visivel
   - title: Liderança técnica entre times
     level: Staff
-    summary: Alinhamento, visão técnica e o trabalho de cola que ninguém vê.
+    summary: Alinhamento, visão técnica e o trabalho de bastidores que ninguém vê.
   - title: Impacto e negócio
     level: Staff
     summary: Custo, risco e retorno como linguagem da decisão técnica.

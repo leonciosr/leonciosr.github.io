@@ -33,7 +33,7 @@ Como tornar o próprio trabalho visível para quem decide, sem parecer arrogante
 
 **Will Larson, "Promotion packets" (staffeng.com). Lido.**
 - Documento contínuo, começado muito antes da promoção; mapa do próprio desenvolvimento.
-- Seções: projetos staff (impacto contra objetivo, complexidade, link para design doc); melhorias organizacionais; impacto quantificável; mentoria; trabalho de cola; apoiadores (quem defende o seu trabalho e por quê); lacunas.
+- Seções: projetos staff (impacto contra objetivo, complexidade, link para design doc); melhorias organizacionais; impacto quantificável; mentoria; trabalho de bastidores; apoiadores (quem defende o seu trabalho e por quê); lacunas.
 - Processo: levar o documento vazio ao gestor, rascunhar em uma hora, reler dois dias depois, pedir feedback a pares ("pares costumam identificar suas forças melhor que você"), revisar com o gestor, especialmente após troca de gestor.
 
 **Sezer, Gino e Norton, "Humblebragging: A distinct and ineffective self-presentation strategy" (JPSP 114(1), 2018; link para o preprint de 2017). Lido parcialmente: resumo, introdução (revisão de literatura), estudo 2, discussão geral e conclusão.**

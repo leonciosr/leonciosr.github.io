@@ -67,9 +67,9 @@ Quem decide sobre a sua avaliação costuma estar numa sala onde você não est�
 
 ## A organização também tem a sua parte
 
-Seria desonesto colocar todo o peso em quem faz o trabalho. Tanya Reilly, em [Being Glue](https://www.noidea.dog/glue), chama de **trabalho de cola** (*glue work*) a liderança técnica pouco glamorosa que mantém um time funcionando: destravar colegas, revisar documentos atrás de lacunas, alinhar times vizinhos, cuidar do onboarding. A história que ela conta, um composto de vários casos reais, é a de uma engenheira que faz dois anos desse trabalho, recebe avaliações ótimas e, na promoção, ouve que lhe falta contribuição técnica.
+Seria desonesto colocar todo o peso em quem faz o trabalho. Tanya Reilly, em [Being Glue](https://www.noidea.dog/glue), chama de *glue work* o que aqui vou chamar de **trabalho de bastidores**: a liderança técnica pouco glamorosa que mantém um time funcionando: destravar colegas, revisar documentos atrás de lacunas, alinhar times vizinhos, cuidar do onboarding. A história que ela conta, um composto de vários casos reais, é a de uma engenheira que faz dois anos desse trabalho, recebe avaliações ótimas e, na promoção, ouve que lhe falta contribuição técnica.
 
-Reilly não culpa só a engenheira: o gestor gostou de ver o trabalho feito e nunca avisou que ele não contava. Ela defende uma conversa explícita com o gestor sobre os critérios de promoção, pede que o crédito seja dado pela liderança, não por "ajudar", e alerta: se você só faz cola, só fica melhor em cola. Reilly também cita dados de um estudo (que não li) segundo os quais mulheres se oferecem para esse tipo de tarefa 48% mais que homens, e são solicitadas 44% mais. O peso desse trabalho, e o de mostrá-lo, não cai igual sobre todos.
+Reilly não culpa só a engenheira: o gestor gostou de ver o trabalho feito e nunca avisou que ele não contava. Ela defende uma conversa explícita com o gestor sobre os critérios de promoção, pede que o crédito seja dado pela liderança, não por "ajudar", e alerta: se você só faz trabalho de bastidores, só fica melhor nele. Reilly também cita dados de um estudo (que não li) segundo os quais mulheres se oferecem para esse tipo de tarefa 48% mais que homens, e são solicitadas 44% mais. O peso desse trabalho, e o de mostrá-lo, não cai igual sobre todos.
 
 A lição que tiro: visível não basta; o gestor precisa dizer que conta, e enxergar o trabalho invisível é responsabilidade dele e do processo de avaliação. Mas esperar que o processo melhore sozinho custa a sua avaliação deste ano.
 
@@ -85,13 +85,13 @@ A lição que tiro: visível não basta; o gestor precisa dizer que conta, e enx
 
 O **sênior** registra as próprias entregas, narra as que mudaram algo para alguém e leva esse material às conversas com o gestor, não só na época da avaliação.
 
-O **staff** tem um impacto em boa parte indireto, como uma decisão ruim evitada ou três times alinhados, que não aparece em painel nenhum e precisa ser narrado. Larson sugere que o documento de promoção para staff tenha uma seção para o trabalho de cola e outra para quem defende o seu trabalho e por quê.
+O **staff** tem um impacto em boa parte indireto, como uma decisão ruim evitada ou três times alinhados, que não aparece em painel nenhum e precisa ser narrado. Larson sugere que o documento de promoção para staff tenha uma seção para o trabalho de bastidores e outra para quem defende o seu trabalho e por quê.
 
 ## Como decidir: o que o staff faz diferente
 
-- **Torna visível o trabalho dos outros.** No fechamento de um projeto, nomeia quem fez o trabalho de cola e o que ele evitou. Se as pesquisas citadas por Sezer valem aqui, o elogio vindo de outra pessoa pesa mais que a autopromoção; é um indício, não uma prova.
+- **Torna visível o trabalho dos outros.** No fechamento de um projeto, nomeia quem fez o trabalho de bastidores (quem destravou, alinhou, revisou) e o problema que isso evitou. Se as pesquisas citadas por Sezer valem aqui, o elogio vindo de outra pessoa pesa mais que a autopromoção; é um indício, não uma prova.
 - **Ensina o time a registrar.** Evans descreve um workshop antes da avaliação: de uma a duas horas escrevendo, depois uma hora em pares, revisando o documento do colega para deixar o impacto mais claro. Os pares costumam ver as nossas forças melhor do que nós, observa Larson.
-- **Leva o assunto ao processo.** Como o trabalho de cola se distribui entre times é tema de *Liderança técnica entre times*; como a trilha de carreira o reconhece, de *Carreira Staff+ e Principal*.
+- **Leva o assunto ao processo.** Como o trabalho de bastidores se distribui entre times é tema de *Liderança técnica entre times*; como a trilha de carreira o reconhece, de *Carreira Staff+ e Principal*.
 
 Perguntas para levar à sua próxima entrega:
 
