@@ -34,20 +34,16 @@ Avaliação, evals (S+) · Observabilidade de agentes (S+) · Guardrails e gover
 ### 7. Trabalhando com IA na Engenharia
 Contexto como produto (`AGENTS.md`) · Especificar antes de gerar · Revisar código gerado · Testes como rede de segurança · Quando não usar IA · Política para times. Nasce da prática do autor.
 
-## Ordem de publicação
+### 8. Engenharia Staff+ Hoje
+Do código ao problema (S) · Pensar como produto (S) · Decidir sob incerteza (S+) · Escrever para decidir (S+) · Influência sem autoridade (S+) · Priorização e ambiguidade (S+) · Verificação na era da IA (S+) · Liderança técnica entre times (Staff) · Impacto e negócio (Staff) · Multiplicar o time (Staff) · Carreira Staff+ e Principal (Staff). Nasce da experiência do autor, com casos reais anonimizados. Roteiro em `src/content/series/engenharia-staff-hoje.md` (rascunho).
 
-5 → 3 → 6 → 1 → 2 → 4. A 7 entra quando houver material próprio. Cada série funciona sozinha. Uma série por vez.
-
-## Propostas novas (aguardando decisão)
-
-### 8. Engenharia Staff+ Hoje (proposta)
-Do código ao problema · Pensar como produto · Decidir sob incerteza (trade-offs, reversibilidade, ADR/RFC) · Escrever para decidir · Influência sem autoridade · Liderança técnica entre times · Priorização e ambiguidade · Impacto e negócio · Verificação na era da IA · Multiplicar o time · Carreira Staff+ e Principal.
-
-### Temas quentes a encaixar (proposta)
+### Temas quentes incorporados
 - MCP e protocolos de agentes (série 5).
-- Evals como disciplina de engenharia (série 6, já prevista).
 - Arquitetura evolutiva e fitness functions (série 1).
 - Platform engineering (série 4).
-- Fundamentos de arquitetura orientada a eventos (série 1, já prevista).
 - Spec-driven development e verificação como gargalo (série 7).
-- FinOps (série 4, já prevista como custo).
+- FinOps (série 4, no artigo de custo).
+
+## Ordem de publicação
+
+8 → 5 → 3 → 6 → 1 → 2 → 4. A 7 entra quando houver material próprio. Cada série funciona sozinha. Uma série por vez.

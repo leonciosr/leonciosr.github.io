@@ -26,4 +26,5 @@ Uma afirmação sem fonte lida é marcada como **análise própria**.
 
 | Série | Dossiês |
 |---|---|
+| 8. Engenharia Staff+ Hoje | mapa de referências + dossiê do artigo 1 |
 | 5. Padrões de Agentes de IA | mapa de referências + piloto do artigo 1 |

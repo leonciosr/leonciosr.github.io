@@ -1,0 +1,41 @@
+---
+title: Engenharia Staff+ Hoje
+description: O que diferencia um engenheiro sênior, staff e principal quando escrever código deixou de ser o gargalo.
+items:
+  - title: Do código ao problema
+    level: S
+    summary: Entender o que se quer resolver antes de decidir como.
+  - title: Pensar como produto
+    level: S
+    summary: Valor, experiência e métricas como parte do trabalho de engenharia.
+  - title: Decidir sob incerteza
+    level: S+
+    summary: Trade-offs, reversibilidade, ADRs e RFCs.
+  - title: Escrever para decidir
+    level: S+
+    summary: Documentos que alinham times e destravam decisões.
+  - title: Influência sem autoridade
+    level: S+
+    summary: Mover decisões com evidência, clareza e confiança.
+  - title: Priorização e ambiguidade
+    level: S+
+    summary: Escolher o que não fazer quando tudo parece urgente.
+  - title: Verificação na era da IA
+    level: S+
+    summary: Quando gerar código fica barato, julgar e verificar vira o trabalho.
+  - title: Liderança técnica entre times
+    level: Staff
+    summary: Alinhamento, visão técnica e o trabalho de cola que ninguém vê.
+  - title: Impacto e negócio
+    level: Staff
+    summary: Custo, risco e retorno como linguagem da decisão técnica.
+  - title: Multiplicar o time
+    level: Staff
+    summary: Mentoria, padrões e elevar a barra sem virar gargalo.
+  - title: Carreira Staff+ e Principal
+    level: Staff
+    summary: Escopo, arquétipos, patrocínio e como o papel muda.
+draft: true
+---
+
+Esta série é sobre o que muda na engenharia quando o código deixa de ser o gargalo: entender o problema, pensar como produto, decidir com trade-offs claros e multiplicar o impacto do time. Cada artigo parte de situações reais e termina com perguntas práticas para quem quer crescer de sênior para staff e além.
