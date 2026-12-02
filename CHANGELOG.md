@@ -5,6 +5,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Convenção de divulgação: pasta local `divulgacao/` (não versionada) com prompt de imagem e texto de LinkedIn por artigo.
 - Plano editorial e curadoria em `docs/` (séries 1 a 7, mapa de referências e dossiê piloto da série de agentes de IA).
 - Séries: conjuntos de artigos com roteiro, nível (Sênior, Sênior+, Staff), progresso, "Parte N de M" e navegação anterior/próximo. O menu e a home só mostram Séries quando existe ao menos uma.
 - Novo site em Astro (substitui o Jekyll): início com hero, séries e últimos posts; blog; séries; tags; sobre; contato; 404; RSS e sitemap.

@@ -45,6 +45,13 @@ Node ≥ 22.
 - Acessibilidade: HTML semântico, foco visível, contraste, `alt` real em imagens de conteúdo.
 - Imagens em `src/assets/` (otimizadas pelo Astro); `public/` só para arquivos servidos como estão.
 
+## Divulgação (pasta local, não versionada)
+
+`divulgacao/` está no `.gitignore`. **Antes de publicar** cada artigo (e cada série), gerar `divulgacao/<slug>.md` a partir de `divulgacao/_modelo.md`. Se o modelo não existir, recriar com estas seções:
+
+- **Imagem:** prompt para o dono gerar a capa em outra IA, com variação e o que evitar. Formato 2400×1350 px (16:9); série 2000×1600 px (5:4). O site corta as laterais nos cartões (10:7; série 5:4) e mostra a imagem em tons de cinza (cor só no hover), então: assunto no centro, alto contraste, sem texto, sem logotipo, sem rosto de pessoa real, metáfora ligada ao tema. Arquivo final em `src/assets/blog/<slug>.jpeg`, apontado em `cover`.
+- **Texto para o LinkedIn:** 2 a 3 parágrafos curtos em pt-BR, voz do dono, gancho nas primeiras linhas, resumo do tema sem entregar a conclusão e convite com `[link do artigo]`. Não prometer o que o artigo não tem.
+
 ## Entrega
 
 - Push em `main` publica via `.github/workflows/deploy.yml`. Requer *Settings → Pages → Source: GitHub Actions*, ajuste do dono.
