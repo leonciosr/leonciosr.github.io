@@ -1,6 +1,6 @@
 # Liderança técnica: quem é a referência do time?
 
-Dossiê em aberto. Ainda sem pesquisa; reúne o relato do autor, as tensões que ele levanta e as fontes a ler.
+Dossiê do artigo *Liderança técnica dentro do time* (`src/content/blog/lideranca-tecnica-no-time.md`, rascunho). Reúne o relato do autor, as tensões que ele levanta, as fontes lidas (2026-12-02) e a análise crítica.
 
 ## Relato do autor (2026-12-02)
 
@@ -18,19 +18,66 @@ Dossiê em aberto. Ainda sem pesquisa; reúne o relato do autor, as tensões que
 - **O tech lead mudou ou só mudou de forma?** Hipótese a conferir: o papel não sumiu; passou de "quem decide" para "quem conduz a decisão". Checar contra as fontes antes de afirmar.
 - Ligação com *Conversas difíceis* (parte 2, "Quando o poder está do seu lado") e com *Decidir sob incerteza* (quem decide e até quando).
 
-## Fontes a ler (todas Não lido)
+## Fontes (selo: Lido = li o texto; Abstract = só resumo ou relato de terceiros; Não lido)
 
-- Will Larson, *Staff Engineer* e staffeng.com: arquétipos de staff, entre eles o Tech Lead.
-- Tanya Reilly, *The Staff Engineer's Path*.
-- Camille Fournier, *The Manager's Path*: tech lead e gestor que ainda programa.
-- Pat Kua, textos sobre o papel de tech lead.
-- Charity Majors, textos sobre o pêndulo engenheiro/gestor e sobre gestores que programam.
-- Material sobre o papel de TLM (tech lead manager), usado em algumas empresas grandes.
+### Papel de tech lead
 
-## Perguntas ao autor
+- **Lido.** Will Larson, [Staff archetypes](https://staffeng.com/guides/staff-archetypes/) (staffeng.com). O Tech Lead é o arquétipo de staff mais comum; "guia a abordagem e a execução" de um time ou de um pequeno grupo de times; trabalha em parceria próxima com um gestor (às vezes dois ou três); nesse ponto da carreira, "delega por padrão" os projetos complexos, para fazer o time crescer e porque o impacto do time cresce quando o código dele diminui; continua sendo quem define a visão técnica do time e entra para construir alinhamento em questões complexas. Diferencia do *Tech Lead Manager*, que fica na trilha de gestão e inclui gestão de pessoas. Não descreve autoridade formal de decisão além disso.
+- **Lido.** Pat Kua, [The Definition of a Tech Lead](https://www.patkua.com/blog/the-definition-of-a-tech-lead/). Tech lead é o engenheiro responsável por liderar o time e alinhar a direção técnica: estabelecer uma visão técnica *com* o time, resolver discordâncias técnicas, responder pela qualidade do que o time entrega, ficar perto do código para decidir com informação. Deve ajudar o time "mesmo quando não é necessariamente o especialista". Pode co-liderar com gerente de produto e gestor de engenharia; num time só com produto e tech lead, o tech lead herda as responsabilidades do gestor. Não diz que o tech lead toma todas as decisões.
+- **Lido (relato da InfoQ, com citações diretas).** [Pat Kua sobre o caminho da liderança técnica](https://www.infoq.com/news/2026/01/technical-leadership-path) (InfoQ, jan. 2026). Separa liderança técnica formal (com título) e informal; "líderes técnicos formais respondem por garantir que os times tenham liderança técnica suficiente"; o bom cenário é aquele em que todos se sentem à vontade para assumir liderança técnica; exemplo de dois engenheiros debatendo sem fim, em que o time queria que alguém tivesse intervindo. "Não trate a mudança para liderança técnica como promoção." O texto não fala de o papel estar mudando com o tempo.
+- **Lido (entrevista na InfoQ).** Camille Fournier, [Q&A sobre *The Manager's Path*](https://www.infoq.com/articles/book-review-managers-path) (InfoQ, Ben Linders). Citações literais: "ser o tech lead não faz de você o ditador técnico do time"; descobrir quais decisões técnicas são suas, quais vão para quem tem mais conhecimento, e quais pedem consenso do time todo; tech lead deve escrever código parte do tempo ("talvez só 30% do tempo", e isso é sobre **tech lead**, não sobre gestor); sobre **gestor**: provavelmente deixa de escrever código de produção em algum momento, e "você presta um desserviço ao time se deixa de lado as tarefas de gestão para escrever código"; para o gestor ficar técnico: ler código e revisar, ajudar a depurar sistemas que conhece bem, pedir aos engenheiros explicações a fundo dos sistemas. "Ler código, escrever scripts, depurar" aparece numa resposta sobre liderança técnica em geral, não especificamente sobre gestor. O livro em si: **Não lido**.
+- **Abstract.** Resenha de *The Manager's Path* na [Welcome to the Jungle](https://www.welcometothejungle.com/en/articles/btc-manager-path-camille-fournier): Fournier recomenda ao gestor ficar perto do código (revisão de código, ao menos como revisor secundário, depuração, suporte a produção) para não ficar obsoleto cedo; adverte contra tornar alguém tech lead só por ser o mais experiente. Não usado como citação direta no artigo.
+- **Lido (trecho do livro).** Addy Osmani, *Leading Effective Engineering Teams*, [excerto na Pragmatic Engineer](https://newsletter.pragmaticengineer.com/p/leading-effective-engineering-teams). Trata tech lead, gestor e TLM como três papéis. Tech lead: decisões técnicas críticas, pesando trade-offs. Gestor: planejamento, alocação, produtividade. TLM (*tech lead manager*): "raro em muitas organizações" (Osmani); na introdução, Orosz diz que é "exclusivo do Google e de poucas empresas parecidas"; mistura liderança técnica, gestão de projeto e de pessoas; menos liderados diretos; "decide em questões técnicas"; desafio de equilibrar as duas áreas sem prejudicar nenhuma; sinal de sucesso inclui "achar algum tempo para escrever código de vez em quando". O livro inteiro: Não lido.
+- **Abstract.** Sobre TLM no Google: só vagas de emprego e fóruns anônimos (Blind, Hacker News), com relatos conflitantes sobre o papel ainda existir. Sem fonte oficial. **Não usar no artigo** além do trecho de Osmani.
 
-1. Como isso se resolveu? O staff voltou a ser a referência, ou a referência ficou dividida?
-2. Vocês chegaram a combinar, de forma explícita, quem decide o quê (por exemplo, o staff decide desenho e o gestor arbitra impasses e prioridade)?
-3. O que os plenos fizeram depois da sua fala: continuaram indo primeiro a você?
-4. Você reduziu o seu trabalho em features por causa disso, ou manteve?
-5. O que faria diferente?
+### Staff, peso da palavra e gestor que programa
+
+- **Lido (trecho do livro).** Tanya Reilly, *The Staff Engineer's Path*, cap. 7, [excerto na Pragmatic Engineer](https://newsletter.pragmaticengineer.com/p/the-staff-engineers-path). A palavra do staff pesa mais: as ideias dele são levadas mais a sério e passam por menos escrutínio ("não pense em voz alta", conselho de Carla Geisser, apresentada como "minha amiga", quando a autora virou staff; citação de Ross Donaldson: ser staff não o livra de errar, mas exige cuidado ao abrir a boca). Muitos dos melhores líderes são quietos e influenciam por boas decisões e colaboração. Staff resolve mais rápido, mas não deve tomar o problema para si: os mais novos precisam de espaço para aprender. O excerto não fala de tech lead. O livro inteiro: Não lido (o capítulo 1 no site da O'Reilly retornou 403).
+- **Lido.** Charity Majors, [The Engineer/Manager Pendulum](https://charity.wtf/2017/05/11/the-engineer-manager-pendulum/) (2017). Os melhores gestores de linha de frente estão a no máximo 2 ou 3 anos do trabalho prático; a combinação gestor + tech lead é "glória temporária" e "instável", porque a habilidade e o contexto de engenharia decaem; "só dá para melhorar de verdade em uma das duas coisas por vez"; gestão é muito interrompida, e boa engenharia exige bloquear interrupções; gestão não é promoção, é mudança de profissão. Defende alternar entre as duas carreiras ao longo do tempo (o pêndulo), citando Sarah Mei: muita gente faz bem as duas coisas, "em série, não ao mesmo tempo".
+- **Abstract (relato da InfoQ sobre palestra).** [Charity Majors na QCon SF 2022](https://www.infoq.com/news/2022/11/engineer-manager-pendulum), por Shane Hastie: o gestor precisa manter credibilidade técnica, e escrever algum código é um caminho; ignorar o conselho de que gestor não deve programar, mas **não escrever código no caminho crítico**; contribuir em papéis pequenos e de apoio (ex.: ser o primeiro reserva do plantão de suporte). É paráfrase do repórter, não transcrição. Posição mais branda que a de 2017 (que dizia "se você é gestor, o seu trabalho é ficar melhor em gestão", "não se agarre à glória passada", e que a combinação gestor + tech lead é instável). O slide da palestra lista "pare de escrever código no caminho crítico" (visto só em resultado de busca).
+
+### Consenso, consentimento e decisão
+
+- **Lido.** Pete Resnick, [RFC 7282: On Consensus and Humming in the IETF](https://www.rfc-editor.org/rfc/rfc7282.html) (2014). "Falta de discordância é mais importante que concordância"; consenso aproximado (*rough consensus*) acontece quando todas as objeções foram **tratadas**, não necessariamente **atendidas**: uma objeção pode ser vencida depois de considerada de verdade, nunca ignorada; ceder diante de uma objeção técnica real em aberto "não é chegar a consenso"; "consenso é o caminho, não o destino"; contar votos ou fazer enquete pode desencorajar a minoria de expor preocupações; o que decide é a existência de questão em aberto, não o número de vozes. Contexto: grupos de trabalho de padrões da internet. Quem declara o consenso aproximado é o coordenador (*chair*), usando o próprio julgamento, e pode declará-lo apesar de uma objeção considerada e vencida: existe um árbitro.
+- **Lido.** [Consent Decision-Making](https://patterns.sociocracy30.org/consent-decision-making.html), padrão da Sociocracia 3.0. Processo em grupo que convida objeções e as usa para melhorar a proposta; objeção é argumento que revela consequência ou risco a evitar, ou um jeito melhor; proposta é aceita quando está "boa o bastante por agora e segura o bastante para tentar até a próxima revisão"; objeções bloqueiam, preocupações não; preocupação é suposição que (por ora) não se sustenta com raciocínio ou evidência suficiente para virar objeção. O processo tem um passo próprio ("Step 6: Test One Argument Qualifies as Objection") em que o grupo testa se o argumento se qualifica como objeção: é esse critério que evita o veto por gosto. A página não usa a expressão "gosto pessoal" nem define consenso. A página da Sociocracy For All sobre consentimento retornou 403: Não lido.
+- **Já usado na série.** Bezos, *disagree and commit*, conforme `decidir-sob-incerteza.md` (fonte lida naquele dossiê).
+- **Já usado na série.** Amy Edmondson (1999), segurança psicológica, conforme `conversas-dificeis-parte-2.md`.
+
+### Autonomia
+
+- **Não lido.** Henrik Kniberg, matriz de alinhamento e autonomia (*aligned autonomy*, Spotify). Só vi resumos de terceiros (scrum.org, Org Topologies); o post original no blog da Crisp retornou 404. Não citado no artigo.
+
+## Análise após a leitura
+
+- **O tech lead não sumiu.** Larson chama o Tech Lead de arquétipo de staff mais comum; Kua e Osmani tratam o papel como vivo, e Osmani descreve o TLM como quem decide em questões técnicas. Nenhuma fonte lida diz que o papel está desaparecendo. O que as fontes sustentam é a mudança de **forma**: Fournier (2017) já rejeitava o "ditador técnico" e dividia as decisões em três grupos; Larson descreve o tech lead que delega por padrão e constrói alinhamento; Kua define o formal como responsável por garantir liderança técnica suficiente, e o bom cenário como aquele em que todos lideram. A frase do autor ("vem mudando aos poucos") entra como percepção dele, ancorada nessas fontes, e não como tendência medida.
+- **Hipótese do dossiê confirmada em parte:** "de quem decide para quem conduz a decisão" combina com Larson, Kua e Fournier; mas Osmani e Kua (dois engenheiros debatendo sem fim) mostram que alguém ainda precisa decidir quando o time trava. Isso conversa com o desempate do gestor no modelo do autor.
+- **O modelo do autor é o caso TLM informal:** gestor com função dupla, que gere e desenvolve. Majors e Fournier apontam o custo (instabilidade, gestão negligenciada, caminho crítico). O autor manteve o desenvolvimento; o artigo apresenta os riscos sem contradizer o relato e oferece o critério de Majors (fora do caminho crítico) como opção, citando que é relato da InfoQ.
+- **Consenso:** a RFC 7282 dá o vocabulário para a ressalva "nunca precisei arbitrar": consenso é ausência de objeção não tratada, e enquete ou peso de poder calam a minoria. O pedido do autor para ser questionado como dev é exatamente a tentativa de reduzir esse risco.
+
+## Respostas do autor (2026-12-02)
+
+Artigo próprio, "Liderança técnica dentro do time" (S+), antes de "Liderança técnica entre times".
+
+1. **Como se resolveu.** O staff trouxe o desconforto num 1:1: os outros devs ficavam presos à opinião do autor e achavam que precisavam consultá-lo antes de decidir. O autor conversou com o staff e depois fez uma reunião de equipe. Expôs que no time não haveria uma pessoa que tomaria as decisões finais: as decisões seriam tomadas juntos. Expôs os pontos, ouviu, esclareceu dúvidas. Isso mudou a visão do time, e o trabalho passou a acontecer de outra forma.
+2. **Quem decide o quê.** Modelo que o autor combinou e gosta de usar: quem recebe a demanda é responsável por desenhar a solução técnica; apresenta ao time para discussão e debate; o time aprova por consenso. Se não houvesse consenso entre os devs, o autor, como gestor, daria o parecer final, porque uma decisão precisa ser tomada. Nunca foi preciso: sempre chegaram a consenso.
+3. **Os plenos.** Deixaram de ir primeiro ao autor; a dinâmica mudou.
+4. **Features.** O autor continuou desenvolvendo como antes. Reforçou que o time podia questioná-lo e confrontá-lo, no bom sentido, quando ele apresentasse uma proposta, olhando para ele como dev: sentiu que tinham receio de questioná-lo como gestor.
+5. **O que faria diferente.** Nada: agiu assim que soube do problema e resolveram rápido. Reconhece que é um modelo novo e gera confusão; o importante é esclarecer.
+
+### Ordem dos fatos e detalhes (autor, 2026-12-02, via revisão)
+
+1. **Primeiro veio o 1:1 com o staff.** O staff apresentou o desconforto com o comportamento dos demais: sentia que os outros membros ficavam dependentes da presença do autor nas reuniões para tomar decisões.
+2. **Depois, ciente disso, o autor conversou com a equipe.** Disse que ele é o responsável pelas decisões da equipe, mas que juntos eles podiam tomar decisões: entender qual o melhor caminho para uma proposta e seguir com ela. Logo depois o autor tomaria ciência e se alinharia com eles; se percebesse algo muito fora, apontaria, ajustariam o rumo e voltariam a conversar. O que queria dizer: numa situação crítica, sem ele presente, o time podia decidir tendo em vista o melhor para o produto.
+3. **Não houve fala ao time antes do 1:1.** A frase do relato inicial ("sou responsável pelas decisões técnicas, mas não deveria ser a primeira pessoa procurada; a referência continua sendo o staff") foi dita nessa reunião, depois do 1:1. Não há uma segunda fala.
+4. **O modelo, completo:** quem recebe a demanda desenha; debate e consenso no time; o time pode decidir sem a presença do gestor, que se alinha depois e corrige o rumo se algo estiver muito fora; sem consenso, o gestor dá o parecer final. Alinhamento depois e desempate coexistem.
+5. Trade-off (leitura do texto, não do autor): corrigir depois só funciona para decisão reversível; para decisão difícil de reverter, combinar antes o que exige alinhamento prévio.
+
+### Tema ligado: autonomia
+
+Um pleno disse sentir que não tinha autonomia. Autonomia era uma das competências da matriz usada na avaliação de desempenho, e a descrição do cargo dizia que o engenheiro tinha autonomia. Para ele, autonomia era poder fazer o que quisesse. O autor fez uma reunião com o time e explicou: autonomia não é fazer o que se quer. Está ligada a ser intencional: autonomia para analisar um problema, estruturar uma ideia, propor uma solução e trazer a proposta à mesa, sem esperar ser mandado. "Se vocês têm ciência de um problema, têm autonomia para estruturar uma solução e trazer a proposta." E as decisões eram tratadas em time, não individualmente.
+
+## Pontos críticos para o artigo (não contradizer o relato; acrescentar trade-offs)
+
+- Consenso tem custos conhecidos: lentidão, solução de menor denominador comum, discordância escondida quando há diferença de poder (o próprio receio de questionar o gestor). Alternativas: consentimento (decidir quando ninguém tem objeção forte), discordar e se comprometer, prazo para decidir. O relato mostra que funcionou num time pequeno (um staff, dois plenos e o gestor); o artigo deve dizer em que contexto o modelo funciona e quando tende a falhar.
+- "Nunca foi preciso arbitrar" pode ter duas leituras: o modelo funcionou, ou o peso do gestor na sala produziu consenso. O próprio pedido do autor ("me questionem como dev") mostra consciência desse risco.
+- Autonomia como intencionalidade conecta com *Alinhamento de expectativas* e *Tornar o trabalho visível*. Autonomia sobre propor e desenhar, decisão coletiva: separar autonomia de escopo de decisão.
