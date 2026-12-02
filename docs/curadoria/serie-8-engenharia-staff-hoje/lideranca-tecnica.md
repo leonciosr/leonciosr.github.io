@@ -78,6 +78,13 @@ Artigo próprio, "Liderança técnica dentro do time" (S+), antes de "Liderança
 - **Cargo:** era staff no cargo. O time tinha três devs: um staff e dois plenos (além do autor).
 - **Caminho crítico:** as atividades do autor não bloqueavam as dos outros. Cada um pegava frentes e demandas distintas e as conduzia até o fim. O autor não pegava nada que pudesse ficar no caminho dos outros nem com prazo crítico, porque sabia que outras responsabilidades concorriam em paralelo.
 
+### Correções do autor ao rascunho (2026-12-02)
+
+- Depois da reunião com a equipe não houve desconforto; a nova dinâmica ficou clara e exigiu uma adaptação de todos.
+- O desempate nunca passou a outra pessoa. Num time de quatro, chegavam a consenso, inclusive quando a proposta era do autor. Havia o recurso de chamar um staff de outra equipe para avaliar, nunca usado.
+- Não há "camadas" que dispensem o time: toda solução, mesmo fácil de desfazer, passava pelo time. Solução com desenho: documento apresentado e discutido. Item pontual de um PR: revisão do PR, com contexto, problema e solução na descrição.
+- Liderança não vem do cargo; vem do exercício no dia a dia (influenciar positivamente, ser mentor, provocar e estimular o desenvolvimento do time). O staff era o membro mais antigo e quem mais conhecia o negócio, a referência de conhecimento, mas não exercia liderança. O autor levou isso a ele. O autor não "tomou" a liderança dele; ela não existia. Quando o autor passou a influenciar o time, pela postura e não só pelo cargo, o staff deixou de ser o centro das atenções, e isso gerou o desconforto dele.
+
 ### Tema ligado: autonomia
 
 Um pleno disse sentir que não tinha autonomia. Autonomia era uma das competências da matriz usada na avaliação de desempenho, e a descrição do cargo dizia que o engenheiro tinha autonomia. Para ele, autonomia era poder fazer o que quisesse. O autor fez uma reunião com o time e explicou: autonomia não é fazer o que se quer. Está ligada a ser intencional: autonomia para analisar um problema, estruturar uma ideia, propor uma solução e trazer a proposta à mesa, sem esperar ser mandado. "Se vocês têm ciência de um problema, têm autonomia para estruturar uma solução e trazer a proposta." E as decisões eram tratadas em time, não individualmente.

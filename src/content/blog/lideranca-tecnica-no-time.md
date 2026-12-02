@@ -7,13 +7,13 @@ series: engenharia-staff-hoje
 draft: true
 ---
 
-Quando assumi a gestão de um time, a minha função era dupla: eu geria a área e também desenvolvia features. O time era pequeno: um staff e dois plenos. O staff é o mesmo engenheiro de [Conversas difíceis](/blog/conversas-dificeis/), um dos primeiros do produto. O gestor anterior não era técnico nem desenvolvia, e por isso o staff era, na prática, o líder técnico do time.
+Quando assumi a gestão de um time, a minha função era dupla: eu geria a área e também desenvolvia features. O time era pequeno: um staff e dois plenos. O staff é o mesmo engenheiro de [Conversas difíceis](/blog/conversas-dificeis/), um dos primeiros do produto. O gestor anterior não era técnico nem desenvolvia, e por isso o staff era, na prática, a referência técnica do time: o membro mais antigo e quem mais conhecia o negócio.
 
-Quando comecei a atuar tecnicamente, o staff estranhou. E os dois plenos passaram a me ver como o líder técnico. Isso gerou choque e desconforto na equipe.
+Quando comecei a atuar tecnicamente, o staff estranhou. E os dois plenos passaram a me ver como o líder técnico. Isso gerou choque e desconforto na equipe. A minha leitura, com o tempo, foi que eu não tinha tomado dele um lugar de liderança, porque esse lugar não estava ocupado. Ele era a referência de conhecimento, mas não exercia liderança: não era alguém que influenciava o time positivamente, que fazia as pessoas crescerem. Quando comecei a influenciar, não só pelo cargo mas pela postura, ele deixou de ser o centro das atenções, e isso o incomodou.
 
 Fiquei sabendo pelo staff, num 1:1 (a conversa individual e periódica) comigo. Ele trouxe o desconforto com o comportamento dos demais: sentia que os outros membros do time ficavam dependentes da minha presença nas reuniões para tomar decisões, presos à minha opinião, como se precisassem me consultar antes de decidir.
 
-Ciente disso, conversei com a equipe. Disse que eu era o responsável pelas decisões do time, mas que juntos eles podiam tomar decisões: entender qual era o melhor caminho para uma proposta e seguir com ela. Logo depois eu tomaria ciência e me alinharia com eles; se percebesse algo muito fora, apontaria, ajustaríamos o rumo e voltaríamos a conversar. Disse também que eu não deveria ser a primeira pessoa procurada: essa referência continuava sendo o staff. E que no time não haveria uma pessoa que tomaria as decisões finais: as decisões seriam tomadas juntos. O que eu queria dizer era simples: numa situação crítica, sem mim presente, eles podiam decidir tendo em vista o melhor para o produto. Expus os pontos, ouvi, esclareci dúvidas. Isso mudou a visão do time, e o trabalho passou a acontecer de outra forma. Os plenos deixaram de ir primeiro a mim. O staff continuou sendo a principal referência. Eles entenderam que a palavra final, muitas vezes, era minha, pelo parecer que eu dava, mas que podiam trocar ideias e chegar a um consenso com o staff.
+Ciente disso, conversei com a equipe. Disse que eu era o responsável pelas decisões do time, mas que juntos eles podiam tomar decisões: entender qual era o melhor caminho para uma proposta e seguir com ela. Logo depois eu tomaria ciência e me alinharia com eles; se percebesse algo muito fora, apontaria, ajustaríamos o rumo e voltaríamos a conversar. Disse também que eu não deveria ser a primeira pessoa procurada: essa referência continuava sendo o staff. E que no time não haveria uma pessoa que tomaria as decisões finais: as decisões seriam tomadas juntos. O que eu queria dizer era simples: numa situação crítica, sem mim presente, eles podiam decidir tendo em vista o melhor para o produto. Expus os pontos, ouvi, esclareci dúvidas. Isso mudou a visão do time, e o trabalho passou a acontecer de outra forma. Depois dessa conversa não houve desconforto; houve uma adaptação de todos à nova dinâmica, que ficou clara. Os plenos deixaram de ir primeiro a mim. O staff continuou sendo a principal referência. Eles entenderam que a palavra final, muitas vezes, era minha, pelo parecer que eu dava, mas que podiam trocar ideias e chegar a um consenso com o staff.
 
 O caso é pequeno, mas toca em perguntas que quase todo time técnico tem e quase nenhum responde em voz alta. Quem é a referência técnica aqui? Quem decide? E quem responde quando a decisão dá errado? Este artigo é sobre essas três perguntas, que parecem uma só e não são.
 
@@ -21,7 +21,7 @@ Um aviso sobre as marcas do texto: onde falo do que se passava na cabeça de out
 
 ## O problema: três perguntas que parecem uma
 
-Em muitos times existe a figura de "o técnico do time": a pessoa que desenha as soluções, a quem todos levam a dúvida e que dá a palavra final. Às vezes ela tem o título de *tech lead* (líder técnico); às vezes, como no meu caso, ocupa o lugar sem título. O modelo é cômodo: todo mundo sabe a quem perguntar.
+Em muitos times existe a figura de "o técnico do time": a pessoa que desenha as soluções, a quem todos levam a dúvida e que dá a palavra final. Às vezes ela tem o título de *tech lead* (líder técnico); às vezes ocupa o lugar sem título, ou, como no meu caso, é simplesmente quem mais sabe. O modelo é cômodo: todo mundo sabe a quem perguntar.
 
 O problema aparece quando essa figura junta três coisas diferentes:
 
@@ -44,7 +44,7 @@ A minha percepção, pela experiência, é que o papel de tech lead que desenhav
 - Camille Fournier, numa [entrevista à InfoQ sobre *The Manager's Path*](https://www.infoq.com/articles/book-review-managers-path) (li a entrevista, não o livro), é a mais direta: ser o tech lead "não faz de você o ditador técnico do time". Ela propõe descobrir quais decisões técnicas são suas, quais devem ir para quem tem mais conhecimento, e quais pedem que o time inteiro chegue a consenso.
 - Kua, num [relato da InfoQ de 2026](https://www.infoq.com/news/2026/01/technical-leadership-path), separa liderança técnica **formal** (de quem tem o título ou o cargo) e **informal** (de quem lidera sem título). Os líderes formais, diz ele, "respondem por garantir que os times tenham liderança técnica suficiente". O cenário bom é aquele em que todos se sentem à vontade para assumir liderança técnica.
 
-A distinção de Kua explica bem o meu caso. O cargo dele era staff, não líder técnico; liderar tecnicamente o time era um papel que ele ocupava porque o time precisava, sem que isso estivesse escrito em lugar nenhum. Liderança técnica informal, na linguagem de Kua. Leitura minha: liderança informal funciona enquanto ninguém com poder formal disputa o mesmo espaço. Quando chega alguém com cargo, mesmo sem intenção de disputar, a liderança informal fica sem proteção, porque não há nada escrito que diga que ela continua valendo. A única forma de protegê-la é dizer em voz alta, como tentei fazer, e, melhor ainda, dizer junto quem decide o quê.
+A distinção de Kua ajuda a ler o meu caso, com um acréscimo. Liderança não vem do cargo. O cargo de gestor vem com o título; a liderança, técnica ou de gestão, vem do exercício no dia a dia: influenciar o time positivamente, ser mentor, provocar e estimular o desenvolvimento das pessoas. O staff do meu caso tinha o cargo de staff e era a referência de conhecimento, mas não exercia esse papel. Ser referência não é o mesmo que liderar. Foi um ponto que levei a ele: faltava trabalhar para ser um líder no time, um mentor, alguém que faz os outros crescerem. É a mesma conversa que contei em [Conversas difíceis](/blog/conversas-dificeis/), quando combinamos que ele agiria mais como mentor, fazendo perguntas em vez de longas explicações.
 
 A frase de Kua também resume a mudança melhor do que eu conseguiria. O líder técnico formal não é mais quem faz toda a liderança técnica; é quem responde por ela existir no time. Leitura minha, que as fontes sustentam em parte: o papel passou de "quem decide" para "quem garante que a decisão aconteça bem". Em parte, porque Fournier já dizia isso na época do livro, de 2017, e nenhuma das fontes mediu quantos times funcionam de um jeito ou de outro. O que posso dizer é que a figura do dono das decisões é criticada há anos por quem escreve sobre o tema, e que o tech lead continua existindo, com outro trabalho.
 
@@ -99,7 +99,7 @@ Três coisas costumam pesar nesse tipo de transição e quase nunca são ditas e
 
 **As pessoas procuram quem influencia a avaliação delas, não necessariamente quem sabe mais.** Leitura minha. Quando o gestor passa a opinar sobre desenho, a opinião dele vale duas vezes: pelo conteúdo e pelo que ela pode significar na próxima avaliação de desempenho. Para consultar o gestor primeiro, ninguém precisa achar que ele sabe mais que o staff; basta perceber que concordar com ele é mais seguro. Não vejo nisso cálculo cínico. É uma reação razoável a quem tem poder sobre a sua carreira. Tanya Reilly, num [trecho de *The Staff Engineer's Path*](https://newsletter.pragmaticengineer.com/p/the-staff-engineers-path), descreve um efeito vizinho para o staff: as ideias dele são levadas mais a sério e passam por menos escrutínio, a ponto de uma amiga dela aconselhar "não pense em voz alta" quando ela virou staff. A extensão é leitura minha: se isso vale para o staff, imagino que valha com mais força para o gestor que opina sobre código, porque à autoridade técnica se soma a de quem avalia.
 
-**Para quem era a referência, perder esse lugar pode ser perda de status, mesmo que ninguém diga.** Leitura minha. Ver os colegas passarem a ir a outra pessoa não é só uma mudança de fluxo de trabalho; pode mexer com o lugar de alguém no time. No meu caso, o staff levou o desconforto ao 1:1 e falou do efeito nos outros devs, que era um problema real. Não sei se havia também perda de status, e não vou supor por ele. Mas quem gere uma transição dessas precisa contar com essa possibilidade e tratá-la com respeito, como discuti em [Conversas difíceis, parte 2](/blog/conversas-dificeis-parte-2/): reconhecer de forma específica o que a pessoa construiu.
+**Para quem era a referência, perder esse lugar é perda de status, mesmo que ninguém diga.** Ver os colegas passarem a ir a outra pessoa não é só uma mudança de fluxo de trabalho; mexe com o lugar de alguém no time. No meu caso, o staff levou ao 1:1 o efeito nos outros devs, que era um problema real. A minha leitura é que também pesava ele ter deixado de ser o centro das atenções, embora ele não tenha dito isso. As duas coisas podem ser verdade ao mesmo tempo, e vale tratar as duas: resolver o problema real que a pessoa trouxe e reconhecer, de forma específica, o que ela construiu e sabe, como discuti em [Conversas difíceis, parte 2](/blog/conversas-dificeis-parte-2/). Sem confundir reconhecimento com devolver o centro: a saída para quem perdeu o holofote é exercer liderança, não recuperar a posição de quem tudo passa.
 
 **Questionar o gestor tem custo, e o time sabe disso.** Continuei desenvolvendo como antes. Mas senti que o time tinha receio de me questionar como gestor. Por isso reforcei, de forma explícita, que podiam me questionar e me confrontar, no bom sentido, quando eu apresentasse uma proposta, olhando para mim como dev. É a mesma prática que descrevi em [Quando o poder está do seu lado](/blog/conversas-dificeis-parte-2/#quando-o-poder-está-do-seu-lado): dizer em que papel você fala.
 
@@ -139,9 +139,14 @@ Também leitura minha:
 - **Solução do menor denominador comum.** Para ninguém objetar, a proposta perde o que tinha de melhor e vira a versão que incomoda menos, não a que resolve mais.
 - **Discordância escondida.** Quando há diferença de poder na sala, quem discorda se cala, e o consenso é só aparente. O problema volta depois, na execução, em forma de resistência.
 - **Veto disfarçado.** Se o consenso exige concordância de todos, qualquer um pode travar a decisão. É o problema que discuti em [Tirar o veto da mão de uma pessoa só](/blog/conversas-dificeis-parte-2/#tirar-o-veto-da-mão-de-uma-pessoa-só), só que distribuído.
-- **Pouca decisão individual.** Se tudo passa pelo time, quem quer ser dono de um desenho do começo ao fim pode sentir que não decide nada sozinho. O modelo pode alimentar uma sensação de falta de autonomia, que trato mais abaixo.
+- **Peso desproporcional para o pequeno.** Se tudo passa pela mesma reunião, uma mudança pontual custa tanto quanto uma decisão de arquitetura, e o time ou se arrasta ou começa a pular o processo.
 
-Para o último ponto, uma sugestão minha é decidir em camadas: o que é **reversível e barato** (o nome de uma tabela, a biblioteca de um utilitário interno, a organização do código dentro de um módulo) decide quem desenha, e só avisa o time; o que é **difícil de reverter** ou afeta outros (um contrato de API, um modelo de dados compartilhado, uma dependência nova em produção) vai ao time. A linha exata cada time combina; o que importa é que ela exista e seja dita.
+No meu time, a resposta ao último ponto não foi tirar nada da revisão. Toda solução passava pelo time, inclusive as fáceis de desfazer. Mudava o canal, conforme o tamanho:
+
+- **Solução com desenho a discutir:** um documento descrevendo a solução técnica, apresentado e discutido com o time.
+- **Item pontual, que cabe num único PR (*pull request*, o pedido de revisão de uma mudança de código):** sem reunião, mas com revisão do PR, e com a descrição trazendo o contexto, o problema e a solução proposta, não só o código.
+
+A revisão é sempre do time; o que escala com o tamanho da decisão é o formato.
 
 ### Alternativas, quando o consenso não cabe
 
@@ -153,7 +158,7 @@ Sugestão minha: o modelo não precisa ser o mesmo para todas as decisões. Cons
 
 ### Quando a proposta em disputa é do gestor
 
-Há um caso que o modelo de desempate pelo gestor não resolve sozinho: a proposta sem consenso é do próprio gestor. Se ele desempata, decide a própria causa, e o time sabe disso. No meu caso, nunca foi preciso desempatar, então a situação não apareceu. Sugestão minha para quem adotar o modelo: combinar de antemão que, quando a proposta for do gestor, o desempate vai a outra pessoa (o staff, ou o gestor do gestor), ou que o gestor não desempata as próprias propostas e, sem consenso, elas não seguem.
+Há um caso que o modelo de desempate pelo gestor não resolve sozinho: a proposta sem consenso é do próprio gestor. Se ele desempata, decide a própria causa, e o time sabe disso. No meu time, éramos quatro e chegávamos a consenso entre nós, inclusive quando a proposta era minha. Tínhamos um recurso para o impasse, chamar um staff de outra equipe para avaliar, mas nunca foi necessário. Sugestão minha para quem adotar o modelo: tenha esse recurso combinado antes de precisar dele, uma pessoa de fora do time com conhecimento técnico para avaliar quando a proposta em disputa é de quem desempataria.
 
 ## Gestor que programa: ganho e custo
 
@@ -183,7 +188,7 @@ Essa conversa é a outra metade do modelo de decisão. Se quem recebe a demanda 
 - **Autonomia de iniciativa:** ver o problema, decidir que ele merece atenção, estruturar e propor, sem esperar alguém pedir.
 - **Escopo de decisão:** o que você decide sozinho, sem passar pelo time. No nosso modelo, esse escopo era pequeno por desenho, porque as decisões eram coletivas.
 
-Não sei dizer se a sensação do pleno vinha do modelo; ele não me disse isso. Mas um modelo em que tudo é decidido em time pode alimentar essa sensação em quem olha só para o segundo eixo. Leitura minha. A regra de camadas da seção sobre consenso é uma forma de dar algum escopo de decisão individual sem perder a decisão coletiva no que importa. E a autonomia de iniciativa é a mesma intencionalidade de [Alinhamento de expectativas](/blog/alinhamento-de-expectativas/): agir a partir do que você decidiu buscar, em vez de esperar que alguém diga o que fazer.
+Não sei dizer se a sensação do pleno vinha do modelo; ele não me disse isso. Mas um modelo em que tudo é decidido em time pode alimentar essa sensação em quem olha só para o segundo eixo. Leitura minha. A resposta, no meu time, estava no primeiro eixo: a pessoa é dona do desenho, do começo à apresentação, e a revisão do time melhora a proposta sem tirar dela a autoria. E a autonomia de iniciativa é a mesma intencionalidade de [Alinhamento de expectativas](/blog/alinhamento-de-expectativas/): agir a partir do que você decidiu buscar, em vez de esperar que alguém diga o que fazer.
 
 Sugestão minha: quando "autonomia" estiver escrita na matriz de avaliação, vale combinar com cada pessoa o que ela significa na prática, com exemplos, para que a palavra não fique valendo uma coisa para o avaliador e outra para o avaliado.
 
@@ -206,7 +211,7 @@ O **sênior** desenha a solução da demanda que recebeu, leva ao time e defende
 
 O **sênior+** percebe quando a referência e a decisão estão misturadas e ajuda a separar: pergunta, em voz alta, quem decide e até quando. Começa a ser procurado como referência e precisa escolher quando opinar e quando deixar o outro chegar sozinho.
 
-O **staff** muitas vezes é a referência do time, com ou sem título. O trabalho dele é transformar essa referência em capacidade do time: delegar por padrão, como Larson descreve, conduzir a decisão em vez de tomá-la, e garantir, como diz Kua, que haja liderança técnica suficiente, não que toda ela passe por ele.
+O **staff** muitas vezes é a referência do time. Mas ser referência não é liderar: conhecimento faz as pessoas perguntarem a você; liderança faz o time crescer com você. O trabalho dele é transformar essa referência em capacidade do time: delegar por padrão, como Larson descreve, conduzir a decisão em vez de tomá-la, e garantir, como diz Kua, que haja liderança técnica suficiente, não que toda ela passe por ele.
 
 ## Como decidir: o que o staff faz diferente
 
@@ -224,7 +229,7 @@ Sugestões minhas, a partir do caso (a última é o que eu fazia):
 - **Fale por último** quando a proposta em debate não é sua. A sua opinião, dita primeiro, vira a referência contra a qual as outras se medem.
 - **Escreva a sua proposta como par.** Mesmo formato, mesmo fluxo e mesma revisão que a de qualquer dev do time. Se as propostas dos outros vão por escrito ao time, a sua também vai.
 - **Diga em que papel você fala.** "Isto é opinião de dev, pode derrubar" e "isto é uma restrição da área, não está em discussão" são falas diferentes, e o time precisa saber qual está ouvindo.
-- **Não desempate a sua própria causa.** Combine antes quem decide quando a proposta sem consenso é sua.
+- **Tenha a quem recorrer quando a proposta é sua.** No meu caso, o recurso era chamar um staff de outra equipe; nunca foi preciso, mas estava combinado.
 - **Fique fora do caminho crítico.** Pegue frentes próprias, que você conduz até o fim, sem nada que bloqueie os outros nem prazo crítico. Se a sua agenda de gestão apertar, nenhuma entrega deve parar.
 
 Perguntas para levar ao seu time:
