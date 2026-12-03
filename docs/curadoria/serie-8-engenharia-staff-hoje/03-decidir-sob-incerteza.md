@@ -129,6 +129,16 @@ Matriz 2×2: eixo horizontal **reversibilidade** (fácil ↔ difícil voltar atr
 4. Você usa ADR ou RFC nos seus times? O que funcionou e o que virou burocracia?
 5. Como você, como gerente e staff, destrava uma decisão parada há semanas.
 
+### Respostas do autor (2026-12-03)
+
+1. Não lembra de caso. Onde trabalhou, o time sempre pensou em rollback do que sobe e em soluções flexíveis, que aceitam mudança "regressiva ou progressiva".
+2. Também não viveu. Atribui isso à discussão e ao detalhamento, hoje com apoio da IA: mais fácil levantar dados, pontos de atenção, trade-offs e cenários de uso. Para ele, desfazer decisão é cada vez mais raro quando o planejamento é bem estruturado.
+3. É comum: o dev chega com proposta pensada em tecnologia e complexidade enorme; ao discutir integrações, variáveis e efeito no contexto, surge caminho mais simples, muitas vezes com menos recursos. Depende muito da experiência do engenheiro com aquele tipo de problema. (Sem caso específico.)
+4. Usa ADR, hoje padrão no time. Sentiu falta ao chegar: sem clareza do porquê das decisões, das opções analisadas e do que foi considerado; precisou perguntar às pessoas, para entender, não para criticar. Hoje toda decisão, de produto ou técnica, é registrada com opções, trade-offs e o contexto do momento, "porque o contexto pode mudar com o tempo". Não respondeu o que virou burocracia.
+5. Não deixa decisão parar: prazo para a pessoa explorar opções e trazer parecer, e decide a partir dele. Se o dev tem dificuldade para estruturar a proposta, aproxima-se, conversa e pede apoio de outros engenheiros. Reuniões com foco: traz de volta ao tema quando dispersa; tema novo ganha outra agenda; análise pendente vai para um responsável, com nova agenda já marcada para fechar.
+
+**No artigo:** 1 (rollback como hábito) em "O processo certo"; 3 em "Simplicidade ou flexibilidade"; 2 (IA) em "Decidir com informação incompleta"; 4 em "Registrar a decisão"; 5 em "Destravar". Ressalvas minhas no texto, a confirmar com o autor: rollback desfaz implantação, não decisão (migração, contrato, fornecedor); análise com IA que parece completa pode dar confiança que os dados não sustentam. A abertura continua cenário típico (não há caso real do autor para 1 ou 3).
+
 ## Esqueleto do artigo
 
 1. Cenário típico: a discussão de semanas sobre uma decisão reversível, e a decisão irreversível tomada no corredor.
