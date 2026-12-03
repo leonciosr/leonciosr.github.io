@@ -135,6 +135,16 @@ Duas linhas do tempo lado a lado. **Sem doc:** reunião, versões divergentes, n
 4. Que modelo de documento vocês usam hoje e o que você cortaria dele.
 5. Como você, como gerente e staff, revisa o doc de um engenheiro sem reescrever por ele.
 
+### Respostas do autor (2026-12-03)
+
+1. Comum. Para devs com dificuldade de comunicar e expor ideias, pede-se, além da documentação, um tech design e às vezes um diagrama ou desenho. Comunicação é sempre trabalhada entre os engenheiros. (Não é caso entre times.)
+2. Acontece com frequência de proposta ou tech design ser ignorado: cada um foca 100% na sua demanda. Quando percebe que ocorre muito, reúne o time e diz que é preciso tempo para revisar documentação, PRs e explorar propostas ao longo do dia; quando vê um doc ignorado, chama a atenção de todos.
+3. Comunicar de acordo com o público: liderança de negócio, linguagem de produto e negócio, sem detalhe técnico; engenheiros, linguagem técnica. Fazer-se entender, no nível certo.
+4. Pitch para produto (ele diz "também conhecido como PRD") e Tech Design para a parte técnica. Cortaria a prolixidade: com a IA, as pessoas querem ler menos, mas um bom documento dosa objetividade e didática e às vezes precisa ser mais extenso para contextualizar; claro, atrativo, agradável de ler.
+5. Revisa (os dos outros e os próprios) pensando em quem vai ler: o autor tem mais contexto na cabeça do que escreve, e o leitor muitas vezes está fora. Teste: alguém de outra área entende a proposta, o valor e o impacto? Conhecimento tácito precisa virar contexto escrito.
+
+**No artigo:** 1 em "Escrever é pensar em público"; 4 em "O documento curto" (pitch descrito como documento de produto, sem igualar a PRD); 3 e 5 em "Escrever para o leitor"; 2 em "Revisão assíncrona". "Preguiçosas" virou "querem ler cada vez menos".
+
 ## Esqueleto do artigo
 
 1. Cenário: a decisão que vive em reuniões e nunca fecha.
