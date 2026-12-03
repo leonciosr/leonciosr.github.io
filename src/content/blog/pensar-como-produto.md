@@ -55,11 +55,19 @@ Como isso falha: John Cutler descreve a [fábrica de funcionalidades](https://cu
 
 Tenho visto cada vez mais engenheiros despertando para empreender, por causa do que a IA permite fazer com pouca gente. Mas empreender envolve muitos contextos: produto, design, experiência do cliente, vendas, atendimento. Tudo passa a ser de quem fundou.
 
+Falo também por experiência: sou apaixonado por empreendedorismo e estou trabalhando no meu próprio empreendimento. O papel mais difícil, para mim, não foi produto nem design. Foi vendas e marketing: como precificar, como tornar o produto atraente no mercado. Reconheço que não sou um bom vendedor, e nenhuma linha de código resolve isso.
+
 A IA barateou a parte que o engenheiro já sabia fazer. Em 2025, a Y Combinator, a aceleradora de startups, [disse](https://techcrunch.com/2025/03/06/a-quarter-of-startups-in-ycs-current-cohort-have-codebases-that-are-almost-entirely-ai-generated) que cerca de um quarto das startups de uma de suas turmas tinha código quase todo gerado por IA, e frisou que eram fundadores muito técnicos, capazes de construir tudo do zero. Garry Tan, presidente da YC, lembrou na mesma matéria que os modelos ainda depuram mal, e que o fundador precisa entender o próprio sistema. Já a "empresa bilionária de uma pessoa só", que Sam Altman popularizou, é previsão: a [reportagem](https://fortune.com/2024/02/04/sam-altman-one-person-unicorn-silicon-valley-founder-myth/) que divulgou a ideia não citava nenhum caso.
+
+Na minha experiência, a IA ajuda bem além do código. É parceira para discutir propostas, estudar o mercado, pensar marketing e técnicas de venda. Mas o uso que funciona é discutir com ela e provocá-la, não seguir o que ela manda. Para isso, quem empreende precisa estudar o assunto e ter visão de mercado: é o que permite dizer à IA o que se espera, fazer boas perguntas e perceber quando a análise que volta é fraca.
 
 O que a IA não barateou é saber se alguém precisa do que você construiu. Num levantamento da CB Insights com 111 análises de startups que fecharam, publicado em 2021, atacar problemas interessantes de resolver, e não os que atendem a uma necessidade de mercado, aparece em 35% dos casos, a segunda causa mais citada. A amostra é pequena e só inclui quem escreveu sobre o próprio fracasso, mas o padrão é conhecido: o risco de valor, o primeiro dos quatro de Cagan, é o que mais mata.
 
+Em escala menor, todo empreendedor passa por isso: coloca no produto uma funcionalidade em que acredita, vai validar, e ela não tem a aderência esperada. A maturidade está em reconhecer, encerrar a proposta e partir para outra. E nem sempre há bons dados para decidir; às vezes se decide e se arrisca, com os cuidados de [Decidir sob incerteza](/blog/decidir-sob-incerteza/).
+
 Paul Graham, em [Do Things That Don't Scale](https://paulgraham.com/ds.html), escreve para esse fundador: no começo, recrute usuários à mão e atenda cada um quase como um consultor. Ele lembra que atendimento ao cliente não faz parte da formação de engenheiros, e resume: o que precisa ser excelente não é o produto, é a experiência de ser seu usuário.
+
+E há um ganho que volta para quem continua dentro de uma empresa. Muitos engenheiros têm uma visão fechada em código e tecnologia. Empreender obriga a pensar nas áreas que se conectam com a tecnologia, e com isso o engenheiro passa a entender o impacto e as conexões do que entrega: como o seu trabalho influencia outras áreas, e como é influenciado por elas. Na minha experiência, poucas coisas dão tanta maturidade tão rápido.
 
 Para quem empreende, pensar como produto deixa de ser uma habilidade a mais. Escrever o código virou a parte mais barata do trabalho.
 
