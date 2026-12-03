@@ -57,6 +57,8 @@ Daí tiro três coisas:
 - **Falar com o gestor antes não é fofoca, se for para preparar a conversa e não para substituí-la.** A diferença está em quem vai ter a conversa no fim.
 - **Ser quem fala tem custo.** Quem levanta o assunto corre o risco de virar "o problema". Esse custo é real, e é mais um motivo para o staff falar quando os outros não podem: na minha leitura, ele costuma ter mais proteção que os demais.
 
+Falo disso também como quem já esteve do lado com menos poder. As conversas mais difíceis que enfrentei não foram sobre apego a uma ideia minha. Foram com gestores que não eram bons líderes: focados só nas demandas e no próprio crescimento, sem cuidar de potencializar o time. É uma falha séria e comum no mercado, e é justamente o ambiente em que calar começa a parecer racional.
+
 E o trade-off na outra direção: uma conversa mal feita quase sempre pode ser consertada no dia seguinte, com um pedido de desculpas e uma segunda tentativa. Meses de silêncio, não. Por isso Scott diz que desafiar sem cuidado, o que ela chama de **agressividade odiosa** (*obnoxious aggression*), ainda é melhor que não desafiar. Não é meta, mas o silêncio também não é neutro.
 
 ### Quando o poder está do seu lado

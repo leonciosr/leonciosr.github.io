@@ -195,6 +195,13 @@ Tabela das três conversas aplicada ao caso: para cada camada (o que aconteceu, 
 9. **A pessoa deveria ler antes da publicação?** Mesmo anonimizado, quem conviveu com vocês pode reconhecer o caso.
 10. **Paciência:** você combinou algum limite ou prazo com ele, ou escalou o assunto em algum momento? Isso alimentaria "E se nada mudar?" com um fato real em vez de só recomendação.
 
+### Respostas do autor às perguntas 4, 7 e 9 (2026-12-03)
+
+- **4:** antes da conversa, ele percebia que os engenheiros conversavam entre si sobre o assunto, e o próprio engenheiro lhe disse que estava ouvindo esses comentários. (Leitura a confirmar: "esse próprio staff" = o engenheiro do caso.) No artigo, parte 1, fim de "Por que a conversa vira comentário pelas costas".
+- **7:** não recebeu conversa sobre apego a ideia, mas viveu várias conversas difíceis; as mais difíceis foram com gestores que não eram bons líderes, focados só em demandas e no próprio crescimento, sem potencializar a equipe ("falha severa no mercado"). No artigo, parte 2, "Quando falar custa caro", sem nomes nem empresas.
+- **9:** sim, podem ler. O artigo discute a abordagem geral sem citar nomes; se alguém se identificar, sabe que tem liberdade para conversar com ele. (Decisão do autor: não haverá envio prévio; fica aberto.)
+- Pendentes: 8 (a frase "o que eu diria hoje") e 10 (limite de paciência ou escalada). Opcionais.
+
 ## Esqueleto
 
 **Parte 1 (`conversas-dificeis`)**

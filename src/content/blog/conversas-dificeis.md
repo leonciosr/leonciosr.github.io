@@ -33,6 +33,8 @@ Kim Scott, que foi gestora no Google, conta em [Radical Candor](https://review.f
 
 Sheila Heen, uma das autoras de *Difficult Conversations*, do Harvard Negotiation Project, diz numa [entrevista a Tim Ferriss](https://tim.blog/2021/09/16/sheila-heen-transcript/) que evitar ou adiar a conversa costuma ser uma das contribuições para o problema. Eu tiro daí uma conclusão incômoda: quem fala pelas costas não está fora do conflito. Está alimentando o conflito.
 
+No meu caso, foi assim. Antes da nossa conversa, eu percebia que os engenheiros comentavam o assunto entre si, e o próprio engenheiro me contou que estava ouvindo esses comentários. Ou seja, a crítica chegou até ele do pior jeito: em pedaços, sem contexto e sem ninguém com quem conversar sobre ela.
+
 ## O que está em jogo de verdade
 
 Se a conversa fosse só sobre fatos, seria fácil. Uma proposta técnica é melhor ou pior; dá para medir, testar, comparar. O que torna a conversa difícil está embaixo disso.
