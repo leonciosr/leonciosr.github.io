@@ -7,7 +7,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ### Added
 - Posts: "Neste artigo" no início (seções do texto, quando há 3 ou mais) e link por seção nos títulos, para ler em partes e compartilhar trechos.
 - Página da série termina com outras séries ou, se não houver, com "Continue lendo" (posts fora da série), no lugar do link "Todas as séries".
-- Série "Engenharia Staff+ Hoje" criada como rascunho (roteiro de 11 artigos), com curadoria inicial.
+- Série "Engenharia Staff+ Hoje" criada como rascunho (roteiro de 16 artigos), com dossiês de curadoria. Rascunhos com casos reais do autor e revisão crítica: Do código ao problema, Pensar como produto (com "Quando não há PM"), Decidir sob incerteza, Escrever para decidir, Conversas difíceis (partes 1 e 2), Alinhamento de expectativas, Tornar o trabalho visível e Liderança técnica dentro do time.
 - Convenção de divulgação: pasta local `divulgacao/` (não versionada) com prompt de imagem e texto de LinkedIn por artigo.
 - Plano editorial e curadoria em `docs/` (séries 1 a 7, mapa de referências e dossiê piloto da série de agentes de IA).
 - Séries: conjuntos de artigos com roteiro, nível (Sênior, Sênior+, Staff), progresso, "Parte N de M" e navegação anterior/próximo. O menu e a home só mostram Séries quando existe ao menos uma.
