@@ -95,6 +95,17 @@ Depois que o problema está claro, por que valor, experiência e métricas conti
 | [Pendo, 2019 Feature Adoption Report](https://www.pendo.io/resources/the-2019-feature-adoption-report/) | **Lido** (página). ~80% "rarely or never used". Fora do artigo: conflito de interesse e "rarely" sem definição |
 | [Pinterest, Driving user growth with performance improvements (2017)](https://medium.com/pinterest-engineering/driving-user-growth-with-performance-improvements-cfc50dafadd7) | Não lido (403). Números divergem entre fontes secundárias; fora do artigo |
 | [Facebook, Bringing people closer together (2018)](https://about.fb.com/news/2018/01/news-feed-fyi-bringing-people-closer-together/) | **Lido**. Troca voluntária de métrica (−50 mi h/dia); não é caso de métrica enganosa; fora do artigo |
+| [PostHog, papel do PM](https://posthog.com/handbook/product/product-manager-role) | **Lido** (via ferramenta de leitura; conferir citações). Estágios iniciais: engenheiros donos das decisões de produto; líder do time como "product owner"; PM entra após receita e não é dono do roteiro. Material de marca empregadora |
+| [PostHog, How to do product, as an engineer](https://posthog.com/handbook/engineering/product-engineering) | **Lido** (idem). Mensagem curta, pergunta aberta, sinal de ação já tomada, registrar toda entrevista. A página cita PMs que fazem entrevistas: não diz que a PostHog não tem PM |
+| [Shape Up, cap. 2 e 6](https://basecamp.com/shapeup/1.1-chapter-02) | **Lido**. Shaping junta design, técnica e negócio; pitch = problem, appetite, solution, rabbit holes, no-gos. Define função, não cargo |
+| [Orosz, The Story of Linear as told by its CTO (2022)](https://newsletter.pragmaticengineer.com/p/linear) | **Lido**. 30 pessoas, 18 no produto (15 eng., 3 design), sem menção a PM; engenheiros escolhem o próximo trabalho; dogfooding. Versão da empresa |
+| [Linear Method, Build with users](https://linear.app/method/build-with-users) | **Lido**. Visão demais × reativo demais ("Frankenstein"); devolver perguntas ao pedido |
+| [John Cutler, 12 Signs You're Working in a Feature Factory (2016)](https://cutle.fish/blog/12-signs-youre-working-in-a-feature-factory) | **Lido**. Ensaio, sem dados |
+| [Paul Graham, Do Things That Don't Scale (2013)](https://paulgraham.com/ds.html) | **Lido**. Viés de investidor |
+| [CB Insights, Top 12 Reasons Startups Fail (2021, PDF)](https://cdn.shopify.com/s/files/1/1707/0685/files/CB-Insights_Top-Reasons-Startups-Fail.pdf) | **Trecho**. 111 post-mortems; "no market need" 35% (2ª causa). Amostra autosselecionada; % do item 1 não lido (não citar 38%); versão nova (431 empresas) não lida |
+| [TechCrunch, YC W25 e código gerado por IA (2025)](https://techcrunch.com/2025/03/06/a-quarter-of-startups-in-ycs-current-cohort-have-codebases-that-are-almost-entirely-ai-generated) | **Lido**. ~1/4 do lote com ~95% de código gerado; fundadores "highly technical"; Tan: modelos depuram mal. YC promove a narrativa |
+| [Fortune, Altman e o unicórnio de uma pessoa (2024)](https://fortune.com/2024/02/04/sam-altman-one-person-unicorn-silicon-valley-founder-myth/) | **Lido**. Previsão, nenhum caso real |
+| Carta, Founder Ownership Report 2025 (fundadores solo) | Não lido (403); só resumo secundário. Fora do artigo; o relatório não atribui a alta à IA |
 | [Amazon, Working Backwards (2006)](https://www.allthingsdistributed.com/2006/11/working_backwards.html) | **Lido**. Processo sem dado de resultado; reserva para o artigo 4 ou 1 |
 
 ## Ilustração
@@ -114,6 +125,7 @@ Um diagrama com a decisão técnica no centro e quatro setas para os riscos de C
 ### Respostas do autor (2026-12-03)
 
 - **1 a 4:** não lembra de bons casos próprios. Pediu casos públicos documentados, pesquisados e com fonte (nunca atribuídos a ele). Entraram: Kohavi (1/3 das ideias) e o mito do Standish na abertura; Google "Speed Matters" e o mito dos 500 ms no refinamento; 37signals no "ouvir o usuário"; YouTube na definição de métrica. O cenário hipotético segue como fio condutor.
+- **Pedido do autor (2026-12-03):** explorar times sem pessoa de produto (como conduzem, maturidade para explorar com o negócio) e o engenheiro que empreende (vários papéis: produto, design, experiência do cliente; despertar empreendedor impulsionado pela IA). Virou a seção "Quando não há PM". Perguntas sobre a experiência dele como fundador enviadas; sem resposta ainda.
 - **5:** em time bem estruturado, com PM, a fronteira é clara, e os engenheiros sabem disso porque há alguém exercendo o papel. Pensar como produto não é ocupar o lugar do PM nem se colocar no lugar dele. Os engenheiros passam a pensar como produto ajudando o PM: a troca deixa de ser só "tecnologia conversando com produto" e passa a ser gente de tecnologia se posicionando como produto, com perspectivas distintas, subsídios para o PM analisar, insights e ideias na mesa. Isso enriquece as conversas. Há casos em que ocupar o papel é necessário: hoje o time em que ele atua está sem PM (o PM saiu da empresa e a vaga não foi preenchida), e ele faz pitches, descoberta e todo o processo de produto.
 
 ## Esqueleto do artigo

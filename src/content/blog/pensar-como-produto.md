@@ -34,6 +34,35 @@ Essa divisão de donos é o modelo de time empoderado de Cagan, que supõe PM e 
 
 Há casos em que a fronteira some. Vivo um agora: o PM do time em que atuo saiu da empresa, e a vaga ainda não foi preenchida. Enquanto isso, faço o papel de produto: escrevo os pitches (as propostas de produto, com o problema, o valor e o detalhe que o time técnico usa para desenhar a solução) e conduzo a descoberta. Numa startup pequena ou num time sem PM, o conselho muda: deixa de ser "informe a decisão" e passa a ser "decida, sabendo que é decisão de produto". Um limite das fontes deste artigo: são relatos de praticantes, e o HEART, adiante, é uma nota curta de conferência, sem avaliação comparativa.
 
+## Quando não há PM
+
+Muitos times não têm uma pessoa de produto: o PM saiu, a empresa é pequena ou o modelo é esse por escolha. E cada vez mais engenheiros fundam a própria empresa, onde produto, design, atendimento e vendas viram trabalho de quem escreve o código. Nos dois casos, pensar como produto deixa de ser apoio ao PM e passa a ser o trabalho.
+
+### O time sem PM
+
+Há empresas que funcionam assim por escolha, e com método. No [handbook da PostHog](https://posthog.com/handbook/product/product-manager-role), nos estágios iniciais de um produto, os engenheiros são donos de todas as decisões de produto. Muitos times novos não têm PM, e quem decide o que construir, quando lançar e como cobrar é o líder do time. O PM costuma chegar depois que o produto começa a gerar receita, e mesmo então não é dono do roteiro. Na Linear, segundo o CTO em [entrevista a Gergely Orosz](https://newsletter.pragmaticengineer.com/p/linear), dos 30 funcionários, 18 trabalhavam no produto, 15 engenheiros e 3 designers, e os engenheiros tinham autonomia para descobrir o que fazer em seguida. São relatos das próprias empresas, mas mostram que o modelo existe.
+
+O que esses relatos têm em comum:
+
+- **Um dono explícito da decisão de produto.** Na PostHog, é o líder do time. Sem PM, a decisão não pode ficar com "todo mundo", que na prática é ninguém, nem com quem fala mais alto.
+- **Descoberta com pouco atrito.** A PostHog orienta seus engenheiros a [falar com usuários](https://posthog.com/handbook/engineering/product-engineering) com mensagens curtas e perguntas abertas, a registrar cada entrevista e a procurar sinal de que a pessoa já agiu sobre o problema, porque as pessoas dizem querer coisas que não usam.
+- **Dar forma antes de construir.** No [Shape Up](https://basecamp.com/shapeup/1.1-chapter-02), o método da 37signals, esse trabalho junta design, técnica e negócio; quem o faz precisa ter essas três lentes ou se juntar a quem as tenha. O resultado é um pitch escrito com o problema, o apetite (quanto tempo vale investir, em vez de uma estimativa), a solução, as armadilhas a evitar e o que fica de fora.
+- **Maturidade para conversar com o negócio.** Sem PM, o engenheiro vai direto à área de negócio, e precisa saber explorar o problema com ela, não só receber pedidos. O [método da Linear](https://linear.app/method/build-with-users) descreve os dois extremos: produto guiado só por visão perde o que o mercado precisa; produto que só reage a pedidos vira um Frankenstein, sem propósito claro. Diante de um pedido, a recomendação é devolver perguntas até chegar ao problema por trás.
+
+Como isso falha: John Cutler descreve a [fábrica de funcionalidades](https://cutle.fish/blog/12-signs-youre-working-in-a-feature-factory), o time que entrega volume sem medir resultado, comemora o lançamento em vez do efeito e nunca volta para ajustar. Sem PM, esse risco cresce, e aparece outro: construir para si. O CTO da Linear diz que o produto é mais fácil de construir porque o time usa o que constrói. Isso funciona quando o usuário se parece com o time; num produto para outro público, é a armadilha.
+
+### O engenheiro que empreende
+
+Tenho visto cada vez mais engenheiros despertando para empreender, por causa do que a IA permite fazer com pouca gente. Mas empreender envolve muitos contextos: produto, design, experiência do cliente, vendas, atendimento. Tudo passa a ser de quem fundou.
+
+A IA barateou a parte que o engenheiro já sabia fazer. Em 2025, a Y Combinator, a aceleradora de startups, [disse](https://techcrunch.com/2025/03/06/a-quarter-of-startups-in-ycs-current-cohort-have-codebases-that-are-almost-entirely-ai-generated) que cerca de um quarto das startups de uma de suas turmas tinha código quase todo gerado por IA, e frisou que eram fundadores muito técnicos, capazes de construir tudo do zero. Garry Tan, presidente da YC, lembrou na mesma matéria que os modelos ainda depuram mal, e que o fundador precisa entender o próprio sistema. Já a "empresa bilionária de uma pessoa só", que Sam Altman popularizou, é previsão: a [reportagem](https://fortune.com/2024/02/04/sam-altman-one-person-unicorn-silicon-valley-founder-myth/) que divulgou a ideia não citava nenhum caso.
+
+O que a IA não barateou é saber se alguém precisa do que você construiu. Num levantamento da CB Insights com 111 análises de startups que fecharam, publicado em 2021, atacar problemas interessantes de resolver, e não os que atendem a uma necessidade de mercado, aparece em 35% dos casos, a segunda causa mais citada. A amostra é pequena e só inclui quem escreveu sobre o próprio fracasso, mas o padrão é conhecido: o risco de valor, o primeiro dos quatro de Cagan, é o que mais mata.
+
+Paul Graham, em [Do Things That Don't Scale](https://paulgraham.com/ds.html), escreve para esse fundador: no começo, recrute usuários à mão e atenda cada um quase como um consultor. Ele lembra que atendimento ao cliente não faz parte da formação de engenheiros, e resume: o que precisa ser excelente não é o produto, é a experiência de ser seu usuário.
+
+Para quem empreende, pensar como produto deixa de ser uma habilidade a mais. Escrever o código virou a parte mais barata do trabalho.
+
 ## Como aplicar
 
 ### 1. Os quatro riscos no refinamento
@@ -126,3 +155,7 @@ O time do cenário não tinha evento de desistência. Sabia que poucos agendavam
 - [Google Research: Speed Matters](https://research.google/blog/speed-matters/)
 - [YouTube: On YouTube's recommendation system](https://blog.youtube/inside-youtube/on-youtubes-recommendation-system/)
 - [37signals: Everybody helps, the evolution of all-hands support](https://signalvnoise.com/svn3/everybody-helps-the-evolution-of-all-hands-support/)
+- [PostHog: The role of the product manager](https://posthog.com/handbook/product/product-manager-role) e [How to do product, as an engineer](https://posthog.com/handbook/engineering/product-engineering)
+- [Ryan Singer: Shape Up](https://basecamp.com/shapeup)
+- [John Cutler: 12 Signs You're Working in a Feature Factory](https://cutle.fish/blog/12-signs-youre-working-in-a-feature-factory)
+- [Paul Graham: Do Things That Don't Scale](https://paulgraham.com/ds.html)
