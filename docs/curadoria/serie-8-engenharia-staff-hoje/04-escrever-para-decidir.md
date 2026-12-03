@@ -143,7 +143,9 @@ Duas linhas do tempo lado a lado. **Sem doc:** reunião, versões divergentes, n
 4. Pitch para produto (ele diz "também conhecido como PRD") e Tech Design para a parte técnica. Cortaria a prolixidade: com a IA, as pessoas querem ler menos, mas um bom documento dosa objetividade e didática e às vezes precisa ser mais extenso para contextualizar; claro, atrativo, agradável de ler.
 5. Revisa (os dos outros e os próprios) pensando em quem vai ler: o autor tem mais contexto na cabeça do que escreve, e o leitor muitas vezes está fora. Teste: alguém de outra área entende a proposta, o valor e o impacto? Conhecimento tácito precisa virar contexto escrito.
 
-**No artigo:** 1 em "Escrever é pensar em público"; 4 em "O documento curto" (pitch descrito como documento de produto, sem igualar a PRD); 3 e 5 em "Escrever para o leitor"; 2 em "Revisão assíncrona". "Preguiçosas" virou "querem ler cada vez menos".
+**Correção do autor sobre 4:** o time não usa PRD (por isso achava que eram a mesma coisa). O pitch deles tem nível de detalhe suficiente para ser o insumo do time técnico na solução (tech design), mais que o pitch curto do Shape Up.
+
+**No artigo:** 1 em "Escrever é pensar em público"; 4 em "O documento curto" (pitch descrito como no time dele, com a origem no Shape Up); 3 e 5 em "Escrever para o leitor"; 2 em "Revisão assíncrona". "Preguiçosas" virou "querem ler cada vez menos".
 
 ## Esqueleto do artigo
 
