@@ -140,6 +140,17 @@ Linha do tempo de um ciclo de avaliação: em cima, o plano real (prioridade mud
 7. **Pedido da revisão:** a abertura descreve o padrão comum (plano que muda, gestor sem resposta, silêncio lido como aprovação) como hipótese, porque não há caso informado por você. Você tem um caso real, anonimizado, que possa substituir ou ancorar esse parágrafo? Idem para a leitura "atrito entre times nasce de promessas que um lado ouviu e o outro nunca fez" (hoje marcada como leitura própria).
 8. Você já usou algo parecido com a "carta de iniciativa" ou com o "sigo com esta leitura até sexta"? Se sim, como foi recebido?
 
+### Respostas do autor (2026-12-03)
+
+1. Alinha expectativas por demanda: ao direcionar algo a um dev, combina qualidade, comunicação e prazo. Sem prazo fixo (tema não crítico), ainda define uma expectativa de entrega para não postergar; se vê a demanda sendo empurrada, conversa para entender. Mantém dinâmico. Entregas trimestrais (Qs) alinhadas no início de cada trimestre; mudanças são apresentadas quando ocorrem.
+2. Sem caso. Regra: se não alinhou expectativa clara, não cobra. Atua sobre o alinhado; um alinhamento geral muitas vezes basta para sustentar os específicos.
+3. Respondida com um caso atual de carreira, sensível. Não registrado aqui (o repositório é público) até o autor decidir se e como entra no artigo.
+4. Não faz resumo formal depois do 1:1, para não soar como autoproteção e ferir a confiança. Registra alinhamentos fortes num documento de 1:1, com notas acompanhadas ao longo do tempo.
+5. Parte da resposta envolve a relação com o gestor atual (terceiro); não registrada aqui até o autor decidir. Parte publicável: ele leva as próprias expectativas ao gestor por iniciativa própria. Com os devs, ele tem essas conversas: vê como papel do gestor conciliar expectativas da empresa e do dev e ajudá-los a cuidar da carreira.
+6. Com outros times não é alinhamento de expectativas, é alinhamento sobre contexto e solução, para todos estarem cientes e de acordo com o rumo.
+
+**No artigo:** 1, 2 e a parte não sensível de 5 numa seção nova, "Do lado de quem lidera"; 4 no parágrafo do registro; 6 no item de staff sobre quem influencia.
+
 ## Esqueleto
 
 Versão após a revisão crítica (nota 7):

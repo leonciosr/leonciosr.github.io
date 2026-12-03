@@ -90,7 +90,7 @@ A última parece ingênua, mas é a que mais revela. As outras perguntam sobre o
 
 > Para ver se entendi: neste semestre o principal é estabilizar o checkout; sucesso é passar a Black Friday sem incidente grave; plano revisado até o fim de agosto; o painel administrativo fica para depois. Se entendi algo errado, me corrige?
 
-O tom importa: "para ver se entendi" é colaboração; "para constar" é desconfiança. Isso não é o registro das suas entregas, assunto de [Tornar o trabalho visível](/blog/tornar-o-trabalho-visivel/); é o registro do combinado.
+O tom importa: "para ver se entendi" é colaboração; "para constar" é desconfiança. Do lado de gestor, por isso mesmo, não mando um resumo formal depois de cada 1:1: soa como quem está se protegendo, e isso fere a confiança do outro lado. O que faço é registrar os alinhamentos mais fortes num documento de 1:1 que os dois usam, com notas que vamos acompanhando ao longo do tempo. Registro, sim; ata de cada conversa, não. Isso não é o registro das suas entregas, assunto de [Tornar o trabalho visível](/blog/tornar-o-trabalho-visivel/); é o registro do combinado.
 
 E se o gestor não responder? Silêncio não é concordância, mas também não pode virar paralisia. Uma saída é dar à sua leitura uma data (ilustrativo: "sigo com esta leitura até sexta, salvo orientação em contrário"). O silêncio vira uma premissa datada, que você pode citar depois ("trabalhei com esta leitura desde julho"), e não um consentimento que você atribui ao outro. Se ele corrigir, ótimo: atualize o mesmo documento com a versão corrigida e a data, sem discutir quem tinha entendido certo. A correção é o sistema funcionando.
 
@@ -160,6 +160,16 @@ Quem não declara o que busca acaba aceitando, por omissão, o que sobrar: o pro
 
 Quando o desalinhamento vira desacordo aberto, a conversa é outra; ela é tema de *Conversas difíceis*, o artigo anterior desta série.
 
+## Do lado de quem lidera
+
+Este artigo é escrito para quem é avaliado, mas eu também avalio. Como gestor, o alinhamento que faço com mais frequência não é o do ciclo; é o de cada demanda. Quando passo um trabalho a alguém do time, combino ali mesmo a qualidade esperada, como quero ser informado e o prazo. Mesmo quando não há data fixa, porque o tema não é crítico, deixo uma expectativa de entrega, para que ele não fique sendo empurrado. Se vejo que está, converso para entender o motivo antes de cobrar. O dia a dia muda rápido, e esse alinhamento precisa acompanhar.
+
+Acima disso fica o trimestre. Trabalhamos com entregas trimestrais, e as expectativas de entrega são combinadas no início de cada um. Quando algo muda no meio, a expectativa nova é apresentada junto com a mudança.
+
+E há uma regra que procuro seguir na avaliação: **se não alinhei uma expectativa clara, não posso cobrá-la.** Avalio sobre o que foi combinado. Parte disso é um alinhamento geral, de postura e de forma de trabalhar, que muitas vezes basta para sustentar os combinados específicos. Mas o que nunca foi dito não entra na conta. É a outra face do veredicto da abertura: se a expectativa só aparece na avaliação, a falha é de quem não a disse.
+
+Faz parte do papel, ainda, conciliar os dois lados: o que a empresa espera de cada engenheiro e o que cada engenheiro espera da empresa. Ajudar a pessoa a cuidar da própria carreira começa por perguntar isso a ela.
+
 ## Como falha
 
 - **Espera passiva.** Sinal: você sabe o que se espera de você só porque o gestor disse, nunca porque você perguntou.
@@ -179,7 +189,7 @@ Larson descreve bem o que muda: até sênior, a promoção costuma seguir um cam
 - **Escreve uma carta de iniciativa.** Quando o trabalho é autodefinido, a expectativa também precisa ser escrita por quem o define. Uma página basta: **problema** (o que está ruim e para quem); **por que eu** (o que você traz e por que agora); **critério de sucesso** (como vamos saber); **o que não vou fazer** (o escopo que fica de fora); **data de revisão** (quando olhamos de novo e decidimos seguir, mudar ou parar); **quem endossa** (quem sustenta o mandato e concordou). É o instrumento de alinhar no começo e de realinhar na data marcada. Uma sugestão minha, não um formato das fontes.
 - **Negocia, não só esclarece.** Às vezes a expectativa recebida não cabe. O staff diz isso com alternativas: "isto não cabe no semestre; cabe esta parte, ou cabe tudo se o time X assumir a integração". Traz evidência do que é possível e deixa claras as dependências. Aceitar em silêncio uma expectativa impossível é só adiar a frustração.
 - **Não surpreende e não se deixa surpreender.** Larson propõe tratar cada surpresa entre você e o seu gestor como um incidente: entender por que aconteceu e evitar que se repita. E não depender de o gestor repassar tudo; no 1:1, perguntar em que mais deveria focar e como as suas prioridades se encaixam nas dele.
-- **Alinha as expectativas de quem influencia.** O staff trabalha com times que não lidera. Para cada iniciativa, deixa explícito o que vai fazer e o que não vai, o que espera de cada time e quando vai checar. Desconfio que muito atrito entre times nasce de promessas que um lado ouviu e o outro nunca fez; é leitura minha, não dado. O mesmo vale para quem ele orienta: o que a pessoa pode esperar dele, e o que ele espera dela.
+- **Alinha as expectativas de quem influencia.** O staff trabalha com times que não lidera. Na minha prática, essas conversas quase nunca se chamam "alinhamento de expectativas": são alinhamentos sobre o contexto e a solução, para garantir que todos estão cientes e de acordo com o rumo tomado. Mas é nelas que as expectativas se formam, mesmo sem nome. Por isso, para cada iniciativa, deixa explícito o que vai fazer e o que não vai, o que espera de cada time e quando vai checar. Desconfio que muito atrito entre times nasce de promessas que um lado ouviu e o outro nunca fez; é leitura minha, não dado. O mesmo vale para quem ele orienta: o que a pessoa pode esperar dele, e o que ele espera dela.
 - **Ajuda a organização a ter régua.** Onde não há expectativas de nível escritas, que Orosz trata como pré-requisito de avaliação justa, o staff ajuda a escrever a primeira versão com gestores e outros engenheiros. Orosz cita um artigo da *Harvard Business Review* de Mackenzie, Wehner e Correll (que não li) segundo o qual a avaliação sem estrutura é mais sujeita a viés; a régua explícita é uma das formas de reduzir isso.
 
 Perguntas para levar ao seu próximo 1:1:
