@@ -42,12 +42,12 @@ Cruzando reversibilidade e alcance do impacto:
 
 | | Fácil de voltar atrás | Difícil de voltar atrás |
 |---|---|---|
-| **Impacto local** | Decida e siga | Registre em ADR |
+| **Impacto local** | Decida e siga | Registre em ADR (registro de decisão, explicado adiante) |
 | **Impacto amplo** | Decida e avise | Discuta antes, com consulta |
 
 Boa parte do trabalho técnico sênior está em mover decisões da coluna da direita para a da esquerda, quando isso compensa.
 
-Nos times por onde passei, isso virou hábito: toda mudança que sobe para produção é pensada com o caminho de volta, o rollback, e a solução é desenhada para aceitar mudança, para trás ou para frente. Por isso não me lembro de uma decisão que o time tenha tratado como irreversível sem ser. Mas vale separar duas coisas que costumam ser confundidas: rollback desfaz uma implantação; não desfaz, sozinho, uma migração de dados que já rodou, um contrato que outro time passou a consumir ou um fornecedor que virou peça central. A reversibilidade do deploy ajuda, mas não responde pela reversibilidade da decisão.
+Nos times por onde passei, isso virou hábito: o que sobe para produção é pensado com o caminho de volta, o rollback, e a solução é desenhada para aceitar mudança, seja para voltar à versão anterior, seja para evoluir. Não me lembro de ter visto o time tratar como irreversível algo que era reversível. Mas vale separar duas coisas que costumam ser confundidas: rollback desfaz uma implantação; não desfaz, sozinho, uma migração de dados que já rodou, um contrato que outro time passou a consumir ou um fornecedor que virou peça central. A reversibilidade do deploy ajuda, mas não responde pela reversibilidade da decisão.
 
 ## Simplicidade ou flexibilidade?
 
@@ -55,20 +55,20 @@ No [primeiro artigo da série](/blog/do-codigo-ao-problema/) defendi que a solu�
 
 Onde desfazer é barato, como código interno, biblioteca ou ferramenta, flexibilidade antecipada é desperdício. Uma camada de abstração "para o caso de trocar o banco", criada sem motivo, custa agora, com certeza, para proteger de um futuro que raramente chega do jeito previsto; se um dia for preciso, refatorar código interno custa pouco. Essa complexidade parece segura, mas é aposta, e pode virar ela mesma uma porta de uma via.
 
-Na minha experiência, esse é um dos debates mais comuns nos times. A proposta muitas vezes chega pensada a partir da tecnologia, com uma complexidade enorme. Quando o time para e discute as integrações, as variáveis envolvidas e o efeito da solução no contexto real, aparece um caminho mais simples, quase sempre com menos recursos. Quanto mais experiência o engenheiro tem com aquele tipo de problema, mais cedo ele enxerga esse caminho.
+Onde dado ou contrato persiste, a conta muda: compare o custo da migração futura com o custo da flexibilidade hoje. Colocar o identificador do cliente (tenant) no modelo de dados desde o início custa uma coluna; acrescentá-lo depois, em tabelas com milhões de linhas e consultas espalhadas, é um projeto. O mesmo vale para chave de idempotência numa API pública (o identificador que impede que a mesma requisição, repetida, seja processada duas vezes) e para gravar datas com fuso horário. Aqui, um pouco de previsão é a opção barata.
 
-Onde dado ou contrato persiste, a conta muda: compare o custo da migração futura com o custo da flexibilidade hoje. Colocar o identificador do cliente (tenant) no modelo de dados desde o início custa uma coluna; acrescentá-lo depois, em tabelas com milhões de linhas e consultas espalhadas, é um projeto. O mesmo vale para chave de idempotência numa API pública e para gravar datas com fuso horário. Aqui, um pouco de previsão é a opção barata.
+Na prática, o excesso costuma vir do outro lado. Na minha experiência, isso acontece com frequência nos times: a proposta chega partindo da ferramenta, não do problema, com uma complexidade enorme. Quando o time para e discute as integrações, as variáveis envolvidas e o efeito da solução no contexto real, aparece um caminho mais simples, muitas vezes com menos recursos. O quanto isso acontece depende muito da experiência do engenheiro com aquele tipo de problema. O simples que vale é o que sai do contexto real; em dados e contratos, ele inclui a pequena previsão do parágrafo anterior.
 
 ## Decidir com informação incompleta
 
 Na [carta de 2016](https://www.sec.gov/Archives/edgar/data/1018724/000119312517120198/d373368dex991.htm), Bezos diz que a maioria das decisões deveria ser tomada com cerca de 70% da informação que você gostaria de ter; esperar 90% costuma ser lento demais. Em troca, é preciso ser bom em perceber e corrigir rápido uma decisão ruim.
 
-O número é retórica, não medida. A carta não liga os 70% aos tipos de decisão; a meu ver, eles valem para portas de duas vias: só funciona com capacidade real de corrigir rápido, ou seja, deploy frequente, rollback e observabilidade. Sem isso, decidir com 70% é só decidir no escuro.
+O número é retórica, não medida. A carta não liga os 70% aos tipos de decisão; a meu ver, eles valem para portas de duas vias: só funciona com capacidade real de corrigir rápido, ou seja, deploy frequente, rollback e observabilidade (a capacidade de ver, por métricas e logs, o que o sistema está fazendo). E, como vimos, rollback só corrige o que se desfaz com uma nova implantação. Sem isso, decidir com 70% é só decidir no escuro.
 
-A IA mudou parte dessa conta. Hoje é bem mais fácil levantar dados, pontos de atenção, trade-offs e cenários de uso que antes ficavam de fora da análise, e no meu time isso tem tornado as decisões mais bem fundamentadas. Ainda assim, mais análise nem sempre reduz a incerteza: parte dela só aparece com o sistema rodando, e uma análise que parece completa pode dar uma confiança que os dados não sustentam. Por isso, separe:
+A IA baixou o custo de levantar informação. Hoje é bem mais fácil levantar dados, pontos de atenção, trade-offs e cenários de uso que antes ficavam de fora da análise, e no meu time isso tem tornado as decisões mais bem fundamentadas. Ainda assim, mais análise nem sempre reduz a incerteza: parte dela só aparece com o sistema rodando, e uma análise que parece completa pode dar uma confiança que os dados não sustentam. Por isso, separe:
 
 - **O que dá para descobrir barato:** uma medição, uma conversa com o time dono, um teste de carga. Descubra antes de decidir.
-- **O que é aposta:** o comportamento dos usuários, o crescimento da carga. Torne a aposta barata: um spike com prazo, um protótipo descartável, uma feature flag para parte do tráfego.
+- **O que é aposta:** o comportamento dos usuários, o crescimento da carga. Torne a aposta barata: um spike com prazo (uma investigação curta, só para aprender), um protótipo descartável, uma feature flag (um interruptor que liga a mudança só para parte do tráfego).
 
 E defina **até quando** decidir. Adiar até o último momento responsável, quando não decidir passa a eliminar opções, preserva informação; além disso, é decidir por omissão.
 
@@ -78,9 +78,11 @@ Na mesma carta, Bezos propõe **discordar e se comprometer** (disagree and commi
 
 Decisões pequenas e reversíveis podem viver sem documento. As significativas precisam de registro. Um critério prático: **alguém vai perguntar por que fizemos assim daqui a um ano?**
 
-Senti essa falta na pele. Quando cheguei ao time em que estou hoje, não havia registro de por que certas decisões tinham sido tomadas, quais opções tinham sido analisadas nem o que tinha sido levado em conta. Precisei perguntar a cada pessoa por que tinham feito daquele jeito. Não para dizer que estava ruim, mas para entender o que tinha levado àquela escolha. Hoje o ADR é padrão no time: toda decisão, de produto ou técnica, é registrada com as opções analisadas, os trade-offs de cada uma e o contexto daquele momento, porque o contexto muda com o tempo, e é ele que explica a decisão quando ninguém mais lembra.
-
 Michael Nygard, no texto que popularizou o [ADR (Architecture Decision Record)](https://www.cognitect.com/blog/2011/11/15/documenting-architecture-decisions), descreve o problema de quem chega depois: sem saber o motivo, a pessoa aceita às cegas, mantendo premissas vencidas, ou reverte às cegas, quebrando um requisito esquecido. A proposta é um arquivo curto, de uma a duas páginas, numerado, no repositório. Decisão revertida não é apagada: fica marcada como substituída.
+
+Senti esse problema na pele. Quando cheguei ao time em que estou hoje, não havia registro de por que certas decisões tinham sido tomadas, quais opções tinham sido analisadas nem o que tinha sido levado em conta. Precisei perguntar às pessoas por que tinham feito daquele jeito. Não para dizer que estava ruim, mas para entender o que tinha levado àquela escolha.
+
+Hoje o ADR é padrão no time, e ficamos com a regra mais simples: toda decisão, de produto ou técnica, é registrada, com as opções analisadas, os trade-offs de cada uma e o contexto daquele momento, porque o contexto muda com o tempo. Registrar tudo poupa o time de julgar, na hora, o que é significativo, um julgamento cujo erro só aparece um ano depois. Quem ainda não tem o hábito pode começar pelo critério acima.
 
 O modelo abaixo parte do de Nygard e acrescenta campos de responsabilidade e incerteza:
 
@@ -115,7 +117,7 @@ Quando a decisão atravessa times ou é claramente uma porta de uma via, o regis
 
 Para destravar uma decisão sem dono, quatro coisas: **quem decide**, com nome; **até quando**; **qual informação mínima** basta; e **o que acontece se não houver decisão** (em geral, segue a opção padrão). Bezos acrescenta: desalinhamento de fundo não se resolve com mais reuniões; sem escalar, vence quem tem mais fôlego.
 
-Melhor ainda é não deixar a decisão parar. No meu time, quem recebe o tema ganha um prazo para explorar as opções e trazer um parecer, e a decisão sai a partir dele. Quando percebo que alguém está com dificuldade para estruturar a proposta, eu me aproximo, converso e chamo outros engenheiros para apoiar, até que haja uma proposta para analisarmos juntos.
+Melhor ainda é não deixar a decisão parar. No meu time, quem recebe o tema ganha um prazo para explorar as opções e trazer um parecer, e decidimos a partir dele. Quando percebo que alguém está com dificuldade para estruturar a proposta, eu me aproximo, converso e chamo outros engenheiros para apoiar, até que haja uma proposta para analisarmos juntos.
 
 O outro lugar onde decisão trava é a reunião sem foco. É comum num refinamento técnico começar pelo tema A, abrir B, C e D, e terminar falando de Z sem ter fechado A. O que faço:
 
@@ -129,7 +131,7 @@ O outro lugar onde decisão trava é a reunião sem foco. É comum num refinamen
 - **Porta de uma via atravessada no corredor:** banco ou fornecedor escolhidos sem registro.
 - **Alternativas de fachada:** o documento já nasce com a resposta. Remédio: incluir uma opção que alguém defenda de verdade.
 - **ADR escrito depois**, para justificar. Remédio: escrever com a decisão em aberto e marcar a revisão.
-- **70% sem rede de proteção:** decidir rápido sem rollback nem observabilidade.
+- **70% sem rede de proteção:** decidir rápido sem rollback nem observabilidade, ou contar com o rollback para o que ele não desfaz.
 - **Vitória pelo cansaço.** Remédio: decisor e prazo.
 
 ## O que muda por nível
