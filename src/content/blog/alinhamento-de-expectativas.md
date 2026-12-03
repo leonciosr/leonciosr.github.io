@@ -144,6 +144,10 @@ Sobre a carreira, separe o objetivo, o que você precisa e a pergunta de viabili
 
 Isso é uma expectativa apresentada como conversa, não como ultimato. Também ajuda separar desejo de condição: "gostaria de" é diferente de "preciso de, ou não fico". Ambos são legítimos, mas misturá-los gera ruído; decida antes qual é qual.
 
+Falo disso porque fiz. Eu atuava num papel misto: gestor e líder de um time e, ao mesmo tempo, engenheiro staff. Sempre me preocupei com a minha evolução, e busco feedback do meu gestor em vez de esperar que ele o traga. Num 1:1, disse a ele que queria deixar a gestão e focar só na carreira técnica. Não esperei o ciclo de avaliação nem que alguém me perguntasse. Houve todo um alinhamento, e a partir dali passamos a trabalhar na transição.
+
+Nem todo gestor pergunta o que você espera dele e da empresa. Muitas vezes, a conversa corre num sentido só: ele traz as expectativas dele, e as suas ficam sem lugar. Por isso, levo as minhas por iniciativa própria, como um tema da pauta do 1:1, e não como desabafo.
+
 Às vezes a resposta é que a empresa não vai atender ao que você espera: não existe a vaga, o projeto, a trilha. É melhor saber disso em março do que em dezembro, porque aí a decisão é sua, com informação. Orosz conta que algumas avaliações ruins que recebeu foram o momento em que perdeu a confiança no gestor e decidiu sair, e observa que avaliação ruim costuma iniciar a busca por outro emprego. A minha leitura é que boa parte desse desgaste começa antes, em expectativas que nenhum dos dois lados disse em voz alta.
 
 Quem não declara o que busca acaba aceitando, por omissão, o que sobrar: o projeto que ninguém quis, o ritmo de crescimento que o ambiente oferecer. Quem declara não tem garantia de nada, mas passa a ter uma conversa em vez de uma espera. Plano de carreira, patrocínio e trilha ficam para *Carreira Staff+ e Principal*, mais adiante nesta série.
