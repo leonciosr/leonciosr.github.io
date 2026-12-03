@@ -86,6 +86,16 @@ Depois que o problema está claro, por que valor, experiência e métricas conti
 | [Kerry Rodden, How to choose the right UX metrics for your product (GV Library)](https://library.gv.com/how-to-choose-the-right-ux-metrics-for-your-product-5f46359ab5be) | Não lido (inacessível) |
 | [PostHog, Traits of product engineers](https://posthog.com/product-engineer/traits) | Não lido (conteúdo não carregou) |
 | Marty Cagan, *Inspired* e *Empowered* | Não lido (citado por Torres) |
+| [Kohavi et al., Online Experimentation at Microsoft (2009)](https://ai.stanford.edu/~ronnyk/ExPThinkWeek2009Public.pdf) | **Lido** (PDF). ~1/3 das ideias melhora a métrica-alvo, ~1/3 piora, resto neutro; Amazon abaixo de 50%; seção 6.4: +1 s no Live Search → −1% buscas, −1,5% cliques em anúncio. Viés admitido: só se testa o incerto |
+| [Google Research, Speed Matters (Brutlag, 2009)](https://research.google/blog/speed-matters/) | **Lido** (post; PDF anexo não). 100–400 ms → −0,2% a −0,6% buscas/usuário; 400 ms: −0,44% → −0,76%; −0,21% nas 5 semanas após retirar o atraso |
+| [Greg Linden, Marissa Mayer at Web 2.0 (2006)](http://glinden.blogspot.com/2006/11/marissa-mayer-at-web-20.html) | **Lido**. "500 ms = −20%" é confundido: teste mudou de 10 para 30 resultados. Citado só como mito corrigido |
+| [Mountain Goat Software, Are 64% of features really rarely or never used?](https://www.mountaingoatsoftware.com/blog/are-64-of-features-really-rarely-or-never-used) | **Lido**. Standish (keynote 2002) vem de quatro aplicações internas, nenhum produto comercial. O "45%" aparece só em fontes secundárias |
+| [YouTube, On YouTube's recommendation system (Goodrow, 2021)](https://blog.youtube/inside-youtube/on-youtubes-recommendation-system/) | **Lido**. 2011: clique ≠ assistir; 2012: tempo de exibição, −20% de visualizações imediatas; depois "valued watchtime" (pesquisa de 4–5 estrelas). Relato retrospectivo da própria empresa; "clickbait" é interpretação, não palavra do texto |
+| [37signals, Everyone on support (2013)](https://signalvnoise.com/posts/3676-everyone-on-support) e [Everybody helps (2019)](https://signalvnoise.com/svn3/everybody-helps-the-evolution-of-all-hands-support/) | **Lido**. 2019 conta a falha (1 dia/mês; atendentes de ~60 para 150 e-mails/dia), a pausa, o relançamento e 30 melhorias em 2018. Fonte da própria empresa |
+| [Pendo, 2019 Feature Adoption Report](https://www.pendo.io/resources/the-2019-feature-adoption-report/) | **Lido** (página). ~80% "rarely or never used". Fora do artigo: conflito de interesse e "rarely" sem definição |
+| [Pinterest, Driving user growth with performance improvements (2017)](https://medium.com/pinterest-engineering/driving-user-growth-with-performance-improvements-cfc50dafadd7) | Não lido (403). Números divergem entre fontes secundárias; fora do artigo |
+| [Facebook, Bringing people closer together (2018)](https://about.fb.com/news/2018/01/news-feed-fyi-bringing-people-closer-together/) | **Lido**. Troca voluntária de métrica (−50 mi h/dia); não é caso de métrica enganosa; fora do artigo |
+| [Amazon, Working Backwards (2006)](https://www.allthingsdistributed.com/2006/11/working_backwards.html) | **Lido**. Processo sem dado de resultado; reserva para o artigo 4 ou 1 |
 
 ## Ilustração
 
@@ -100,6 +110,11 @@ Um diagrama com a decisão técnica no centro e quatro setas para os riscos de C
 3. Uma métrica que enganou o time (subia enquanto a experiência piorava).
 4. Como você leva engenheiros para perto do usuário: suporte, entrevistas, dados?
 5. Onde fica, para você, a fronteira entre o engenheiro que pensa como produto e o que tenta ser PM?
+
+### Respostas do autor (2026-12-03)
+
+- **1 a 4:** não lembra de bons casos próprios. Pediu casos públicos documentados, pesquisados e com fonte (nunca atribuídos a ele). Entraram: Kohavi (1/3 das ideias) e o mito do Standish na abertura; Google "Speed Matters" e o mito dos 500 ms no refinamento; 37signals no "ouvir o usuário"; YouTube na definição de métrica. O cenário hipotético segue como fio condutor.
+- **5:** em time bem estruturado, com PM, a fronteira é clara, e os engenheiros sabem disso porque há alguém exercendo o papel. Pensar como produto não é ocupar o lugar do PM nem se colocar no lugar dele. Os engenheiros passam a pensar como produto ajudando o PM: a troca deixa de ser só "tecnologia conversando com produto" e passa a ser gente de tecnologia se posicionando como produto, com perspectivas distintas, subsídios para o PM analisar, insights e ideias na mesa. Isso enriquece as conversas. Há casos em que ocupar o papel é necessário: hoje o time em que ele atua está sem PM (o PM saiu da empresa e a vaga não foi preenchida), e ele faz pitches, descoberta e todo o processo de produto.
 
 ## Esqueleto do artigo
 
