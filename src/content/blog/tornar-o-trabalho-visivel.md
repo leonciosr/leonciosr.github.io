@@ -15,6 +15,8 @@ Existe uma expressão para isso: "vender o peixe". E ela carrega justamente a co
 
 As empresas pedem que sejamos protagonistas e intencionais. Faz sentido mostrar exatamente isso: o problema, como lemos o cenário, o que escolhemos e por quê, e o resultado. Quem decide sobre o seu reconhecimento não viu nada disso; viu, no máximo, o anúncio da entrega. Julia Evans, em [Get your work recognized: write a brag document](https://jvns.ca/blog/brag-documents/), resume o ponto: o gestor não consegue defender um trabalho que não conhece, e precisa de evidência concreta para isso. E a memória falha dos dois lados: nós mesmos esquecemos boa parte do que fizemos em seis meses.
 
+Senti isso de perto. Fazemos muita coisa acontecer, e boa parte simplesmente não é vista. Numa ocasião, fui contar ao meu gestor no que estava trabalhando, e a primeira reação dele foi perguntar: "o que é isso?". Ele não conhecia a demanda. Sem o contexto, não tinha como enxergar o impacto. A lição que tirei é que essa parte também é minha: mostrar o que estou fazendo, o problema que estou resolvendo e o impacto que estou gerando. Quando faço isso, quem vai avaliar chega à avaliação conhecendo o contexto.
+
 O ângulo desta série deixa isso mais urgente. Com a geração de código barata, o volume de entregas perde valor como sinal. O que vale contar é o julgamento: qual problema você escolheu atacar e por que fez as escolhas que fez.
 
 ## O desconforto tem fundamento
@@ -23,7 +25,9 @@ Dizer que isso não tem nada a ver com autopromoção seria simples demais. A pe
 
 O próprio estudo traz uma boa notícia. A falsa modéstia, a conquista disfarçada de reclamação ou de humildade, foi pior que a afirmação direta em simpatia, em competência percebida e na disposição das pessoas de atender a um pedido. O motivo é a sinceridade: o disfarce soa falso. Os autores citam ainda pesquisas que eu não li: autopromoção é mais bem recebida quando responde a uma pergunta (Tal-Or, 2010) e quando é dita por outra pessoa (Scopelliti e colegas, 2016). E lembram que o custo social de se promover não é igual para todos; para mulheres, é maior.
 
-Os limites importam: são participantes online avaliando falas e um experimento de campo com 113 pessoas e um único roteiro. Nada de avaliação de desempenho, e a exatidão não é testada como remédio. Levar isso para o trabalho é extrapolação minha, da qual tiro três regras de forma:
+Os limites importam: são participantes online avaliando falas e um experimento de campo com 113 pessoas e um único roteiro. Nada de avaliação de desempenho, e a exatidão não é testada como remédio. Levar isso para o trabalho é extrapolação minha.
+
+O meu recuo veio de ver isso acontecer com outras pessoas. Vi colegas apresentarem o que entregaram e, depois, ouvi comentários de que estavam se exibindo, de que se achavam demais. Não me lembro de ter passado por isso; mas o que vi bastou para eu me retrair e comunicar pouco o meu trabalho. Hoje estou mudando isso. Muitas vezes, a crítica não vem de quem quer construir algo junto, e diz mais sobre o incômodo de ver alguém crescer do que sobre quem apresentou. Mas a pesquisa acima também mostra que a penalidade existe mesmo sem má intenção de quem ouve: é um viés comum, não só de quem critica. Por isso, ignorar a crítica não basta; vale cuidar da forma. Tiro dela três regras:
 
 - **Conte quando perguntam.** No 1:1, no fechamento de projeto, na avaliação. O canal certo faz a mesma informação soar como resposta, não como anúncio.
 - **Fale de problema e efeito, não de esforço.** "Trabalhei três fins de semana" é sobre você; "o checkout parou de cair" é sobre o resultado.
@@ -38,6 +42,8 @@ A primeira ferramenta é um registro contínuo. Evans chama de *brag document*; 
 Inclua o trabalho difícil de medir, como a revisão que achou uma falha cedo; Evans sugere anotar o objetivo, o que você fez e os efeitos, mesmo indiretos.
 
 Quanto ao ritmo, Evans prefere uma sessão longa a cada seis meses ou a cada ano; há quem atualize a cada duas semanas. Registro frequente custa mais tempo no total; o ganho é precisão, porque é na reconstrução de memória que o trabalho some. O mínimo viável que sugiro são poucos minutos disparados por evento: fim de projeto, incidente, decisão importante. Guarde fora das ferramentas da empresa, porque o registro também serve na próxima entrevista.
+
+Para mim, isso é novo, e vou testar no próximo ciclo de avaliação. Hoje registro tudo em que atuo no Jira, a ferramenta de gestão de tarefas do time: histórias, tarefas e subtarefas bem documentadas, ligadas aos pull requests. Na avaliação, a ideia é usar IA para consolidar esse histórico: qual problema foi resolvido, como foi atacado, que valor a entrega gerou e que impacto causou. Com isso, chego ao meu gestor com uma apresentação clara. Dois cuidados que vejo nesse plano: o ticket registra o que foi feito, mas raramente o efeito, que precisa ser anotado depois, quando aparece; e o trabalho de bastidores quase nunca vira ticket. A IA só consolida o que está registrado. E a sua versão pessoal fica só com a narrativa, sem dados da empresa.
 
 Um cuidado: o registro serve ao trabalho, não o contrário. Se você começa a escolher tarefas pelo que rende uma linha bonita no documento, a medida virou o objetivo.
 
@@ -63,7 +69,7 @@ O tamanho muda com o leitor, como discuti em [Escrever para decidir](/blog/escre
 
 ## Escrever para ser encaminhado
 
-Quem decide sobre a sua avaliação costuma estar numa sala onde você não está: uma calibração, um comitê de promoção. Lá, o seu gestor fala por você, com o que tiver em mãos. Por isso, escreva algo que ele consiga reutilizar sem reescrever: curto, com problema, escolhas e efeito. Uma boa pergunta para testar é: quem defenderia isto numa sala em que não estou? O papel de patrocinadores na carreira fica para o artigo sobre carreira staff e principal.
+Quem decide sobre a sua avaliação costuma estar numa sala onde você não está: uma calibração, um comitê de promoção. Lá, o seu gestor fala por você, com o que tiver em mãos. Por isso, escreva algo que ele consiga reutilizar sem reescrever: curto, com problema, escolhas e efeito. Isso pesa mais quanto mais alto está quem decide. Como gestor direto de engenheiros, acompanho de perto o que cada um faz, e raramente descubro um trabalho só porque a pessoa contou. Já um líder de líderes não tem essa profundidade sobre todas as pessoas de todos os times. Para ele, é indispensável que cada um apresente o próprio trabalho e que cada líder abaixo dele saiba apresentar o trabalho do seu time. Uma boa pergunta para testar é: quem defenderia isto numa sala em que não estou? O papel de patrocinadores na carreira fica para o artigo sobre carreira staff e principal.
 
 ## A organização também tem a sua parte
 

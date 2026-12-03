@@ -103,6 +103,15 @@ Duas linhas do tempo de um mesmo trimestre: em cima, tudo o que aconteceu (probl
 3. Como gestor, um caso em que você só soube do trabalho de alguém porque a pessoa contou (anonimizado).
 4. Uma apresentação de resultado que soou como exibição. O que a tornou assim?
 
+### Respostas do autor (2026-12-03)
+
+1. Faz muita coisa acontecer que não é vista. O gestor não estava ciente da demanda; ao ouvir, perguntou "o que é isso?". Sem contexto, não vê impacto. Aprendizado: é responsabilidade dele mostrar o que faz, o problema, a entrega e o impacto.
+2. Novo para ele; novo processo de avaliação no início do próximo ano. Registra tudo no Jira (stories, tarefas, subtarefas) ligado aos PRs; pretende usar IA para consolidar problema, abordagem, valor e impacto e apresentar ao gestor.
+3. Como líder direto (sem líderes abaixo), acompanha de perto; raramente acontece. Comum para o gestor dele, líder de líderes, sem profundidade sobre todas as equipes: cada um, e cada líder pelo seu time, precisa apresentar o trabalho.
+4. Não viveu, mas viu colegas comunicarem entregas e ouviu comentários de que se exibiam; por isso se retraiu e comunicou pouco o próprio trabalho; está mudando; quer ignorar opiniões de quem não constrói ("ele está crescendo e eu não"; não chama de inveja, mas de falta de foco).
+
+**No artigo:** 1 em "Quem decide não estava lá"; 4 em "O desconforto tem fundamento", com contraponto da pesquisa (a penalidade é viés comum, não só de quem critica); 2 em "Registrar", com dois cuidados (efeito e bastidores não viram ticket; versão pessoal sem dados da empresa), em conflito aparente com "guarde fora das ferramentas da empresa"; 3 em "Escrever para ser encaminhado". "Inveja" não entrou; virou "incômodo de ver alguém crescer".
+
 ## Esqueleto
 
 1. Confissão do autor e o problema de visibilidade.
