@@ -45,6 +45,7 @@ items:
   - title: 'RabbitMQ: exchanges, quorum queues e streams'
     level: S+
     summary: Roteamento flexível, as filas replicadas modernas e quando ele vira log.
+    slug: rabbitmq-exchanges-quorum-e-streams
   - title: 'Kafka, parte 1: o log e os consumer groups'
     level: S+
     summary: Partições, offsets, rebalanceamento e por que o Kafka não é uma fila.

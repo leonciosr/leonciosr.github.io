@@ -1,0 +1,334 @@
+---
+title: 'RabbitMQ: exchanges, quorum queues e streams'
+description: 'O RabbitMQ como produto, na versão 4.4: o roteamento por exchanges que nenhum outro broker da série faz tão bem, as filas replicadas por Raft e o que elas cobram em latência, memória e disco, e os streams para quando você precisa de log. Com Amazon MQ, CloudAMQP e o sinal de troca para Kafka.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'Arquitetura']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma rede de farmácias com loja virtual. O serviço de pedidos publica uma mensagem a cada mudança de estado, e vários times reagem a elas: a nota fiscal quer só os pedidos pagos, o antifraude quer tudo que acontece com pedidos, a operação de São Paulo quer tudo que envolva São Paulo. Cada time criou a própria fila e disse ao broker o que queria receber, sem pedir uma linha de código ao time de pedidos. O broker é um RabbitMQ, e faz esse trabalho há anos sem chamar atenção.
+
+Até que, no mesmo trimestre, o consumidor da nota fiscal fica fora do ar por uma tarde, a fila acumula milhões de mensagens e o disco de um nó chega ao limite. O broker bloqueia **todos** os publicadores do cluster, inclusive a API de checkout, que publicava de forma síncrona e ficou pendurada. Semanas depois, o time de dados pede para reprocessar os pedidos dos últimos trinta dias e descobre que as mensagens não existem mais: foram apagadas assim que o consumidor confirmou o processamento (o *ack*), como em qualquer fila. Na revisão do incidente, alguém propõe trocar tudo por Kafka.
+
+O exemplo é hipotético, mas cada peça dele é comportamento documentado do produto, e a proposta do final é uma conversa comum depois de incidentes com brokers. A minha leitura é diferente: **o RabbitMQ é o broker que roteia. A força dele está nas exchanges, e o risco está em tratá-lo como banco de dados. As filas modernas são replicadas por Raft e cobram em latência, memória e disco; e os streams existem para quando você precisa de log, não para fingir que ele é um Kafka.** Quem entende esses três contratos usa o RabbitMQ onde ele é mais forte e sabe a hora de pôr outra coisa ao lado.
+
+Este artigo trata do RabbitMQ como produto, na série 4.x (a mais nova, quando escrevo, é a [4.4](https://www.rabbitmq.com/release-information), com a correção 4.4.1 de novembro de 2026). Os modelos de consumo, as garantias de entrega, a ordem e o tratamento de falhas estão nos artigos anteriores da série, que eu linko quando o assunto encosta neles.
+
+## O modelo: o produtor não escolhe a fila
+
+No SQS, o produtor manda a mensagem para uma fila com nome. No Kafka, para um tópico. No RabbitMQ, o produtor publica numa **exchange**, que é um roteador: ela não guarda nada, só decide para quais filas cada mensagem vai. A decisão usa duas coisas: a **routing key** (chave de roteamento), uma string que o produtor põe em cada mensagem, e os **bindings** (ligações), regras que dizem "esta fila quer receber da exchange X as mensagens que casam com tal padrão". Quem cria o binding, em geral, é o dono da fila, ou seja, o consumidor.
+
+Essa inversão é o coração do produto. O produtor diz o que aconteceu (`pedido.pago.sp`) e não para quem; o consumidor diz o que quer ouvir, e o broker faz o encontro. A [documentação do modelo](https://www.rabbitmq.com/tutorials/amqp-concepts) descreve quatro tipos de exchange:
+
+| Tipo | Como decide | Para que serve |
+|---|---|---|
+| `direct` | A routing key precisa ser igual à chave do binding | Distribuir trabalho por categoria exata (`nota-fiscal`, `boleto`) |
+| `fanout` | Ignora a chave: copia para todas as filas ligadas | Difusão simples: todo mundo recebe tudo |
+| `topic` | A chave é uma sequência de palavras separadas por ponto, e o binding é um padrão: `*` vale exatamente uma palavra, `#` vale zero ou mais | Assinatura por padrão hierárquico (`pedido.*.sp`, `pedido.#`) |
+| `headers` | Compara cabeçalhos da mensagem com os do binding, exigindo todos (`x-match=all`) ou qualquer um (`x-match=any`) | Roteamento por atributos que não cabem numa chave linear |
+
+Existe ainda a exchange padrão, sem nome, à qual toda fila está ligada pelo próprio nome. É ela que faz o RabbitMQ parecer uma fila simples nos tutoriais, e por causa dela muita gente usa o produto por anos sem declarar uma exchange de verdade.
+
+Veja o padrão `topic` funcionando no exemplo das farmácias. A exchange `pedidos` tem três filas ligadas, cada uma com o padrão que o time dono escolheu.
+
+<StepDiagram
+  caption="Exemplo hipotético: uma exchange do tipo topic decide, para cada routing key, quais filas recebem a mensagem; o que não casa com nenhum binding vai para a alternate exchange."
+  steps={[
+    { title: 'Uma mensagem, uma chave', text: 'O serviço de pedidos publica na exchange pedidos com a routing key pedido.pago.sp. Ele não sabe quais filas existem nem quantas são.' },
+    { title: 'A exchange compara com cada binding', text: 'pedido.pago.sp casa com os três padrões: pedido.pago.* (o asterisco vale uma palavra, sp), pedido.# (o # vale qualquer resto) e *.*.sp. Cada fila recebe a sua cópia.' },
+    { title: 'Outra chave, outro destino', text: 'pedido.cancelado.rj só casa com pedido.#. O antifraude recebe; a nota fiscal e a operação de São Paulo nem ficam sabendo.' },
+    { title: 'Chave sem binding', text: 'cliente.criado.rj não casa com nenhum padrão. Sem configuração, a mensagem seria descartada em silêncio. Com uma alternate exchange, ela vai para a fila nao-roteadas, onde alguém pode ver o que está se perdendo.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 300" role="img" aria-label="O produtor publica na exchange pedidos, do tipo topic, ligada a três filas: nota-fiscal com o padrão pedido.pago.*, antifraude com pedido.# e operacao-sp com *.*.sp. A chave pedido.pago.sp chega às três filas; pedido.cancelado.rj só ao antifraude; cliente.criado.rj a nenhuma e segue para a alternate exchange nao-roteadas">
+    <defs>
+      <marker id="dg-arrow-rmq-route" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text dg-text--mono" x="10" y="22" data-to="2">routing key: pedido.pago.sp</text>
+    <text class="dg-text dg-text--mono" x="10" y="22" data-from="3" data-to="3">routing key: pedido.cancelado.rj</text>
+    <text class="dg-text dg-text--mono" x="10" y="22" data-from="4">routing key: cliente.criado.rj</text>
+    <rect class="dg-box" x="10" y="118" width="100" height="44" rx="6" />
+    <text class="dg-text" x="60" y="145" text-anchor="middle">Produtor</text>
+    <path class="dg-line" d="M110 140 L168 140" marker-end="url(#dg-arrow-rmq-route)" />
+    <rect class="dg-box dg-box--solid" x="170" y="108" width="140" height="64" rx="6" />
+    <text class="dg-text dg-text--on" x="240" y="135" text-anchor="middle">pedidos</text>
+    <text class="dg-text dg-text--on" x="240" y="155" text-anchor="middle">exchange topic</text>
+    <path class="dg-line" d="M310 132 L428 56" marker-end="url(#dg-arrow-rmq-route)" />
+    <path class="dg-line" d="M310 140 L428 140" marker-end="url(#dg-arrow-rmq-route)" />
+    <path class="dg-line" d="M310 148 L428 224" marker-end="url(#dg-arrow-rmq-route)" />
+    <rect class="dg-box" x="430" y="30" width="200" height="48" rx="6" />
+    <text class="dg-text" x="530" y="50" text-anchor="middle">nota-fiscal</text>
+    <text class="dg-text dg-text--mono dg-text--soft" x="530" y="68" text-anchor="middle">{'pedido.pago.*'}</text>
+    <rect class="dg-box" x="430" y="116" width="200" height="48" rx="6" />
+    <text class="dg-text" x="530" y="136" text-anchor="middle">antifraude</text>
+    <text class="dg-text dg-text--mono dg-text--soft" x="530" y="154" text-anchor="middle">{'pedido.#'}</text>
+    <rect class="dg-box" x="430" y="202" width="200" height="48" rx="6" />
+    <text class="dg-text" x="530" y="222" text-anchor="middle">operacao-sp</text>
+    <text class="dg-text dg-text--mono dg-text--soft" x="530" y="240" text-anchor="middle">{'*.*.sp'}</text>
+    <path class="dg-line dg-line--dashed" d="M240 172 L240 234" marker-end="url(#dg-arrow-rmq-route)" />
+    <rect class="dg-box" x="160" y="236" width="160" height="48" rx="6" />
+    <text class="dg-text" x="240" y="256" text-anchor="middle">nao-roteadas</text>
+    <text class="dg-text dg-text--mono dg-text--soft" x="240" y="274" text-anchor="middle">alternate exchange</text>
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--thick" d="M310 132 L428 56" />
+      <path class="dg-line dg-line--thick" d="M310 140 L428 140" />
+      <path class="dg-line dg-line--thick" d="M310 148 L428 224" />
+    </g>
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--thick" d="M310 140 L428 140" />
+    </g>
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M240 172 L240 234" />
+    </g>
+  </svg>
+</StepDiagram>
+
+O último passo é o que mais derruba gente em produção. Por padrão, uma mensagem que não encontra nenhuma fila é **descartada sem aviso**, e o produtor nem fica sabendo. Há duas defesas, que se complementam:
+
+- A **alternate exchange** (exchange alternativa): segundo a [documentação](https://www.rabbitmq.com/docs/ae), a mensagem que a exchange não consegue rotear é republicada nela, que pode ter a sua própria alternativa, numa cadeia. A recomendação é configurá-la por *policy* (regra aplicada pelo operador ao broker, casando exchanges e filas por nome), que se muda sem redeploy, e não por argumento no código da aplicação.
+- A flag **`mandatory`** na publicação: a mensagem sem destino volta ao produtor num `basic.return`, que chega antes do `basic.ack` do publisher confirm, segundo a [página de confirmações](https://www.rabbitmq.com/docs/confirms). Mas a mensagem que foi para a alternate exchange **conta como roteada** para o `mandatory`: com uma alternate exchange configurada, a policy do operador desliga, sem aviso, o `mandatory` do produtor.
+
+Na minha leitura, a alternate exchange é a escolha do operador (nada se perde, e um alarme vigia a fila de não roteadas), e o `mandatory` é a do produtor que precisa saber, na hora, que ninguém está ouvindo. O erro é não ter nenhuma e descobrir meses depois que um binding com erro de digitação engoliu um tipo inteiro de evento.
+
+### O que o RabbitMQ junta num produto só
+
+Não é que os outros não filtrem. O SNS tem [políticas de filtro](https://docs.aws.amazon.com/sns/latest/dg/sns-message-filtering.html) sobre atributos e o EventBridge tem [regras sobre o conteúdo](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-event-patterns.html) do evento; no Kafka, quem filtra é o consumidor, que lê o tópico inteiro e descarta o que não quer. A diferença do RabbitMQ é juntar, num produto só e dentro do broker, três coisas:
+
+**Roteamento composto.** Exchanges podem ser ligadas a outras exchanges ([bindings entre exchanges](https://www.rabbitmq.com/docs/e2e)), o que permite montar uma topologia: uma exchange de entrada por domínio, que reparte para exchanges por região, que repartem para filas por time. Muda-se a topologia sem tocar no produtor.
+
+**Fila com ack por mensagem no fim do roteamento.** O que chega a cada fila é trabalho a ser distribuído entre consumidores concorrentes, com confirmação individual, reentrega e limite de tentativas. O SNS precisa de uma fila SQS atrás para isso; o Kafka só ganhou algo parecido com os *share groups*, assunto do artigo de Kafka desta série.
+
+**Particionamento por chave como tipo de exchange.** A [consistent hash exchange](https://github.com/rabbitmq/rabbitmq-server/tree/main/deps/rabbitmq_consistent_hash_exchange), um plugin que já vem com o RabbitMQ, calcula um hash da routing key (ou de um cabeçalho, ou do `message_id`) e manda cada mensagem para uma das filas ligadas, sempre a mesma para a mesma chave; a chave do binding vira o peso de cada fila. É "uma fila por partição", e combina com o *single active consumer* do [artigo sobre ordenação](/blog/ordenacao-particoes-e-chave/). As letras miúdas da página do plugin: a posição das filas no anel pode mudar entre reinícios, e, com poucas chaves e muitas filas, algumas filas podem não receber nada. Para ordem estrita por chave ao longo do tempo, super streams (mais abaixo) são mais firmes.
+
+O custo dessa flexibilidade é que a topologia vira um contrato invisível: a regra de quem recebe o quê não está no código de ninguém, está em bindings dentro do broker. Volto a isso na visão staff.
+
+## Três tipos de fila, três contratos
+
+Até a série 3.x, alta disponibilidade era espelhar filas clássicas entre nós, recurso [removido na 4.0](https://github.com/rabbitmq/rabbitmq-server/releases/tag/v4.0.1), em setembro de 2024. Hoje há três tipos de fila, e cada um é um contrato diferente sobre a sua mensagem.
+
+### Classic: rápida, simples e num nó só
+
+A fila clássica guarda as mensagens num único nó. Se o nó morre, a fila fica indisponível até ele voltar; se o disco dele se perde, as mensagens vão junto. Desde a [4.3](https://github.com/rabbitmq/rabbitmq-server/releases/tag/v4.3.0), lançada em abril de 2026, só existe o formato de armazenamento novo (a "versão 2"), e declarar uma fila com o antigo modo *lazy* (`x-queue-mode`) ou com `x-queue-version=1` falha. Se você herdou código que declara filas *lazy*, a declaração passa a falhar depois do upgrade.
+
+A clássica continua certa para o efêmero: filas exclusivas de uma conexão (as respostas de um RPC), filas temporárias e trabalho que pode ser refeito. E para latência mínima, porque não há consenso entre nós no caminho.
+
+### Quorum: Raft, maioria e a conta que vem depois
+
+A *quorum queue* (fila de quórum) é, nas palavras da [documentação](https://www.rabbitmq.com/docs/quorum-queues), uma fila durável e replicada baseada no algoritmo de consenso Raft. Raft é um protocolo em que um nó é eleito líder, recebe todas as escritas, as replica para os seguidores e só considera gravado o que a **maioria** dos membros já guardou. Por padrão, cada quorum queue tem três membros, em três nós diferentes. É a escolha padrão para tudo que não pode se perder, e o Amazon MQ cria filas quorum por padrão nos brokers 4.2 (mais sobre ele adiante).
+
+<StepDiagram
+  caption="Uma quorum queue com três membros: o publisher confirm sai quando a maioria gravou; com um nó fora a fila segue, com dois ela para."
+  steps={[
+    { title: 'Publicar é gravar na maioria', text: 'O produtor publica. O líder (nó A) grava no seu log e replica para os seguidores B e C. Por enquanto, só um de três guardou: ainda não há confirmação.' },
+    { title: 'Confirmação com dois de três', text: 'B responde que gravou. A e B são maioria, e o líder envia o publisher confirm ao produtor. C pode estar atrasado; o líder reenvia a ele o que faltou.' },
+    { title: 'Um nó cai, a fila continua', text: 'C sai do ar. A e B continuam sendo maioria: publicações são confirmadas e entregas continuam. Quando C voltar, ele recupera o que perdeu a partir do log.' },
+    { title: 'Dois nós caem, a fila para', text: 'B também cai. A, sozinho, é minoria: não confirma publicações nem entrega mensagens, e o produtor espera até o tempo limite. É a troca explícita do Raft: consistência acima de disponibilidade.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 262" role="img" aria-label="Um produtor publica no nó A, líder de uma quorum queue, que replica para os seguidores B e C. Com dois de três nós gravando, o produtor recebe a confirmação; com C fora do ar a fila continua; com B e C fora, A fica em minoria e a fila para">
+    <defs>
+      <marker id="dg-arrow-rmq-quorum" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="10" y="100" width="110" height="44" rx="6" />
+    <text class="dg-text" x="65" y="127" text-anchor="middle">Produtor</text>
+    <path class="dg-line" d="M120 112 L248 112" marker-end="url(#dg-arrow-rmq-quorum)" />
+    <text class="dg-text dg-text--soft" x="184" y="102" text-anchor="middle">publica</text>
+    <rect class="dg-box dg-box--solid" x="250" y="92" width="130" height="60" rx="6" />
+    <text class="dg-text dg-text--on" x="315" y="117" text-anchor="middle">Nó A</text>
+    <text class="dg-text dg-text--on" x="315" y="137" text-anchor="middle">líder</text>
+    <g data-to="3">
+      <path class="dg-line" d="M380 110 L468 54" marker-end="url(#dg-arrow-rmq-quorum)" />
+      <rect class="dg-box" x="470" y="20" width="150" height="56" rx="6" />
+      <text class="dg-text" x="545" y="44" text-anchor="middle">Nó B</text>
+      <text class="dg-text dg-text--soft" x="545" y="63" text-anchor="middle">seguidor</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line dg-line--dashed" d="M380 110 L468 54" />
+      <rect class="dg-box dg-box--ghost" x="470" y="20" width="150" height="56" rx="6" />
+      <text class="dg-text" x="545" y="44" text-anchor="middle">Nó B</text>
+      <text class="dg-text dg-text--soft" x="545" y="63" text-anchor="middle">fora do ar</text>
+    </g>
+    <g data-to="2">
+      <path class="dg-line" d="M380 134 L468 190" marker-end="url(#dg-arrow-rmq-quorum)" />
+      <rect class="dg-box" x="470" y="168" width="150" height="56" rx="6" />
+      <text class="dg-text" x="545" y="192" text-anchor="middle">Nó C</text>
+      <text class="dg-text dg-text--soft" x="545" y="211" text-anchor="middle">seguidor</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line dg-line--dashed" d="M380 134 L468 190" />
+      <rect class="dg-box dg-box--ghost" x="470" y="168" width="150" height="56" rx="6" />
+      <text class="dg-text" x="545" y="192" text-anchor="middle">Nó C</text>
+      <text class="dg-text dg-text--soft" x="545" y="211" text-anchor="middle">fora do ar</text>
+    </g>
+    <g data-from="2" data-to="3">
+      <path class="dg-line dg-line--dashed" d="M250 134 L122 134" marker-end="url(#dg-arrow-rmq-quorum)" />
+      <text class="dg-text dg-text--soft" x="184" y="152" text-anchor="middle">confirm</text>
+    </g>
+    <text class="dg-text dg-text--soft" x="10" y="250" data-to="1">1 de 3 gravou: ainda sem confirmação</text>
+    <text class="dg-text dg-text--soft" x="10" y="250" data-from="2" data-to="2">2 de 3 gravaram: maioria, confirm enviado</text>
+    <text class="dg-text dg-text--soft" x="10" y="250" data-from="3" data-to="3">2 de 3 no ar: a fila segue</text>
+    <text class="dg-text dg-text--soft" x="10" y="250" data-from="4">1 de 3 no ar: sem maioria, a fila para</text>
+  </svg>
+</StepDiagram>
+
+Daí saem as regras práticas que a documentação repete:
+
+**Tamanho ímpar, e pequeno.** Três membros toleram a perda de um; cinco, de dois. Quatro membros toleram o mesmo que três, com mais custo. A documentação não recomenda quorum queues em mais de 7 nós e avisa que o desempenho cai bastante acima de 5 membros. Num cluster de cinco nós, uma fila com o tamanho padrão ocupa só três deles.
+
+**Toda entrega passa pelo líder.** A [página de partições](https://www.rabbitmq.com/docs/partitions) é explícita: as entregas de uma quorum queue sempre passam pelo líder. Com centenas de filas, onde os líderes estão importa; um nó que concentra líderes concentra CPU e rede. A 4.4 trouxe [posicionamento de membros por zona de disponibilidade](https://www.rabbitmq.com/blog/2026/10/20/rabbitmq-4.4-release), para que perder uma zona inteira não tire a maioria de uma fila.
+
+**Latência em troca de segurança.** A documentação diz que as quorum queues trocam latência por vazão e que o consenso tem latência inerentemente maior. A vazão cai conforme a mensagem cresce, porque tudo passa por disco, e conforme o número de membros sobe.
+
+**O backlog é que cobra, não a vazão.** O *backlog* (o acúmulo de mensagens na fila) é o ponto que quase ninguém dimensiona. Cada mensagem numa quorum queue ocupa no mínimo 32 bytes de memória só de índice, o que a documentação traduz como pelo menos 1 MB a cada 30 mil mensagens na fila (16 bytes a mais por mensagem se houver tempo de vida configurado). E todas as quorum queues de um nó compartilham um *write-ahead log* (WAL, o arquivo onde cada operação é gravada antes de ir para os arquivos definitivos) que, por padrão, vai até 512 MiB antes de ser descarregado; a recomendação é dar ao nó pelo menos três vezes essa memória e superdimensionar o disco.
+
+Faça a conta com o consumidor da nota fiscal, com números inventados: 500 mensagens por segundo, 2 KB cada, consumidor parado por seis horas. São 10,8 milhões de mensagens. Só de índice, pelo menos 360 MB de memória em cada um dos três nós que guardam a fila (10,8 milhões divididos por 30 mil). Em disco, 21,6 GB por réplica, quase 65 GB nas três. Nada absurdo, mas nada disso aparecia no dimensionamento do dia normal, com a fila perto de zero. E a documentação lista backlog muito longo (5 milhões de mensagens ou mais) entre os casos em que quorum queue **não** é a melhor escolha, apontando streams.
+
+**O que ela não faz.** Quorum queues são sempre duráveis e não podem ser exclusivas, então não servem para filas temporárias nem para criar e destruir filas o tempo todo. Não aceitam *prefetch* global por canal (só por consumidor). E o que acontece com a mensagem que falha repetidamente (limite de 20 entregas desde a 4.0, a mudança de contagem do `nack` na 4.3 e o descarte silencioso sem DLX, a *dead-letter exchange* que recebe as mensagens descartadas) está no [artigo sobre falhas](/blog/falhas-retry-dlq-e-backpressure/); não repito aqui, mas leia antes de atualizar para a 4.3.
+
+**O que mudou nas últimas versões.** Três novidades mexem em receitas antigas. A [4.3](https://github.com/rabbitmq/rabbitmq-server/releases/tag/v4.3.0) trouxe prioridade estrita nas quorum queues e a retentativa com espera (*delayed retry*): a mensagem devolvida por `reject`, `nack` ou `modify` fica retida antes de voltar, por um tempo que cresce com o número de entregas, `min(min_delay × delivery_count, max_delay)` (linear, com teto), configurável por argumento ou policy. Trouxe também um tempo limite por consumidor: mensagem segurada sem confirmação além do prazo volta à fila. E a [4.4](https://www.rabbitmq.com/blog/2026/10/20/rabbitmq-4.4-release) acrescentou entrega agendada (`x-opt-delivery-time`): a mensagem é gravada na hora e só fica disponível no instante marcado. A escada de filas de espera com tempo de vida e DLX do [artigo sobre falhas](/blog/falhas-retry-dlq-e-backpressure/) continua valendo em versões anteriores e para espera exponencial; numa quorum queue 4.3 ou mais nova, a espera linear com teto vira uma policy na própria fila, sem filas extras nem republicação.
+
+**E quando a maioria não volta.** Se dois de três discos se perdem de vez, a documentação diz que a fila fica permanentemente indisponível e precisa ser apagada à força e recriada, com o que havia nela. Replicação por maioria protege contra falha, não contra perder a maioria.
+
+### Streams: o log dentro do RabbitMQ
+
+O terceiro tipo não é fila. A [documentação](https://www.rabbitmq.com/docs/streams) define *streams* como uma estrutura persistente e replicada que modela um log só de acréscimo, que pode ser lido repetidamente sem que a leitura apague nada. Os quatro casos de uso que ela lista são exatamente os buracos que uma fila deixa: *fan-out* grande (uma mensagem lida por muitos consumidores, sem uma cópia por fila), *replay* (o consumidor escolhe de onde começar com `x-stream-offset`, inclusive do passado ou de um instante no tempo), vazão e backlog grande com pouca memória. O modelo de log em si está no [artigo sobre os modelos](/blog/fila-topico-e-log/). A retenção é por idade (`max-age`) ou por tamanho (`max-length-bytes`), e aqui mora um detalhe que importa: ela é avaliada **por segmento** do arquivo, e o segmento padrão tem 500 MB. A mensagem não sai no segundo exato em que completa sete dias; sai quando o segmento inteiro dela pode sair. E stream sem retenção configurada cresce até o disco acabar.
+
+Para tirar proveito, use o protocolo próprio de streams (um plugin, na porta 5552), que a documentação recomenda fortemente: é ele que dá todos os recursos, a melhor vazão e a posição de leitura guardada no servidor. Clientes AMQP 0-9-1 leem um stream como fila, com ack, mas sem o resto.
+
+A [filtragem de streams](https://www.rabbitmq.com/docs/stream-filtering) tem um porém. Ela começa com um *filtro de Bloom* por bloco de mensagens, uma estrutura compacta que pode errar para mais (falso positivo), nunca para menos: o broker pula blocos que com certeza não interessam, e o cliente ainda confere mensagem a mensagem. Com AMQP 1.0 há ainda filtros por propriedade e expressões no estilo SQL, avaliados por mensagem e sem falso positivo. Mas o broker continua lendo do disco tudo que o filtro de Bloom deixou passar.
+
+Um detalhe que pouca gente lê: o publisher confirm de um stream sai quando os dados foram replicados para a maioria, mas streams não forçam a gravação em disco (`fsync`) e deixam isso para o sistema operacional. A segurança vem de estar em vários nós, não do disco de cada um.
+
+Streams não têm prioridade, dead-letter nem tratamento de mensagem venenosa: num log, a posição de leitura anda ou não anda, e a mensagem que não processa é problema do consumidor, como no Kafka.
+
+Quando um stream não basta, há os **super streams** (desde a 3.11): um stream lógico dividido em partições, com roteamento por chave. A documentação avisa que acrescentam complexidade e só devem ser usados quando um stream chegar ao limite. É onde o RabbitMQ mais se parece com um Kafka, e onde vale perguntar se você não quer o Kafka de uma vez.
+
+### A tabela dos três contratos
+
+| | Classic | Quorum | Stream |
+|---|---|---|---|
+| Réplicas | Nenhuma (um nó) | Raft, 3 por padrão, maioria confirma | Líder e réplicas; as réplicas também servem leitura |
+| A leitura apaga? | Sim, no ack | Sim, no ack | Não; o consumidor guarda a posição |
+| Publisher confirm significa | Gravado no disco do nó | Aceito pela maioria | Replicado para a maioria, sem `fsync` explícito |
+| Nó cai | Fila fora até ele voltar | Segue se houver maioria | Segue se houver maioria; leitores leem o já replicado nas réplicas que alcançam |
+| Vazão e latência (relativas) | Menor latência | Mais latência; vazão cai com mensagens grandes | Desenhado com vazão como objetivo principal |
+| Backlog longo | Possível, num disco só | Caro: memória por mensagem e WAL | É o caso de uso |
+| Mensagem venenosa e DLX | DLX sim, sem limite de entregas | Limite de entregas (20) e DLX | Não existem |
+| Use para | Efêmero, exclusivo, RPC, latência | Trabalho que não pode se perder | Fan-out grande, replay, retenção, auditoria |
+
+Na linha de vazão eu evitei números de propósito: os do fornecedor variam com tamanho de mensagem, confirmações e disco.
+
+## Confirmações: onde a mensagem deixa de ser sua
+
+O [artigo sobre semânticas de entrega](/blog/semanticas-de-entrega/) já explicou os dois lados (publisher confirm e ack manual) e por que o ack automático é "dispare e esqueça". Três detalhes de produto mudam o desenho do publicador e cabem aqui.
+
+**Sem confirm, a perda é silenciosa.** A [página de confirmações](https://www.rabbitmq.com/docs/confirms) mostra o caso: o nó recebe a mensagem persistente, cai antes de gravá-la em disco, e o cliente nunca fica sabendo. Mensagem "persistente" não é garantia; é intenção. A garantia é o confirm.
+
+**O confirm demora, e foi feito para ser assíncrono.** Mensagens persistentes vão ao disco em lotes, e a documentação diz que, sob carga constante, a latência do `basic.ack` pode chegar a algumas centenas de milissegundos. Quem publica uma mensagem e espera o confirm antes da próxima (o padrão de muito código copiado) fica com vazão limitada pelo tempo de cada confirmação: se ela levar 200 ms, são umas 5 mensagens por segundo por canal (conta minha, com o pior caso da documentação). A recomendação é tratar os confirms de forma assíncrona, conforme chegam, ou publicar em lote e esperar o lote. E os confirms podem chegar fora de ordem, então o código não pode supor o contrário.
+
+**O confirm não sabe nada do consumidor.** Ele diz que o broker assumiu a mensagem; se ela foi para a fila certa e se alguém vai consumi-la são outras perguntas. Uma mensagem descartada por falta de rota também recebe confirm, e é por isso que o `mandatory` e a alternate exchange importam.
+
+## Quando o broker diz "chega"
+
+Volte à tarde do incidente. O disco de um nó encheu e o checkout travou. Não foi defeito, foi o RabbitMQ se defendendo como a documentação de [alarmes](https://www.rabbitmq.com/docs/alarms) descreve. Há duas marcas d'água: a de memória vale, por padrão, [60% da RAM detectada](https://www.rabbitmq.com/docs/memory); a de disco exige só [50 MB livres](https://www.rabbitmq.com/docs/disk-alarms), e a própria documentação sugere, como abordagem conservadora, um limite igual à memória instalada. Quando um alarme dispara, os nós **bloqueiam as conexões que publicam** (suspendem a leitura do socket e desligam o *heartbeat*, o sinal periódico de conexão viva), e o alarme vale para o **cluster inteiro**: um nó passou do limite, todos bloqueiam. Conexões que só consomem seguem recebendo.
+
+Antes dos alarmes há o [controle de fluxo](https://www.rabbitmq.com/docs/flow-control), que desacelera, sem configuração, as conexões que publicam mais rápido do que as filas absorvem (estado `flow` no painel): contrapressão embutida no broker.
+
+Daí três consequências. Primeiro, **separe conexões de publicação e de consumo**, como a documentação aconselha: um serviço que publica e consome pela mesma conexão pode ficar bloqueado justamente quando precisaria consumir para esvaziar a fila. A Detectify, cujo caso conto adiante, também separou as conexões na migração, mas por outro motivo: poder mover um lado de cada vez.
+
+Segundo, **publicar não pode estar no caminho síncrono de uma requisição crítica sem tempo limite e plano B**. Trate a notificação `connection.blocked` que as bibliotecas oferecem. O checkout deveria gravar o pedido no banco e publicar depois, o padrão do [artigo sobre Outbox](/blog/outbox-e-cdc/): a fila parada atrasa a nota fiscal, mas não impede a venda.
+
+Terceiro, e mais importante: **o alarme é sintoma de que o RabbitMQ virou depósito**. Ele foi feito para mensagens que passam, não para mensagens que moram, e cobra a diferença em memória, disco e, no fim, em bloqueio de todo mundo.
+
+## Operar: cluster, partição e upgrade
+
+### Três nós, e a maioria vale para tudo
+
+O desenho de produção é um cluster de três nós, em zonas de disponibilidade diferentes. A [página de partições](https://www.rabbitmq.com/docs/partitions) traz a tabela de tolerância: 3 nós toleram 1 falha, 5 toleram 2, 7 toleram 3. Dois nós não toleram nenhuma, e um número par só tolera a partição se um dos lados ficar com a maioria.
+
+Aqui está a mudança mais importante da série 4.x. Os metadados do cluster (filas, exchanges, bindings, usuários, policies) eram guardados no Mnesia, o banco distribuído do Erlang, que lidava mal com partição de rede; daí as estratégias `pause_minority`, `autoheal` e companhia, todas com perda possível. Era o ponto mais criticado do RabbitMQ em clusters sujeitos a partição.
+
+Na [4.3](https://github.com/rabbitmq/rabbitmq-server/releases/tag/v4.3.0), o Mnesia foi removido por completo. Os metadados vivem no Khepri, também baseado em Raft (desde a 4.2 já era o padrão para clusters novos, segundo as [notas da 4.2.0](https://github.com/rabbitmq/rabbitmq-server/releases/tag/v4.2.0); quem veio de um cluster antigo ainda tinha de migrar antes de ir para a 4.3). As configurações de partição continuam aceitas, sem efeito nenhum. E as notas trazem a frase que todo operador precisa ler duas vezes: o cluster agora precisa de **uma maioria dos nós online o tempo todo**, com recuperação pela semântica do Raft para metadados, quorum queues e streams.
+
+Isso é bom e é um aviso. Bom porque o comportamento em partição ficou previsível: o lado minoritário para (entregas de quorum queue passam pelo líder; operações de metadados esperam ou falham por tempo), e, pelo desenho do Raft, só o lado com maioria aceita escritas, então os dois lados não divergem (a documentação não usa o termo *split-brain*; a conclusão é minha). O aviso: num cluster de três, perder dois nós não derruba só algumas filas, derruba a capacidade de declarar qualquer coisa. Leitores de stream ainda leem o que já estava replicado nas réplicas que alcançam.
+
+O caso público mais citado contra o RabbitMQ é anterior a tudo isso. Em 2018, o Trello [explicou por que trocou o RabbitMQ por Kafka](https://www.atlassian.com/blog/atlassian-engineering/why-we-chose-kafka) nos websockets: 15 instâncias, filas transitórias e bindings criados para cada assinatura, e um problema principal que o autor, Sebastian Mayr, descreve como o tratamento de partições e interrupções do cluster, com resultados do *split-brain* à falha total. Recriar filas e bindings era lento, uma onda de reconexões podia deixar o cluster sem resposta, e foram quatro incidentes no mês anterior à troca. É preciso datar o caso: é o RabbitMQ de 2018, da era do Mnesia e do espelhamento clássico (o post não os cita, a ligação é minha), e nenhum dos dois existe mais. A lição que sobrevive é outra: **criar e destruir filas e bindings em massa, por conexão de cliente, é o uso que a própria documentação das quorum queues desaconselha**, ao listar a alta rotatividade de declarações entre os casos em que elas não servem. Na mesma direção, sem que eu afirme que um fato causou o outro, a 4.3 passou a rejeitar por padrão as filas transitórias não exclusivas, um recurso depreciado.
+
+### Upgrade é parte do custo de operar
+
+O suporte comunitário é curto. Pela [tabela oficial](https://www.rabbitmq.com/release-information), a 4.3 sai dele em 31 de janeiro de 2027, uns nove meses depois de lançada; a 4.2 já saiu em julho de 2026. Suporte longo existe, mas é o comercial. Quem opera o próprio RabbitMQ deve planejar uns dois upgrades por ano.
+
+E upgrade tem regras. A [documentação](https://www.rabbitmq.com/docs/upgrade) só suporta atualização "rolante" (um nó por vez) por caminhos definidos: quem está em 3.13, 4.0 ou 4.1 passa pela 4.2 antes de ir para a 4.3 ou a 4.4, com todas as *feature flags* estáveis (recursos que ficam desligados até o operador habilitar) já habilitadas. Antes de desligar um nó, `rabbitmq-diagnostics check_if_node_is_quorum_critical` diz se tirá-lo derrubaria a maioria de alguma fila; `rabbitmq-upgrade drain` põe o nó em manutenção. A documentação chama de opção mais segura o *blue-green* (subir um cluster novo ao lado e migrar o tráfego), que é o que eu usaria em sistemas críticos, com *shovels* (o componente que move mensagens entre filas, inclusive entre clusters) drenando o antigo.
+
+### O que observar
+
+O plugin [`rabbitmq_prometheus`](https://www.rabbitmq.com/docs/prometheus) expõe as métricas na porta 15692, agregadas por padrão (as por fila, com muitas filas, custam CPU), com painéis prontos para Grafana, incluindo um de Raft. O mínimo que eu acompanharia são três grupos: **alarmes e conexões bloqueadas ou em `flow`** (o aviso de que publicadores vão travar), **mensagens prontas e não confirmadas por fila** (prontas crescendo é consumidor lento; não confirmadas altas é consumidor travado) e **a saúde do cluster**: disco livre com folga para o pior backlog, rotatividade de conexões e filas, distribuição de líderes. O artigo "Observar sistemas assíncronos", mais adiante nesta série, vai a fundo nisso.
+
+## Quando usar e quando evitar
+
+**Use o RabbitMQ quando** o problema central é rotear: muitos consumidores com interesses diferentes sobre o mesmo fluxo, regras que mudam sem mexer no produtor, trabalho distribuído com ack por mensagem, prioridade e limite de tentativas; ou quando você precisa de vários protocolos (AMQP 0-9-1, AMQP 1.0, MQTT, STOMP) num broker só. **Use streams** quando, dentro de um RabbitMQ que já existe, aparece a necessidade de reler. O que evitar está na visão staff, no fim.
+
+## Como falha em produção
+
+| Falha | Como aparece | Defesa |
+|---|---|---|
+| Mensagem sem rota | Nada aparece; um tipo de evento some | Alternate exchange por policy, com alarme na fila de não roteadas; `mandatory` onde o produtor precisa saber |
+| Backlog em quorum queue | Memória e disco sobem até o alarme | Dimensionar para o pior backlog, limite de tamanho com `overflow=reject-publish`, streams para o que precisa ficar |
+| Perda da maioria | Filas e metadados param; sem maioria definitiva, a fila precisa ser recriada | Três zonas, `check_if_node_is_quorum_critical` antes de mexer, posicionamento por zona |
+| Rotatividade de filas e bindings | CPU alta, declarações lentas | Filas estáveis por serviço, não por cliente; *jitter* (atraso aleatório) nas reconexões |
+| Alarme, stream sem retenção, upgrade pulando versão | Publicadores travados, disco cheio, nó que não sobe | Vistos nas seções acima |
+| Ack automático, confirm síncrono, mensagem venenosa | Perda silenciosa, vazão baixíssima, laço de reentrega | Vistos nos artigos de [semânticas](/blog/semanticas-de-entrega/) e de [falhas](/blog/falhas-retry-dlq-e-backpressure/) |
+
+Na linha do backlog, `overflow=reject-publish` faz a fila cheia recusar publicações novas (o produtor recebe confirmação negativa) em vez de jogar fora as mais antigas; é também uma das condições para o dead-letter "pelo menos uma vez" nas quorum queues. Recusar é melhor do que descartar em silêncio, desde que o produtor trate a recusa.
+
+## Do tamanho do seu problema
+
+Antes do produto, a pergunta da série inteira: você precisa de roteamento? Se é um único produtor e um único tipo de consumidor, uma fila gerenciada simples resolve, e roteamento por padrão é complexidade sem uso.
+
+**A opção mais simples: SQS.** Num cenário hipotético de 10 mensagens por segundo, cerca de 26 milhões por mês, com três chamadas por mensagem (enviar, receber, apagar), são uns 78 milhões de requisições; a US$ 0,40 por milhão no SQS Standard ([tabela de dezembro de 2026](https://aws.amazon.com/sqs/pricing/), us-east-1, o preço usado nos outros artigos da série), perto de US$ 31 por mês, menos com lotes. Sem servidor, upgrade nem alarme de disco. Se o seu roteamento cabe em "uma fila por consumidor, alimentada por um tópico SNS com filtro", fique aqui.
+
+**RabbitMQ num container ou numa VM pequena.** Para desenvolvimento, para um produto pequeno ou para filas cuja perda se tolera, um nó único do RabbitMQ numa máquina que você já paga custa quase nada em dinheiro e algo em atenção: backup da definição da topologia, disco monitorado e upgrade duas vezes por ano. Um nó só não tem réplica; quorum queue num nó só é durável no disco, mas não é altamente disponível.
+
+**RabbitMQ autogerenciado em cluster.** Três instâncias EC2 `m7g.large` (2 vCPUs, 8 GiB) a US$ 0,0816 por hora cada, pela [tabela sob demanda da AWS](https://aws.amazon.com/ec2/pricing/on-demand/) de dezembro de 2026 (us-east-1, Linux), dão perto de **US$ 180 por mês** antes de disco e tráfego entre zonas. É um terço do Amazon MQ do mesmo tamanho. A diferença paga a operação que agora é sua: montar o cluster, aplicar correções de segurança, fazer o upgrade duas vezes por ano passando pela série anterior, ser chamado de madrugada quando um alarme dispara, e manter na equipe mais de uma pessoa que entenda Raft e alarmes do RabbitMQ.
+
+**RabbitMQ gerenciado.** Preços conferidos em dezembro de 2026; arredondo para meses de 730 horas.
+
+- **Amazon MQ para RabbitMQ.** Pela [lista de preços pública da AWS](https://aws.amazon.com/amazon-mq/pricing/) para us-east-1 (publicação de setembro de 2026, consultada em dezembro): instância única `mq.m7g.medium` a US$ 0,1367 por hora (perto de **US$ 100 por mês**) e `mq.m7g.large` a US$ 0,2734 (perto de **US$ 200**); cluster de três `mq.m7g.large` a US$ 0,8201 por hora (perto de **US$ 600**), mais disco a US$ 0,10 por GB-mês. A AWS [indica](https://docs.aws.amazon.com/amazon-mq/latest/developer-guide/rabbitmq-sizing-guidelines.html) o `medium` para avaliação e teste. Limitações que pesam no desenho: a série 4 (4.2 e 4.3) só roda em m7g; a [AWS avisa](https://docs.aws.amazon.com/amazon-mq/latest/developer-guide/rabbitmq-4.html) que filas clássicas não têm durabilidade garantida em todos os casos e recomenda quorum (o tipo padrão nos brokers 4.2); o serviço [não suporta streams](https://docs.aws.amazon.com/amazon-mq/latest/developer-guide/best-practices-rabbitmq.html); e não publica métricas por fila no CloudWatch para RabbitMQ 4.
+- **CloudAMQP.** Pela [página de planos](https://www.cloudamqp.com/plans.html): compartilhado gratuito (até 1 milhão de mensagens por mês) e de US$ 19; dedicado de um nó a partir de US$ 50 (500 mensagens por segundo, segundo o fornecedor); cluster de três nós a partir de US$ 297 (1 mil por segundo) e US$ 597 (8 mil). O cluster de US$ 297 custa metade do Amazon MQ de três nós `large`, mas compare pela vazão que você mediu, não pela do anúncio.
+
+O caso público que mais ensina aqui é o da Detectify, que contou em outubro de 2025 [a migração do RabbitMQ autogerenciado em Kubernetes para o Amazon MQ](https://blog.detectify.com/best-practices/migrating-critical-messaging-from-self-hosted-rabbitmq-to-amazon-mq/). O time tinha virado, nas palavras do autor, "accidental RabbitMQ experts" (especialistas em RabbitMQ por acidente), com poucas pessoas capazes de investigar mensagens presas e picos de memória, e o risco de o broker cair durante um upgrade obrigatório do Kubernetes foi o empurrão final. Passaram quase todas as filas para quorum, com uma exceção: uma fila de centenas de mensagens por segundo em que a quorum queue causou problemas de desempenho. Moveram consumidores antes dos produtores, usaram shovels entre os brokers e relatam zero indisponibilidade e nenhuma mensagem perdida conhecida. Duas lições: o custo de operar um broker é, antes de tudo, pessoas; e "quorum para tudo" tem exceções que só o teste de carga mostra.
+
+**O sinal de troca para Kafka.** Não é "preciso reler mensagens": isso um stream resolve, inclusive no RabbitMQ que você já tem (fora do Amazon MQ). O sinal é o log virar o centro da arquitetura: muitos times lendo o mesmo histórico por meses, captura de mudanças do banco, processamento de fluxo, conectores para dezenas de sistemas. Um MSK (o Kafka gerenciado da AWS) com três brokers `kafka.m7g.large` fica perto de US$ 450 por mês antes do disco, na [tabela de dezembro de 2026](https://aws.amazon.com/msk/pricing/) usada nos outros artigos da série: a mesma ordem de grandeza de um cluster de Amazon MQ. A diferença está no modelo e em quem opera, não no preço.
+
+## Como decidir (visão staff)
+
+**Escolha o RabbitMQ pelo roteamento, ou não escolha.** Se o seu uso não tem exchanges além da padrão, você paga a operação de um broker para ter o que o SQS dá sem operação. Se tem, o RabbitMQ provavelmente é a ferramenta certa, e vale defendê-lo da proposta de "trocar por Kafka" que aparece depois de cada incidente.
+
+**Decida o tipo de fila por fila, não por cluster.** Quorum para o que não pode se perder, clássica para o efêmero, stream para fan-out, replay e backlog. Configure o padrão no broker (o Amazon MQ já faz isso nos brokers 4.2) e teste a carga real das filas de alto tráfego antes de migrar, como a Detectify aprendeu.
+
+**Trate a topologia como contrato, com dono.** Na minha leitura, funciona assim: o time produtor é dono da exchange e da forma da routing key (uma API pública, versionada como qualquer API); cada time consumidor é dono da sua fila e dos seus bindings; policies (alternate exchange, DLX, limites, tipo de fila) ficam com quem opera o broker, versionadas como código. Sem isso, em dois anos ninguém sabe por que uma mensagem chega ou deixa de chegar a algum lugar.
+
+**Dimensione para o pior backlog, não para o dia normal.** A pergunta não é "quantas mensagens por segundo", é "quanto acumula se o consumidor mais lento parar por seis horas". Se a resposta for "milhões, por dias", o desenho pede um stream ou outro armazenamento, não um nó maior.
+
+**Tire o broker do caminho síncrono da receita.** Alarme bloqueia publicadores do cluster inteiro por desenho: banco primeiro, publicação depois (Outbox), ou tempo limite com plano B.
+
+**Opere ou compre, com as pessoas na conta.** RabbitMQ próprio exige alguém que entenda Raft, alarmes e upgrades pela série anterior. Se esse alguém não existe, o Amazon MQ ou o CloudAMQP custam menos do que o primeiro incidente; só confira antes se as limitações (streams, métricas por fila) cabem no desenho.
+
+**E saiba o que streams são e o que não são.** São o log certo para um RabbitMQ que precisa reler, não motivo para construir sobre ele a plataforma de dados da empresa. Quando super streams, filtros e retenção de meses aparecem em todo desenho novo, a conversa sobre Kafka deixou de ser moda e virou decisão.
+
+## Para aprofundar
+
+- [AMQP 0-9-1 Model Explained](https://www.rabbitmq.com/tutorials/amqp-concepts), RabbitMQ. Exchanges, bindings e a exchange padrão, da fonte.
+- [Quorum Queues](https://www.rabbitmq.com/docs/quorum-queues), RabbitMQ. A página que mais vale ler inteira: quando usar, quando não usar, memória, WAL e disco.
+- [Streams](https://www.rabbitmq.com/docs/streams) e [Stream filtering](https://www.rabbitmq.com/docs/stream-filtering), RabbitMQ. O log, a retenção por segmento e os limites do filtro de Bloom.
+- [Clustering and Network Partitions](https://www.rabbitmq.com/docs/partitions), RabbitMQ, e as [notas da versão 4.3.0](https://github.com/rabbitmq/rabbitmq-server/releases/tag/v4.3.0). O fim do Mnesia e a maioria valendo para tudo.
+- [Memory and Disk Alarms](https://www.rabbitmq.com/docs/alarms) e [Consumer Acknowledgements and Publisher Confirms](https://www.rabbitmq.com/docs/confirms), RabbitMQ. O bloqueio de publicadores e o confirm assíncrono.
+- [Why we chose Kafka for the Trello socket architecture](https://www.atlassian.com/blog/atlassian-engineering/why-we-chose-kafka), Sebastian Mayr (Atlassian), 2018. O caso clássico contra o RabbitMQ, para ler sabendo que é de outra era do produto.
+- [Migrating Critical Messaging from Self-Hosted RabbitMQ to Amazon MQ](https://blog.detectify.com/best-practices/migrating-critical-messaging-from-self-hosted-rabbitmq-to-amazon-mq/), Maurits Johansson (Detectify), 2025. Operar ou comprar, contado por quem operou.
