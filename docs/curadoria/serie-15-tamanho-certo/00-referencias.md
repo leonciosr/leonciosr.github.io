@@ -165,3 +165,10 @@ Opcional (8º), se o autor quiser: **"Do tamanho do seu problema" em pagamentos*
 1. **Experiência própria na bandeira de cartões:** pode citar o nome da empresa e que usava Kafka? Recomendação: não citar nome; não achei fonte pública que diga que a Elo usa Kafka.
 2. **Caso de fundador (Metthas):** quer contar qual fila e qual banco usa hoje, com custo real? Seria o exemplo mais forte da série. Recomendação: sim, com números arredondados.
 3. **Calculadora:** aceita manter a tabela de preços como dado versionado no repositório, com data, e revisar a cada publicação? Recomendação: sim, um arquivo por fornecedor com data e link.
+
+## Respostas do autor (2026-12-11)
+
+- Ao empreender, mesmo entendendo de muita coisa, ele sentiu a dificuldade de decidir o básico: em que sistema, onde subir, quais recursos de nuvem são necessários (fala-se muito de AWS, mas do que eu preciso de fato?).
+- Exemplo dele: gateway. Há vários no mercado (ex.: Kong). Quando um Kong tem valor, em que ecossistema? Num sistema para uma padaria, não necessariamente se precisa de um gateway robusto. Essa é a essência que o engenheiro precisa ter: crivo crítico sobre o que é suficiente.
+- Em empresas grandes (ex.: pagamentos com fluxo transacional intenso) usam-se ferramentas como Kafka porque o volume e o orçamento justificam; quem empreende precisa da opção mais barata que atende. Não nomear empresa sem fonte pública (não há evidência pública de que a Elo use Kafka).
+- Candidatos de artigo que saem daqui: "Subir na nuvem pela primeira vez: o mínimo de que você precisa" e "API Gateway: quando um Kong vale a pena (e quando um proxy reverso basta)".

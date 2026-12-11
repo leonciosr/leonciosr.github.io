@@ -117,3 +117,20 @@ Conclusões minhas estão marcadas como **análise própria**.
 8. **Treino contra o roteiro.** No mock anotado, o entrevistador muda uma restrição no meio (tráfego dobra, nova região, IA no fluxo) e o texto mostra a reação de um sênior e de um staff. É o antídoto ao template e o que resiste à cola com IA.
 9. **Seção fixa "como falha" em cada design**, no molde da série: sobrecarga (client-side throttling), partição (modo de partição e compensação do Brewer), cauda. Os cursos de entrada quase não têm isso.
 10. **IA como componente e como ferramenta.** Um artigo separa as duas coisas: desenhar um sistema com LLM (custo, latência, avaliação, falha) e entrevistar numa empresa que permite ou proíbe IA, com a tabela de políticas datada e a regra "confirme por escrito com o recrutador".
+
+## Respostas do autor (2026-12-11)
+
+O autor conduz muitas entrevistas técnicas (avaliação com um problema para resolver), inclusive para sênior e staff. As falhas que mais percebe, nas palavras dele (resumo fiel; adaptar o tom para publicação):
+
+- Focar no código: muitos, mesmo sênior e staff, acham que a avaliação é só o código.
+- Não entender o problema: o ecossistema em que ele está, o que o influencia e o que é influenciado por ele, o fluxo em detalhe, a essência do problema. "A maioria das falhas é não focar no real problema", nos detalhes que fazem diferença dentro do ecossistema.
+- Complexidade sem necessidade: o ideal é a solução mais simples possível.
+- Não conferir se o problema está de fato resolvido.
+- Não pensar em produção: desenham como se fosse rodar só na própria máquina; quando pensam em produção, imaginam uma instância só, quando hoje se trabalha com sistemas distribuídos e múltiplas instâncias.
+- Observabilidade: não se perguntam como vão saber se aquilo está funcionando e se a operação está saudável.
+
+### Mais do autor (2026-12-11): pensamento crítico e revisão
+
+- Falta pensamento crítico no engenheiro de hoje: analisar o problema, refletir, explorar implicações antes de implementar. Ele cita o provérbio "se você tem 6 horas para cortar uma árvore, passe 4 amolando o machado" (lembrava como japonês). **Origem verificada:** o Quote Investigator ([2014](https://quoteinvestigator.com/2014/03/29/sharp-axe/)) acha a versão mais antiga em 1944, contada por um reverendo sobre um lenhador; a atribuição a Lincoln só aparece em 1960, num anúncio, e não tem base. As horas variam (6/4, 8/6, 5/3). Usar como ditado popular de origem incerta, nunca como de Lincoln nem como japonês.
+- Parte do pensamento crítico é conhecer os recursos disponíveis e escolher o que resolve agora (liga com a série 15).
+- Pedir revisão do desenho sem medo: muitos profissionais evitam por receio de crítica. A crítica é da solução, não da pessoa; serve para melhorar e provocar pontos melhores. Destino: artigo "Comunicar o desenho" (série 12) e, se couber, série 8.
