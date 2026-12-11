@@ -1,0 +1,398 @@
+---
+title: 'Coreografia ou orquestração: quem é dono do fluxo quando um passo falha'
+description: 'Todo fluxo que precisa desfazer passos tem um coordenador e um estado; a coreografia só os espalha. Sagas, compensação como ação de negócio nova, o pivô que não volta (a nota fiscal), prazos e fluxos travados, e quando um motor de execução durável paga o que custa.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'Arquitetura']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma loja online de eletrônicos. Quando o cliente fecha a compra, o serviço de Pedidos publica `OrderPlaced` (pedido realizado). Pagamento escuta, autoriza o cartão e publica `PaymentAuthorized` (pagamento autorizado). Estoque escuta esse evento, reserva os itens e publica `StockReserved` (estoque reservado). Fiscal escuta, emite a nota fiscal eletrônica e publica `InvoiceIssued` (nota emitida). Logística escuta e cria o envio na transportadora. Cinco serviços, cinco times, nenhum chamando o outro. O diagrama da arquitetura é bonito, e funciona por meses. O exemplo é hipotético, montado com peças comuns.
+
+Numa terça-feira, o provedor de emissão de notas passa a recusar pedidos de clientes cujo CPF está com o cadastro irregular na base dele. É um erro permanente: tentar de novo não muda nada. Fiscal faz o que o contrato manda e publica `InvoiceRejected` (nota recusada). Estoque tinha assinado esse evento meses antes e libera a reserva. Pagamento não tinha: quando o fluxo foi desenhado, ninguém pensou que a nota pudesse falhar depois do cartão. O limite do cartão do cliente fica preso por uma autorização que ninguém vai capturar nem cancelar, até ela expirar sozinha, dias depois. Pedidos também não assinava, e a tela do cliente continua mostrando "pagamento aprovado, preparando envio".
+
+Dois dias depois, o cliente liga. O atendimento pergunta ao time de Pedidos onde está o pedido 123. Cada time olha o próprio banco: cinco times, cinco respostas certas, e nenhuma delas responde à pergunta. Alguém faz uma consulta em cada banco, e o cancelamento manual da autorização sai na sexta-feira.
+
+A conversa da reunião seguinte costuma ir para um de dois lados: "precisamos de um orquestrador" ou "faltou o Pagamento assinar o evento". As duas frases têm um pedaço de verdade e erram o principal. A tese deste artigo é esta: **todo fluxo que precisa desfazer passos tem um coordenador e um estado. A coreografia não elimina o coordenador: espalha-o pelos consumidores, e o estado vira a soma de cinco bancos. A pergunta útil não é qual estilo usar; é quem é dono do resultado e onde ele está escrito.** A regra que eu proponho, e que o artigo vai defender: orquestre o que você promete ao cliente; coreografe o que você só anuncia.
+
+## Dois jeitos de coordenar o mesmo pedido
+
+Os nomes vêm da dança e da música: na coreografia, cada bailarino reage ao que vê; na orquestração, um maestro sabe a partitura inteira.
+
+Em software, Chris Richardson define os dois estilos no [padrão Saga](https://microservices.io/patterns/data/saga.html). Na **coreografia**, cada transação local publica eventos de domínio que disparam transações locais em outros serviços. Na **orquestração**, "an orchestrator (object) tells the participants what local transactions to execute": um orquestrador (um objeto, um processo) diz aos participantes quais transações executar.
+
+A diferença aparece no tipo de mensagem, e o [artigo sobre comando, evento e documento](/blog/comando-evento-e-documento/) já fez o trabalho pesado. Na coreografia, circulam **eventos**: fatos no passado (`PaymentAuthorized`), publicados por quem é dono do fato, para quem quiser ouvir. Quem decide o que vem depois é cada consumidor. Na orquestração, o coordenador manda **comandos** (`ReserveStock`, reservar estoque), que têm destinatário, podem ser recusados e esperam resposta. Quem decide o que vem depois é o coordenador.
+
+E há uma segunda diferença, menos falada e mais importante: **onde mora o estado do fluxo**. Gregor Hohpe e Bobby Woolf descreveram o orquestrador em 2003 com o nome de [Process Manager](https://www.enterpriseintegrationpatterns.com/patterns/messaging/ProcessManager.html) (gerente de processo), e a definição começa justamente por aí: um componente central que mantém o estado da sequência e decide o próximo passo a partir dos resultados intermediários. Na coreografia, cada serviço sabe o seu pedaço, e o estado do fluxo é uma conta que ninguém faz até alguém precisar dela.
+
+Um erro comum é imaginar o orquestrador como um serviço que sabe tudo. Não é. O orquestrador do pedido não decide se há estoque (isso é regra de Estoque), não calcula o imposto da nota (isso é regra de Fiscal) e não escolhe a transportadora (isso é de Logística). Ele sabe três coisas: a ordem dos passos, o que fazer quando cada passo responde, e o que fazer quando um passo falha. É a partitura, não o instrumento.
+
+## A saga: transações locais e o caminho de volta
+
+O fluxo do pedido atravessa cinco bancos de dados. Não existe transação que abranja todos: cada serviço confirma no seu banco e pronto. O protocolo clássico para isso, o commit em duas fases (em que todos os participantes votam antes de qualquer um efetivar), raramente é opção entre serviços com bancos e brokers diferentes, e o [artigo sobre Outbox](/blog/outbox-e-cdc/) mostrou por quê. O que sobra é a **saga**.
+
+O nome vem de um artigo de 1987, [*Sagas*](https://www.cs.cornell.edu/andru/cs711/2002fa/reading/sagas.pdf), de Hector Garcia-Molina e Kenneth Salem, escrito para transações longas dentro de um banco só: uma sequência de transações menores, cada uma com uma compensação que desfaz o seu efeito se a sequência parar no meio. Richardson trouxe a ideia para microsserviços com a definição curta: "A saga is a reliably coordinated sequence of local transactions" (uma sequência de transações locais coordenada de forma confiável).
+
+Duas consequências vêm de graça com a definição, e o [guia de arquitetura da Microsoft sobre sagas](https://learn.microsoft.com/en-us/azure/architecture/patterns/saga) (atualizado em novembro de 2026) lista as duas entre os problemas do padrão.
+
+**Não há rollback automático.** Cada passo já confirmou no seu banco. Desfazer é escrever código.
+
+**Não há isolamento.** Entre o passo 2 e o passo 4, o mundo vê o estado intermediário. Outro pedido pode consultar o estoque que está reservado para uma venda que vai ser cancelada daqui a um minuto. A Microsoft lista as anomalias (atualização perdida, leitura suja, leitura não repetível) e as contramedidas, das quais a primeira a considerar é o **lock semântico**: um status de aplicação, como `PENDING`, que diz a todo mundo que aquele registro está no meio de uma saga. A reserva de estoque é, ela mesma, um lock semântico: o item não foi vendido nem está livre. As outras contramedidas (atualizações comutativas, reler antes de gravar, versão por registro) e o desenho fino do isolamento pedem um artigo próprio sobre sagas; aqui, o que importa é saber que o estado intermediário existe e é visível.
+
+### Compensação é uma ação de negócio nova, não um rollback
+
+Um rollback faz de conta que nada aconteceu. Uma compensação admite que aconteceu e faz outra coisa, que tem o efeito oposto *do ponto de vista do negócio*.
+
+Olhe o pagamento. Em fluxos de cartão, é comum separar a autorização (o emissor reserva o valor no limite do cliente) da captura (a cobrança efetiva). Antes da captura, compensar é cancelar a autorização: em geral o limite volta e nenhuma cobrança aparece. Depois da captura, compensar é um estorno: outra operação financeira, que o cliente pode ver na fatura como uma cobrança e um crédito, que tem prazo próprio para cair e que talvez gere custo. Os dois "desfazem" o pagamento, nenhum apaga o que aconteceu, e o código de compensação precisa saber em que estado o pagamento está.
+
+Agora olhe a nota fiscal, que é o melhor exemplo brasileiro do problema. O [Ajuste SINIEF 07/05](https://www.confaz.fazenda.gov.br/legislacao/ajustes/2005/AJ_007_05), na cláusula que trata do cancelamento, permite cancelar uma NF-e "Em prazo não superior a vinte e quatro horas, contado do momento em que foi concedida a Autorização de Uso", e só "desde que não tenha havido a circulação da mercadoria" (a redação vigente, desde dezembro de 2020, também lista a prestação de serviço e a vinculação à duplicata escritural). Leia de novo com olhos de quem desenha fluxos: a compensação da nota tem **prazo** (24 horas) e **pré-condição** (a mercadoria não saiu). Passou o prazo, ou o caminhão saiu, e desfazer a venda deixa de ser "cancelar a nota" para virar outro processo fiscal, com outros documentos, que o time de Fiscal e a contabilidade precisam desenhar. O texto original do Ajuste previa que cada estado, em casos excepcionais, aceitasse o cancelamento fora do prazo, e as regras estaduais variam; isso é exceção a negociar com a contabilidade, não rota de código. O código não decide isso sozinho.
+
+E a entrega? Depois que a transportadora coletou a caixa, não existe compensação. Existe devolução, que é um processo novo, com o cliente, a transportadora e o estoque de volta, e que leva dias.
+
+A consequência prática: **a compensação também falha**. A Microsoft escreve isso com todas as letras: transações de compensação nem sempre dão certo, e o sistema pode ficar inconsistente. Por isso toda compensação precisa ser idempotente (pode rodar duas vezes sem efeito a mais, como o [artigo sobre idempotência](/blog/idempotencia-e-deduplicacao/) explica), repetível até dar certo e, quando não der, terminar numa fila de trabalho humano com dono, não num log.
+
+### Compensável, pivô e só para frente
+
+A Microsoft usa uma classificação de passos que transforma a conversa sobre falhas numa tabela.
+
+- **Compensável:** pode ser desfeito por outra transação com efeito oposto. Reservar estoque (compensação: liberar), autorizar o cartão (compensação: cancelar a autorização).
+- **Pivô:** o ponto sem volta. Depois que ele dá certo, as compensações deixam de fazer sentido e todos os passos seguintes precisam ser concluídos para o sistema chegar a um estado final consistente. Pode ser um passo que não se desfaz, ou o último compensável, ou o primeiro que só vai para frente.
+- **Repetível (só para frente):** vem depois do pivô, é idempotente e é repetido até dar certo. Ninguém desiste dele; no máximo, um humano o empurra.
+
+Aplicada ao pedido, a tabela fica assim:
+
+| Passo | Serviço | Tipo | Compensação |
+|---|---|---|---|
+| Reservar estoque | Estoque | Compensável | Liberar a reserva (barato, imediato) |
+| Autorizar o cartão | Pagamento | Compensável | Cancelar a autorização (antes da captura) |
+| Emitir a NF-e | Fiscal | Compensável com janela | Cancelar em até 24 h e antes de a mercadoria circular; passada a janela, não há volta |
+| Capturar o pagamento | Pagamento | Compensável enquanto a caixa não sai | Falha definitiva (autorização expirada ou recusada) cancela a nota e a reserva; depois do despacho, vai para a fila humana |
+| Despachar | Logística | Pivô | Nenhuma: depois da coleta, devolução é outro processo |
+| Rastrear e confirmar a entrega | Logística | Só para frente | Nenhuma: repete até dar certo |
+
+Repare na nuance da nota. Ela é cancelável por 24 horas enquanto a mercadoria não circula, então ainda não é o ponto sem volta: o pivô de verdade é o despacho, que fecha a janela da nota e não tem compensação. Por isso a captura do pagamento fica antes do despacho, e não depois: captura também falha de forma definitiva (uma autorização que expirou, uma recusa do emissor), e repetir não adianta. Se ela falha antes de a caixa sair, ainda dá para cancelar a nota e liberar o estoque; se falhasse depois, seria caso para a fila de trabalho humano.
+
+Olhe a ordem do fluxo da abertura: autorizar o cartão, reservar o estoque, emitir a nota, despachar. Agora olhe a tabela e pergunte: em que ordem *deveriam* estar? A regra que sai dela é de negócio, não de tecnologia: **faça primeiro o que é barato de desfazer, deixe o pivô o mais tarde possível e, depois dele, só o que pode ser repetido até dar certo.** Reservar o estoque antes de autorizar o cartão evita a autorização inútil quando falta o item, uma falha que costuma ser frequente no varejo (meça a sua). O preço é que carrinhos abandonados e tentativas de fraude passam a segurar estoque; por isso a reserva precisa de prazo de validade (um lock semântico que expira sozinho). Validar o cadastro fiscal do cliente antes de qualquer coisa (um passo de leitura, sem efeito para compensar) teria evitado o incidente inteiro da abertura. A Microsoft chama algo parecido de "visão pessimista": reordenar a saga para que as atualizações fiquem nos passos repetíveis (na fonte, o motivo é evitar leitura suja, mas o efeito sobre as compensações é o mesmo).
+
+Essa decisão vale para os dois estilos, e é a mais valiosa do artigo. Um time que escolhe o melhor motor de orquestração do mercado e despacha antes de a nota e a captura estarem resolvidas vai ter vendas que não consegue desfazer do mesmo jeito.
+
+## O mesmo pedido nos dois estilos, com uma falha no meio
+
+O diagrama abaixo põe o pedido da abertura nas duas versões. Em cima, coreografia: cada serviço reage ao evento do anterior. Embaixo, orquestração: um orquestrador do pedido manda um comando por vez e anota cada resposta. A falha é a mesma: Fiscal recusa a nota depois de Pagamento autorizar e Estoque reservar. Siga os passos com os botões.
+
+<StepDiagram
+  caption="O mesmo pedido em coreografia (em cima) e orquestração (embaixo), quando Fiscal recusa a nota depois do cartão autorizado e do estoque reservado."
+  steps={[
+    { title: 'Caminho feliz', text: 'Em cima, cada serviço reage ao evento do anterior: OrderPlaced, PaymentAuthorized, StockReserved. Embaixo, o orquestrador manda AuthorizePayment, ReserveStock e IssueInvoice, e grava o estado a cada resposta.' },
+    { title: 'Fiscal recusa a nota', text: 'Em cima, Fiscal publica InvoiceRejected: quem desfaz o quê depende de quem assinou esse evento. Embaixo, a recusa volta ao orquestrador, que tem o mapa do fluxo.' },
+    { title: 'A compensação', text: 'Em cima, Estoque libera a reserva; Pagamento e Pedidos não assinavam o evento. Embaixo, o orquestrador manda ReleaseStock e VoidPayment, na ordem inversa, até dar certo.' },
+    { title: 'Quem responde pelo pedido 123', text: 'Em cima, a soma de cinco bancos, e um discorda dos outros. Embaixo, uma linha: cancelado, porque a nota foi recusada, com a hora de cada passo.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 410" role="img" aria-label="Duas faixas com o mesmo pedido. Em cima, coreografia: Pedidos, Pagamento, Estoque, Fiscal e Logística em fila, cada um reagindo ao evento do anterior; quando Fiscal recusa a nota, Estoque libera a reserva porque assinava o evento de recusa, mas Pagamento não assinava e o dinheiro fica preso. Embaixo, orquestração: um orquestrador do pedido acima de Pagamento, Estoque, Fiscal e Logística manda comandos e grava o estado; quando Fiscal recusa, ele manda liberar o estoque e cancelar a autorização, e o estado final é cancelado.">
+    <defs>
+      <marker id="dg-arrow-coreo-orq" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    {/* Base: faixa de cima, coreografia. */}
+    <text class="dg-text dg-text--soft" x="10" y="20">Coreografia: cada um reage ao evento do anterior</text>
+    <rect class="dg-box" x="10" y="34" width="108" height="44" rx="6" />
+    <text class="dg-text" x="64" y="61" text-anchor="middle">Pedidos</text>
+    <rect class="dg-box" x="148" y="34" width="108" height="44" rx="6" />
+    <text class="dg-text" x="202" y="61" text-anchor="middle">Pagamento</text>
+    <rect class="dg-box" x="286" y="34" width="108" height="44" rx="6" />
+    <text class="dg-text" x="340" y="61" text-anchor="middle">Estoque</text>
+    <rect class="dg-box" x="424" y="34" width="108" height="44" rx="6" />
+    <text class="dg-text" x="478" y="61" text-anchor="middle">Fiscal</text>
+    <rect class="dg-box" x="562" y="34" width="108" height="44" rx="6" />
+    <text class="dg-text" x="616" y="61" text-anchor="middle">Logística</text>
+    <path class="dg-line" d="M118 56 L144 56" marker-end="url(#dg-arrow-coreo-orq)" />
+    <path class="dg-line" d="M256 56 L282 56" marker-end="url(#dg-arrow-coreo-orq)" />
+    <path class="dg-line" d="M394 56 L420 56" marker-end="url(#dg-arrow-coreo-orq)" />
+
+    <path class="dg-line dg-line--dashed" d="M10 172 L670 172" />
+
+    {/* Base: faixa de baixo, orquestração. */}
+    <text class="dg-text dg-text--soft" x="10" y="196">Orquestração: um coordenador manda comandos e guarda o estado</text>
+    <rect class="dg-box" x="10" y="206" width="660" height="40" rx="6" />
+    <text class="dg-text" x="22" y="231">Orquestrador do pedido 123</text>
+    <rect class="dg-box" x="10" y="292" width="140" height="44" rx="6" />
+    <text class="dg-text" x="80" y="319" text-anchor="middle">Pagamento</text>
+    <rect class="dg-box" x="183" y="292" width="140" height="44" rx="6" />
+    <text class="dg-text" x="253" y="319" text-anchor="middle">Estoque</text>
+    <rect class="dg-box" x="356" y="292" width="140" height="44" rx="6" />
+    <text class="dg-text" x="426" y="319" text-anchor="middle">Fiscal</text>
+    <rect class="dg-box dg-box--ghost" x="530" y="292" width="140" height="44" rx="6" />
+    <text class="dg-text dg-text--soft" x="600" y="319" text-anchor="middle">Logística</text>
+
+    {/* Passo 1: caminho feliz. */}
+    <g data-from="1" data-to="1">
+      <path class="dg-line" d="M532 56 L558 56" marker-end="url(#dg-arrow-coreo-orq)" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="64" y="100" text-anchor="middle">OrderPlaced</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="202" y="100" text-anchor="middle">autorizou</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="340" y="100" text-anchor="middle">reservou</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="478" y="100" text-anchor="middle">emitindo</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="616" y="100" text-anchor="middle">aguarda</text>
+      <rect class="dg-box" x="10" y="118" width="660" height="30" rx="4" />
+      <text class="dg-text" x="22" y="138">ninguém chama ninguém: cada serviço reage ao evento do anterior</text>
+      <text class="dg-text dg-text--mono" x="658" y="231" text-anchor="end">estado: EMITINDO_NOTA</text>
+      <path class="dg-line" d="M80 246 L80 288" marker-end="url(#dg-arrow-coreo-orq)" />
+      <path class="dg-line" d="M253 246 L253 288" marker-end="url(#dg-arrow-coreo-orq)" />
+      <path class="dg-line" d="M426 246 L426 288" marker-end="url(#dg-arrow-coreo-orq)" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="80" y="356" text-anchor="middle">autorizado</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="253" y="356" text-anchor="middle">reservado</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="426" y="356" text-anchor="middle">emitindo</text>
+      <rect class="dg-box" x="10" y="370" width="660" height="30" rx="4" />
+      <text class="dg-text" x="22" y="390">um comando por vez; cada resposta vira uma linha no estado do pedido</text>
+    </g>
+
+    {/* Passo 2: Fiscal recusa. */}
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--dashed" d="M532 56 L558 56" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="64" y="100" text-anchor="middle">OrderPlaced</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="202" y="100" text-anchor="middle">autorizou</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="340" y="100" text-anchor="middle">reservou</text>
+      <text class="dg-text dg-text--mono" x="478" y="100" text-anchor="middle">recusou</text>
+      <rect class="dg-box" x="10" y="118" width="660" height="30" rx="4" />
+      <text class="dg-text" x="22" y="138">Fiscal publica InvoiceRejected: o fato diz o que houve, não quem desfaz</text>
+      <text class="dg-text dg-text--mono" x="658" y="231" text-anchor="end">estado: COMPENSANDO</text>
+      <path class="dg-line dg-line--thick" d="M426 288 L426 250" marker-end="url(#dg-arrow-coreo-orq)" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="80" y="356" text-anchor="middle">autorizado</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="253" y="356" text-anchor="middle">reservado</text>
+      <text class="dg-text dg-text--mono" x="426" y="356" text-anchor="middle">recusou</text>
+      <rect class="dg-box" x="10" y="370" width="660" height="30" rx="4" />
+      <text class="dg-text" x="22" y="390">a recusa volta para quem tem o mapa do fluxo</text>
+    </g>
+
+    {/* Passo 3: compensação. */}
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--dashed" d="M532 56 L558 56" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="64" y="100" text-anchor="middle">não assinou</text>
+      <text class="dg-text dg-text--mono" x="202" y="100" text-anchor="middle">não assinou</text>
+      <text class="dg-text dg-text--mono" x="340" y="100" text-anchor="middle">liberou</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="478" y="100" text-anchor="middle">recusou</text>
+      <rect class="dg-box" x="10" y="118" width="660" height="30" rx="4" />
+      <text class="dg-text" x="22" y="138">cada time precisa assinar a falha dos outros, e um esqueceu</text>
+      <text class="dg-text dg-text--mono" x="658" y="231" text-anchor="end">estado: COMPENSANDO</text>
+      <path class="dg-line dg-line--thick" d="M253 246 L253 288" marker-end="url(#dg-arrow-coreo-orq)" />
+      <path class="dg-line dg-line--thick" d="M80 246 L80 288" marker-end="url(#dg-arrow-coreo-orq)" />
+      <text class="dg-text dg-text--mono" x="80" y="356" text-anchor="middle">VoidPayment</text>
+      <text class="dg-text dg-text--mono" x="253" y="356" text-anchor="middle">ReleaseStock</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="426" y="356" text-anchor="middle">recusou</text>
+      <rect class="dg-box" x="10" y="370" width="660" height="30" rx="4" />
+      <text class="dg-text" x="22" y="390">compensa na ordem inversa e repete cada comando até dar certo</text>
+    </g>
+
+    {/* Passo 4: onde está o pedido. Fica por último e sem data-to: sem JavaScript, é o estado que aparece por cima. */}
+    <g data-from="4">
+      <path class="dg-line dg-line--dashed" d="M532 56 L558 56" />
+      <text class="dg-text dg-text--mono" x="64" y="100" text-anchor="middle">pago?</text>
+      <text class="dg-text dg-text--mono" x="202" y="100" text-anchor="middle">limite preso</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="340" y="100" text-anchor="middle">liberou</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="478" y="100" text-anchor="middle">recusou</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="616" y="100" text-anchor="middle">nunca soube</text>
+      <rect class="dg-box" x="10" y="118" width="660" height="30" rx="4" />
+      <text class="dg-text" x="22" y="138">onde está o pedido 123? a resposta é a soma de cinco bancos</text>
+      <text class="dg-text dg-text--mono" x="658" y="231" text-anchor="end">estado: CANCELADO (nota recusada)</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="80" y="356" text-anchor="middle">cancelado</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="253" y="356" text-anchor="middle">liberado</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="426" y="356" text-anchor="middle">recusou</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="600" y="356" text-anchor="middle">não acionada</text>
+      <rect class="dg-box" x="10" y="370" width="660" height="30" rx="4" />
+      <text class="dg-text" x="22" y="390">uma linha responde: cancelado, por quê e quando</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O diagrama tem um viés que vale nomear: a coreografia de cima está mal feita. Se Pagamento e Pedidos tivessem assinado `InvoiceRejected`, as duas faixas terminariam no mesmo lugar. É verdade, e é exatamente o ponto. Na coreografia, **a regra de compensação de cada falha mora no consumidor de cada evento de falha**. Com quatro passos, cada um podendo falhar de duas ou três formas, são uma dúzia de tipos de falha, cada um assinado (ou não) por cada serviço que veio antes. Ninguém tem a lista completa num lugar só, e o teste que provaria que ela está completa precisa de todos os serviços rodando juntos, o que a Microsoft cita entre as desvantagens do estilo.
+
+Na orquestração, a mesma regra vira algumas linhas de código num lugar só. E a falha é tratada por quem é dono do resultado.
+
+## Onde mora o estado, e como responder "onde está o pedido 123?"
+
+A pergunta do atendimento é um ótimo teste para fluxos assíncronos: vem de quem não sabe nada de eventos e precisa de resposta em segundos. Nas entrevistas técnicas que conduzo, vejo com frequência quem não se pergunta como vai saber se a operação está saudável; a pergunta do atendimento é essa dúvida em versão concreta. Num fluxo de cinco serviços, essa pergunta tem três respostas possíveis.
+
+**Ninguém sabe, e a resposta é uma consulta em cada banco.** É onde a coreografia pura termina. Martin Fowler descreveu o problema em 2017, no texto [What do you mean by "Event-Driven"?](https://martinfowler.com/articles/201701-event-driven.html): com notificação de evento, é fácil construir sistemas bem desacoplados sem perceber que se está "losing sight of that larger-scale flow" (perdendo de vista o fluxo maior), e "Often the only way to figure out this flow is from monitoring a live system" (muitas vezes, a única forma de descobrir esse fluxo é observar o sistema vivo).
+
+**Um observador escuta todos os eventos e monta a linha do tempo.** É o meio do caminho: um serviço (ou uma consulta no data warehouse) consome todos os eventos do pedido, agrupados pelo `correlationId` (o identificador que liga todas as mensagens nascidas de um mesmo pedido, descrito no [artigo sobre o envelope das mensagens](/blog/comando-evento-e-documento/)), e mostra a sequência. Responde "o que aconteceu". Não responde "o que deveria ter acontecido e não aconteceu", porque um evento que não chegou não aparece em linha do tempo nenhuma. Quando esse observador ganha prazos ("se `InvoiceIssued` não chegar em 30 minutos, avise") e depois ganha ações ("e cancele"), ele virou um orquestrador. Só que sem ninguém ter decidido isso.
+
+**O coordenador guarda o estado, porque é dele.** Na orquestração, o estado do pedido é o próprio dado de trabalho do orquestrador: em que passo está, o que já foi feito, o que foi compensado, desde quando está esperando. A resposta ao atendimento é uma leitura.
+
+Um detalhe pega quem adota um motor de orquestração (as ferramentas que veremos adiante): é tentador fazer a tela do atendimento, ou a do cliente, consultar a história que o motor guarda. Não faça; ela é para operação, não para produto. No AWS Step Functions, por exemplo, a [tabela de cotas](https://docs.aws.amazon.com/step-functions/latest/dg/service-quotas.html) limita o `DescribeExecution` (a chamada que descreve uma execução) a um balde de 300 requisições que se repõe a 15 por segundo por conta, nas três regiões maiores (nas demais, 250 e 10 por segundo), e a história de uma execução encerrada some depois de 90 dias. Um pedido devolvido em seis meses não terá mais história no motor. O desenho que funciona: o orquestrador grava o **status de negócio** (pedido pago, nota emitida, cancelado por nota recusada) na tabela de Pedidos, que é de onde as telas leem, e publica eventos para o resto da empresa. O motor guarda o **status técnico** (tentativa 4 de 10, esperando timer).
+
+## Prazos e fluxos travados
+
+Fluxos também falham em silêncio, e o silêncio não dispara nada.
+
+Na coreografia, **a ausência de um evento não é um evento**. Se Estoque cai depois de consumir `PaymentAuthorized` e antes de publicar `StockReserved`, e a mensagem se perde numa fila mal configurada, ninguém percebe: Fiscal não recebe nada e não faz nada, corretamente. O pedido fica parado em "pago" para sempre. A única defesa é alguém ter um relógio por pedido: "se o pedido não avançar em X minutos, faça Y". E esse alguém, de novo, é um coordenador.
+
+Na orquestração, o relógio é natural, mas só se você o puser lá. Cada passo precisa de dois números, e confundi-los é a origem de muito fluxo travado:
+
+- **Quanto tempo uma tentativa pode levar.** Se a chamada a Fiscal costuma levar 2 segundos, uma tentativa que passou de 30 segundos está perdida. No Step Functions, é o `TimeoutSeconds` do estado (e o `HeartbeatSeconds`, para tarefas longas que avisam que estão vivas); no Temporal, o `startToCloseTimeout` da atividade.
+- **Quanto tempo o passo inteiro pode levar, com todas as tentativas.** É o prazo de negócio: "a nota precisa sair em até 2 horas, senão cancelamos e avisamos o cliente". No Temporal, o `scheduleToCloseTimeout`, ou um timer no próprio workflow.
+
+Sem o segundo número, o retry vira uma prisão. O [padrão de retry das atividades do Temporal](https://docs.temporal.io/encyclopedia/retry-policies) é tentar sem limite: intervalo inicial de 1 segundo, multiplicado por 2 a cada tentativa, com teto de 100 segundos, e nenhum tipo de erro marcado como não repetível. Para uma falha transitória (o provedor de notas fora do ar por 40 minutos), é exatamente o que você quer: o fluxo espera e segue sozinho quando o provedor volta. Para uma falha permanente (o CPF irregular), é um fluxo que tenta a cada 100 segundos, indefinidamente, aparece como "em execução" em todo painel e nunca compensa. A correção é a mesma que o [artigo sobre retry e fila de mensagens mortas (DLQ)](/blog/falhas-retry-dlq-e-backpressure/) fez para consumidores de fila: classificar o erro. Recusa de negócio não é exceção para repetir; é uma resposta, e o orquestrador precisa tratá-la como resposta.
+
+Há ainda o caso mais traiçoeiro: **a resposta que chega depois do prazo**. O orquestrador manda emitir a nota, espera 2 horas, desiste e compensa: libera o estoque, cancela a autorização, marca o pedido como cancelado. Às 2h05, Fiscal responde: a nota saiu, o provedor estava só lento. Agora há uma nota autorizada para uma venda cancelada. O orquestrador precisa saber tratar isso, e o tratamento é outra compensação (cancelar a nota, dentro das 24 horas), não um log de "resposta inesperada". A regra geral: **toda espera com prazo precisa de um plano para a resposta atrasada.** Quem não escreve esse plano o descobre no fechamento fiscal do mês.
+
+E um último cuidado, que vale para qualquer implementação: registre a intenção de compensar **antes** de chamar o passo, não depois do sucesso. Um timeout não diz se o passo aconteceu. Se o orquestrador só registra "lembrar de liberar o estoque" depois de receber `StockReserved`, e a resposta se perde, a reserva existe e ninguém vai liberá-la. Por isso a compensação precisa tolerar "não havia nada para desfazer": liberar uma reserva que não existe tem de ser um sucesso silencioso, não um erro.
+
+## Como falha em produção: o espaguete e o maestro que sabe demais
+
+### O espaguete de eventos
+
+A coreografia começa elegante e envelhece mal. A virtude é que passo novo é só consumidor novo: Fidelidade quer dar pontos quando o pedido é entregue, assina `OrderDelivered` e pronto. Mas quando o passo novo não é um interessado e sim **parte do fluxo** (uma análise antifraude que precisa acontecer entre o pagamento e a nota), alguém precisa mudar quem escuta o quê: Fiscal deixa de escutar `StockReserved` e passa a escutar `FraudCheckPassed`, e Antifraude precisa saber quem compensa o que se reprovar. A mudança de um fluxo de negócio passa a exigir deploys coordenados em três ou quatro times, e o fluxo real só existe na cabeça de quem lembra das assinaturas.
+
+A Netflix passou por isso e escreveu sobre o assunto. Quando apresentou o [Conductor](https://www.infoq.com/news/2016/12/netflix-conductor), em dezembro de 2016, o seu motor de orquestração, explicou que a abordagem de coreografia não escalou bem nos testes e listou três problemas: os fluxos ficavam "embedded" (embutidos) no código de várias aplicações; havia acoplamento forte em premissas de entrada, saída e prazos, o que dificultava mudar; e não havia "Almost no way to systematically answer 'how much are we done with process X'?" (quase nenhuma forma sistemática de responder quanto falta para terminar o processo X). Bernd Rücker, cofundador da Camunda, ajudou a espalhar uma imagem para o fenômeno, que ele próprio credita a outra pessoa: no texto [Gaining visibility into processes spanning multiple microservices](https://dev.to/berndruecker/gaining-visibility-into-processes-spanning-multiple-microservices-1djg) (2020), escreve que "Phil Calando used the term pinball machine architecture for their experiences at Meetup". Arquitetura de máquina de pinball: a bola (o pedido) bate em serviços e ninguém sabe dizer por onde ela passou.
+
+Os sinais, para reconhecer o espaguete antes do incidente:
+
+- **Eventos com nome de comando.** `InvoiceRequested` publicado por Estoque, que só existe porque Fiscal precisa de um gatilho. É o comando disfarçado que o [artigo sobre nomes](/blog/comando-evento-e-documento/) descreve, e é o sintoma mais confiável de que há um fluxo procurando um dono.
+- **Ciclos.** Pagamento escuta eventos de Estoque, que escuta eventos de Pagamento. A Microsoft cita o risco de dependência cíclica entre participantes como desvantagem do estilo.
+- **O evento de falha que ninguém assina,** como o `InvoiceRejected` da abertura. Uma consulta simples no catálogo de mensagens pega isso: todo evento de falha precisa de pelo menos um consumidor que compense.
+- **A pergunta do atendimento** respondida com uma reunião.
+
+### O maestro que sabe demais
+
+A orquestração falha no sentido oposto. Um pedido de mudança por vez, o orquestrador aprende as regras de cada participante: "se o item for importado, reserve no centro de distribuição de São Paulo", "se o cliente for empresa, mande o CNPJ e não o CPF". Um ano depois, o orquestrador é o lugar onde mora a regra de negócio de cinco times, e os participantes viraram funções burras que fazem o que ele manda. Toda mudança passa pela fila do time dono do orquestrador.
+
+Hohpe já alertava em 2003 para o risco de o [Process Manager](https://www.enterpriseintegrationpatterns.com/patterns/messaging/ProcessManager.html) virar gargalo de desempenho; hoje, o gargalo que dói mais é o organizacional. O antídoto é a regra da partitura: o orquestrador sabe a **ordem** e as **compensações**; cada participante sabe as **suas regras** e responde com um resultado de negócio (`reservado`, `sem estoque`, `recusado: cadastro irregular`). Se o orquestrador está lendo campos internos de Estoque para decidir alguma coisa, a regra está no lugar errado.
+
+Uma variante do mesmo erro: um orquestrador central para a empresa inteira, mantido por um time de plataforma, que coordena fluxos de todos os domínios. Isso é o barramento de serviços corporativo dos anos 2000 com roupa nova. O orquestrador do pedido é do time de Pedidos, porque é ele quem responde ao cliente pelo pedido.
+
+## Motores de execução durável: o orquestrador que não esquece
+
+Dá para escrever um orquestrador à mão (uma tabela de estado, um consumidor de respostas, um processo agendado de prazos), e em "Do tamanho do seu problema" defendo que é o começo certo para muitos times. Mas ele precisa resolver bem coisas difíceis: sobreviver à queda no meio de um passo sem repetir nem pular nada, timers que duram dias, retry com espera crescente, versões de fluxo convivendo. O caso da Netflix mostra como isso envelhece. Em [How Temporal Powers Reliable Cloud Operations at Netflix](https://netflixtechblog.com/how-temporal-powers-reliable-cloud-operations-at-netflix-73c69ccb5953) (dezembro de 2025), Jacob Meyers e Rob Zienert contam que o Clouddriver, peça do Spinnaker (a ferramenta de deploy da empresa), tinha desenvolvido uma lógica de retry complexa e "a homegrown Saga framework" (um framework de saga caseiro), pouco adotado, com o estado das operações preso à instância que as executava. Mesmo assim, "deployments still failed around 4% of the time due to transient Cloud Operation failures" (os deploys ainda falhavam cerca de 4% das vezes por falhas transitórias). Depois de mover as operações para o Temporal, a taxa caiu "from 4% to 0.0001%". O número é deles, para operações de nuvem; a lição se transfere: estado de fluxo feito à mão acumula buracos que só aparecem como porcentagem de falha.
+
+Os motores de **execução durável** (*durable execution*: o fluxo sobrevive à queda de qualquer máquina e continua de onde parou) se dividem em duas famílias.
+
+**Fluxo como código.** Você escreve o orquestrador como uma função normal, com `if`, `for` e `try/catch`, e o motor garante que ela termine. O representante mais conhecido é o [Temporal](https://docs.temporal.io/workflows), que nasceu do Cadence, criado na Uber e aberto em 2017; os criadores saíram da Uber e fundaram a Temporal em 2019. O truque é a história: cada passo com efeito externo (uma *activity*, a chamada a Pagamento ou a Fiscal) tem o resultado gravado numa história de eventos; se a máquina cai, outra máquina reexecuta a função do começo e, para cada atividade que já terminou, lê o resultado gravado em vez de chamar Pagamento de novo. O preço do truque é o **determinismo**: dada a mesma história, o código precisa tomar as mesmas decisões. Relógio, sorteio e rede só pelas versões do próprio SDK. Consequência que a demonstração não mostra: mudar o código com execuções em andamento exige versionar a mudança, porque a execução antiga vai reexecutar o código novo contra a história velha.
+
+Um orquestrador do pedido em Temporal, com TypeScript, fica parecido com isto (simplificado; os nomes das atividades são do exemplo):
+
+```ts
+import { proxyActivities } from '@temporalio/workflow';
+import type * as acts from './activities';
+import type { Order } from './types';
+
+const base = {
+  startToCloseTimeout: '30 seconds',              // uma tentativa
+  retry: { nonRetryableErrorTypes: ['BusinessRejection'] },
+};
+const { reserveStock, releaseStock, authorizePayment, voidAuthorization,
+        cancelInvoice, capturePayment, createShipment, markOrder } =
+  proxyActivities<typeof acts>(base);
+const { issueInvoice } = proxyActivities<typeof acts>({
+  ...base,
+  scheduleToCloseTimeout: '2 hours',              // o passo inteiro, com retries
+});
+
+export async function orderWorkflow(order: Order): Promise<void> {
+  const undo: Array<() => Promise<void>> = [];
+  try {
+    undo.unshift(() => releaseStock(order.id));   // registra antes de chamar
+    await reserveStock(order);
+    undo.unshift(() => voidAuthorization(order.id));
+    await authorizePayment(order);
+    undo.unshift(() => cancelInvoice(order.id));  // vale dentro das 24 h
+    await issueInvoice(order);
+    await capturePayment(order.id);               // pode falhar de vez
+  } catch (err) {
+    for (const step of undo) await step();        // ordem inversa, com retry
+    await markOrder(order.id, 'CANCELLED', String(err));
+    return;
+  }
+  await createShipment(order);                    // o pivô: daqui em diante, só para frente
+  await markOrder(order.id, 'SHIPPED');
+}
+```
+
+Repare no que o código diz sem comentário nenhum: a ordem dos passos é a da tabela, a compensação é registrada antes do passo, a recusa de negócio não é repetida, a nota tem prazo de negócio (estourou as 2 horas, a atividade falha e o fluxo cai no `catch` e compensa), e depois do despacho não há `catch`. A versão real precisa de mais cuidado (garantir que as compensações rodem mesmo se o workflow for cancelado, tirar a mensagem de negócio de dentro do erro da atividade), mas o fluxo inteiro cabe numa tela, e é isso que a coreografia não consegue oferecer.
+
+Uma ressalva que o "o motor garante que termina" esconde: o resultado de cada atividade é gravado uma vez, mas a atividade em si pode rodar mais de uma vez (a chamada saiu, a máquina caiu antes de gravar a resposta). A [documentação do Temporal](https://docs.temporal.io/activity-definition) diz que ela "may be executed multiple times and may even partially complete more than once" e manda fazer atividades idempotentes. `authorizePayment` e `issueInvoice` precisam de chave de idempotência, como no [artigo sobre idempotência](/blog/idempotencia-e-deduplicacao/). O motor não faz isso por você.
+
+**Fluxo como definição.** Você descreve o fluxo como dados (JSON, YAML ou um diagrama) e o motor interpreta. O [AWS Step Functions](https://docs.aws.amazon.com/step-functions/latest/dg/choosing-workflow-type.html) usa a Amazon States Language, em JSON; a Camunda usa BPMN, a notação de processos de negócio, que analistas e auditores conseguem ler. Ganha-se um diagrama vivo que o negócio entende; perde-se conforto quando a lógica cresce (laços, decisões com vários campos).
+
+O que cada um oferece, e onde cada um morde, conferido em dezembro de 2026:
+
+- **AWS Step Functions.** Dois tipos, e o tipo não muda depois de criado. O *Standard* roda até 1 ano, guarda história e segue um modelo que a AWS chama de "exactly-once": cada passo roda uma vez, a menos que você configure `Retry`, o que o torna, nas palavras da documentação, adequado para ações não idempotentes como processar pagamentos (o motor roda o estado uma vez; o que a função chamada faz no mundo continua sendo responsabilidade dela). O *Express* roda até 5 minutos e, no modo assíncrono, executa pelo menos uma vez, então tudo o que ele chama precisa ser idempotente; também não suporta o padrão de callback (`.waitForTaskToken`), que é como um passo espera uma resposta externa. Limites que mordem: 25 mil eventos de história por execução (a execução falha se passar), 256 KiB de entrada e saída por passo, história guardada por 90 dias e reexecução a partir do passo que falhou (*redrive*) por 14 dias. Preço: US$ 0,000025 por transição de estado em us-east-1, com 4.000 grátis por mês, e **cada retry é cobrado como uma transição a mais** ([tabela de preços](https://aws.amazon.com/step-functions/pricing/)).
+- **Temporal.** Código-fonte aberto (você pode operar o servidor) ou o Temporal Cloud. Limites por execução: história de até 51.200 eventos ou 50 MB, com aviso em 10.240 eventos ou 10 MB ([limites](https://docs.temporal.io/workflow-execution/limits)); fluxos longos usam *Continue-As-New*, que recomeça a execução com o estado atual e uma história nova. No Cloud, a cobrança é por *Action*, e conta quase tudo: iniciar o workflow, cada início ou retry de atividade, cada timer, cada signal (mensagem enviada ao workflow em execução) e cada query ([o que conta](https://docs.temporal.io/cloud/actions)). Os planos e as faixas de preço estão na conta de "Do tamanho do seu problema".
+- **Camunda 8 (o motor de execução se chama Zeebe).** BPMN, forte onde há humanos no fluxo e auditoria de processo. Atenção à licença: desde a versão 8.6, de outubro de 2024, a Camunda informa que o [Camunda 8 Self-Managed exige licença de produção](https://camunda.com/blog/2024/10/camunda-licensing-what-you-need-to-know/), e o Zeebe está incluído. "Baixar e rodar de graça em produção" deixou de ser opção nas versões novas.
+- **Restate.** Execução durável com um servidor leve, usado a partir de funções comuns. A [licença](https://github.com/restatedev/restate/blob/main/LICENSE) é a Business Source License 1.1: uso livre, inclusive comercial, exceto oferecer o Restate como plataforma gerenciada a terceiros, e cada versão vira Apache 2.0 quatro anos depois de lançada. O preço do Restate Cloud fica de fora: não achei tabela oficial.
+- **DBOS.** Uma biblioteca de [código aberto (MIT)](https://github.com/dbos-inc/dbos-transact-ts) que grava os pontos de controle do workflow no próprio PostgreSQL da aplicação, sem servidor separado. É a opção que mais se aproxima da tabela de estado feita à mão, com o trabalho difícil já escrito.
+- **Netflix Conductor.** Lição de risco de fornecedor: a Netflix [arquivou o repositório aberto](https://github.com/Netflix/conductor) em 13 de dezembro de 2023; o projeto segue com a Orkes e a comunidade.
+
+Na minha leitura, o motor certo depende de duas perguntas: onde você já está (um time todo na AWS com fluxos curtos tem no Step Functions o caminho de menor atrito) e quem vai ler o fluxo (se for o time de negócio ou a auditoria, BPMN paga o seu custo; se forem só engenheiros, fluxo como código costuma ganhar em testes e revisão).
+
+## Quando usar cada um, e quando evitar
+
+**Use coreografia** para anunciar fatos a quem tem interesse próprio e não faz parte da promessa ao cliente: Fidelidade dando pontos, e-mail de confirmação, busca reindexando, data warehouse. Se Fidelidade cair por um dia, o pedido não fica errado; os pontos chegam atrasados. O time de Pedidos nem precisa saber que Fidelidade existe.
+
+**Desconfie da coreografia** quando há compensação em mais de um passo. A Microsoft considera o estilo bom para fluxos simples, com poucos serviços, e com dois serviços e uma compensação os eventos de falha cabem na cabeça de todos. A partir daí, se uma falha no passo 3 obriga alguém a desfazer os passos 1 e 2, esse alguém é um coordenador, e é melhor que ele tenha nome, código e dono do que ficar espalhado em assinaturas que ninguém revisa.
+
+**Use orquestração** para o que você promete ao cliente e precisa responder por inteiro: o pedido, a matrícula, o reembolso. Fluxos com passos em ordem, compensação, prazos de negócio e a pergunta "onde está o X?" vinda de fora da engenharia.
+
+**Evite orquestração** quando o "fluxo" é só um fato com vários interessados independentes: um orquestrador que manda `SendEmail` e `AddPoints` em sequência transformou anúncios em dependências, e agora o pedido "falha" quando o e-mail está fora. Evite também o orquestrador que atravessa a empresa inteira.
+
+**O híbrido é o normal.** O desenho que eu proporia para o pedido: um orquestrador dentro do contexto de Pedidos, mandando comandos a Estoque, Pagamento, Fiscal e Logística; e, ao fim de cada marco, eventos publicados pela [outbox](/blog/outbox-e-cdc/) (`OrderConfirmed`, `OrderCancelled`, `OrderShipped`) para quem só quer saber. Orquestração para a promessa, coreografia para o anúncio.
+
+A linha entre promessa e anúncio, porém, não passa só pelo cliente. Se o consumidor de `OrderConfirmed` é o livro contábil, ele cumpre uma obrigação da empresa mesmo sem cliente olhando, e precisa de alarme para evento não consumido e de reconciliação. E se esse consumidor dispara passos que precisam ser desfeitos, ele virou um fluxo novo e merece o seu próprio dono. A regra vale para cada elo da cadeia, não só para o primeiro.
+
+Duas referências parecem discordar aqui, e a discordância ensina. Yan Cui, em [Choreography vs Orchestration in the land of serverless](https://theburningmonk.com/2020/08/choreography-vs-orchestration-in-the-land-of-serverless) (2020), resume: "use orchestration within the bounded context of a microservice, but use choreography between bounded-contexts" (orquestração dentro do contexto delimitado, coreografia entre contextos). O [guia prescritivo da AWS](https://docs.aws.amazon.com/prescriptive-guidance/latest/modernization-integrating-microservices/choosing-approach.html) diz quase o contrário: coreografia dentro de um microsserviço, orquestração quando se trabalha através das fronteiras, com o exemplo de vários serviços numa transação distribuída que precisa de rollback. Os dois têm razão, olhando para coisas diferentes. Cui fala de **onde mora o fluxo**: o fluxo do pedido pertence ao contexto de quem responde pelo pedido. A AWS fala de **quem participa**: serviços de vários times. O desenho híbrido acima atende aos dois: o orquestrador mora no contexto de Pedidos e coordena participantes de outros contextos; o resto da empresa recebe eventos.
+
+## Do tamanho do seu problema
+
+Um cenário hipotético para ter números: 1 milhão de pedidos por mês (uns 0,4 por segundo em média, com picos de dezenas por segundo em promoções), o fluxo de cinco passos do artigo, compensação em 2% dos pedidos. Preços de us-east-1, conferidos nas páginas oficiais em dezembro de 2026. Ordem de grandeza, não orçamento.
+
+**O mais simples: a máquina de estados na tabela que você já tem.** Se Pedidos já tem um PostgreSQL, o orquestrador pode ser uma tabela `order_process` (pedido, passo atual, status, tentativas, `deadline_at`, histórico em JSON), um consumidor das respostas que avança a máquina numa transação, a [outbox](/blog/outbox-e-cdc/) para os comandos saírem junto com a mudança de estado, e um processo agendado que, a cada minuto, procura linhas com `deadline_at` vencido. Custo adicional de infraestrutura: perto de zero. Custo real: escrever com cuidado a máquina de estados, a idempotência das respostas e o tratamento de resposta atrasada, e testar as quedas no meio. Para um fluxo, com um time, é o degrau certo.
+
+**O degrau do meio: uma biblioteca de execução durável sobre o seu banco,** como o DBOS. Custo de software: zero; custo de operação: o do banco que você já opera, mais a carga das escritas de checkpoint (meça no seu).
+
+**A opção gerenciada: Step Functions ou Temporal Cloud.**
+
+- No Step Functions Standard, o fluxo feliz do pedido tem algo como 10 a 12 transições de estado (início, cinco tarefas, escolhas, fim). Com 12 transições, 1 milhão de pedidos dão 12 milhões de transições: 12.000.000 × US$ 0,000025 = **US$ 300 por mês**. As compensações de 2% dos pedidos e os retries somam pouco nesse volume, mas cada retry é uma transição: uma dependência instável com cinco retentativas por chamada pode dobrar a conta sem ninguém perceber.
+- No Temporal Cloud, o fluxo do exemplo gasta 7 Actions por pedido (o início do workflow e seis atividades, contando a captura e a marcação de status); com uma de folga para um timer ou signal, 8, ou 8 milhões por mês. No plano Developer ([preços](https://docs.temporal.io/cloud/pricing)), US$ 50 por milhão em qualquer volume: 8 × US$ 50 = US$ 400, mais 10% de suporte, **uns US$ 440 por mês**, antes de armazenamento. No Business, o suporte é o maior entre US$ 500 e 10% do uso, com 2,5 milhões de Actions incluídas e faixas que descem de US$ 50 a US$ 25 por milhão: 5,5 milhões excedentes dão 5 × 50 + 0,5 × 45 = US$ 272,50, mais US$ 500, **perto de US$ 770**. Retries também contam como Actions.
+
+Os dois ficam na casa de centenas de dólares por mês por milhão de pedidos: uma fração do custo de quem vai operar e depurar o fluxo. A conta que decide não é essa.
+
+**A opção de escala: o motor que você opera.** Temporal ou Camunda auto-hospedados, com banco próprio e alguém de plantão, quando o volume torna o preço por ação relevante (dezenas de milhões de pedidos por mês) ou há exigência de manter dados no seu ambiente. No Camunda, some a licença de produção. O custo dominante é gente: quando o motor para, todos os fluxos param juntos.
+
+**Os sinais de troca:**
+
+- **Da coreografia para um orquestrador:** os sinais do espaguete, descritos acima, e as três primeiras perguntas de "Como decidir" sem resposta.
+- **Da tabela feita à mão para um motor:** você tem mais de dois ou três fluxos com compensação e está escrevendo pela terceira vez o processo agendado de prazos; há esperas de horas ou dias (aprovação humana, prazo de entrega); ou os bugs do orquestrador caseiro passaram a aparecer como porcentagem de pedidos travados (a Netflix via 4% de deploys falhando por erros transitórios que o framework caseiro não absorvia).
+- **E o sinal para descer:** um motor de orquestração adotado para um fluxo de dois passos sem compensação, que ninguém no time sabe versionar. Para isso, uma chamada com retry, ou um evento e um consumidor idempotente, bastam.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de um fluxo que atravessa serviços, eu deixaria o estilo para o fim e faria cinco perguntas, nesta ordem.
+
+**Quem responde ao cliente pelo resultado?** Esse time é o dono do fluxo, e o coordenador, se houver, mora com ele. Se a resposta é "cada time pela sua parte", ninguém responde pelo todo, e o incidente da abertura é questão de tempo.
+
+**Qual é a lista de passos, e qual é o tipo de cada um?** Compensável, pivô ou só para frente, com a compensação escrita ao lado, incluindo prazo e pré-condição (a nota cancela em 24 horas e só se a mercadoria não circulou). Depois, reordene: o barato de desfazer primeiro, o pivô o mais tarde possível, validações sem efeito antes de tudo. Essa conversa precisa ter alguém de negócio na sala, porque "o que fazer quando a nota é recusada depois do cartão" não é decisão de engenharia.
+
+**Onde está escrito o estado do pedido 123, e quem consegue lê-lo sem chamar ninguém?** Se a resposta é "a gente monta a partir dos eventos", pergunte o que acontece com o evento que não chegou.
+
+**Qual é o prazo de cada passo, e o que acontece quando ele vence?** Dois números por passo (tentativa e passo inteiro), a classificação dos erros (transitório se repete, recusa de negócio não) e o plano para a resposta que chega depois de o fluxo ter desistido.
+
+**O que é promessa e o que é anúncio?** A promessa vai para o orquestrador; o anúncio sai como evento. Se um consumidor de anúncio pode derrubar a promessa, ele está do lado errado da linha.
+
+Só então vem a ferramenta, e ela costuma se responder sozinha: um fluxo, um time, PostgreSQL disponível, tabela de estado; muitos fluxos, esperas longas, compensação em vários passos, motor de execução durável, de preferência gerenciado.
+
+A escolha entre coreografia e orquestração é, antes de técnica, uma escolha sobre **quem é responsável pelo quê**. O que resolve é escrever, antes do código, o nome do time que responde pelo pedido 123, a lista de passos com as compensações e o lugar onde o estado vai morar. Quem não consegue escrever essas três coisas ainda não entendeu o fluxo, e nenhum motor vai entender por você.
+
+## Para aprofundar
+
+- [Pattern: Saga](https://microservices.io/patterns/data/saga.html), Chris Richardson. A definição canônica, os dois estilos e o problema da falta de isolamento; o capítulo 4 do livro dele, *Microservices Patterns* (2018), aprofunda as contramedidas.
+- [Saga design pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/saga), Azure Architecture Center. Compensável, pivô e repetível; prós e contras de cada estilo; anomalias e contramedidas, numa página só.
+- *Sagas*, Hector Garcia-Molina e Kenneth Salem, SIGMOD 1987. O artigo original, escrito para transações longas num banco só, décadas antes de se falar em microsserviços.
+- [Netflix Conductor, an Orchestration Engine for Microservices](https://www.infoq.com/news/2016/12/netflix-conductor), InfoQ, 2016. Por que a Netflix trocou coreografia por orquestração, nas palavras dela.
+- [How Temporal Powers Reliable Cloud Operations at Netflix](https://netflixtechblog.com/how-temporal-powers-reliable-cloud-operations-at-netflix-73c69ccb5953), Jacob Meyers e Rob Zienert, 2025. O framework de saga caseiro, os 4% de falha e a migração. Lido numa cópia republicada; o original recusou o acesso automático.
+- [Gaining visibility into processes spanning multiple microservices](https://dev.to/berndruecker/gaining-visibility-into-processes-spanning-multiple-microservices-1djg), Bernd Rücker, 2020. A máquina de pinball e as formas de devolver visibilidade a um fluxo coreografado.
+- [Choreography vs Orchestration in the land of serverless](https://theburningmonk.com/2020/08/choreography-vs-orchestration-in-the-land-of-serverless), Yan Cui, 2020, lido junto com [Choosing your coordination approach](https://docs.aws.amazon.com/prescriptive-guidance/latest/modernization-integrating-microservices/choosing-approach.html), AWS. Duas regras que parecem opostas e se completam.
+- [Temporal Workflows](https://docs.temporal.io/workflows) e [Choosing workflow type in Step Functions](https://docs.aws.amazon.com/step-functions/latest/dg/choosing-workflow-type.html). Como cada motor garante que o fluxo termina, e o que ele cobra de você em troca.
+- [Comando, evento e documento](/blog/comando-evento-e-documento/), [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/) e [Publicar sem perder: dual write, Outbox e CDC](/blog/outbox-e-cdc/), nesta série. As três peças que todo fluxo coordenado usa por baixo.

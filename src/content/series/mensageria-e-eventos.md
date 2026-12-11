@@ -69,6 +69,7 @@ items:
   - title: Coreografia ou orquestração
     level: S+
     summary: Quem coordena o fluxo e o que acontece quando um passo falha.
+    slug: coreografia-ou-orquestracao
   - title: Consistência eventual na experiência do usuário
     level: S+
     summary: Ler o que acabou de escrever, estados intermediários e a tela que mente.
