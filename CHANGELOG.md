@@ -32,6 +32,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - `AGENTS.md` e `CLAUDE.md` com o contexto do projeto para agentes de IA.
 
 ### Changed
+- `ui/StepDiagram`: ao avançar ou voltar, o leitor de tela ouve o número e o texto do passo (antes só o contador era anunciado).
 - Foto do autor (início, sobre e rodapé) trocada pela ilustração `src/assets/images/profile.png`, com texto alternativo descrevendo a ilustração.
 
 ### Removed
