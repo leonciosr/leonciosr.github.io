@@ -46,6 +46,7 @@ items:
   - title: Cluster na prática
     level: S+
     summary: Hash slots, hash tags, chaves quentes e o que se perde ao escalar.
+    slug: redis-cluster-na-pratica
   - title: Postmortems que ensinam
     level: Staff
     summary: Incidentes reais com Redis e o que eles dizem sobre dependência crítica.

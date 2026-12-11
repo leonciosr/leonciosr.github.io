@@ -1,0 +1,319 @@
+---
+title: 'Redis Cluster na prática: o que se perde ao escalar'
+description: 'Hash slots, hash tags, MOVED e ASK, resharding, chave quente e chave grande. Por que o Redis Cluster é menos uma máquina a mais e mais um contrato que o seu modelo de chaves precisa cumprir, e quando um nó maior resolve melhor.'
+date: 2026-12-11
+tags: ['Redis', 'Sistemas Distribuídos', 'Arquitetura']
+series: redis-sistemas-distribuidos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma loja virtual às vésperas da Black Friday. O Redis dela é um nó só no ElastiCache, com uma réplica, e guarda de tudo: cache de produtos, sessões, carrinhos, o limitador de taxa da API, as reservas de estoque e as *feature flags* (as chaves liga-desliga que o código consulta a cada requisição). O thread principal passa de 80% nos picos e a memória está em 70%. Alguém propõe o óbvio: ligar o *cluster mode* (o modo em que os dados são divididos em vários *shards*, fatias com primário e réplicas próprios) com três shards. Três vezes a memória, três threads executando comandos. O teste de carga passa.
+
+Na primeira semana em produção, quatro coisas acontecem, e nenhuma é falta de capacidade. O script que reserva estoque devolve um erro chamado `CROSSSLOT`, para quase todos os produtos. O job noturno que apagava as chaves de cache por padrão (`SCAN` com `MATCH produto:*`) passa a apagar só um terço delas, sem erro nenhum. As sessões, que moravam no banco 1 com `SELECT 1`, param de funcionar. E na sexta-feira, às 10 da manhã, um dos três primários chega a 100% de CPU enquanto os outros dois ficam em 25%: todas as requisições do site leem a mesma chave de flags, e essa chave mora num primário só.
+
+Nada disso é defeito: é o que a [especificação](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/) diz que o Redis Cluster faz. O time leu "escalar horizontalmente" e entendeu "o mesmo Redis, maior". Não é.
+
+A tese deste artigo: **escalar para o Cluster é trocar um servidor por um contrato.** Toda operação que envolve mais de uma chave passa a precisar morar num slot só, e o que era atômico de graça vira decisão de desenho. E o contrato tem uma segunda cláusula, menos lida: o cluster divide o espaço de chaves, não a chave. A carga que antes se concentrava num servidor pode continuar concentrada numa chave, agora com dois primários ociosos ao lado.
+
+Os artigos anteriores da série tocaram no cluster de passagem (o `CROSSSLOT` na [atomicidade](/blog/redis-atomico-nao-e-transacional/), o contador fatiado nas [estruturas](/blog/redis-estruturas-como-primitivas/), o cliente enorme no [rate limiting](/blog/redis-rate-limiting/), a perda no failover na [durabilidade](/blog/redis-quando-cai/)). Aqui o cluster é o assunto.
+
+## O contrato em uma conta
+
+O Redis Cluster divide o espaço de chaves em 16.384 *hash slots* (fatias numeradas de 0 a 16383). O slot de uma chave é uma conta fixa: `CRC16(chave) mod 16384`. O CRC16 é uma soma de verificação de 16 bits; a especificação explica que só 14 desses bits são usados, daí o módulo 16.384. Cada primário é dono de algumas faixas de slots. Com três primários criados pelo `redis-cli --cluster create`, a divisão padrão é algo como 0 a 5460 no primeiro, 5461 a 10922 no segundo e 10923 a 16383 no terceiro.
+
+Repare no desenho: a chave não aponta para um nó, aponta para um slot, e o slot aponta para um nó. Essa indireção é o que torna o resto possível. Para acrescentar um primário, você não muda a conta de nenhuma chave; você muda o dono de alguns slots, e as chaves desses slots vão junto. É diferente do hashing consistente usado por proxies como o Twemproxy (cada servidor ocupa posições num anel e a chave vai para o servidor mais próximo), em que o anel de servidores é a própria função de distribuição. Você mesmo pode fazer a conta com `CLUSTER KEYSLOT`:
+
+```text
+CLUSTER KEYSLOT estoque:sku-42     # 10827
+CLUSTER KEYSLOT reservas:sku-42    # 14857
+```
+
+As duas chaves de um mesmo produto caem em slots diferentes e, com a divisão acima, em primários diferentes. É aqui que o contrato aparece. A [página de operação do cluster](https://redis.io/docs/latest/operate/oss_and_stack/management/scaling/) diz que operações com várias chaves funcionam desde que todas as chaves de um comando, de uma transação inteira ou de uma execução de script Lua pertençam ao mesmo slot. Repare: mesmo slot, não mesmo nó. Duas chaves em slots diferentes que por acaso estão no mesmo primário também recebem `CROSSSLOT`, porque o servidor confere o slot, não o endereço. Isso é bom. Se a regra fosse "mesmo nó", o seu código funcionaria hoje e quebraria no próximo rebalanceamento.
+
+O mínimo que funciona são três primários; a documentação recomenda seis nós, três primários e três réplicas. Menos que três primários não forma maioria para decidir failover, assunto da seção sobre falhas.
+
+## Como o cliente acha a chave
+
+Num Redis só, o cliente conhece um endereço. No cluster, ele precisa saber qual primário é dono de cada slot, e por isso precisa de um cliente ciente do cluster (*cluster-aware*), não de um cliente comum apontado para um dos nós.
+
+O cliente mantém um mapa de slots em memória: para cada faixa, o primário e as réplicas. Ele calcula o slot da chave localmente e manda o comando direto para o dono, sem passar por proxy. Quando o mapa está velho, o servidor corrige com dois tipos de redirecionamento, e a diferença entre eles importa.
+
+**`MOVED`** quer dizer "este slot mudou de dono, de vez". A resposta traz o slot e o endereço novo (`-MOVED 3999 127.0.0.1:6381`, no exemplo da especificação). O cliente deve repetir o comando no endereço indicado e atualizar o mapa. A especificação recomenda buscar o mapa inteiro de novo com `CLUSTER SHARDS` (o `CLUSTER SLOTS` está obsoleto), porque quando um slot muda, normalmente muitos mudaram juntos.
+
+**`ASK`** quer dizer "este slot está sendo migrado agora, e esta chave específica já foi para o outro lado". O cliente manda `ASKING` e depois o comando para o destino, só dessa vez, e **não** atualiza o mapa: a próxima chave do mesmo slot pode ainda estar na origem. Enquanto a migração dura, a origem responde pelas chaves que ainda tem e manda o cliente perguntar ao destino pelas que já saíram.
+
+E há o terceiro caso, o que pega quem usa várias chaves: durante a migração de um slot, um comando com várias chaves que estão divididas entre origem e destino, ou que ainda não existem, recebe **`TRYAGAIN`**. O cliente tem de esperar e repetir, ou devolver o erro para a aplicação. Comandos de uma chave continuam funcionando o tempo todo.
+
+Tudo isso é código de biblioteca, e mais difícil que o de um cliente de Redis simples. Dois casos públicos mostram o custo. A Houzz contou em 2017 [a migração para o Redis Cluster](https://blog.houzz.com/migration-to-redis-cluster/): no primeiro resharding em produção, clientes recebiam `MOVED` da origem e do destino para a mesma chave e ficavam pulando de um para o outro até estourar a pilha; o resharding levou 12 horas. E o incidente de março de 2023 do ChatGPT, que expôs dados de pagamento de parte dos assinantes, [nasceu de um defeito](https://openai.com/index/march-20-chatgpt-outage/) que, segundo a OpenAI, só aparecia no cliente asyncio do redis-py para Redis Cluster: uma requisição cancelada deixava a conexão compartilhada corrompida, e a próxima recebia a resposta de outro usuário.
+
+A lição que eu tiro: no cluster, **a biblioteca cliente faz parte do sistema distribuído**. Ela guarda estado (o mapa), reage a mudanças de topologia e decide repetições. Versão da biblioteca, limite de redirecionamentos seguidos e o que ela faz com `TRYAGAIN` entram na revisão de desenho. (No ElastiCache, o cliente de cluster descobre a topologia pelo *configuration endpoint*; um cliente comum apontado para um nó funciona até o primeiro `MOVED`.)
+
+## Hash tags: a fronteira que você desenha
+
+Se o nome da chave tem um trecho entre chaves, o cluster calcula o slot só com esse trecho. Isso é a *hash tag*. A regra exata da especificação: o trecho vai do primeiro `{` até o primeiro `}` depois dele, e precisa ter pelo menos um caractere. `{}` vazio não conta, e a chave inteira entra na conta.
+
+```text
+CLUSTER KEYSLOT estoque:{sku-42}    # 7096
+CLUSTER KEYSLOT reservas:{sku-42}   # 7096
+CLUSTER KEYSLOT sku-42              # 7096
+```
+
+As três dão o mesmo slot, porque a conta usa só `sku-42`. O [artigo sobre atomicidade](/blog/redis-atomico-nao-e-transacional/) usa exatamente esse par num script de reserva e mostra o limite do outro lado: não existe hash tag que junte "quaisquer dois usuários" sem juntar todos. Não vou repetir aquele exemplo. Quero tratar da pergunta que vem antes: **como escolher a tag.**
+
+A hash tag é a sua unidade de consistência. Tudo o que precisa mudar junto, de forma atômica, precisa ter a mesma tag. E tudo o que tem a mesma tag mora num slot, num primário, num thread. Isso cria uma tensão com dois limites:
+
+- **Tag fina demais** (uma por chave, ou nenhuma) espalha bem a carga e proíbe operações com várias chaves.
+- **Tag grossa demais** (uma por loja, por tenant, por promoção) permite qualquer operação entre as chaves dela e concentra a carga num primário só. No limite, `{global}` em tudo é um cluster de N primários com um trabalhando.
+
+Na minha leitura, a tag certa é a entidade que a operação atômica protege, e nada maior: o produto para o estoque e as reservas dele, o usuário para a sessão e o carrinho, a fila para a lista principal e a de processamento. E há dois testes rápidos para ela. O primeiro é de cardinalidade: o número de valores distintos da tag precisa ser muito maior que o número de shards, para que a lei dos grandes números espalhe a carga. Mil produtos em três shards espalham bem; cinco tenants em três shards, não. O segundo é de tamanho: a maior tag, somando todas as chaves dela, precisa caber com folga num nó, porque um slot nunca se divide. Se o seu maior cliente tem 40 GB de dados com a mesma tag, o seu menor nó possível tem 40 GB, por mais shards que você compre.
+
+Use os botões do diagrama para seguir as três situações, com três primários na divisão padrão de slots. A barra embaixo de cada primário é a carga do thread dele.
+
+<StepDiagram
+  caption="Três primários com a divisão padrão de slots: duas chaves sem hash tag dão CROSSSLOT, com a mesma tag caem no mesmo slot, e uma tag larga demais concentra a carga num primário."
+  steps={[
+    { title: 'Sem hash tag, dois slots', text: 'A reserva toca estoque:sku-42 (slot 10827, primário B) e reservas:sku-42 (slot 14857, primário C) dentro de um MULTI. As chaves são do mesmo produto, mas o cluster só enxerga dois nomes diferentes.' },
+    { title: 'O servidor recusa', text: 'O EXEC volta com CROSSSLOT. A recusa vem antes de executar qualquer coisa: nada fica pela metade, e o erro aparece no primeiro teste contra um cluster.' },
+    { title: 'Com a mesma tag, um slot', text: 'Com estoque:{sku-42} e reservas:{sku-42}, o slot é calculado só com sku-42 (7096, primário B). O MULTI ou o script funcionam, e a carga continua espalhada, porque cada produto tem a sua tag.' },
+    { title: 'Tag larga demais, um primário no limite', text: 'Se todas as chaves da promoção usam a tag {promo} (slot 9726), qualquer operação entre elas funciona, e todo o tráfego da promoção cai no primário B. A e C ficam ociosos; comprar mais shards não muda nada.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 300" role="img" aria-label="Três primários, A, B e C, com faixas de slots 0 a 5460, 5461 a 10922 e 10923 a 16383. Sem hash tag, as chaves de estoque e de reservas de um produto vão para B e C, e a transação recebe CROSSSLOT. Com a mesma hash tag, as duas vão para o slot 7096, no primário B, e a transação funciona. Com uma tag única para toda a promoção, todo o tráfego vai para B, cuja barra de carga fica cheia enquanto A e C ficam quase vazios.">
+    <defs>
+      <marker id="dg-arrow-cluster" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="20" y="20" width="180" height="60" rx="6" />
+    <text class="dg-text" x="110" y="44" text-anchor="middle">Primário A</text>
+    <text class="dg-text dg-text--mono" x="110" y="66" text-anchor="middle">slots 0-5460</text>
+
+    <rect class="dg-box" x="230" y="20" width="180" height="60" rx="6" />
+    <text class="dg-text" x="320" y="44" text-anchor="middle">Primário B</text>
+    <text class="dg-text dg-text--mono" x="320" y="66" text-anchor="middle">slots 5461-10922</text>
+
+    <rect class="dg-box" x="440" y="20" width="180" height="60" rx="6" />
+    <text class="dg-text" x="530" y="44" text-anchor="middle">Primário C</text>
+    <text class="dg-text dg-text--mono" x="530" y="66" text-anchor="middle">slots 10923-16383</text>
+
+    <rect class="dg-box dg-box--ghost" x="30" y="88" width="160" height="10" rx="2" />
+    <rect class="dg-box dg-box--ghost" x="240" y="88" width="160" height="10" rx="2" />
+    <rect class="dg-box dg-box--ghost" x="450" y="88" width="160" height="10" rx="2" />
+    <g data-to="3">
+      <rect class="dg-box dg-box--solid" x="30" y="88" width="40" height="10" rx="2" />
+      <rect class="dg-box dg-box--solid" x="240" y="88" width="48" height="10" rx="2" />
+      <rect class="dg-box dg-box--solid" x="450" y="88" width="40" height="10" rx="2" />
+    </g>
+    <g data-from="4">
+      <rect class="dg-box dg-box--solid" x="30" y="88" width="14" height="10" rx="2" />
+      <rect class="dg-box dg-box--solid" x="240" y="88" width="160" height="10" rx="2" />
+      <rect class="dg-box dg-box--solid" x="450" y="88" width="14" height="10" rx="2" />
+    </g>
+
+    <rect class="dg-box" x="200" y="240" width="240" height="44" rx="6" />
+    <text class="dg-text" x="320" y="267" text-anchor="middle">Aplicação</text>
+
+    <g data-to="2">
+      <path class="dg-line" d="M300 240 L318 108" marker-end="url(#dg-arrow-cluster)" />
+      <path class="dg-line" d="M360 240 L515 108" marker-end="url(#dg-arrow-cluster)" />
+      <text class="dg-text dg-text--mono" x="20" y="150">estoque:sku-42 → slot 10827</text>
+      <text class="dg-text dg-text--mono" x="20" y="172">reservas:sku-42 → slot 14857</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text dg-text--mono" x="20" y="205">EXEC → (error) CROSSSLOT</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <path class="dg-line" d="M300 240 L312 108" marker-end="url(#dg-arrow-cluster)" />
+      <path class="dg-line" d="M340 240 L328 108" marker-end="url(#dg-arrow-cluster)" />
+      <text class="dg-text dg-text--mono" x="20" y="150">{'estoque:{sku-42} → slot 7096'}</text>
+      <text class="dg-text dg-text--mono" x="20" y="172">{'reservas:{sku-42} → slot 7096'}</text>
+      <text class="dg-text dg-text--mono" x="20" y="205">EXEC → OK</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M320 240 L320 108" marker-end="url(#dg-arrow-cluster)" />
+      <text class="dg-text dg-text--mono" x="20" y="150">{'{promo}:* → slot 9726'}</text>
+      <text class="dg-text dg-text--soft" x="20" y="172">toda a promoção num primário só</text>
+      <text class="dg-text dg-text--soft" x="20" y="205">A e C ociosos, B no limite</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O passo 2 merece uma pausa. O `CROSSSLOT` é um erro barulhento, e erro barulhento é um presente. Compare com o Twemproxy, o proxy que o Twitter publicou [para reduzir o número de conexões](https://github.com/twitter/twemproxy) aos servidores de cache e que também distribui as chaves entre eles: as [notas dele sobre Redis](https://github.com/twitter/twemproxy/blob/master/notes/redis.md) pedem a mesma hash tag em comandos com várias chaves, mas avisam que o proxy não confere nada e manda o comando para o servidor da primeira chave. E o `MSET` através do proxy, nas palavras do próprio documento, "is not Atomic". No proxy, o erro de modelagem vira dado errado em silêncio. No cluster, vira exceção no primeiro teste.
+
+## O que deixa de funcionar
+
+O `CROSSSLOT` é a parte famosa do contrato. As outras cláusulas são as que quebram em silêncio.
+
+**Comandos com várias chaves, transações e scripts.** `MGET`, `MSET`, `SUNIONSTORE`, `BLMOVE`, `PFMERGE`, `BITOP`, `MULTI`/`EXEC` e scripts Lua ou Functions só funcionam com todas as chaves no mesmo slot. Muitas bibliotecas "resolvem" o `MGET` dividindo o pedido por nó e juntando as respostas, e isso tem um preço que precisa ser dito em voz alta: a leitura deixa de ser um instante só. O GitLab documenta isso nas [diretrizes de Redis](https://docs.gitlab.com/development/redis/): o método `.pipelined` deles (pipeline é mandar vários comandos de uma vez, sem esperar cada resposta) divide os comandos por nó e junta as respostas, o `MGET` do cache de Rails foi trocado por pipelines, com tamanho mínimo de mil comandos, e a própria página avisa que isso não serve para transações, porque o Redis Cluster não tem transação entre slots. Para cache, ler cinco chaves em três instantes diferentes é aceitável. Para cinco chaves que precisam ser coerentes entre si, não é.
+
+**Varredura do espaço de chaves.** `SCAN`, `DBSIZE` e `FLUSHDB` (e também o `KEYS`) atuam só na parte das chaves que mora no nó em que o cliente está conectado, como o [texto do Valkey sobre bancos numerados](https://valkey.io/blog/numbered-databases/) lembra para os três primeiros. É a falha do job de limpeza do começo do artigo: o `SCAN` com `MATCH` varreu um primário e terminou feliz, com um terço das chaves. Para varrer o cluster, o código precisa pedir a lista de primários e varrer cada um, ou a biblioteca precisa fazer isso por você (algumas fazem, outras não; confira a sua). Melhor ainda é não depender de varredura: um conjunto que indexa as chaves de um grupo, ou TTL nas chaves de cache, dispensa o job.
+
+**Pub/Sub clássico.** No cluster, o `PUBLISH` pode ir a qualquer nó, e a especificação diz que ele é propagado a todos os outros pelo barramento do cluster (a rede interna em que os nós trocam estado). Com 3 nós, cada mensagem atravessa o barramento 2 vezes; com 30, 29: o tráfego cresce com o número de nós, o contrário de escalar. O [sharded Pub/Sub](https://redis.io/docs/latest/develop/pubsub/), do Redis 7.0 em diante, trata o nome do canal como uma chave e fica dentro do shard dono, então escala somando shards. O que ele não muda, a entrega no máximo uma vez, está no [artigo sobre filas](/blog/redis-filas/).
+
+**Bancos numerados.** No Redis Cluster só existe o banco 0, e `SELECT` é recusado. O Valkey 9.0, lançado em outubro de 2025, [passou a aceitar bancos numerados no modo cluster](https://valkey.io/blog/numbered-databases/), mas o texto do próprio projeto lista as ressalvas: o slot continua decidido só pelo nome da chave (a mesma chave em bancos diferentes mora no mesmo nó), não há isolamento de recursos entre bancos, o controle de acesso ainda não distingue bancos, e clientes com pool de conexões podem herdar o `SELECT` de quem usou a conexão antes. Na minha leitura, isso facilita migrar um sistema que já usa `SELECT` e não serve para separar cargas. Quem usava o banco 1 para isolar sessões do cache não tinha isolamento de recursos nem antes.
+
+**Functions e scripts carregados.** Functions são estado do servidor, e o cluster não as distribui sozinho: carregar em todos os primários é tarefa de quem opera, como o [artigo sobre atomicidade](/blog/redis-atomico-nao-e-transacional/) já tratou. O ElastiCache tem um detalhe que vale conhecer: ao escalar para fora, a [documentação](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/scaling-redis-cluster-mode-enabled.html) diz que ele copia as Functions de um nó existente, escolhido ao acaso, para os novos. Se os primários tinham versões diferentes, o shard novo herda uma delas, sorteada.
+
+Repare no padrão. O que quebra com barulho (`CROSSSLOT`) quebra no teste. O que quebra calado (`SCAN` parcial, `MGET` em vários instantes, Function de versão sorteada) quebra em produção, depois de semanas. A revisão de um desenho que vai para o cluster deveria procurar a segunda lista, não a primeira.
+
+## Resharding: mover slots com o sistema ligado
+
+Acrescentar, tirar ou rebalancear shards é sempre mover slots, com o dado andando pela rede enquanto o sistema atende.
+
+### O jeito clássico: chave por chave
+
+Antes do Redis 8.4, a migração era feita chave por chave (e esse modo clássico continua existindo), e a especificação descreve o roteiro. O slot é marcado como `IMPORTING` no destino e `MIGRATING` na origem, com `CLUSTER SETSLOT`. A ferramenta pede à origem um punhado de chaves do slot (`CLUSTER GETKEYSINSLOT`) e manda cada lote com `MIGRATE`, que serializa as chaves, envia ao destino e apaga da origem quando recebe o OK. O `MIGRATE` é atômico: as duas instâncias ficam travadas pelo tempo da transferência, que costuma ser pequeno. No fim, `CLUSTER SETSLOT ... NODE` registra o novo dono. Enquanto isso, os clientes recebem `ASK` para as chaves que já saíram e `TRYAGAIN` para comandos com várias chaves divididas.
+
+O ponto fraco é a chave grande. "Travadas pelo tempo da transferência" é pouco para uma string de 1 KB e muito para um sorted set de 5 milhões de elementos. A própria especificação avisa que reconfigurar um cluster com chaves grandes não é sensato se a aplicação tem restrições de latência. E o thread que fica travado é o mesmo que atende todo mundo naquele primário, como o [primeiro artigo da série](/blog/redis-um-thread-so/) mostrou.
+
+Esse jeito continua em uso, e com cuidado. Em agosto de 2026, o GitLab registrou [o plano da mudança de produção](https://gitlab.com/gitlab-com/gl-infra/production/-/work_items/22698) que levaria o `redis-cluster-cache` do GitLab.com de 5 para 6 shards: cinco lotes sequenciais de `redis-cli --cluster reshard`, um por primário existente, cada um cedendo 546 slots ao shard novo, com métricas conferidas entre os lotes, 90 minutos estimados e um plano de volta de 60 minutos. Sem indisponibilidade prevista, e tratado como evento planejado, não como botão.
+
+### O jeito novo: o slot inteiro de uma vez
+
+O Redis 8.4 e o Valkey 9.0 trouxeram a migração atômica de slots, cada um com o seu comando. No Redis, é o `CLUSTER MIGRATION IMPORT`, enviado ao destino; no Valkey, o `CLUSTER MIGRATESLOTS`, enviado à origem. A ideia é parecida nos dois: em vez de mover chave por chave, a origem faz um fork (uma cópia do processo que congela a memória naquele instante, para ler o slot sem parar o servidor), manda uma cópia do slot e, em paralelo, as escritas novas naquele slot, como uma replicação em miniatura. Quando o atraso fica pequeno, a origem pausa as escritas por um instante, manda o resto, e o destino assume o slot de uma vez. Os clientes nunca veem `ASK` nem `TRYAGAIN` no meio do caminho; veem `MOVED` no fim.
+
+O [texto da Redis sobre o 8.4](https://redis.io/blog/atomic-slot-migration/) acrescenta dois detalhes. Chaves grandes passam a ir em pedaços (um hash enorme vira vários `HSET`), em vez de um comando gigante. E o benchmark deles, com 10 milhões de chaves e uns 5 GB, levou um cluster de 3 para 4 shards em 6,4 segundos, contra 192 a 219 segundos no modo antigo, com picos de latência abaixo de 70 ms contra até 127 ms. São números do fornecedor, num ambiente dele; servem como ordem de grandeza da diferença, não como promessa para o seu cluster. O Valkey mantém o modo antigo disponível, e a [página dele](https://valkey.io/topics/atomic-slot-migration/) pede atenção a dois cuidados: o limite de buffer da conexão de réplica precisa caber as escritas acumuladas durante a cópia, e `FLUSHALL` durante a migração faz a migração falhar.
+
+Continua havendo fork, cópia pela rede e uma pausa de escrita no fim: a migração atômica troca muitos incômodos pequenos por um curto e previsível. O contrato de slots continua igual.
+
+### O que o rebalanceamento não vê
+
+O `redis-cli --cluster rebalance`, segundo o mesmo texto da Redis, distribui os slots para que cada shard tenha um número parecido deles. Número de slots não é carga. Um slot com uma chave quente pesa mais que mil slots frios, e o rebalanceamento por contagem pode mover mil slots frios e deixar o quente onde está.
+
+Para ver carga por slot existe o `CLUSTER SLOT-STATS`: no Redis desde o 8.2 (com memória por slot a partir do 8.4), e no Valkey desde o [8.0](https://valkey.io/commands/cluster-slot-stats/), onde só a contagem de chaves vem por padrão e CPU e rede por slot exigem ligar `cluster-slot-stats-enabled`. Com `ORDERBY cpu-usec`, ele responde a pergunta que importa: quais slots estão gastando o thread. Se o primeiro da lista é um slot só, muito à frente do segundo, o problema não é rebalanceamento, é uma chave.
+
+### No ElastiCache
+
+O resharding online do ElastiCache acrescenta, remove ou rebalanceia shards com o cluster atendendo, com alguma degradação que, segundo a [documentação](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/scaling-redis-cluster-mode-enabled.html), depende da sua CPU normal e dos seus dados. E há uma limitação que conversa direto com a chave grande: uma chave com item grande não é migrada ao escalar para fora ou rebalancear, o que pode deixar shards desbalanceados; e um shard com item acima de 256 MB serializado não é removido ao escalar para dentro. Não encontrei na documentação se o ElastiCache já usa a migração atômica do Valkey 9 por baixo; trate como não verificado.
+
+## Chave quente e chave grande
+
+Aqui está a segunda cláusula do contrato. O [guia de anti-padrões da Redis](https://redis.io/tutorials/redis-anti-patterns-every-developer-should-avoid/) tem o exemplo mais claro: num cluster de 99 nós, uma chave que recebe um milhão de requisições por segundo manda o milhão inteiro para um nó só, e os outros 98 não ajudam. O cluster escala o espaço de chaves. Uma chave continua sendo uma chave, num slot, num primário, num thread.
+
+A Salesforce descreveu exatamente isso ao [migrar o cache do Marketing Cloud](https://engineering.salesforce.com/?p=8004) do Memcached para o Redis Cluster, com cerca de 1,5 milhão de eventos de cache por segundo: como cada shard executa comandos num thread, uma chave muito acessada satura um núcleo. A correção foi pôr um cache local em memória na frente do Redis para as chaves quentes; réplicas de leitura seguraram a carga enquanto a mudança de código não saía.
+
+### Como achar
+
+**Chave quente.** O `redis-cli --hotkeys` [só funciona](https://redis.io/docs/latest/develop/tools/cli/) quando a política de despejo é uma das LFU (`allkeys-lfu` ou `volatile-lfu`), porque ele usa o contador de frequência que essas políticas mantêm. Num Redis de coordenação com `noeviction`, a ferramenta não serve. Os sinais que funcionam sempre: CPU desigual entre primários (no ElastiCache, a `EngineCPUUtilization` por nó; um primário muito acima dos outros é o sintoma clássico), o `CLUSTER SLOT-STATS` ordenado por CPU, e medição do lado do cliente. A Salesforce conta que está levando a detecção para a camada de acesso a dados, com um Count-Min Sketch (uma estrutura probabilística que estima frequências com memória fixa) rodando localmente. Evite o `MONITOR` para isso: o custo de mostrar tudo cai em cima do primário que já está sofrendo.
+
+**Chave grande.** O `--bigkeys` (mais elementos), o `--memkeys` (mais memória) e o `--keystats` (os dois, com distribuição) varrem com `SCAN`, então não travam o servidor, e o `-i` deixa a varredura mais lenta para pesar menos. No cluster, rode em cada primário, ou nas réplicas, onde a página diz que essas opções já funcionam. Para uma chave suspeita, `MEMORY USAGE chave` estima o tamanho, por amostragem nos tipos com muitos elementos. E o `LATENCY` (`LATENCY LATEST`, `LATENCY HISTORY`) mostra os picos que a chave grande provoca, como o [artigo do thread único](/blog/redis-um-thread-so/) detalhou.
+
+### Como mitigar a chave quente de leitura
+
+Imagine as flags da loja do começo do artigo: 40 pods, cada um com 2.500 requisições por segundo, cada requisição lendo `flags:global`. São 100 mil `GET` por segundo num primário só, para um valor que muda algumas vezes por dia. Três remédios, do mais barato ao mais caro.
+
+**Cache local no cliente, com prazo curto.** Cada pod guarda o valor em memória por um segundo. A carga no Redis cai de 100 mil para 40 leituras por segundo, uma por pod por segundo. O preço é ler um valor até um segundo velho, o que, para flags, quase sempre está bem. É o que a Salesforce fez, e é o remédio que eu tentaria primeiro.
+
+**Cache local com invalidação do servidor.** O Redis 6 trouxe o [*client-side caching* assistido pelo servidor](https://redis.io/docs/latest/develop/reference/client-side-caching/): com `CLIENT TRACKING`, o servidor lembra quais chaves cada cliente leu e avisa quando alguma muda, para o cliente descartar a cópia. Há dois modos: o padrão gasta memória no servidor, proporcional a chaves e clientes; o `BCAST`, por prefixo, não gasta memória mas manda aviso de toda chave do prefixo para todos os inscritos e gasta CPU proporcional ao número de prefixos. E há duas armadilhas que a página documenta. Com conexões separadas para dados e avisos, o aviso pode chegar antes da resposta que ele invalida, e o cliente guarda o valor velho; a defesa é marcar a chave como "lendo" antes de pedir. E se a conexão de avisos cai, o cliente precisa apagar o cache local inteiro, porque não sabe o que perdeu. Use uma biblioteca que já implemente isso.
+
+**Cópias com sufixo.** Grava-se o mesmo valor em N chaves (`cotacao:dolar:0` a `cotacao:dolar:7`) e cada leitura escolhe uma ao acaso. Dois cuidados que costumam ficar de fora. O primeiro: o slot de cada cópia é decidido pela conta, não por você. Fiz a conta para essas oito chaves com a divisão padrão de três primários: duas caem no primário A, quatro no B e duas no C. Metade da carga continua num nó. Dá para escolher sufixos que caiam em primários diferentes, conferindo com `CLUSTER KEYSLOT`, mas o próximo resharding desfaz a escolha; o mais robusto é usar mais cópias que primários e aceitar a distribuição estatística. O segundo cuidado: a escrita das N cópias não é atômica, porque elas estão em slots diferentes de propósito. Durante a atualização, leitores diferentes veem valores diferentes. Para cotação de vitrine, alguns milissegundos de divergência são aceitáveis; para qualquer coisa que decide dinheiro, não.
+
+**Réplicas para leitura.** Com `READONLY`, a conexão do cliente aceita ler numa réplica do shard, e a especificação é clara sobre o que isso significa: o cliente aceita ler dado possivelmente velho. Com replicação assíncrona ([artigo sobre durabilidade](/blog/redis-quando-cai/)), o código pode escrever no primário e ler o valor antigo na réplica logo em seguida. E réplica multiplica a capacidade de leitura daquela chave pelo número de cópias do shard, não pelo tamanho do cluster: no ElastiCache, com até cinco réplicas por shard, o teto é seis vezes. É um bom paliativo, como foi para a Salesforce, e um teto baixo como solução.
+
+### E a chave quente de escrita
+
+Leitura se resolve com cópia; escrita, não, porque cada escrita precisa chegar à cópia que vale. O remédio é dividir o próprio valor: o contador fatiado em N chaves, somadas na leitura, que o [artigo de estruturas](/blog/redis-estruturas-como-primitivas/) descreveu, e a reserva de fichas em lote do [limitador de taxa](/blog/redis-rate-limiting/). Os dois trocam exatidão instantânea por distribuição. Se o domínio não aceita essa troca (um saldo que não pode ficar negativo nem por um instante), a chave quente de escrita é um sinal de que aquele dado está no lugar errado, e o lugar certo provavelmente é o banco.
+
+### E a chave grande
+
+Chave grande no cluster é pior que num Redis só por três motivos que se somam: ela é um bloco que não se divide (o slot dela define o tamanho mínimo do nó), ela é o pedaço mais lento de qualquer migração e, no ElastiCache, acima de certo tamanho ela simplesmente não migra. A saída é a de sempre, dividir por dentro: um hash enorme vira N hashes menores, com o campo decidindo o balde (`perfil:{user-1}:0` a `perfil:{user-1}:15`, por exemplo). Se as partes precisam de operação atômica entre si, a mesma tag as mantém juntas, e a chave grande volta a ser um slot grande. Aí a pergunta honesta é se aquilo deveria estar no Redis.
+
+## Quando um nó cai
+
+A perda de escritas confirmadas num failover do cluster, o `cluster-node-timeout` e o lado minoritário que para de aceitar escritas estão no [artigo sobre durabilidade](/blog/redis-quando-cai/). Aqui interessa a outra metade: quando o cluster deixa de responder, e para quem.
+
+O cluster detecta falha por maioria: um nó que não responde por mais que o `cluster-node-timeout` vira suspeito (`PFAIL`), e quando a maioria dos primários concorda, vira `FAIL` e uma réplica dele pode ser eleita, de novo por votos da maioria. Daí saem duas consequências práticas.
+
+**O lado minoritário de uma partição fica indisponível.** A especificação diz com todas as letras que o Redis Cluster não é adequado para aplicações que precisam de disponibilidade em grandes divisões de rede. E ela faz a conta para falhas menores: com cinco primários e uma réplica cada, se dois nós ficam isolados do resto, há 11,11% de chance de o cluster ficar indisponível, porque os dois podem ser justamente um primário e a sua única réplica.
+
+**Por padrão, um shard sem dono derruba o cluster inteiro.** Com `cluster-require-full-coverage yes`, que é o padrão, o cluster para de aceitar escritas se algum slot fica sem primário. E com `cluster-allow-reads-when-down no`, também padrão, cada nó para de servir todo o tráfego quando o cluster está em estado de falha. Repare na consequência: num cluster de três shards, perder o primário e a réplica de um deles não derruba um terço do serviço; derruba tudo. O padrão é coerente com a segurança (ninguém lê de um nó que talvez não saiba das mudanças), mas o efeito surpreende quem pensou em fatias independentes.
+
+Na minha leitura, a configuração depende do que está no cluster. Para cache, `cluster-require-full-coverage no` faz mais sentido: perder um terço dos slots vira um terço de leituras com erro, e, se a camada de cache tratar esse erro como falta (e o banco aguentar o terço de tráfego que passa a receber), o site segue de pé em vez de dar 100% de erro. Para dados de coordenação em que uma visão parcial é perigosa, o padrão protege. E é mais um argumento para não misturar as duas coisas no mesmo cluster. Antes de mudar, confira se o seu provedor expõe esses parâmetros; não verifiquei quais o ElastiCache permite alterar.
+
+Há ainda a *replica migration*: quando um primário fica sem réplica, o cluster pode mover uma réplica de um primário que tem várias. Parece só proteção, mas o [runbook do GitLab](https://runbooks.gitlab.com/redis/redis-cluster/) avisa que ela pode, contra a intuição, piorar a disponibilidade, por exemplo deixando um primário e as suas réplicas na mesma zona de disponibilidade.
+
+## No serviço gerenciado
+
+No ElastiCache, a escolha aparece como *cluster mode disabled* ou *enabled*. Desabilitado é um shard, com até cinco réplicas, e escala só para cima (nó maior) ou para leitura (mais réplicas). Habilitado vai de 1 a 500 shards, com 0 a 5 réplicas cada, e é o único modo com resharding online, segundo a [comparação da própria AWS](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Replication.Redis-RedisCluster.html). O [artigo sobre durabilidade](/blog/redis-quando-cai/) mostrou que a durabilidade nova do ElastiCache também exige o modo habilitado, o que torna a escolha menos opcional do que parecia.
+
+Trocar de um para o outro [tem regras](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/modify-cluster-mode.html). Só de desabilitado para habilitado, nunca de volta. O caminho passa por um modo intermediário, *compatible*, em que o mesmo shard atende os dois protocolos e dá para voltar. E os requisitos dizem tudo sobre o contrato: só chaves no banco 0, clientes que falam o protocolo de cluster e usam o endpoint de configuração, failover automático com pelo menos uma réplica, Valkey 7.2 ou Redis OSS 7.0 em diante. No fim, os endpoints mudam e a aplicação precisa ser reconfigurada.
+
+Disso sai a recomendação que eu acho mais útil deste artigo, para sistema novo no ElastiCache: **cluster mode habilitado com um shard só.** Custa o mesmo que o modo desabilitado com o mesmo nó. E como o servidor confere slot e não nó, o `CROSSSLOT` aparece desde o primeiro dia, mesmo com um shard: o contrato é cobrado enquanto o código é pequeno e barato de mudar, e o dia de crescer vira um resharding online, não uma migração. O GitLab chegou a uma ideia parecida por outro caminho: o validador de cross-slot deles roda nos ambientes de desenvolvimento e de teste para as instâncias `cache` e `shared_state`, e a documentação pede que os desenvolvedores usem hash tags desde já, pensando na adoção do cluster para outros tipos de dado. Eu leio isso como cobrar o contrato antes de precisar dele. A exceção: se você usa `SELECT`, `KEYS` ou scripts que montam nomes de chave por dentro em muitos lugares, o primeiro passo é limpar isso, com ou sem cluster.
+
+## Antes de clusterizar
+
+O cluster resolve três problemas: memória que não cabe num nó, um thread de execução saturado e escrita por primário acima do limite. Há caminhos mais simples para cada um, e vale testá-los antes.
+
+**Nó maior.** Resolve memória sem mudar uma linha de código, e o ElastiCache faz isso online; os degraus e preços estão na seção "Do tamanho do seu problema". Para CPU, ajuda pouco: o thread que executa comandos é um só, como o [primeiro artigo](/blog/redis-um-thread-so/) explicou. E há um custo que não aparece no preço: quanto maior o nó, mais demoram a sincronização completa de uma réplica nova, o snapshot e a recuperação. A Houzz listou isso entre os problemas do desenho anterior: reiniciar um shard grande ou refazer a sincronização completa com a réplica podia levar mais de 30 minutos, e, na minha leitura, é o tempo que o shard fica sem redundância.
+
+**Separar por função.** Cache, sessões, filas, limitador e coordenação têm perfis diferentes de memória, de durabilidade e de dano quando caem. Separá-los em instâncias diferentes multiplica os threads sem contrato novo: cada instância é um Redis simples, com `MULTI`, scripts e `SCAN` como antes. É a partição funcional, que o GitLab adotou (o [primeiro artigo](/blog/redis-um-thread-so/) contou como) antes de levar o cache para o Redis Cluster. O limite dela também está no caso da Houzz: com dezenas de servidores, cada mudança de lugar exigia mudar a aplicação. Partição funcional escala bem até umas poucas instâncias; com dezenas, vira trabalho manual permanente.
+
+**Sharding no cliente ou num proxy.** O cliente (ou um proxy como o Twemproxy) distribui as chaves entre vários Redis independentes com hashing consistente. Não há slots, nem `MOVED`, nem resharding: acrescentar um servidor muda o destino de parte das chaves, e para cache isso só significa algumas faltas. Para dados que não podem sumir, significa migração feita à mão. E o proxy esconde o contrato em vez de cobrá-lo, como vimos nas notas do Twemproxy. Para cache puro, ainda é uma opção honesta; para coordenação, eu iria de cluster.
+
+## Quando usar e quando evitar
+
+Use o Redis Cluster quando um único primário não dá conta de forma medida (memória além do nó que você aceita operar, thread principal saturado sem culpado no `SLOWLOG`, escrita acima do limite por primário) e quando o modelo de chaves já tem, ou pode ganhar, uma unidade natural de consistência para a hash tag.
+
+Evite quando o problema é uma chave quente (o cluster não a divide), quando as operações atômicas atravessam entidades arbitrárias (transferências, trocas, contagens globais exatas), quando o sistema depende de varrer o espaço de chaves ou de Pub/Sub clássico em volume, ou quando o motivo é "um dia vamos precisar". No último caso, a resposta é o cluster mode com um shard, não três shards.
+
+## Como falha em produção
+
+- **`CROSSSLOT` no primeiro deploy.** Barulhento, e por isso o menos grave.
+- **Varredura parcial.** `SCAN`, `KEYS` ou `FLUSHDB` num nó só, e o job termina "com sucesso" sobre um terço dos dados.
+- **Um primário quente, os outros frios.** CPU desigual entre primários; o `CLUSTER SLOT-STATS` mostra um slot muito à frente. Mais shards não mudam nada.
+- **Tag grossa demais.** Um tenant, uma promoção ou `{global}` concentrando slot, memória e CPU; o nó desse slot define o tamanho de todo o cluster.
+- **Resharding que dói.** Picos de latência e `TRYAGAIN` durante a migração clássica, chave grande travando os dois lados, ou shard que não esvazia por causa de um item grande.
+- **Cluster inteiro fora por um shard.** Primário e réplica do mesmo shard perdidos, e `cluster-require-full-coverage` no padrão derruba todo o tráfego.
+- **Cliente que se perde.** Mapa de slots velho, pingue-pongue de `MOVED`, conexão compartilhada corrompida.
+- **Réplica de leitura servindo o passado.** `READONLY` ligado para aliviar uma chave quente, e uma leitura logo depois da escrita vê o valor antigo.
+
+## Do tamanho do seu problema
+
+Preços do ElastiCache com o motor Valkey, região us-east-1 (Virgínia), sob demanda, da [lista oficial em JSON](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/us-east-1/index.json) publicada em 10 de dezembro de 2026, a mesma dos artigos irmãos, com o mês de 730 horas. São ordens de grandeza; em outra região ou provedor, a conta muda. Todas as opções abaixo têm uma réplica por primário.
+
+**O mais simples: um primário, com o contrato já ligado.** Um par de `cache.r7g.large` (13,07 GiB, 2 vCPUs) a US$ 0,1752 por hora cada sai por uns US$ 256 por mês, com cluster mode habilitado e um shard. Antes de crescer, separe por função: um par desses para cache e outro para coordenação custam uns US$ 512 e dobram os threads sem contrato novo.
+
+**O degrau vertical.** O mesmo par em `cache.r7g.xlarge` (26,32 GiB) custa uns US$ 510 por mês; em `cache.r7g.2xlarge` (52,82 GiB), uns US$ 1.020; em `cache.r7g.4xlarge` (105,81 GiB), uns US$ 2.038. Resolve memória sem tocar no código. Não resolve CPU de execução.
+
+**O degrau horizontal.** Três shards de `cache.r7g.large` são seis nós, uns US$ 767 por mês, com 39,21 GiB e três threads de execução. Quatro shards, oito nós, uns US$ 1.023, com 52,28 GiB e quatro threads.
+
+Agora compare as duas últimas linhas. Um par de `r7g.2xlarge` e quatro shards de `r7g.large` custam praticamente o mesmo (US$ 1.020 contra US$ 1.023) e têm quase a mesma memória (52,82 contra 52,28 GiB). Na tabela do ElastiCache, o preço por GiB é quase linear. **A decisão entre subir e espalhar não é de dinheiro.** É de uma troca: quatro threads de execução e resharding online, ao preço do contrato de slots; ou um thread e o Redis simples de sempre, ao preço de um nó grande, mais lento para sincronizar e recuperar.
+
+A regra do guia de anti-padrões da Redis (fatiar acima de 25 GB ou 25 mil operações por segundo) é conservadora e de fornecedor; eu a usaria como alerta para começar a medir, não como limite.
+
+Sinais para trocar de degrau:
+
+- **Do nó único para a separação por função:** cargas de natureza diferente se atrapalham (o pico do cache atrasa o limitador) ou exigem configurações opostas (despejo para o cache, `noeviction` para a coordenação).
+- **Do nó para o nó maior:** a memória cresce e a CPU do thread principal está folgada.
+- **Do nó para o cluster:** a CPU do thread principal fica alta por longos períodos sem culpado no `SLOWLOG` **e** sem uma chave dominante no `CLUSTER SLOT-STATS` ou no `--hotkeys`; ou o tempo de sincronizar uma réplica nova virou uma janela sem redundância que você não aceita; ou a escrita por primário se aproxima de um limite medido (com a durabilidade do ElastiCache, 100 MB por segundo por primário).
+- **O sinal para não ir:** se uma chave domina a carga, o cluster compra primários que vão ficar ociosos. Resolva a chave primeiro.
+
+## Como decidir (visão staff)
+
+Nas entrevistas de System Design que conduzo, um padrão frequente, inclusive em candidatos sênior e staff, é desenhar para uma instância só. A caixa "Redis Cluster" no quadro é, na minha leitura, a mesma falha com outra roupa: troca-se uma caixa por outra sem perguntar o que a nova proíbe. A pergunta que separa um desenho maduro é a seguinte: o que esse cluster proíbe que o seu código faz hoje?
+
+Numa revisão de desenho, eu pediria três coisas.
+
+**O catálogo de chaves, com a tag de cada família.** Uma tabela curta: família de chave, hash tag, quais operações tocam mais de uma chave, tamanho esperado da maior tag. Ela mostra se o contrato é cumprível, onde há operação entre entidades arbitrárias e qual é o slot mais pesado possível. Se ninguém consegue escrever essa tabela, o cluster vai escrevê-la em produção, com `CROSSSLOT`.
+
+**A chave mais quente, e o que acontece com dez vezes mais tráfego nela.** Não a média por shard. Se a resposta é "ela sozinha satura um primário", o plano de escala precisa ter o remédio dela (cache local, cópias, fatiamento) antes de ter o número de shards.
+
+**O plano para mover slots e para perder um shard.** Quem faz o resharding, com qual ferramenta, em quantos lotes, com qual plano de volta (o plano do GitLab é um bom modelo). E qual é a configuração de cobertura: se um shard inteiro cair, o sistema perde uma fatia ou tudo? A resposta certa depende do dado, mas precisa ser uma decisão, não o padrão herdado.
+
+E uma decisão de staff que vale para a organização, não para um sistema: **cobrar o contrato antes de precisar do cluster.** Cluster mode com um shard, ou um validador de cross-slot nos testes, custa quase nada hoje e transforma o dia da escala numa operação, não num projeto de reescrita. Sem isso, o time acumula `MULTI` entre entidades, `SCAN` de limpeza e `SELECT` por anos, e descobre todos no mesmo fim de semana.
+
+## Para aprofundar
+
+- [Redis cluster specification](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/), Redis. Slots, hash tags, `MOVED`, `ASK`, `TRYAGAIN`, `MIGRATE`, detecção de falha e as garantias de escrita. Leitura obrigatória antes de pôr o cluster no caminho crítico.
+- [Scale with Redis Cluster](https://redis.io/docs/latest/operate/oss_and_stack/management/scaling/), Redis. Parâmetros de configuração, inclusive cobertura total e leitura com o cluster em falha.
+- [Atomic slot migration with Redis 8.4](https://redis.io/blog/atomic-slot-migration/), Redis, 2026, e [Atomic slot migration](https://valkey.io/topics/atomic-slot-migration/), Valkey. O jeito novo de mover slots, nos dois projetos.
+- [Client-side caching reference](https://redis.io/docs/latest/develop/reference/client-side-caching/), Redis. O remédio mais forte contra chave quente de leitura, com as armadilhas documentadas.
+- [Migration to Redis Cluster](https://blog.houzz.com/migration-to-redis-cluster/), Houzz, 2017. Da partição funcional ao cluster, com o primeiro resharding contado sem enfeite.
+- [Redis development guidelines](https://docs.gitlab.com/development/redis/), GitLab. Como um produto grande ensina os próprios desenvolvedores a viver dentro do contrato de slots.
+- [Migration at Scale: Moving Marketing Cloud Caching from Memcached to Redis](https://engineering.salesforce.com/?p=8004), Salesforce. Chave quente num cluster de verdade, e o cache local como remédio.
+- [Scaling Valkey or Redis OSS (Cluster Mode Enabled) clusters](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/scaling-redis-cluster-mode-enabled.html), AWS. Resharding online e as limitações com itens grandes.
