@@ -4,9 +4,11 @@
  *
  * É uma simplificação didática em passos discretos (cada passo é um instante):
  * - Retirada atômica (LPOP): cada pedido remove um ID; dois pods nunca recebem o mesmo.
- * - Ler e depois remover (dois comandos): os pods que agem no mesmo passo leem a
- *   cabeça da lista; cada remoção só "chega antes" da leitura do próximo pod com
- *   50% de chance. Quem lê antes da remoção recebe o mesmo ID (duplicado).
+ * - Ler e depois remover (dois comandos, ex.: LINDEX e depois LPOP): cada pod lê a
+ *   cabeça e usa o valor lido; depois remove a cabeça, seja ela qual for. A remoção
+ *   de um pod só "chega antes" da leitura do próximo com 50% de chance. Quem lê
+ *   antes da remoção recebe o mesmo ID (duplicado), e cada pod remove um item: o
+ *   item removido sem ter sido entregue vira lacuna (ID perdido).
  * - Recarga: ao atingir o gatilho, começa uma recarga que leva `refillSteps`
  *   passos e completa a lista até a capacidade.
  */
@@ -29,6 +31,8 @@ export interface BufferStats {
   delivered: number;
   duplicates: number;
   misses: number;
+  /** IDs removidos do buffer sem terem sido entregues a ninguém (lacunas). */
+  lost: number;
   refills: number;
   minLevel: number;
 }
@@ -62,7 +66,7 @@ export function initialState(config: BufferConfig): BufferState {
     refillLeft: null,
     step: 0,
     pods: Array.from({ length: config.pods }, () => ({ kind: 'idle' as const })),
-    stats: { delivered: 0, duplicates: 0, misses: 0, refills: 0, minLevel: config.capacity },
+    stats: { delivered: 0, duplicates: 0, misses: 0, lost: 0, refills: 0, minLevel: config.capacity },
   };
 }
 
@@ -91,6 +95,7 @@ export function advance(state: BufferState, config: BufferConfig, random: () => 
     }
   } else {
     let cursor = 0;
+    let removals = 0;
     const taken = new Map<number, number[]>();
     for (const pod of active) {
       const id = buffer[cursor];
@@ -99,12 +104,15 @@ export function advance(state: BufferState, config: BufferConfig, random: () => 
         continue;
       }
       taken.set(id, [...(taken.get(id) ?? []), pod]);
+      removals++;
       if (random() < 0.5) cursor++; // a remoção deste pod chegou antes da próxima leitura
     }
     for (const [id, readers] of taken) {
       readers.forEach((pod) => (pods[pod] = { kind: 'got', id, duplicate: readers.length > 1 }));
     }
-    buffer.splice(0, taken.size);
+    // Cada pod que leu também remove um item; o que sai sem ter sido entregue se perde.
+    const removed = buffer.splice(0, removals);
+    stats.lost += removed.filter((id) => !taken.has(id)).length;
   }
 
   for (const result of pods) {

@@ -1,0 +1,48 @@
+---
+title: Redis em Sistemas Distribuídos
+description: Muito além do GET e do SET. Atomicidade, coordenação, filas, locks e o que o Redis promete, e não promete, quando algo falha.
+draft: true
+items:
+  - title: Por que um thread só é a vantagem
+    level: S
+    summary: Execução serial, atomicidade de graça e o comando lento que trava todo mundo.
+  - title: Atômico não é transacional
+    level: S+
+    summary: MULTI/EXEC, WATCH, Lua, Functions e o que acontece sem rollback.
+  - title: Estruturas como primitivas de coordenação
+    level: S
+    summary: INCR, SPOP, sorted sets, HyperLogLog e bitmaps resolvendo problemas de sistema.
+  - title: Filas no Redis
+    level: S+
+    summary: List, Stream ou Pub/Sub, e o que cada um perde ou duplica.
+  - title: Rate limiting de verdade
+    level: S+
+    summary: Token bucket, janela deslizante e GCRA, e o que fazer quando o limitador cai.
+  - title: Lock distribuído
+    level: Staff
+    summary: Eficiência ou correção, Redlock, a pausa que quebra o lock e o fencing token.
+  - title: 'O buffer de IDs, parte 1: o desenho'
+    level: S+
+    summary: Um pool de IDs consumido por muitos pods, com retirada atômica e recarga no gatilho.
+    slug: redis-buffer-de-ids
+  - title: 'O buffer de IDs, parte 2: como falha'
+    level: Staff
+    summary: Failover que devolve IDs, recarga em dobro, lacunas e como se defender.
+  - title: Idempotência e dinheiro
+    level: S+
+    summary: Onde o Redis ajuda e onde só o banco garante.
+  - title: O que o Redis promete quando cai
+    level: S+
+    summary: RDB, AOF, replicação assíncrona, WAIT e a janela de perda.
+  - title: Cluster na prática
+    level: S+
+    summary: Hash slots, hash tags, chaves quentes e o que se perde ao escalar.
+  - title: Postmortems que ensinam
+    level: Staff
+    summary: Incidentes reais com Redis e o que eles dizem sobre dependência crítica.
+  - title: Redis, Valkey ou outro em 2026
+    level: Staff
+    summary: Licenças, forks e serviços gerenciados na hora de escolher.
+---
+
+O Redis costuma entrar no sistema como cache e ficar como peça de coordenação: contadores, filas, locks, limites de taxa, reservas. Esta série mostra por que ele é tão bom nisso, onde estão as arestas e como decidir quando ele basta e quando não.

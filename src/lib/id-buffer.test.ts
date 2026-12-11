@@ -34,6 +34,12 @@ test('ler e depois remover: com concorrência, o mesmo ID vai para mais de um po
   const { state, delivered } = run({ ...DEFAULT_CONFIG, pods: 8, demand: 1, atomic: false }, 300);
   assert.ok(state.stats.duplicates > 0);
   assert.ok(new Set(delivered).size < delivered.length);
+  // Cada duplicata remove um item a mais da lista: um ID que ninguém recebeu.
+  assert.ok(state.stats.lost > 0);
+});
+
+test('retirada atômica não perde IDs', () => {
+  assert.equal(run({ ...DEFAULT_CONFIG, pods: 8, demand: 1 }, 300).state.stats.lost, 0);
 });
 
 test('ler e depois remover com um só pod não duplica: o problema é a concorrência', () => {

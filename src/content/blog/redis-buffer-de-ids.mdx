@@ -1,0 +1,305 @@
+---
+title: 'O buffer de IDs no Redis, parte 1: o desenho'
+description: 'Um pool de IDs numéricos consumido por muitos pods: por que gerar antes, qual estrutura usar, por que a retirada precisa ser um comando só e como calcular a hora de recarregar.'
+date: 2026-12-11
+tags: ['Redis', 'Sistemas Distribuídos', 'Concorrência']
+series: redis-sistemas-distribuidos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import IdBufferSim from '../../components/sim/IdBufferSim.astro';
+
+Na empresa onde trabalho temos um buffer de IDs numéricos no Redis. Um processo é responsável por manter esse buffer, e muitos consumidores, cada um rodando num pod (a unidade em que o Kubernetes executa uma cópia do serviço), pegam IDs dele. Cada ID precisa ir para um único consumidor: esse é o controle de concorrência do desenho. Quando o processo mantenedor vê que o buffer chegou no nível de 60% da capacidade, ele recarrega, para garantir uma quantidade mínima de IDs. "Nível de 60%" admite duas leituras: o que ainda resta ou o que já foi consumido. Neste artigo uso "resta": recarregar com 60% restantes é recarregar cedo.
+
+A partir daqui uso um desenho de referência, que serve para explicar. Do caso real, conto só o que está acima.
+
+Contado assim, parece pouca coisa: um estoque compartilhado, um jeito de tirar, um jeito de repor. Mas cada palavra desse parágrafo esconde uma decisão. Por que não pedir o número ao banco na hora? Qual estrutura do Redis guarda o estoque? Por que 60%, e não 20% ou 90%? E de onde vêm os números que o mantenedor coloca no buffer, sem que dois mantenedores coloquem os mesmos?
+
+Esta parte 1 trata do desenho, do que faz o buffer funcionar num dia normal, e termina com um mapa de onde ele quebra. A parte 2 (em breve) aprofunda cada falha.
+
+## O problema: um número, um dono
+
+Esqueça o Redis por um minuto. Você tem vários processos e cada um precisa de um número que nenhum outro vai usar: o número de um pedido, de um documento, de uma linha que vai para outro sistema.
+
+Com um processo só, bastaria uma variável e um `+1`. Com vários, o `+1` vira corrida. Dois processos leem 41, os dois somam 1, os dois usam 42. Alguém precisa ser a autoridade que entrega o número, e a entrega precisa ser indivisível: o número sai inteiro para você ou não sai.
+
+O banco de dados já faz esse papel. Uma sequência do PostgreSQL entrega números distintos mesmo sob concorrência; a [documentação](https://www.postgresql.org/docs/current/functions-sequence.html) diz que `nextval` é atômico e que cada sessão recebe um valor distinto. Ela também avisa duas coisas que costumam surpreender. O valor não volta se a transação abortar, então quedas e rollbacks deixam buracos. E, com a opção `CACHE` maior que 1, cada sessão reserva um bloco de números na memória: os [valores continuam distintos](https://www.postgresql.org/docs/current/sql-createsequence.html), mas deixam de sair em ordem global, e o que sobra no bloco quando a sessão termina vira buraco. Repare que isso já é um pequeno buffer de IDs, embutido no banco. Mesmo com `CACHE 1`, a ordem dos números não é a ordem em que as transações confirmam: quem pegou o 42 pode gravar depois de quem pegou o 43.
+
+Então por que alguém tiraria essa tarefa do banco? Os motivos que aparecem nos desenhos públicos são três.
+
+O primeiro é custo por requisição. Um `LPOP` no Redis (o comando que remove o primeiro item de uma lista e o devolve) também é uma ida e volta pela rede, então o ganho não é "sair da rede". O ganho é trocar uma operação num banco transacional, que disputa conexões e recursos com todo o resto da aplicação, por um comando simples num servidor em memória feito para isso.
+
+O segundo é desacoplar a disponibilidade. Se cada ID depende do banco, banco fora do ar significa nenhum ID, e nenhum ID costuma significar nenhuma escrita. Um estoque já reservado dá autonomia por um tempo.
+
+O terceiro é o formato. Se o ID precisa ser numérico, caber em 64 bits ou seguir a sequência que outro sistema espera, várias alternativas saem da mesa de cara.
+
+## As alternativas
+
+Antes de se apegar ao buffer, olhe o que mais resolve o problema.
+
+O Flickr publicou em 2010 os [Ticket Servers](https://code.flickr.net/2010/02/08/ticket-servers-distributed-unique-primary-keys-on-the-cheap/): um MySQL dedicado só a gerar números, com dois servidores, um configurado para gerar ímpares (`auto-increment-increment = 2`, `auto-increment-offset = 1`) e outro pares (offset 2). Como os espaços nunca se cruzam, os dois não precisam conversar. O autor resumiu: "It's not particularly elegant, but it works shockingly well for us". No mesmo ano, o Twitter publicou o [Snowflake](https://github.com/twitter-archive/snowflake/tree/snowflake-2010), que gera IDs de 64 bits sem consultar ninguém: 41 bits de tempo em milissegundos, 10 de identificador da máquina e 12 de sequência. O preço é depender do relógio e garantir que duas máquinas nunca usem o mesmo identificador; se o relógio volta, o Snowflake se recusa a gerar IDs até o tempo passar do último emitido.
+
+O UUID versão 7, padronizado na [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562.html) em maio de 2024, tem 128 bits, com 48 bits de timestamp em milissegundos na frente para manter as inserções agrupadas no índice do banco. Se o sistema aceita um ID de 128 bits e opaco, é provavelmente a resposta mais barata de todas, porque cada processo gera o seu sem rede.
+
+O desenho público mais próximo do buffer é o [Leaf](https://tech.meituan.com/2017/04/21/mt-leaf.html), do Meituan-Dianping (2017). Uma tabela guarda, por tipo de negócio, o maior ID já reservado (`max_id`) e o tamanho de cada reserva (`step`). Cada servidor reserva um segmento inteiro com um `UPDATE max_id = max_id + step` e distribui os números da memória, voltando ao banco uma vez a cada `step` IDs. E a Asana contou em maio de 2026 [como reconstruiu a alocação de IDs](https://asana.com/inside-asana/how-asana-built-resilient-id-allocation): IDs inteiros sequenciais vindos de um banco central, alocados em blocos, com um Redis por cluster Kubernetes onde um processo dedicado, o Redis Monitor, mantém um estoque de blocos que cobre 24 horas. O Leaf é o modelo de reserva por segmentos; a Asana é a que mais se parece, na forma, com o caso que abriu o artigo: um estoque compartilhado no Redis, mantido por um processo dedicado.
+
+| Opção | Onde acontece a coordenação | Forma do ID | Custo principal |
+|---|---|---|---|
+| Sequência do banco | No banco, a cada ID | Inteiro crescente | Uma operação no banco por ID; banco como dependência |
+| Ticket servers | Na divisão do espaço (ímpar/par) | Inteiro | Mais um banco para operar |
+| Snowflake | No relógio e no id da máquina | Inteiro de 64 bits, ordenado no tempo | Relógio confiável e atribuição de id de máquina |
+| UUIDv7 | Em lugar nenhum | 128 bits, opaco | Tamanho e formato |
+| Segmento por servidor (Leaf) | No banco, a cada segmento | Inteiro crescente | IDs previsíveis; pico de latência quando o segmento acaba (sem o buffer duplo); com o banco fora, o segmento se esgota. Buracos quando um servidor morre (análise minha) |
+| Buffer compartilhado no Redis | No banco na recarga, no Redis na retirada | O que a fonte gerar | Mais uma peça, com modos de falha próprios |
+
+Uma pergunta natural: se o Leaf funciona com segmentos na memória de cada servidor, por que colocar um Redis no meio? A minha análise é que pods são efêmeros. Eles reiniciam a cada deploy, a cada escala para baixo, a cada falha de saúde, e cada pod que morre leva embora o que sobrou do seu segmento. O desperdício em si só pesa se o espaço de IDs for pequeno (32 bits, por exemplo) ou se houver exigência de sequência sem buracos; com 64 bits, mil números perdidos por deploy são irrelevantes. A dor real é a rajada do deploy: todos os pods novos pedem segmento ao banco ao mesmo tempo, justamente no momento em que o sistema já está mais instável. Um estoque compartilhado concentra as reservas num processo só e deixa o pod sem estado. A própria Asana usa as duas coisas, em camadas: um estoque local em memória no servidor de alocação, depois o Redis e, por último, o banco.
+
+## O desenho de referência
+
+O buffer tem duas operações: tirar um ID, que acontece em muitos pods ao mesmo tempo, e repor um lote, que acontece num processo só (ou deveria).
+
+### Qual estrutura
+
+**Lista, com `RPUSH` para repor e `LPOP` para tirar.** O lote entra no fim e os IDs saem do começo, na ordem em que foram gerados. O [`LPOP`](https://redis.io/docs/latest/commands/lpop/) remove e devolve o primeiro elemento e responde nulo quando a lista não existe (lista vazia, no Redis, é chave inexistente). Desde a versão 6.2 aceita um `count` para tirar vários de uma vez.
+
+```text
+RPUSH ids 1001 1002 1003 1004 1005
+LPOP ids          # "1001"
+LPOP ids          # "1002"
+LLEN ids          # 3
+```
+
+**Conjunto, com `SADD` e `SPOP`.** O [`SPOP`](https://redis.io/docs/latest/commands/spop/) remove e devolve um membro aleatório, então a ordem se perde. Em troca, o conjunto recusa valor repetido: uma recarga que tente inserir um número que ainda está no buffer não cria duplicata ali dentro. A proteção acaba aí. Um número que já foi entregue e volta numa recarga errada entra de novo sem reclamação.
+
+**Contador, com `INCR`.** Se você só quer um número crescente, um contador atômico no Redis basta e dispensa o estoque. O buffer existe quando os IDs precisam vir de uma fonte de verdade fora do Redis, ou seja, de um lugar durável que decide quais números já foram reservados, normalmente um banco. Um contador que mora só no Redis é tão durável quanto o Redis.
+
+**Stream com grupo de consumidores.** A [documentação de Streams](https://redis.io/docs/latest/develop/data-types/streams/) garante que, dentro de um grupo, cada mensagem vai para um consumidor diferente, e guarda a mensagem como pendente até o consumidor confirmar com `XACK`. Serve quando você precisa saber se o trabalho terminou. Um ID não precisa de confirmação, precisa de dono único; é maquinário demais.
+
+Daqui em diante uso a lista, que é a estrutura mais simples de explicar e a que o simulador mostra.
+
+### Um comando, um ID
+
+O Redis executa os comandos de uma instância um de cada vez. Num único primário (a instância que aceita escritas; as réplicas copiam dela), quando dois pods mandam `LPOP` no mesmo instante, um é executado inteiro e depois o outro. O primeiro leva o 1001, o segundo leva o 1002. Não existe um intervalo entre ler o primeiro elemento e removê-lo em que outro cliente possa entrar, porque ler e remover são o mesmo comando.
+
+A garantia, portanto, vem de a leitura e a remoção acontecerem num comando só, e não da lista em si. A lista é só onde os números esperam.
+
+### O erro de ler e depois remover
+
+Agora uma versão que parece equivalente. O pod primeiro olha qual é o próximo ID com `LINDEX`, que lê um elemento pela posição sem removê-lo, usa esse valor e depois remove a cabeça da lista:
+
+```text
+LINDEX ids 0      # pod A lê "1001" e vai usar o 1001
+LINDEX ids 0      # pod B lê "1001" e também vai usar o 1001
+LPOP ids          # pod A remove "1001"
+LPOP ids          # pod B remove "1002", que ninguém recebeu
+```
+
+Os dois pods saem com o 1001, e o 1002 desaparece sem dono: uma duplicata e uma lacuna no mesmo lance, sem nenhum erro em lugar nenhum. Cada comando fez exatamente o que prometia. O defeito está em o pod usar o valor que o `LINDEX` leu. Se o pod B usasse o que o próprio `LPOP` devolveu (o 1002), não haveria duplicata; mas aí o `LINDEX` não serviria para nada.
+
+É um erro fácil de cometer: basta querer "conferir" o ID antes de consumir. Uma transação `MULTI`/`EXEC` em volta não conserta, porque o valor lido antes do `MULTI` já pode estar velho quando o `EXEC` roda. A [documentação de transações](https://redis.io/docs/latest/develop/using-commands/transactions/) mostra a forma correta desse padrão com `WATCH`, que faz o `EXEC` falhar se a chave mudou, e o preço é repetir a operação até dar certo. Para tirar a cabeça de uma lista, o `LPOP` já resolve.
+
+O simulador abaixo mostra a diferença. Ele é uma simplificação didática: o tempo anda em passos, em cada passo cada pod pede um ID com 60% de chance, e no modo **Ler e depois remover (dois comandos)** cada pod lê a cabeça, usa o valor lido e depois remove a cabeça, seja ela qual for; a remoção de um pod só chega antes da leitura do próximo com 50% de chance. Os números absolutos não dizem nada sobre um sistema real. O comportamento, sim. Esses 60% de demanda (a chance de cada pod pedir num passo) não têm relação com o gatilho de 60%; a coincidência é só do valor padrão.
+
+Cada passo leva 0,7 segundo, então 100 passos levam pouco mais de um minuto; se quiser ir com calma, use **Avançar um passo**.
+
+Experimente assim:
+
+1. Deixe em **Um comando atômico (`LPOP`)** e clique em **Iniciar**. **Duplicados** e **IDs perdidos** ficam em zero, com quantos pods você quiser.
+2. Clique em **Reiniciar**, troque para **Ler e depois remover (dois comandos)**, suba os **Pods** para 8 e inicie. Em poucos passos aparecem pods marcados como "duplicado" e o contador de **IDs perdidos** sobe junto: cada leitura repetida vira um número entregue duas vezes e outro removido sem dono. **Duplicados** conta cada pod que recebeu um número repetido, então um par vale 2; **IDs perdidos** conta os números removidos sem dono. Por isso o primeiro sobe mais rápido.
+3. Reinicie, ainda em **Ler e depois remover (dois comandos)**, e baixe para 1 pod. Duplicados e perdidos param. Sem concorrência não há corrida, e é por isso que esse defeito passa no teste local e aparece em produção, com várias instâncias do serviço.
+
+<IdBufferSim />
+
+## A recarga
+
+Tirar é a parte fácil. O desenho fica interessante na outra ponta: quando repor, quanto repor e de onde vêm os números. Use os botões do diagrama para seguir um ciclo.
+
+<StepDiagram
+  caption="Desenho de referência: buffer de IDs no Redis com recarga no gatilho de 60%."
+  steps={[
+    { title: 'Os pods retiram IDs', text: 'No desenho de referência, cada pod tira um ID com um único comando (por exemplo, LPOP): um comando, um ID.' },
+    { title: 'O nível chega ao gatilho', text: 'Restam 6 de 10 IDs. O processo mantenedor percebe e começa a reservar um lote novo na fonte de verdade.' },
+    { title: 'A recarga leva tempo', text: 'Enquanto o lote é reservado e enviado, os pods continuam consumindo. O que sobra acima de zero nesse intervalo é a margem que o gatilho comprou.' },
+    { title: 'O lote chega', text: 'Uma escrita só com o lote devolve a lista à capacidade. Com um gatilho baixo demais, os pods teriam encontrado a lista vazia no passo anterior.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 230" role="img" aria-label="Três pods retiram IDs de uma lista de dez posições no Redis, cada um com um único comando; quando restam seis, o processo mantenedor envia um lote novo numa escrita só e a lista volta a ficar cheia">
+    <defs>
+      <marker id="dg-arrow-ids" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    {[0, 1, 2].map((i) => (
+      <g>
+        <rect class="dg-box" x="10" y={40 + i * 60} width="90" height="36" rx="6" />
+        <text class="dg-text" x="55" y={63 + i * 60} text-anchor="middle">Pod {i + 1}</text>
+        <path class="dg-line" d={`M100 ${58 + i * 60} L186 120`} marker-end="url(#dg-arrow-ids)" />
+      </g>
+    ))}
+    <text class="dg-text dg-text--soft" x="120" y="30">um comando, um ID</text>
+    <text class="dg-text dg-text--soft" x="190" y="88">Redis · lista de IDs</text>
+    {Array.from({ length: 10 }, (_, i) => (
+      <rect class="dg-box dg-box--ghost" x={190 + i * 28} y="100" width="26" height="40" rx="4" />
+    ))}
+    {[0, 1, 2, 3].map((i) => (
+      <rect class="dg-box dg-box--solid" x={190 + i * 28} y="100" width="26" height="40" rx="4" />
+    ))}
+    {[4, 5].map((i) => (
+      <rect class="dg-box dg-box--solid" x={190 + i * 28} y="100" width="26" height="40" rx="4" data-from="1" data-to="2" />
+    ))}
+    {[6, 7, 8, 9].map((i) => (
+      <rect class="dg-box dg-box--solid" x={190 + i * 28} y="100" width="26" height="40" rx="4" data-from="1" data-to="1" />
+    ))}
+    {[4, 5, 6, 7, 8, 9].map((i) => (
+      <rect class="dg-box dg-box--solid" x={190 + i * 28} y="100" width="26" height="40" rx="4" data-from="4" />
+    ))}
+    <g data-from="2">
+      <path class="dg-line dg-line--thick" d="M357 92 L357 148" />
+      <text class="dg-text dg-text--soft" x="357" y="166" text-anchor="middle">gatilho 60%</text>
+    </g>
+    <g data-from="3">
+      <rect class="dg-box" x="520" y="96" width="112" height="48" rx="6" />
+      <text class="dg-text" x="576" y="116" text-anchor="middle">Processo</text>
+      <text class="dg-text" x="576" y="134" text-anchor="middle">mantenedor</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--dashed" d="M520 120 L474 120" marker-end="url(#dg-arrow-ids)" />
+      <text class="dg-text dg-text--soft" x="576" y="170" text-anchor="middle">lote a caminho…</text>
+      <text class="dg-text dg-text--soft" x="190" y="196">os pods continuam consumindo</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M520 120 L474 120" marker-end="url(#dg-arrow-ids)" />
+      <text class="dg-text dg-text--soft" x="576" y="170" text-anchor="middle">uma escrita só com o lote</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+No desenho de referência, o mantenedor consulta o tamanho da lista de tempos em tempos com `LLEN` e, se o nível estiver no gatilho ou abaixo, reserva um lote e o empurra com um único `RPUSH`, que aceita vários valores de uma vez. Os pods não sabem nada sobre o nível; eles só tiram.
+
+### Quanto antes recarregar
+
+Do momento em que o mantenedor percebe o gatilho até o lote chegar ao Redis passa um tempo: o intervalo até a próxima verificação, a reserva na fonte de verdade, o envio. Os pods continuam tirando IDs nesse tempo todo. Se o estoque acabar antes, eles ficam sem ID.
+
+Então o gatilho precisa cobrir o que se consome durante uma recarga:
+
+```text
+gatilho (em IDs) ≥ consumo no pico × tempo da recarga no pior caso + margem
+```
+
+As duas palavras que mais pesam são "pico" e "pior caso". Pico é a vazão (IDs por segundo) nos momentos de maior uso, e não a média do dia. Pior caso é o tempo de recarga num dia ruim, algo como o p99 (o valor abaixo do qual ficam 99% das medições), e não o tempo típico. A margem cobre o que a conta não vê, como o intervalo entre duas verificações do mantenedor.
+
+Um exemplo com números inventados só para a conta ficar concreta: consumo de pico de 500 IDs por segundo e recarga de 4 segundos no pior caso pedem 2.000 IDs no buffer quando o gatilho dispara. Dobrando por margem, 4.000. Com capacidade de 10.000, gatilho de 40%. Se a vazão dobrar num pico sazonal e ninguém mexer na configuração, a mesma conta pede 80%.
+
+O gatilho é uma quantidade de tempo disfarçada de porcentagem. Ele diz "quero que sobrem N segundos de consumo de pico quando eu começar a recarregar". Por isso a capacidade do buffer não entra na fórmula, e por isso um 60% escolhido sem a conta pode estar certo hoje e errado depois do próximo aumento de tráfego.
+
+Uma nota sobre a leitura do gatilho: aqui ele é sempre o que resta no buffer. Se o gatilho do seu sistema for "consumido", o número equivalente a 60% restantes é 40%.
+
+Volte ao simulador, no modo **Um comando atômico (`LPOP`)**, e teste a fórmula. Reinicie antes de cada teste, para os contadores não acumularem:
+
+1. Deixe tudo no padrão: **gatilho em 60%** (12 de 20 IDs), **recarga em 3 passos**, 4 pods. Rode alguns minutos de olho em **Menor nível** e **Pedidos sem ID**. Na maior parte das rodadas não falta ID, mas o menor nível encosta no zero; em simulações repetidas, mais ou menos uma rodada de 100 passos em cada oito terminou com pedidos sem ID. A conta da média fecha: 4 pods pedindo em 60% dos passos dão 2,4 IDs por passo, 7,2 em 3 passos, bem menos que 12. A do pico não fecha. O gatilho só é checado depois do consumo, então a recarga pode começar com 9 IDs na lista, e num passo ruim os 4 pods pedem ao mesmo tempo: 12 em 3 passos. Dimensionar pela média deixou a margem curta.
+2. Reinicie, baixe o **gatilho para 20%** e suba a **recarga para 6 passos**. Agora falta ID em quase toda recarga: 4 IDs de gatilho contra uns 14 de consumo médio durante a espera.
+3. Reinicie, volte para 60% e 3 passos e suba os **Pods** para 8. O consumo médio dobra para 4,8 por passo, e a recarga passa a pedir uns 14 IDs contra os 12 do gatilho. Os pedidos sem ID aparecem em praticamente toda recarga; em simulações repetidas, perto de 90 pedidos sem ID a cada 100 passos. A configuração que era quase segura deixou de ser, e quem mudou foi a vazão.
+4. Reinicie, volte para 4 pods e suba o **gatilho para 80%**. Os pedidos sem ID somem, mas olhe o contador de **Recargas**: ele sobe mais rápido. Esse é o outro lado do gatilho, logo abaixo.
+5. Se no seu sistema o 60% for "consumido", o equivalente aqui é um gatilho de 40%. Reinicie com 4 pods, 3 passos de recarga e **gatilho em 40%** (8 de 20 IDs). Os pedidos sem ID aparecem em quase toda rodada de 100 passos: a recarga começa com 8 IDs ou menos, e o consumo médio durante a espera já é 7,2.
+
+O terceiro teste é o que acontece em produção quando o time escala o serviço e esquece o buffer.
+
+### Por que 60% e não 20%, nem 90%
+
+Gatilho baixo economiza recargas e arrisca pedidos sem ID; isso o simulador já mostrou. O gatilho alto também cobra o seu preço, e é fácil esquecer dele.
+
+Se o mantenedor completa o buffer até a capacidade, o tamanho de cada lote é, no mínimo, a distância entre o gatilho e o topo (mais o que foi consumido enquanto a recarga estava a caminho). Gatilho de 90% significa lotes de 10% da capacidade: muito mais reservas na fonte de verdade, cada uma uma escrita no banco. No teste 4 do simulador, com o padrão de 4 pods, o gatilho de 80% fez cerca de 19 recargas a cada 100 passos, contra 14 ou 15 com 60%, e não faltou ID em nenhuma rodada. Além disso, um buffer sempre cheio guarda mais números no Redis, e números guardados são os que se perdem (ou, pior, voltam) quando o Redis falha, como você vai ver na próxima seção.
+
+O Leaf escolheu um extremo e explica por quê. Cada servidor guarda dois segmentos na memória, o que o artigo chama de buffer duplo: enquanto distribui um, o outro já está carregado e pronto. Segundo o artigo, quando o segmento atual já distribuiu 10% dos números e o próximo ainda não foi carregado, uma thread separada busca o próximo no banco; ou seja, ele recarrega com 90% ainda disponível. O tamanho recomendado do segmento é 600 vezes o pico de QPS (requisições por segundo), cerca de 10 minutos de consumo, e com isso, dizem os autores, o Leaf continua emitindo IDs por 10 a 20 minutos mesmo com o banco fora. A Asana foi mais longe, com 24 horas de blocos no Redis.
+
+Nenhum dos dois está dimensionando só a latência da recarga. Eles estão comprando tempo de sobrevivência sem a fonte de verdade. Antes de escolher o seu número, decida qual das duas perguntas está respondendo: "quanto a recarga demora" ou "quanto tempo eu quero aguentar com o banco fora". A segunda pede um estoque muito maior, e aceita perder mais números quando algo der errado.
+
+### Reservar a faixa na fonte de verdade
+
+Falta a pergunta mais perigosa: de onde vêm os números do lote? Se o mantenedor calcula a próxima faixa olhando o último ID que ele mesmo colocou, ou o maior ID que vê no Redis, basta existirem dois mantenedores (um deploy que subiu duas réplicas, um processo que travou e voltou) para os dois calcularem a mesma faixa e empurrarem os mesmos números.
+
+A reserva precisa ser atômica e acontecer na fonte de verdade, antes de qualquer número entrar no buffer. É o que o `UPDATE` do Leaf faz. No PostgreSQL, com `RETURNING`, reserva e leitura cabem numa instrução:
+
+```sql
+UPDATE id_allocation
+   SET max_id = max_id + 1000
+ WHERE name = 'pedido'
+RETURNING max_id;
+-- devolve, por exemplo, 58000: a faixa reservada é 57001..58000
+```
+
+Se a reserva for um contador no Redis, o equivalente é o [`INCRBY`](https://redis.io/docs/latest/commands/incrby/), que soma e devolve o valor já incrementado:
+
+```text
+INCRBY ids:reservado 1000     # devolve 58000: a faixa é 57001..58000
+RPUSH ids 57001 57002 ... 58000
+```
+
+Com a reserva atômica, dois mantenedores rodando juntos recebem faixas diferentes e o buffer ganha dois lotes: sobra, não duplicata. Só que repare nas duas linhas acima. **Reservar é atômico. Reservar e empurrar não é.** Um mantenedor que reserva a faixa e morre antes do `RPUSH` deixa um buraco do tamanho do lote: aqueles mil números estão marcados como reservados na fonte de verdade e nunca chegam a ninguém. Para a maioria dos sistemas, buraco é aceitável; a sequência do banco também tem. Se não for aceitável para o seu, você precisa registrar a faixa reservada e quem a reservou, para que outro processo termine o trabalho.
+
+E o contador no Redis tem um limite claro: ele é tão durável quanto o Redis. Se a reserva e o estoque moram na mesma instância, uma perda de dados leva os dois juntos. Por isso o Leaf e a Asana deixam a reserva num banco.
+
+## Onde isso quebra
+
+Tudo até aqui vale num dia normal. A parte 2 (em breve) trata de cada falha em detalhe; aqui vai o mapa, para você já saber onde olhar.
+
+- **Failover que devolve IDs.** Failover é a promoção de uma réplica a primário quando o primário cai. A [replicação do Redis](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/) é assíncrona por padrão, e a própria documentação avisa que escritas confirmadas podem se perder num failover. Se o primário entrega um ID com `LPOP` e cai antes de a réplica receber essa remoção, a réplica promovida ainda tem o ID na lista e vai entregá-lo de novo. Aqui a garantia "um ID, um dono" deixa de valer, porque ela só existia dentro de um único primário. Minha sugestão, que não é do caso real e fica para a parte 2: uma restrição de unicidade no banco que consome o ID como última barreira e, após um failover, descartar o buffer e recarregar a partir de uma faixa nova.
+- **Reinício com persistência fraca.** Com persistência só por RDB (uma foto do conjunto de dados tirada em intervalos), a [documentação](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/) avisa que uma parada sem desligamento correto perde os últimos minutos de escrita. O buffer volta ao estado da foto, com IDs que já foram entregues depois dela: duplicatas. Com AOF (um registro de cada escrita, gravado em disco) na configuração padrão, `appendfsync everysec`, a janela cai para cerca de um segundo, mas não some: no exemplo inventado de 500 IDs por segundo, são até umas 500 retiradas que podem voltar depois de uma queda. Sem persistência nenhuma, o buffer volta vazio; e se o contador de reserva também estiver nesse Redis, ele volta a zero e reemite faixas inteiras.
+- **Despejo de chaves.** Se o Redis do buffer é o mesmo do cache, a [documentação de eviction](https://redis.io/docs/latest/develop/reference/eviction/) é clara: ao bater o limite de memória (`maxmemory`), o Redis remove chaves conforme a política escolhida. Com LRU (remove as menos usadas recentemente), a lista quente raramente é a vítima, mas com `allkeys-random`, tráfego baixo ou um TTL (prazo de validade) na chave ela pode ser, sem aviso. A recomendação principal é uma instância dedicada ao buffer; a própria documentação sugere separar instâncias quando cache e dados persistentes dividem o mesmo Redis. Se precisar dividir, as políticas `volatile-*` só despejam chaves com TTL e poupam a lista, desde que ela não tenha TTL. A política `noeviction` não apaga nada e devolve erro a comandos que acrescentam dados, mas numa instância compartilhada isso vale também para o cache, que passa a receber erro ao escrever com a memória cheia. E repare no efeito sobre o buffer: com a memória cheia, é o `RPUSH` do mantenedor que falha. Alerte sobre esse erro, ou o buffer seca em silêncio.
+- **O mantenedor é um ponto único de falha.** Se ele para, ninguém percebe de imediato: o buffer vai secando e o primeiro sintoma é o pedido sem ID. Precisa de alerta sobre a idade da última recarga e sobre o menor nível, e de um substituto à espera. Esse substituto precisa de um lock ou de eleição de líder (um protocolo para o grupo decidir quem manda) que não deixe os dois agirem ao mesmo tempo; e, se um dia deixar, a reserva atômica na fonte de verdade é o que transforma dois mantenedores em sobra, e não em duplicata.
+- **O pod recebe nulo.** Lista vazia é um estado normal, não uma exceção rara. O pod precisa de um plano: esperar com recuo exponencial, ou cair para a fonte de verdade com limite. A Asana faz o segundo, com no máximo uma requisição concorrente ao banco por pod do serviço de alocação, e até manda de propósito uma pequena parte do tráfego direto ao banco no dia normal, para o caminho de emergência não apodrecer. Um dos itens da conclusão deles resume: "Cache is an Optimization, Not a Dependency".
+- **Lacunas na ponta do consumidor.** Um pod que tira um ID e morre antes de usá-lo deixa um buraco. Um pod que tira 100 de uma vez com `LPOP ids 100` e morre deixa cem.
+
+## Do tamanho do seu problema
+
+Antes de qualquer Redis, a pergunta é: isso é um problema para o meu volume? Na maioria dos sistemas não é.
+
+**O mais simples.** `nextval` de uma sequência do banco que você já tem, ou UUIDv7 gerado no próprio processo, se o formato permitir. Custo de infraestrutura adicional: zero. Custo de operação: nenhum além do banco. Não sei quantos `nextval` por segundo o seu banco aguenta no seu hardware, e não confie em número de blog para isso: meça, com a sua carga, olhando o p99 da operação que pega o ID.
+
+**O meio-termo.** Segmentos reservados por processo, no estilo Leaf: uma tabela, um `UPDATE ... RETURNING`, uma faixa na memória de cada pod. Ou simplesmente `CACHE` na sequência, que faz algo parecido dentro do banco. Sem peça nova; o custo é código e testes, e os buracos a cada reinício de pod. No Leaf os segmentos ficam num serviço de IDs dedicado; a versão embutida em cada pod é o padrão conhecido como hi/lo, que ORMs como o Hibernate oferecem pronto.
+
+**A escala.** Buffer compartilhado no Redis, com mantenedor. O custo aqui é quase todo de operação e de gente: uma instância de Redis dedicada (ou pelo menos com a lista protegida de eviction), com réplica e persistência pensadas para isso, um processo mantenedor com alerta de nível, um plano para o pod que recebe nulo e alguém que entenda tudo isso às três da manhã. O valor da instância gerenciada depende do provedor e da região; consulte a tabela de preços do seu, na data em que for decidir.
+
+Sinais de que é hora de subir um degrau:
+
+- O p99 da operação que pega o ID, medido em produção, passa a comer uma fatia relevante do orçamento de latência da requisição.
+- Janelas de manutenção ou quedas do banco viram janelas sem escrita, e o negócio não aceita mais isso.
+- A sequência aparece como ponto de disputa nas métricas do banco, sob a sua carga real.
+
+E o sinal para descer: se ninguém consegue mostrar um desses três com dado, o buffer é complexidade sem problema.
+
+## Quando usar e quando evitar
+
+Use um buffer compartilhado de IDs quando:
+
+- O formato do ID está fixo (numérico, 64 bits, sequencial ou herdado de outro sistema) e trocar o formato custa mais que operar o buffer. Foi, em essência, o argumento da Asana para não migrar para algo como o Snowflake: sair de um sistema sequencial de mais de uma década custaria meses e exigiria proteção contra colisão com os IDs já emitidos.
+- A fonte de verdade não pode estar no caminho de cada requisição, por custo ou por disponibilidade.
+- Você tem pods efêmeros demais para segmentos por processo fazerem sentido.
+- Você já opera Redis com persistência, alerta e plano de falha.
+
+Evite quando:
+
+- Um UUIDv7 ou um Snowflake atendem ao formato. Gerar localmente é sempre mais simples que manter estoque compartilhado.
+- O volume cabe na sequência do banco, que é o caso da maioria.
+- Um ID duplicado causa dano grave (dinheiro, documento fiscal, identidade) e não existe uma restrição de unicidade no banco como última barreira. O buffer tira a corrida do caminho normal, mas failover e reinício ainda podem devolver números.
+
+## Como decidir (visão staff)
+
+A pergunta que eu faria numa revisão de desenho é: "o que acontece com o negócio se dois registros receberem o mesmo número?". Se a resposta for "a inserção bate na chave única, falha e o cliente tenta de novo", o buffer pode ser simples e o banco é a rede de proteção. Se for "duas notas fiscais com o mesmo número", o buffer precisa de muito mais cuidado, ou nem deveria ser o mecanismo.
+
+Depois, eu pediria a conta do gatilho por escrito: consumo de pico, tempo de recarga no pior caso, margem. Um gatilho sem conta pode estar certo, mas ninguém sabe quando deixa de estar. Não sei como o 60% do caso real foi escolhido. Se eu estivesse revisando, perguntaria: qual consumo de pico e qual tempo de recarga ele cobre? Gosto de ver o gatilho expresso em tempo ("quando a recarga começa, o buffer guarda N segundos de consumo de pico") e de um alerta sobre o menor nível do dia, que avisa antes do primeiro pedido sem ID.
+
+Terceiro, onde a faixa é reservada. Se a resposta envolve "o mantenedor sabe qual foi o último", há uma corrida escondida. E se a reserva mora no mesmo Redis do estoque, a durabilidade do sistema inteiro é a do Redis.
+
+Por último, o que o pod faz quando o Redis não responde. Se a resposta é "nada funciona", o buffer deixou de ser otimização e virou dependência, com todos os modos de falha de uma dependência.
+
+## Para aprofundar
+
+- [Leaf: 美团点评分布式ID生成系统](https://tech.meituan.com/2017/04/21/mt-leaf.html), Meituan-Dianping, 2017. Segmentos com buffer duplo, a regra de 600 vezes o pico de QPS e as fraquezas do modelo. Em chinês; a tradução automática dá conta.
+- [How Asana Built A Resilient ID Allocation System](https://asana.com/inside-asana/how-asana-built-resilient-id-allocation), Asana, 2026. Blocos em Redis por cluster, três camadas de alocação e proteção do banco.
+- [Ticket Servers: Distributed Unique Primary Keys on the Cheap](https://code.flickr.net/2010/02/08/ticket-servers-distributed-unique-primary-keys-on-the-cheap/), Flickr, 2010. Curto e ainda atual.
+- [twitter-archive/snowflake](https://github.com/twitter-archive/snowflake/tree/snowflake-2010), Twitter, 2010. O README explica o formato e a proteção contra relógio voltando.
+- [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562.html), IETF, 2024. UUIDs, incluindo a versão 7.
+- PostgreSQL: [funções de sequência](https://www.postgresql.org/docs/current/functions-sequence.html) e [CREATE SEQUENCE](https://www.postgresql.org/docs/current/sql-createsequence.html), para buracos, `CACHE` e ordem.
+- Redis: [`LPOP`](https://redis.io/docs/latest/commands/lpop/), [`SPOP`](https://redis.io/docs/latest/commands/spop/), [`INCRBY`](https://redis.io/docs/latest/commands/incrby/), [transações](https://redis.io/docs/latest/develop/using-commands/transactions/), [persistência](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/) e [eviction](https://redis.io/docs/latest/develop/reference/eviction/).

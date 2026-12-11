@@ -5,6 +5,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Séries "System Design: o método" e "Redis em Sistemas Distribuídos" criadas como rascunho, com os primeiros artigos revisados criticamente: O que a entrevista de System Design avalia, Estimativa de guardanapo e O buffer de IDs, parte 1 (com diagrama em passos e simulador). O simulador agora conta os IDs perdidos no modo de dois comandos.
 - Diagramas e simuladores: `ui/StepDiagram` (diagrama em passos com Anterior/Próximo; sem JavaScript mostra tudo em lista), classes `.dg-*` para SVG em preto e branco e o simulador `sim/IdBufferSim` (buffer de IDs no Redis: retirada atômica vs. dois comandos, gatilho e tempo de recarga), com lógica testada em `src/lib/id-buffer.ts`. Vitrine em `/design-system/`.
 - Plano editorial: séries técnicas propostas (Mensageria e eventos, Entrega segura, APIs, System Design método e projetos clássicos, Redis) e mapas de referências em `docs/curadoria/`.
 - Posts: "Neste artigo" no início (seções do texto, quando há 3 ou mais) e link por seção nos títulos, para ler em partes e compartilhar trechos.
