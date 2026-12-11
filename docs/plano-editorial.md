@@ -77,6 +77,17 @@ Nasce da experiência do autor como fundador: quem trabalha numa empresa grande 
 ### 16. System Design na Era da IA
 O System Design clássico é necessário, mas não basta: cada vez mais software tem IA no caminho do valor. A série trata de como desenhar sistemas conectados à IA com a mesma robustez (custo, latência, avaliação, falha, governança) e de como construir a cultura de engenharia em volta disso. Usa os InfoQ Trends Reports de arquitetura (e como os itens se moveram ano a ano) e o Technology Radar como bússola, sempre com evidência de produção. A perspectiva para 2027 vai na descrição, não no título (ano no título envelhece rápido). Roteiro a definir pelo dossiê (`docs/curadoria/serie-16-system-design-era-ia/`). **Decisão (2026-12-11): a série 6 é absorvida pela 16** (os oito temas da 6 são o núcleo da 16); a série 5 segue como o aprofundamento em padrões internos de agentes; o caso 12 da série 13 (aplicação com LLM) continua como estudo de caso.
 
+### 17. Bancos de Dados para Quem Decide (aprovada em 2026-12-11)
+Pedido do autor: SQL ou NoSQL de forma pragmática, madura e segura, com prós e contras reais e custo; muita gente vai para o MongoDB sem saber que o Postgres trabalha com JSONB. Roteiro em `src/content/series/bancos-de-dados.md` (17 artigos, S a Staff); dossiês em `docs/curadoria/serie-17-bancos-de-dados/`. Liga com a série 15 ("Postgres para quase tudo": esta série mostra quando sair dele), a 9 (Outbox e CDC na persistência poliglota) e a 10 (migração expand/contract fica lá). **Sobreposição a decidir:** Replicação e Sharding da série 2 cobrem o mesmo chão que "Escalar o relacional" e "Sharding e SQL distribuído"; recomendação: a série 2 fica com o conceito (modelos de replicação, consistent hashing, CAP) e esta com a prática por banco, cada uma linkando a outra.
+
+### Temas novos propostos (2026-12-11, a aprovar)
+Para quem quer chegar a staff com conhecimento profundo, sem série que cubra hoje:
+- **Multi-tenancy em SaaS:** silo, pool ou híbrido, vizinho barulhento, isolamento de dados e custo por cliente (Staff).
+- **Multi-região e recuperação de desastre:** RPO e RTO por produto, ativo-passivo e ativo-ativo, e o custo de cada nove (Staff).
+- **Capacidade e desempenho:** conta de guardanapo, lei de Little, latência de cauda, teste de carga que prevê alguma coisa (S+ a Staff).
+- **Autorização em sistemas distribuídos:** RBAC, ABAC e ReBAC (modelo Zanzibar), onde a decisão mora e como falha (S+).
+- **Privacidade e LGPD na arquitetura:** dado pessoal no evento, no log e no backup, eliminação de verdade e crypto-shredding (S+).
+
 **Princípio transversal (vale para todas as séries técnicas):** todo artigo de ferramenta ou padrão tem a seção "Do tamanho do seu problema": a opção mais simples e barata que resolve, a opção de escala, o custo aproximado de cada uma (com data da tabela de preços) e o sinal de troca. Nos projetos clássicos (série 13), cada caso mostra a versão inicial com pouco recurso antes da versão em escala.
 
 ### Interação e animação
@@ -99,6 +110,6 @@ Referência de qualidade: https://designed-to-scale.vercel.app/ (curso interativ
 
 ## Ordem de publicação
 
-Técnicas primeiro (decisão de 2026-12-11): 12 → 14 → 9 → 13 (cada caso entra quando os blocos de que depende existirem) → 10 → 11; depois 5 → 3 → 6 → 1 → 2 → 4. A série 8 fica em rascunho, com pendências do autor. A 7 entra quando houver material próprio. Escrita em paralelo, publicação uma série por vez.
+Técnicas primeiro (decisão de 2026-12-11): 12 → 14 → 9 → 15 → 17 → 13 (cada caso entra quando os blocos de que depende existirem) → 10 → 11; depois 5 → 3 → 6 → 1 → 2 → 4. A série 8 fica em rascunho, com pendências do autor. A 7 entra quando houver material próprio. Escrita em paralelo, publicação uma série por vez.
 
 O material de entrada (ex.: designed-to-scale.vercel.app) é iniciante; a régua aqui é sênior a staff: números, trade-offs, como falha e casos reais públicos verificados.
