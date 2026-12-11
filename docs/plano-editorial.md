@@ -42,11 +42,11 @@ Contexto como produto (`AGENTS.md`) · Especificar antes de gerar · Revisar có
 ### 8. Engenharia Staff+ Hoje
 Do código ao problema (S) · Pensar como produto (S) · Decidir sob incerteza (S+) · Escrever para decidir (S+) · Influência sem autoridade (S+) · Priorização e ambiguidade (S+) · Verificação na era da IA (S+) · Conversas difíceis, partes 1 e 2 (S+) · Alinhamento de expectativas (S+) · Tornar o trabalho visível (S+) · Liderança técnica dentro do time (S+) · Liderança técnica entre times (Staff) · Impacto e negócio (Staff) · Multiplicar o time (Staff) · Carreira Staff+ e Principal (Staff). Nasce da experiência do autor, com casos reais anonimizados. Roteiro em `src/content/series/engenharia-staff-hoje.md` (rascunho).
 
-## Séries propostas (2026-12-11, aguardam decisão)
+## Séries técnicas novas (aprovadas em 2026-12-11)
 
 Nascem da análise de infográficos que circulam no LinkedIn (REST vs eventos, conceitos de microsserviços, Kafka vs RabbitMQ, flag/canary/blue-green, roadmap de System Design, roadmap de agentes). Os infográficos servem de mapa do que o mercado discute, não de fonte: vários simplificam demais ou estão desatualizados, e essas lacunas viram ganchos dos artigos.
 
-### 9. Mensageria e Arquitetura Orientada a Eventos (proposta: primeira série técnica)
+### 9. Mensageria e Arquitetura Orientada a Eventos
 Substitui o artigo único "Orientada a eventos" da série 1 e absorve o Transactional Outbox da série 2.
 - **Fundamentos:** Síncrono ou assíncrono: o que muda de verdade (S) · Fila, tópico e log (S) · Comando, evento e documento: nomes, intenção e dono (S) · Os três sabores de evento: notificação, transferência de estado e event sourcing (S+)
 - **Garantias:** Semânticas de entrega e o mito do "exatamente uma vez" (S+) · Idempotência e deduplicação (S+) · Ordenação, partições e chave (S+) · Falhas: retry, backoff, DLQ, mensagem venenosa e backpressure (S+) · Publicar sem perder: dual write, Outbox e CDC (Staff)
@@ -68,7 +68,10 @@ O que a entrevista avalia, por nível (S) · Do enunciado aos requisitos: funcio
 Cada caso em uma ou duas partes, aplicando o método da série 12 e linkando os blocos das séries 2, 3, 9 e 11. Cada caso tem pelo menos um diagrama animado ou simulador.
 Encurtador de URL (S) · Rate limiter distribuído (S) · Notificações (S+) · Chat (S+) · Feed de notícias (S+) · Busca e autocompletar (S+) · Streaming de vídeo (S+) · Localização e corridas (S+) · Métricas e alertas (S+) · Armazenamento chave-valor distribuído (Staff) · Pagamentos (Staff) · Aplicação com LLM em produção (S+)
 
-### Interação e animação (proposta)
+### 14. Redis em Sistemas Distribuídos
+Roteiro em `src/content/series/redis-sistemas-distribuidos.md`. Inclui o caso real do autor (buffer de IDs consumido por muitos pods, recarga a 60%), em duas partes.
+
+### Interação e animação
 Referência de qualidade: https://designed-to-scale.vercel.app/ (curso interativo em inglês; não copiar). Diferencial nosso: texto completo legível sem JavaScript (busca, prévia de link, leitor de tela), animação como ilha que só ensina, preto e branco por tokens, profundidade de trade-off e casos reais.
 - **Nível 1, diagrama estático em SVG** com fluxo animado por CSS. Zero JavaScript.
 - **Nível 2, diagrama em passos:** botões Anterior/Próximo e legenda por passo. Sem JavaScript, todos os passos aparecem em sequência.
@@ -88,4 +91,6 @@ Referência de qualidade: https://designed-to-scale.vercel.app/ (curso interativ
 
 ## Ordem de publicação
 
-8 → 5 → 3 → 6 → 1 → 2 → 4. A 7 entra quando houver material próprio. Cada série funciona sozinha. Uma série por vez.
+Técnicas primeiro (decisão de 2026-12-11): 12 → 14 → 9 → 13 (cada caso entra quando os blocos de que depende existirem) → 10 → 11; depois 5 → 3 → 6 → 1 → 2 → 4. A série 8 fica em rascunho, com pendências do autor. A 7 entra quando houver material próprio. Escrita em paralelo, publicação uma série por vez.
+
+O material de entrada (ex.: designed-to-scale.vercel.app) é iniciante; a régua aqui é sênior a staff: números, trade-offs, como falha e casos reais públicos verificados.
