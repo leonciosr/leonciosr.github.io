@@ -74,6 +74,7 @@ items:
   - title: Consistência eventual na experiência do usuário
     level: S+
     summary: Ler o que acabou de escrever, estados intermediários e a tela que mente.
+    slug: consistencia-eventual-na-experiencia-do-usuario
   - title: 'Observar sistemas assíncronos: lag, correlação e tracing'
     level: S+
     summary: Idade da mensagem, consumer lag e seguir uma requisição que atravessa filas.

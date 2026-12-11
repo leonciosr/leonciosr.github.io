@@ -1,0 +1,337 @@
+---
+title: 'Consistência eventual na experiência do usuário: a tela que mente'
+description: 'Quando o caminho de escrita é assíncrono, a tela precisa separar a cópia atrasada do trabalho que ainda não aconteceu. As garantias de sessão traduzidas para produto, as técnicas da mais barata à mais cara e como decidir o que o usuário precisa ver na hora.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'Arquitetura', 'Produto']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Volte à loja online de eletrônicos do [artigo sobre coreografia e orquestração](/blog/coreografia-ou-orquestracao/). Pedidos grava o pedido e publica `OrderPlaced` pela [outbox](/blog/outbox-e-cdc/); Pagamento, Estoque e os outros reagem. A área "Meus pedidos" do app não lê da tabela de Pedidos: lê de uma projeção (uma cópia dos dados montada para a tela, alimentada pelos eventos), que um consumidor mantém atualizada. O exemplo, como nos outros artigos da série, é hipotético, montado com peças comuns. Aqui o Pagamento é um passo do fluxo por evento, como naquele artigo. O [artigo sobre síncrono e assíncrono](/blog/sincrono-ou-assincrono/) defendeu autorizar o cartão na própria requisição sempre que der; quando dá, o "Pago" vem na resposta do checkout e parte dos problemas abaixo some. Ficam os casos em que não dá (Pix, boleto, cartão com verificação extra, a empresa que processa o cartão demorando a responder), e é neles que a loja precisa do evento.
+
+Numa noite de promoção, o consumidor da projeção fica 40 segundos atrás. Ninguém errou: é o [pico que vira acúmulo](/blog/sincrono-ou-assincrono/). Três coisas acontecem na mesma hora.
+
+Uma cliente fecha a compra de um fone, vê "Pedido recebido" e toca em "Ver meus pedidos". A lista não tem o fone. Ela volta ao carrinho, que ainda mostra o item (o carrinho também é limpo por evento), e compra de novo. O app gera uma chave de idempotência nova, porque é uma intenção nova, e a [deduplicação](/blog/idempotencia-e-deduplicacao/) não tem o que fazer. São dois pedidos e duas autorizações no cartão.
+
+Outro cliente acompanha o pedido dele. A tela diz "Pago". Ele puxa para atualizar e a tela diz "Aguardando pagamento". Ele puxa de novo e volta a "Pago". Ele abre um chamado perguntando se foi cobrado duas vezes.
+
+No painel do vendedor, o contador "pedidos hoje" mostra 1.204. Um minuto depois, 1.198.
+
+Nenhum dado se perdeu. Cada componente fez o que o contrato dele mandava. E a tela mentiu três vezes.
+
+Há uma quarta mentira, de outra natureza, que nem depende da fila. Uma cliente paga com Pix, o app recebe o `202` e mostra um check verde com "Pago". O Pix só será pago quando ela abrir o app do banco, e às vezes nunca. A tela não leu nada atrasado: previu um resultado que ninguém tinha decidido.
+
+A tese deste artigo é esta: **a consistência eventual não é um defeito a esconder; é um intervalo que a tela precisa desenhar. E há dois intervalos diferentes que costumam ser tratados como um só. Na cópia atrasada, o fato já aconteceu no dono do dado e uma cópia ainda não sabe; aí, quem agiu não pode depender da cópia para ver o que fez. No trabalho por fazer, o fato ainda não aconteceu; aí não existe leitura que resolva, porque não há o que ler, e a tela precisa mostrar um estado com nome, idade e prazo. A tela que mente quase sempre trata um caso como se fosse o outro.**
+
+A convenção da série vale aqui: o que tem link vem da fonte citada; o que não tem é leitura minha.
+
+## Duas esperas que parecem uma
+
+O vocabulário de consistência foi apresentado no [artigo sobre consistência por operação](/blog/consistencia-por-operacao/), com a réplica atrasada de um Postgres. Num sistema orientado a eventos, a mesma palavra "eventual" cobre duas situações que pedem respostas opostas.
+
+**A cópia atrasada.** O pedido 123 existe na tabela de Pedidos desde o commit. A projeção "Meus pedidos" não sabe disso porque o `OrderPlaced` ainda está na fila. O mesmo vale para a réplica de leitura, para o índice de busca, para o cache e para o painel do vendedor: são cópias, e cópias se atrasam. O atraso tem duas ordens de grandeza muito diferentes. Uma réplica do Aurora, segundo a [AWS](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Replication.html), costuma ficar bem abaixo de 100 ms, e esse atraso cresce quando há muita escrita. Uma projeção alimentada por fila herda o atraso do relé da outbox, do broker e do consumidor, e num acúmulo isso vira minutos.
+
+**O trabalho por fazer.** O pedido 123 foi pago com Pix. Até a cliente abrir o app do banco e pagar, o estado verdadeiro do pedido é "aguardando pagamento". Não há cópia atrasada nenhuma: o dono do dado diz exatamente isso. O mesmo acontece quando a empresa que processa o cartão (o gateway de pagamento) não responde a tempo e o pagamento fica "processando" (o caso que o [artigo sobre idempotência e dinheiro](/blog/redis-idempotencia-e-dinheiro/) resolveu com uma regra de tela que vale reler), ou quando a nota fiscal depende de um provedor externo.
+
+As duas esperas pedem coisas diferentes:
+
+| O que o usuário vê | Que espera é | O que resolve |
+|---|---|---|
+| "Meus pedidos" sem o pedido que ele acabou de fazer | Cópia atrasada | Quem agiu lê do dono, ou carrega a versão que precisa ver |
+| Contador do painel que diminui | Cópia atrasada (cópias diferentes a cada leitura) | Nunca mostrar algo mais velho do que já foi mostrado |
+| "Aguardando pagamento" logo depois do Pix | Trabalho por fazer, e é verdade | Mostrar o estado com nome, prazo e o que fazer |
+| "Pago" e depois "Aguardando pagamento" | Depende: pode ser a tela fingindo um resultado ou cópias fora de ordem | Nunca prever um resultado que um terceiro decide; e nunca voltar no tempo |
+
+A tela mente de dois jeitos simétricos: trata trabalho por fazer como se fosse cópia atrasada (o check verde do Pix, "daqui a pouco vai estar pago") ou trata cópia atrasada como ausência (o pedido existe, a lista diz que não, e a cliente age com base nisso).
+
+Repare que só a primeira linha da tabela é o famoso "ler o que eu escrevi". É a mais conhecida e a mais fácil. As outras três são as que chegam ao atendimento.
+
+## As garantias de sessão, em linguagem de produto
+
+Os nomes que a indústria usa para isso vêm de um artigo de 1994, [*Session Guarantees for Weakly Consistent Replicated Data*](https://www.cs.cornell.edu/courses/cs734/2000FA/cached%20papers/SessionGuaranteesPDIS_1.html), de Douglas Terry e colegas do Xerox PARC, escrito para o Bayou, um sistema de dados replicados para usuários de computação móvel. O que torna o artigo atual é que cada garantia nasce de uma pessoa confusa, não de um teorema. Um usuário troca a senha e, no login seguinte, é recusado, porque o servidor consultado ainda não recebeu a troca. Um calendário atualizado a partir de cópias diferentes mostra reuniões que aparecem e somem. Uma resposta num fórum chega a um leitor antes da mensagem que ela responde.
+
+O artigo define uma **sessão** como a sequência de leituras e escritas feitas durante a execução de uma aplicação. Não é transação: não há atomicidade nem isolamento. É a experiência de uma pessoa ao longo do tempo. E propõe quatro garantias. Traduzo cada uma para a loja.
+
+**Ler o que eu escrevi** (*read your writes*). Se uma leitura vem depois de uma escrita na mesma sessão, ela enxerga a escrita. Na loja: depois de comprar, "Meus pedidos" mostra o pedido. Depois de trocar o endereço, a tela de entrega mostra o endereço novo.
+
+**Leituras monotônicas** (*monotonic reads*). Uma leitura posterior nunca enxerga menos do que uma anterior enxergou. Na loja: o status que já mostrou "Pago" não volta a "Aguardando pagamento"; o contador que mostrou 1.204 não mostra 1.198, a não ser que pedidos tenham sido cancelados de fato.
+
+**Escritas seguem leituras** (*writes follow reads*). Uma escrita feita depois de uma leitura é ordenada depois das escritas que aquela leitura enxergou. Na loja: o cliente vê "Pago" e pede o cancelamento. Esse cancelamento precisa ser processado por alguém que sabe do pagamento; se ele chegar a um serviço que ainda não viu `PaymentAuthorized`, o pedido é cancelado sem estorno, e a autorização fica presa no cartão. É o mesmo tipo de buraco que abriu o [caso da nota recusada](/blog/coreografia-ou-orquestracao/).
+
+**Escritas monotônicas** (*monotonic writes*). As escritas de uma sessão são aplicadas na ordem em que a sessão as fez. Na loja: o cliente troca o endereço de entrega duas vezes em dez segundos, porque errou o número na primeira. Se as duas mudanças viram mensagens e são processadas fora de ordem, o endereço final é o errado. O [artigo sobre ordenação e partições](/blog/ordenacao-particoes-e-chave/) explica quando isso acontece; ninguém vê erro nenhum.
+
+Dois detalhes do artigo de 1994 valem mais do que as definições.
+
+O primeiro: **o estado da garantia mora no cliente**. No desenho do Bayou, um gerente de sessão, no código do cliente, guarda o conjunto das escritas feitas e das leituras vistas (comprimidos em vetores de versão) e só aceita um servidor que já tenha pelo menos aquilo. Os servidores não guardam nada por sessão. Isso é exatamente o que um app moderno precisa e com frequência esquece: a "sessão" não é o pod que atendeu a última requisição, é o navegador ou o celular da pessoa. A documentação do [Azure Cosmos DB](https://learn.microsoft.com/en-us/azure/cosmos-db/consistency-levels) (atualizada em abril de 2026), que tem um nível chamado justamente "sessão" e cita o artigo de Terry, deixa a consequência explícita: a cada escrita o cliente recebe um token de sessão e o envia nas leituras; sem o token (não escreveu naquela partição, ou foi recriado), a leitura é eventual. Num backend sem estado, "o cliente do SDK" é o processo do servidor: se o token fica na memória de um pod e a próxima requisição cai em outro, a garantia some sem aviso. O token precisa viajar até o navegador e voltar.
+
+O segundo: **as garantias custam disponibilidade, mas pouca**. O artigo reconhece que exigir uma garantia restringe quais servidores podem atender a sessão, e espera que o efeito seja pequeno na prática. E mostra que dá para acrescentá-las a um sistema eventual sem torná-lo fortemente consistente. É a mensagem central deste texto: você não precisa de consistência forte para o sistema inteiro para a tela parar de mentir; precisa das garantias certas para a pessoa certa.
+
+## O pedido, passo a passo
+
+O diagrama segue o pedido 123 da primeira cliente, com a projeção 40 segundos atrás. Os três primeiros passos mostram a mentira; os três últimos, o conserto que proponho na próxima seção: a resposta da escrita carrega o pedido e a versão dele, o app guarda o que fez e mescla com a lista, a projeção só avança e avisa quando aplicou.
+
+<StepDiagram
+  caption="A cliente compra, a projeção está 40 segundos atrás e a lista lida dela não tem o pedido. O conserto não espera a fila: o app guarda o pedido devolvido pela escrita, com a versão, e a projeção avisa quando alcança."
+  steps={[
+    { title: 'O checkout grava no dono', text: 'O app envia o pedido. Pedidos grava o pedido 123 na versão 1 e a linha da outbox no mesmo commit, e responde 201 com o pedido inteiro: id, status e versão.' },
+    { title: 'A projeção está atrás', text: 'O relé publica OrderPlaced, mas o consumidor da projeção está 40 segundos atrás por causa do pico. Na tabela de Pedidos, o 123 existe; na projeção, ainda não.' },
+    { title: 'A tela lê da projeção', text: 'O app abre Meus pedidos, que lê da projeção. A lista não tem o 123. A cliente conclui que a compra falhou e compra de novo, com uma chave de idempotência nova: dois pedidos.' },
+    { title: 'O conserto: o app guarda o que fez', text: 'Com o 201 em mãos, o app guarda o pedido 123 na versão 1 e mescla com a lista da projeção. A projeção ainda não tem a versão 1, então o app mostra o 123 a partir do que guardou, com o status que o dono informou.' },
+    { title: 'Pagamento confirmado: versão 2', text: 'Pagamento confirma (o Pix foi pago, por exemplo) e Pedidos grava o 123 como pago, versão 2, e publica o evento. A projeção ainda está atrás. O app continua mostrando a versão 1, que é a melhor coisa que ele sabe, sem inventar o pagamento.' },
+    { title: 'A projeção alcança e avisa', text: 'A projeção aplica as versões 1 e 2 e, só depois de aplicar, avisa o app (por SSE, por exemplo) que o 123 está na versão 2. O app relê, recebe pago e descarta a cópia local. Uma resposta antiga que chegue atrasada, com versão 1, é ignorada.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 320" role="img" aria-label="Um app, o serviço de Pedidos, dono do dado, e a projeção Meus pedidos, alimentada por eventos com 40 segundos de atraso. O app grava o pedido 123 em Pedidos e recebe 201 com a versão 1. A projeção ainda não tem o pedido, e a lista lida dela vem vazia. No conserto, o app guarda o pedido devolvido e o mescla com a lista. Pagamento leva o pedido à versão 2 no dono. Por fim a projeção aplica a versão 2 e avisa o app, que passa a mostrar o pedido pago.">
+    <defs>
+      <marker id="dg-arrow-ce-ux" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="10" y="135" width="120" height="50" rx="6" />
+    <text class="dg-text" x="70" y="165" text-anchor="middle">App do cliente</text>
+
+    <rect class="dg-box" x="260" y="15" width="180" height="95" rx="8" />
+    <text class="dg-text" x="350" y="38" text-anchor="middle">Pedidos (dono)</text>
+    <rect class="dg-box dg-box--ghost" x="275" y="52" width="150" height="40" rx="4" />
+
+    <rect class="dg-box" x="260" y="205" width="180" height="95" rx="8" />
+    <text class="dg-text" x="350" y="228" text-anchor="middle">Projeção</text>
+    <rect class="dg-box dg-box--ghost" x="275" y="242" width="150" height="40" rx="4" />
+
+    <path class="dg-line dg-line--dashed" d="M350 110 L350 203" marker-end="url(#dg-arrow-ce-ux)" />
+
+    <g data-from="1" data-to="4">
+      <text class="dg-text dg-text--mono" x="350" y="77" text-anchor="middle">123 · v1</text>
+    </g>
+
+    <g data-from="1" data-to="5">
+      <text class="dg-text dg-text--mono" x="350" y="267" text-anchor="middle">sem o 123</text>
+    </g>
+
+    <g data-from="1" data-to="1">
+      <path class="dg-line dg-line--thick" d="M130 148 L258 62" marker-end="url(#dg-arrow-ce-ux)" />
+      <text class="dg-text dg-text--soft" x="362" y="162">outbox, fila</text>
+      <text class="dg-text dg-text--soft" x="460" y="50">201 + pedido 123</text>
+      <text class="dg-text dg-text--soft" x="460" y="68">versão 1</text>
+    </g>
+
+    <g data-from="2" data-to="5">
+      <text class="dg-text dg-text--soft" x="362" y="162">40 s de atraso</text>
+    </g>
+
+    <g data-from="2" data-to="2">
+      <text class="dg-text dg-text--soft" x="460" y="240">OrderPlaced espera</text>
+      <text class="dg-text dg-text--soft" x="460" y="258">na fila</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--dashed" d="M130 175 L258 258" marker-end="url(#dg-arrow-ce-ux)" />
+      <text class="dg-text dg-text--soft" x="460" y="240">Meus pedidos: vazio</text>
+      <text class="dg-text dg-text--soft" x="460" y="258">ela compra de novo</text>
+    </g>
+
+    <g data-from="4" data-to="5">
+      <text class="dg-text dg-text--soft" x="70" y="208" text-anchor="middle">guarda 123 · v1</text>
+    </g>
+
+    <g data-from="4" data-to="4">
+      <path class="dg-line dg-line--dashed" d="M130 175 L258 258" marker-end="url(#dg-arrow-ce-ux)" />
+      <text class="dg-text dg-text--soft" x="460" y="240">projeção sem a v1:</text>
+      <text class="dg-text dg-text--soft" x="460" y="258">app mescla o local</text>
+    </g>
+
+    <g data-from="5">
+      <rect class="dg-box dg-box--solid" x="275" y="52" width="150" height="40" rx="4" />
+      <text class="dg-text dg-text--on dg-text--mono" x="350" y="77" text-anchor="middle">123 · v2 · pago</text>
+    </g>
+
+    <g data-from="5" data-to="5">
+      <text class="dg-text dg-text--soft" x="460" y="50">pagamento confirmado</text>
+      <text class="dg-text dg-text--soft" x="460" y="68">grava a versão 2</text>
+    </g>
+
+    <g data-from="6">
+      <rect class="dg-box dg-box--solid" x="275" y="242" width="150" height="40" rx="4" />
+      <text class="dg-text dg-text--on dg-text--mono" x="350" y="267" text-anchor="middle">123 · v2 · pago</text>
+      <text class="dg-text dg-text--soft" x="362" y="162">alcançou</text>
+      <path class="dg-line" d="M258 248 L132 178" marker-end="url(#dg-arrow-ce-ux)" />
+      <text class="dg-text dg-text--soft" x="70" y="208" text-anchor="middle">mostra 123 · v2</text>
+      <text class="dg-text dg-text--soft" x="460" y="240">aplicou a v2:</text>
+      <text class="dg-text dg-text--soft" x="460" y="258">avisa o app</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+A razão de o aviso sair da projeção, e não de um consumidor qualquer do evento de pagamento, está em "Como falha em produção".
+
+## As técnicas, da mais barata à mais cara
+
+É a ordem em que eu as consideraria: as primeiras resolvem a maior parte dos casos com quase nenhum custo.
+
+### 1. Devolver o recurso na resposta da escrita
+
+A técnica mais barata é a mais esquecida: o `POST` que cria o pedido responde `201` com o pedido inteiro (identificador, itens, status e versão), e a tela seguinte é desenhada a partir dessa resposta, não de uma nova leitura. A resposta vem de quem acabou de fazer o commit, o dono do dado. Ela é, por definição, o que a cliente escreveu. O mesmo `201` é a hora de limpar o carrinho no app, sem esperar o evento.
+
+Quando a operação não termina na requisição, o mesmo raciocínio vale para o híbrido que o [artigo sobre síncrono e assíncrono](/blog/sincrono-ou-assincrono/) descreveu: `202 Accepted` com o endereço de status. O endereço de status deve ler do dono: é a tela que a pessoa encara enquanto espera, e a última que pode estar atrasada.
+
+O limite: vale para a tela seguinte. Se a cliente navega para a lista, fecha o app ou troca de aparelho, a resposta ficou para trás.
+
+### 2. Ler do dono o que é da própria pessoa, ou por uma janela depois de escrever
+
+O [artigo sobre consistência por operação](/blog/consistencia-por-operacao/) já mostrou as duas variantes para uma réplica do Postgres: ler sempre do primário as telas da própria pessoa, ou marcar na sessão o instante da última escrita e mandar as leituras ao primário por alguns segundos. Num sistema com projeções, o "primário" é o serviço dono (Pedidos), e a pergunta é se ele aguenta a carga das telas pessoais. "Meus pedidos" de um cliente é uma consulta indexada por cliente; na maioria das lojas, o dono aguenta com folga.
+
+A variante da janela tem um defeito que, num sistema assíncrono, pesa mais do que num banco: **ela é calibrada no atraso normal e falha no atraso do pico**. Uma janela de 5 segundos cobre uma réplica a 100 ms, não uma projeção a 40 segundos no pico, quando mais gente está comprando.
+
+O caso público mais didático de como resolver isso sem janela de tempo é do Facebook, descrito no artigo [Scaling Memcache at Facebook](https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf) (NSDI 2013). O cenário é um usuário que atualiza os próprios dados numa região que não é a mestre, com a replicação atrasada; a requisição seguinte, diz o artigo, poderia confundi-lo se a mudança estivesse faltando. A solução é um marcador remoto: antes de escrever, o servidor grava um marcador na região local dizendo "este dado pode estar velho aqui"; a escrita vai à região mestre levando junto a ordem de apagar o marcador, que só chega à região local pelo próprio fluxo de replicação. Enquanto o marcador existir, quem não acha o dado no cache é mandado buscá-lo na região mestre, em vez de preencher o cache com a cópia atrasada da região local. O artigo é franco sobre o custo: "we explicitly trade additional latency when there is a cache miss, for a decreased probability of reading stale data" (trocamos, de forma explícita, latência a mais quando o dado não está em cache por uma probabilidade menor de ler dado velho). E sobre o limite: modificações concorrentes da mesma chave podem apagar um marcador antes da hora, o que eles consideram raro na prática.
+
+O que torna o marcador superior à janela é quem decide quando ele expira: a própria replicação. Se ela atrasa 40 segundos, o marcador dura 40 segundos. É a ideia da técnica seguinte, só que sem número de versão.
+
+### 3. Versão mínima: "leia de onde quiser, desde que já tenha a minha versão"
+
+A generalização é carregar a versão junto. A escrita devolve uma versão; a leitura seguinte diz "preciso de pelo menos esta"; quem atende verifica se já chegou lá e, se não chegou, espera um pouco, lê do dono ou avisa que o dado é provisório. É o token de sessão do Cosmos DB, é o vetor de versões do Bayou, e hoje existe pronto em vários bancos:
+
+- **PostgreSQL 19**, lançado em [19 de novembro de 2026](https://www.postgresql.org/about/news/postgresql-19-released-3449/), trouxe o comando [`WAIT FOR LSN`](https://www.postgresql.org/docs/19/sql-wait.html). A aplicação guarda a posição do log de escrita (o LSN, a posição no WAL, o registro em que o Postgres anota cada mudança) depois do commit no primário; na réplica, antes da leitura, executa `WAIT FOR LSN '...' WITH (TIMEOUT '200ms', NO_THROW)`. Com `NO_THROW`, em vez de erro, o comando devolve `success`, `timeout` ou `not in recovery` (a conexão caiu num primário, por exemplo depois de um failover). Só `success` autoriza ler da réplica; nos outros dois casos a aplicação lê do primário. Duas restrições pegam quem usa ORM: o comando precisa ser de nível superior (não roda dentro de função, procedimento ou bloco `DO`) e não pode rodar numa transação que já tem snapshot (a fotografia do banco que a transação tira na primeira consulta), nem depois de um comando que segurou travas; a documentação recomenda emiti-lo fora de um bloco de transação ou como o primeiro comando dele. Para a posição a guardar, o exemplo da documentação usa `pg_current_wal_insert_lsn()`, porque `synchronous_commit` pode estar desligado. Antes da versão 19, a mesma ideia exigia comparar a posição na mão com `pg_last_wal_replay_lsn()`, como o artigo de consistência por operação mostrou. Uma ressalva honesta: em dezembro de 2026, o comando tem semanas de vida em produção; eu esperaria as primeiras versões de correção antes de apostar uma tela de checkout nele.
+- **Aurora MySQL**, com o encaminhamento de escrita ligado (*write forwarding*, em que a réplica recebe a escrita e a repassa ao escritor), oferece o parâmetro [`aurora_replica_read_consistency`](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-mysql-write-forwarding-consistency.html). Em `SESSION`, a sessão enxerga as próprias mudanças, e a consulta espera a replicação se preciso; no exemplo da documentação, o `SELECT` logo depois do `INSERT` levou 0,37 segundo, contra praticamente zero no modo eventual. É uma amostra, não um benchmark, mas mostra o preço: a consulta espera a replicação.
+- **Cosmos DB**, no nível de sessão, faz isso por você, desde que o token chegue à leitura (o cuidado da seção anterior).
+- **DynamoDB** é o contraexemplo útil. A [documentação](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html) oferece leitura forte com `ConsistentRead` na tabela, pelo dobro do preço da eventual, mas não nos índices secundários globais (as cópias da tabela organizadas por outra chave), que só leem de forma eventual. Se "Meus pedidos" é um índice global por cliente, nenhum parâmetro resolve; sobram as técnicas 1, 4 e 5.
+
+Numa projeção alimentada por eventos, não há LSN para esperar, mas a ideia é a mesma, e eu a construiria assim. Cada pedido tem uma **versão de negócio** no dono: um número que sobe a cada mudança de estado (criado = 1, pago = 2, enviado = 3). A versão vai em cada evento e na resposta de cada escrita. A projeção guarda, por pedido, a última versão que aplicou. A API de leitura aceita algo como `?min_version=1` para o pedido que interessa e responde com o dado e com a versão que tem. Se a projeção ainda não chegou lá, a API pode esperar um pouco (algumas centenas de milissegundos, nunca indefinidamente), buscar aquele pedido no dono, ou devolver o que tem marcado como provisório para o app mesclar.
+
+Por que versão por pedido, e não a posição do consumidor na fila? Porque a posição só tem sentido dentro de uma partição, e a [partição é decidida pela chave](/blog/ordenacao-particoes-e-chave/). Comparar "o offset 9.812 já foi processado?" entre partições é comparar números de réguas diferentes. A versão por entidade é a mesma em qualquer lugar.
+
+### 4. Merge no cliente: o app lembra o que fez
+
+A técnica 3 exige que a projeção saiba responder "ainda não cheguei lá". A técnica 4 dispensa isso, e é a que o diagrama mostrou: o app guarda as escritas recentes da própria pessoa, com a versão, e as mescla com o que a projeção devolve. Para cada pedido, vence a versão mais alta. Quando a projeção devolve uma versão igual ou maior que a guardada, a cópia local sai. E a cópia local tem validade: se em alguns minutos a projeção não alcançou, o problema não é mais de tela, é um acúmulo que alguém precisa ver.
+
+É o gerente de sessão de Terry morando no app. Dois cuidados. No celular, as escritas pendentes precisam sobreviver ao app fechado, pelo mesmo motivo que a chave de idempotência precisa: a pessoa fecha o app no metrô e abre de novo. E o merge precisa ser por identificador e versão, nunca por "acrescentar no topo da lista", ou a lista mostra o pedido duas vezes quando a projeção alcançar.
+
+O preço é lógica de dados no cliente, em cada cliente (web, Android, iOS). Por isso eu não começaria por aqui se a técnica 2 resolvesse.
+
+### 5. Nunca voltar no tempo
+
+As técnicas anteriores tratam de ler o que eu escrevi. O "Pago" que vira "Aguardando pagamento" e o contador que diminui são outra garantia, as leituras monotônicas, e a correção mais barata também é no cliente: **o app guarda a maior versão que já mostrou de cada coisa e descarta qualquer resposta mais velha.** Duas requisições de atualização em voo, a segunda chegando antes da primeira, deixam de ser um problema. Uma réplica mais atrasada que a anterior também.
+
+Para o contador do painel, que não é uma entidade com versão, a resposta carrega o progresso da própria projeção (o instante do último evento que ela aplicou, ou um número de sequência que ela mesma incrementa a cada aplicação), e o app descarta qualquer resposta com progresso menor que o último mostrado. O marcador precisa ser da projeção, e não a posição na fila, pelo motivo da técnica 3: posições de partições diferentes não se comparam. E a regra vale para o progresso, não para o número: o contador pode cair de verdade se pedidos foram cancelados, e aí a tela deve mostrar a queda.
+
+Do lado do servidor, a correção é fixar a pessoa numa mesma cópia. A Shopify descreveu como fez isso em 2021, no texto [Read Consistency with Database Replicas](https://shopify.engineering/read-consistency-database-replicas), de Thomas Saunders. O problema: consultas relacionadas, distribuídas entre réplicas com atrasos diferentes, devolviam um conjunto incoerente. A escolha foi a leitura monotônica, que o texto define como leituras sucessivas que seguem uma linha do tempo coerente, "though not necessarily reading the latest data in real time" (mesmo que não leiam o dado mais recente). A implementação: as requisições que precisam disso levam um identificador (`consistent_read_id`), e o proxy de banco (o ProxySQL) transforma esse identificador num número (um *hash*) que escolhe sempre a mesma réplica. O texto conta também o tropeço: o rebalanceamento de carga do proxy às vezes ignorava o hash e causava leituras incoerentes raras, e foi desligado para essas requisições. E registra o que recusaram: consistência causal, que exigiria software em cada réplica, porque os casos de uso não pediam tanto.
+
+A lição: monotônico é mais barato que forte, resolve a maior parte da sensação de "o sistema está louco" e pode ser opcional por requisição.
+
+Na projeção, a garantia tem um terceiro lado, que é o mais importante: **a projeção também só avança**. Se `PaymentAuthorized` (versão 2) for aplicado e depois chegar um `OrderPlaced` reprocessado (versão 1), a projeção que faz um *upsert* cego (grava por cima, criando a linha se ela não existir) grava "Aguardando pagamento" por cima de "Pago". Com a versão guardada por pedido, a regra é uma linha: aplique só se a versão do evento for maior que a guardada. Isso também resolve a duplicata, porque a mesma versão aplicada duas vezes é ignorada. E fica mais fácil se o evento carregar o estado inteiro, e não só a mudança (a transferência de estado do [artigo sobre os três sabores de evento](/blog/tres-sabores-de-evento/)): um evento de versão 2 que chega antes do de versão 1 pode criar a linha sozinho.
+
+### 6. UI otimista, com volta visível
+
+A UI otimista mostra o resultado antes da confirmação: o coração do "favoritar" fica cheio no toque. No React, o [`useOptimistic`](https://react.dev/reference/react/useOptimistic) mostra o estado otimista só enquanto a ação está em andamento; quando ela termina, a tela volta ao valor real, que, se a ação falhou, é o de antes. O aviso de erro é por sua conta, com um `try/catch`. Sem ele, o coração simplesmente esvazia, e a pessoa não sabe se tocou errado.
+
+É aqui que a distinção entre as duas esperas vira regra prática. A UI otimista é uma aposta de que o resultado já é conhecido e só falta confirmar. Isso é verdade para cópia atrasada e falso para trabalho por fazer. Eu usaria otimismo quando as três condições valem ao mesmo tempo:
+
+- o servidor aceita a operação em praticamente todos os casos (favoritar, renomear uma lista, marcar como lida);
+- desfazer é barato e a volta pode ser mostrada ("não foi possível salvar; tocar para tentar de novo");
+- nenhum terceiro decide o resultado.
+
+Pagamento falha nas três. Estoque do último item falha na terceira (outra pessoa pode levar o item). "Pedido recebido" é verdade assim que o `201` chega; "Pedido pago" é uma previsão. A tela que mostra "Pago" no `202` está apostando com o dinheiro do cliente, e quando perde a aposta produz exatamente a quarta mentira do começo do artigo: o check verde de um Pix que nunca foi pago.
+
+### 7. Estado pendente com nome, idade e prazo
+
+Para o trabalho por fazer, a técnica não é de leitura: é de modelagem. O pedido não tem dois estados (feito, não feito); tem os estados que o negócio de fato atravessa, e cada um ganha um texto que diz o que está acontecendo e o que a pessoa pode fazer:
+
+| Estado no dono | O que a tela diz | O que a pessoa pode fazer |
+|---|---|---|
+| Recebido, confirmando pagamento | "Recebemos seu pedido. Estamos confirmando o pagamento com o banco." | Esperar; nada de botão "pagar de novo" |
+| Aguardando Pix | "Falta pagar o Pix. O código vale até 21h40." | Copiar o código; cancelar |
+| Pago | "Pagamento aprovado." | Acompanhar |
+| Pagamento recusado | "O banco recusou o pagamento." | Tentar outro meio |
+| Não conseguimos confirmar | "Não conseguimos confirmar o pagamento. Confira o extrato antes de tentar de novo." | Falar com o atendimento |
+
+A última linha é a mais importante e a que mais falta. "Processando" sem prazo é uma tela que mente devagar. A regra do teto (depois de alguns minutos, a tela troca "processando" por uma mensagem que admite a dúvida) já foi defendida no [artigo sobre idempotência e dinheiro](/blog/redis-idempotencia-e-dinheiro/), junto com a razão de nunca mostrar "falhou, tente de novo" para um resultado desconhecido. E o prazo da tela precisa ser o prazo do fluxo: se o orquestrador desiste em 2 horas, como no [artigo sobre coreografia e orquestração](/blog/coreografia-ou-orquestracao/), a tela não pode prometer "em instantes".
+
+Para as cópias que todo mundo vê e ninguém escreveu (o painel do vendedor, o contador de avaliações, o estoque na página do produto), a técnica honesta é mostrar a idade: "atualizado há 40 s". Parece detalhe. É a diferença entre o vendedor que confia no painel e o que abre chamado porque o número diminuiu. E o estoque na página do produto pode ser uma estimativa, desde que a reserva no checkout seja a decisão (o mesmo argumento do artigo de consistência por operação: a busca pode errar porque a reserva não erra).
+
+### 8. Avisar quando convergiu: polling, SSE ou WebSocket
+
+Falta a tela saber quando o estado mudou. Há três jeitos, do mais simples ao mais caro de operar.
+
+**Polling.** O app pergunta de tempos em tempos (a cada 2 segundos, com intervalo crescente e teto, respeitando o `Retry-After`, o cabeçalho em que o servidor diz quanto esperar, se ele vier). É simples e não guarda conexão aberta; custa até um intervalo de atraso e requisições que voltam iguais.
+
+**SSE** (*Server-Sent Events*, um canal em que o servidor empurra mensagens para o navegador por uma conexão HTTP que fica aberta). Serve bem para status, que só vai do servidor para o cliente. O navegador reconecta sozinho, e cada mensagem pode levar um `id` para retomar de onde parou. Há uma pegadinha documentada pela [MDN](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events): sem HTTP/2, o navegador limita as conexões a 6 por domínio, somando todas as abas, e o Chrome e o Firefox marcaram isso como "não vamos corrigir". Com HTTP/2, o número de fluxos simultâneos é negociado e o padrão é 100. Um cliente com sete abas da loja abertas, num servidor só com HTTP/1.1, tem uma aba que fica esperando, e ninguém entende por quê.
+
+**WebSocket** (uma conexão de mão dupla que fica aberta). Necessário quando o cliente também manda mensagens em tempo real, o que uma tela de status raramente precisa, e custa conexões presas a um servidor e reconexão para tratar.
+
+A regra que vale para os dois últimos: **o aviso é uma dica, não a fonte.** Conexões caem, mensagens se perdem no meio da reconexão, o app vai para segundo plano. Ao reconectar, o app relê o estado pela leitura normal, com a versão. E a mensagem empurrada deve carregar a versão, para o app saber se a leitura que vai fazer já precisa refletir aquilo.
+
+## Quando usar e quando evitar garantias fortes para o usuário
+
+A pergunta que decide é uma extensão da que o [artigo sobre síncrono e assíncrono](/blog/sincrono-ou-assincrono/) fez para o caminho de escrita: **o próximo passo da pessoa depende do que ela vê agora? E o que ela faz se a tela estiver errada?**
+
+Se a tela errada leva a pessoa a repetir uma ação com custo, a decidir algo irreversível ou a desconfiar do próprio dinheiro, ela precisa de "ler o que eu escrevi", de leituras monotônicas e de estados pendentes honestos. Se só mostra um número um pouco velho, que ninguém usa para agir, eventual com a idade à vista basta.
+
+Na loja, fluxo a fluxo:
+
+| Fluxo | Se a tela estiver errada... | O que a tela precisa |
+|---|---|---|
+| Resultado do checkout | Compra de novo, paga de novo | Resposta da escrita (técnica 1) e estado pendente honesto (7) |
+| "Meus pedidos" logo depois de comprar | Compra de novo | Ler o que eu escrevi (2, 3 ou 4) |
+| Status do pedido | Chamado de "fui cobrado duas vezes?" | Leituras monotônicas (5) e estados com nome (7) |
+| Cancelar o pedido | Cancela sem estorno | Escritas seguem leituras: o cancelamento vai ao dono, com a versão que a pessoa viu |
+| Trocar o endereço duas vezes | Entrega no endereço errado | Escritas monotônicas: o app só envia a segunda depois da resposta da primeira, ou numera as escritas da sessão e o dono ignora número menor que o já aplicado. O `If-Match` (o cabeçalho HTTP que exige na escrita a versão que a pessoa viu) evita sobrescrever o que ela não viu, mas recusa a segunda a chegar, não a mais velha |
+| Estoque na página do produto | Vê disponível e a reserva recusa | Eventual, com a reserva no checkout como decisão |
+| Painel do vendedor | Desconfia do sistema | Eventual, monotônico e com a idade à vista |
+| Contador de avaliações | Nada | Eventual |
+
+Evite as garantias de sessão onde ninguém olha para a própria ação (relatórios, recomendações, contadores públicos): ali são custo sem benefício. E evite o oposto, pôr toda leitura no dono "por segurança": as projeções existem porque o dono não deveria servir todas as telas de todo mundo.
+
+## Como falha em produção
+
+Cada item tem um mecanismo, e quase todos só aparecem com carga.
+
+- **A janela de leitura no dono vence antes da projeção.** Funciona o ano inteiro e falha na noite da promoção; como o sintoma é sazonal, o time o chama de "instabilidade" (técnica 2).
+- **O aviso chega antes da projeção.** O serviço de notificações consome `PaymentAuthorized` e manda o aviso por SSE. O app relê a projeção, que ainda não aplicou o evento, e mostra "Aguardando pagamento" logo depois de a pessoa receber a notificação "pagamento aprovado". Dois consumidores do mesmo evento correm em paralelo, e o mais rápido avisa sobre o mais lento. A correção é o aviso sair da projeção depois de aplicar, ou levar a versão para a leitura exigir.
+- **A projeção que volta no tempo.** Um reprocessamento (para corrigir um bug, ou depois de restaurar um consumidor) reaplica eventos antigos com *upsert* cego, e milhares de pedidos pagos voltam a "aguardando". Sem versão guardada, só se descobre pelo atendimento.
+- **O token que fica no pod.** Funciona com uma instância de teste e falha com vinte.
+- **"Processando" eterno.** O estado pendente não tem teto, o fluxo travou (o [silêncio que não dispara nada](/blog/coreografia-ou-orquestracao/)), e a tela diz "processando" por três dias. Para o cliente, é pior que um erro.
+- **A volta silenciosa da UI otimista.** O item some do carrinho sem mensagem; o alarme é o chamado "o app apaga o que eu faço" (técnica 6).
+- **O índice que só sabe ser eventual.** "Meus pedidos" migra para um índice secundário global para aliviar a tabela, e ninguém percebe que levou junto a garantia de ler o que escreveu. Alguém otimizou uma consulta e mudou a experiência.
+- **A tela de status lida da projeção.** O endereço que o `202` devolve aponta para a projeção "porque é de onde as telas leem", e a tela que a pessoa encara esperando mudar é a mais atrasada (técnica 1).
+
+## Do tamanho do seu problema
+
+**A opção simples é não ter o problema.** Se a loja é um monolito com um Postgres, ou se Pedidos é dono do status e as telas da pessoa leem de Pedidos, quase tudo deste artigo vira três decisões: o `POST` devolve o pedido inteiro; o pedido tem estados com nome e teto; a tela de status faz polling no dono. O custo é perto de zero. Um exemplo com números inventados: 20 mil pedidos por dia, com a tela de status aberta 5 minutos em média (o Pix é o que alonga) e perguntando a cada 2 segundos nos primeiros 30 e a cada 10 depois, dão cerca de 42 leituras por pedido (15 mais 27), 840 mil por dia, uns 10 por segundo na média. Uma leitura por chave primária a essa taxa não aparece no gráfico de CPU de banco nenhum. Se a API passa por um gateway cobrado por requisição, como o HTTP API do Amazon API Gateway, os exemplos de cálculo da [página de preços](https://aws.amazon.com/api-gateway/pricing/), consultada em 11 de dezembro de 2026, usam US$ 1,00 por milhão de requisições: cerca de US$ 25 por mês para 25 milhões de leituras.
+
+**A opção de escala entra quando as telas saem do dono.** Projeções separadas (um índice de busca, uma tabela por cliente noutro banco, um índice global do DynamoDB), push por SSE ou WebSocket, versão por entidade e merge no cliente. O custo de nuvem continua pequeno: no exemplo da mesma página para us-east-1, o WebSocket do API Gateway cobra US$ 1,00 por milhão de mensagens e US$ 0,25 por milhão de minutos de conexão. Com os mesmos 20 mil pedidos, 5 minutos de tela aberta e 3 avisos por pedido, são 3 milhões de minutos e 1,8 milhão de mensagens por mês: uns US$ 0,75 mais US$ 1,80, cerca de US$ 2,55 contra os US$ 25 do polling. Dez vezes menos, e ainda assim irrelevante perto do custo de operar. O custo de verdade é outro: a versão em cada evento e em cada resposta, a projeção que só avança, a lógica de merge em três clientes, a reconexão, e a disciplina de manter isso quando o próximo time criar uma tela nova. A conta da nuvem não decide polling contra push; a operação decide.
+
+**Os sinais de troca:**
+
+- **A leitura das telas pessoais pesa no dono** (o pico de "Meus pedidos" aparece no p99 da escrita, o tempo que 99% das escritas respeitam): projeção para as telas, com uma das técnicas de ler o que eu escrevi.
+- **O atraso da projeção no pico passa da janela de leitura no dono:** trocar tempo por versão.
+- **Pares de pedidos iguais, do mesmo cliente, com menos de um minuto de diferença:** alguma tela de ler o que eu escrevi está lendo de uma cópia.
+- **Chamados de "o status mudou para trás":** faltam leituras monotônicas, no cliente ou na projeção.
+- **O polling de status virou uma fração relevante das requisições, ou a latência de "pago" na tela incomoda:** push, com o polling como reserva.
+
+Os limiares de cada sinal são do seu negócio: defina-os com o time (por exemplo, pedidos repetidos acima de 0,1% do total) e revise sempre que o atendimento reclamar antes do gráfico.
+
+## Como decidir (visão staff)
+
+O sênior escolhe a técnica certa para a tela dele. O staff cuida de que a escolha exista para todas as telas, sobreviva a outros times e seja medida.
+
+**Escreva um contrato de frescor por tela.** Para cada tela que mostra algo que a pessoa fez, ou sobre o qual ela vai agir: de onde lê, que garantia tem (ler o que escrevi, monotônica, eventual), quanto atraso tolera com número e o que mostra quando o atraso estoura. É a mesma tabela por operação do [artigo sobre consistência por operação](/blog/consistencia-por-operacao/), com uma coluna a mais: o texto da tela. Essa coluna não é do backend. É decisão de produto e design, porque "Estamos confirmando o pagamento" e "Pagamento em processamento" são promessas diferentes.
+
+**Ponha os estados intermediários no modelo de domínio, não na tela.** Se o estado "não conseguimos confirmar" não existe no dono, cada cliente (web, Android, iOS, atendimento) vai inventar o seu. Estados com nome no dono, com versão e prazo, são o que permite às telas serem honestas sem combinar entre si.
+
+**Meça a consistência como o usuário a sente.** O atraso do consumidor é a métrica de infraestrutura, e o próximo artigo da série trata dela. As métricas de produto são outras: a taxa de ações repetidas em menos de um minuto (a mesma compra, o mesmo envio), a taxa de status que voltam (uma versão menor mostrada depois de uma maior, que o próprio app pode reportar) e a idade do dado no momento em que foi exibido. A primeira é a mais barata e a mais reveladora: ela conta quantas vezes a tela convenceu alguém de que algo não tinha acontecido.
+
+**Teste com atraso de propósito.** Num ambiente de homologação, atrase o consumidor da projeção em 30 segundos e percorra os fluxos da tabela acima. Leva uma tarde e mostra, antes do cliente, cada tela que lê de onde não devia.
+
+**Faça o dono da projeção publicar o atraso dela como compromisso.** "A projeção de pedidos fica até 5 segundos atrás em 99% do tempo" é um número que as telas podem usar para decidir. Sem ele, alguém resolve com um `sleep(2)` antes de reler, a janela de tempo na forma mais frágil.
+
+E a decisão que resume as outras: quando uma tela mostra algo para quem acabou de agir, pergunte de onde ela lê e o que ela diria se a fila estivesse 40 segundos atrás. Se a resposta for "nada" ou "o que estava antes", a tela vai mentir na noite em que mais gente estiver olhando.
+
+## Para aprofundar
+
+- Douglas Terry et al., [Session Guarantees for Weakly Consistent Replicated Data](https://www.cs.cornell.edu/courses/cs734/2000FA/cached%20papers/SessionGuaranteesPDIS_1.html) (PDIS 1994). As quatro garantias, com os exemplos de pessoas confusas que as motivaram, e o desenho com o estado no cliente.
+- Rajesh Nishtala et al., [Scaling Memcache at Facebook](https://www.usenix.org/system/files/conference/nsdi13/nsdi13-final170_update.pdf) (NSDI 2013), seção sobre várias regiões. O marcador remoto e a troca explícita de latência por frescor.
+- Thomas Saunders, [Read Consistency with Database Replicas](https://shopify.engineering/read-consistency-database-replicas) (Shopify Engineering, 2021). Leitura monotônica com um identificador e hash no proxy, e o que deu errado no caminho.
+- Martin Kleppmann, *Designing Data-Intensive Applications* (O'Reilly), capítulo sobre replicação. A seção sobre os problemas do atraso de replicação trata de ler o que escreveu e de leituras monotônicas.
+- [Consistency level choices](https://learn.microsoft.com/en-us/azure/cosmos-db/consistency-levels), Azure Cosmos DB. O nível de sessão explicado por quem o oferece.
