@@ -1,0 +1,399 @@
+---
+title: 'Rate limiting de verdade: o algoritmo é a parte fácil'
+description: 'Janela fixa, janela deslizante, token bucket e GCRA comparados com números, um script atômico conferido linha a linha, e as três decisões que de fato derrubam sistemas: a chave, o que fazer quando o limitador cai e como o cliente fica sabendo.'
+date: 2026-12-11
+tags: ['Redis', 'Sistemas Distribuídos', 'APIs']
+series: redis-sistemas-distribuidos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Em 24 de outubro de 2025, a PostHog ligou um limitador de taxa (o componente que recusa requisições de quem passa de um limite, o *rate limiter*) no endpoint que avalia *feature flags*, as chaves que ligam e desligam funcionalidades nos produtos dos clientes. O limite era por endereço IP. O [postmortem público](https://posthog.com/handbook/company/post-mortems/2025-10-21-feature-flags-recurring-outages.md) conta o que aconteceu em seguida: a biblioteca enxergou todo o tráfego como vindo de um único IP, o do balanceador de carga, porque por padrão ignorava o cabeçalho `X-Forwarded-For` (onde o balanceador anota o IP original do cliente). Cerca de 97% das avaliações no mundo inteiro passaram a receber erro 429. O limitador tinha entrado como medida de proteção depois de uma queda três dias antes, e só tinha sido validado em testes direto no serviço, sem os balanceadores de produção no caminho. Não havia alerta para taxa de 429, então a detecção dependeu dos clientes: os primeiros relatos chegaram em 10 minutos, e o time só chegou à causa 62 minutos depois do início. O limitador foi desligado e o serviço voltou ao normal aos 72 minutos.
+
+Repare no que não falhou. O algoritmo contou certo. O armazenamento respondeu. A resposta 429 era a resposta certa para quem passa do limite. O que falhou foi a decisão anterior a tudo isso: **quem** estava sendo contado.
+
+Essa é a tese deste artigo. Escolher entre token bucket, janela deslizante e GCRA é a parte fácil de um limitador, e é a que ocupa quase todo texto sobre o assunto. Rate limiting de verdade é decidir o que limitar e por qual chave, o que acontece quando o próprio limitador falha, e como o cliente fica sabendo para se comportar. Vou passar pelos algoritmos com o rigor que eles merecem, porque as diferenças importam, e depois gastar o mesmo cuidado nas decisões que derrubam sistemas.
+
+O [artigo sobre estruturas como primitivas](/blog/redis-estruturas-como-primitivas/) já tratou o contador com prazo (`INCR` e `EXPIRE`) e a janela de falha que cada variante deixa. Parto dali.
+
+## Quatro perguntas antes do algoritmo
+
+Um limitador responde, para cada requisição, "passa ou não passa?". Para responder, ele precisa de quatro coisas que ninguém escreve no ticket:
+
+1. **O que está sendo protegido.** A capacidade dos seus servidores, o orçamento com um fornecedor que cobra por chamada, a justiça entre clientes que dividem a mesma infraestrutura, uma cota que o cliente comprou, ou uma defesa contra abuso (alguém testando senhas). Cada uma pede um limite diferente e, como veremos, um comportamento diferente quando o limitador cai.
+2. **Quem é contado.** A chave: IP, usuário, chave de API, tenant (a empresa cliente, num produto que atende várias), rota, ou uma combinação.
+3. **Quanto, e com que formato no tempo.** Cem por minuto não diz se o cliente pode mandar os cem no primeiro segundo. Isso é o algoritmo.
+4. **O que o cliente faz depois do não.** Se ele não sabe quando tentar de novo, tenta já, e o limitador vira gerador de tráfego.
+
+As seções seguem essa ordem invertida, do algoritmo para fora, porque é assim que o problema costuma chegar: alguém já escreveu um `INCR`.
+
+## Os algoritmos, do mais simples ao mais preciso
+
+### Janela fixa: o estouro na virada
+
+O contador por janela é o primeiro que todo mundo escreve: uma chave por cliente e por minuto (`rl:cliente:42:202612111430`), um `INCR` por requisição, prazo de validade de um minuto, recusa quando o valor passa do limite. Feito dentro de um script ou de um `MULTI`/`EXEC`, como o artigo anterior mostrou, é atômico e custa uma ida ao Redis e um inteiro por chave.
+
+O defeito está na borda. A janela não desliza: ela vira. Com limite de 100 por minuto, um cliente que manda 100 requisições às 14:30:59 e outras 100 às 14:31:00 passa todas. São 200 em menos de um segundo, o dobro do limite, e nenhum contador passou de 100. Para um limite que protege capacidade, isso importa: o seu serviço foi dimensionado para 100 por minuto daquele cliente, e recebeu o equivalente a 12 mil por minuto durante um segundo.
+
+O problema piora com muitos clientes. Todas as janelas viram no mesmo instante (o começo de cada minuto do relógio), então todos os clientes que esgotaram a cota voltam juntos. Um limitador de janela fixa sincroniza os seus clientes, e um pico a cada virada de minuto no gráfico de tráfego costuma ser isso.
+
+O diagrama compara o mesmo cliente diante de duas regras com a mesma taxa média. O eixo está em segundos, perto da virada de um minuto; a largura de cada barra é o tempo da rajada (cerca de 0,3 segundo) e a altura, o número de requisições que passaram.
+
+<StepDiagram
+  caption="Mesma taxa média, rajadas diferentes: janela fixa de 100 por minuto contra token bucket de capacidade 100 e recarga de 100 por minuto."
+  steps={[
+    { title: 'O mesmo cliente, duas regras', text: 'As duas regras permitem 100 requisições por minuto em média. Na janela fixa, o contador zera na virada do minuto, no segundo 60 (linha tracejada). No token bucket, o balde guarda até 100 fichas e ganha uma a cada 0,6 segundo.' },
+    { title: 'Rajada antes da virada', text: 'O cliente estava parado e manda 100 requisições nos 0,3 segundo que antecedem a virada do minuto. Na janela fixa, o contador vai a 100 e todas passam.' },
+    { title: 'Rajada depois da virada', text: 'O contador zerou no segundo 60. Mais 100 requisições nos 0,3 segundo seguintes e todas passam: 200 em menos de um segundo, o dobro do limite, sem nenhum contador passar de 100.' },
+    { title: 'O token bucket na mesma situação', text: 'O balde cheio deixa passar as 100 primeiras. Depois da virada, ele está vazio e só recupera uma ficha a cada 0,6 segundo: a segunda rajada é recusada quase inteira. A rajada instantânea máxima é a capacidade do balde, e não depende do relógio.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 300" role="img" aria-label="Duas linhas do tempo entre os segundos 58 e 61, em volta da virada de um minuto. Na de cima, janela fixa: uma barra de 100 requisições logo antes da virada e outra de 100 logo depois, somando 200 em menos de um segundo. Na de baixo, token bucket: a barra de 100 antes da virada passa, e depois só cerca de uma requisição passa.">
+    <text class="dg-text" x="10" y="80">Janela fixa</text>
+    <text class="dg-text dg-text--soft" x="10" y="100">limite 100/min</text>
+    <path class="dg-line" d="M150 120 L620 120" />
+    <text class="dg-text dg-text--soft" x="160" y="138" text-anchor="middle">58 s</text>
+    <text class="dg-text dg-text--soft" x="300" y="138" text-anchor="middle">59 s</text>
+    <text class="dg-text dg-text--soft" x="580" y="138" text-anchor="middle">61 s</text>
+    <path class="dg-line dg-line--dashed" d="M440 42 L440 120" />
+    <text class="dg-text dg-text--soft" x="440" y="138" text-anchor="middle">60 s</text>
+
+    <text class="dg-text" x="10" y="210">Token bucket</text>
+    <text class="dg-text dg-text--soft" x="10" y="228">capacidade 100</text>
+    <text class="dg-text dg-text--soft" x="10" y="246">recarga 100/min</text>
+    <path class="dg-line" d="M150 250 L620 250" />
+    <text class="dg-text dg-text--soft" x="160" y="268" text-anchor="middle">58 s</text>
+    <text class="dg-text dg-text--soft" x="300" y="268" text-anchor="middle">59 s</text>
+    <text class="dg-text dg-text--soft" x="440" y="268" text-anchor="middle">60 s</text>
+    <text class="dg-text dg-text--soft" x="580" y="268" text-anchor="middle">61 s</text>
+
+    <g data-from="2">
+      <rect class="dg-box dg-box--solid" x="398" y="60" width="38" height="60" />
+      <text class="dg-text" x="417" y="54" text-anchor="middle">100</text>
+    </g>
+    <g data-from="3">
+      <rect class="dg-box dg-box--solid" x="444" y="60" width="38" height="60" />
+      <text class="dg-text" x="463" y="54" text-anchor="middle">100</text>
+      <text class="dg-text" x="440" y="28" text-anchor="middle">200 em menos de 1 segundo</text>
+    </g>
+    <g data-from="4">
+      <rect class="dg-box dg-box--solid" x="398" y="190" width="38" height="60" />
+      <text class="dg-text" x="417" y="184" text-anchor="middle">100</text>
+      <rect class="dg-box dg-box--ghost" x="444" y="190" width="38" height="60" />
+      <rect class="dg-box dg-box--solid" x="444" y="248" width="38" height="2" />
+      <text class="dg-text" x="463" y="184" text-anchor="middle">≈1</text>
+      <text class="dg-text" x="150" y="292">≈100 no mesmo segundo; depois, 1 a cada 0,6 s</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+A barra tracejada vazia na linha de baixo é a segunda rajada que o token bucket recusou.
+
+### Log de janela deslizante: exato, e caro do jeito errado
+
+Para acabar com a borda, guarde o instante de cada requisição. Um sorted set por cliente, com o horário como nota: a cada requisição, apague o que ficou mais velho que a janela (`ZREMRANGEBYSCORE`), conte o que sobrou (`ZCARD`), e, se couber, adicione o instante atual (`ZADD`). A janela agora desliza de verdade: em qualquer intervalo de 60 segundos, nunca passam mais de 100.
+
+A ClassDojo [publicou esse desenho em 2015](https://engineering.classdojo.com/2015/02/06/rolling-rate-limiter), com as operações dentro de um `MULTI` para serem atômicas, e com um bônus que o contador não dá: dá para exigir uma distância mínima entre duas ações (no caso deles, não mandar duas notificações seguidas a um professor). O texto tem um detalhe que vale guardar: no desenho deles, ações bloqueadas também contam. Um cliente que insiste continua bloqueado enquanto insistir.
+
+O custo aparece em dois lugares. Memória: uma entrada por requisição dentro da janela, em vez de um número. Um limite de 10 mil por hora pode significar 10 mil membros por chave; com rejeitadas contando, mais. E CPU: o `ZREMRANGEBYSCORE` custa O(log N + M), onde M é quantas entradas ele remove. Seis anos depois, [a mesma ClassDojo contou](https://engineering.classdojo.com/2021/08/25/even-better-rate-limiting) o que viram: quanto mais rápido um cliente mandava requisições, mais trabalho o limitador tinha para limpar o conjunto dele. O texto diz que o limitador poderia de fato ajudar um único IP a executar um ataque de negação de serviço. O monitoramento avisou antes do pior, mas requisições já enfileiravam e venciam o prazo na API e no balanceador.
+
+É a lição mais importante desta seção: **um limitador cujo custo cresce com o tráfego do abusador é um amplificador do abusador.** O componente que existe para absorver o ataque passa a ser o alvo dele.
+
+O log ainda tem lugar: limites pequenos em que exatidão é o produto. Cinco tentativas de senha em 15 minutos são, no máximo, cinco entradas por chave, e aí "exatamente cinco" vale mais que "mais ou menos cinco".
+
+### Contador de janela deslizante: a aproximação que basta
+
+A troca da ClassDojo em 2021 foi para o contador deslizante: dois inteiros por cliente, um para o minuto anterior e um para o atual, e uma conta. Supondo que as requisições do minuto anterior se espalharam por igual, a parte dele que ainda está dentro da janela é proporcional ao tempo que falta para ela sair.
+
+A Cloudflare [descreveu o mesmo algoritmo em 2017](https://blog.cloudflare.com/counting-things-a-lot-of-different-things/) com um exemplo que vale refazer. Limite de 50 por minuto. O minuto anterior teve 42 requisições; o atual começou há 15 segundos e já tem 18. A janela deslizante dos últimos 60 segundos cobre 45 segundos do minuto anterior, então a estimativa é:
+
+```text
+taxa ≈ 42 × (60 − 15) / 60 + 18
+     = 42 × 0,75 + 18
+     = 49,5        → abaixo de 50, passa
+```
+
+E a pergunta que todo mundo faz: quanto essa suposição de distribuição uniforme erra? A Cloudflare mediu em 400 milhões de requisições, de 270 mil origens: 0,003% das requisições foram permitidas ou limitadas indevidamente, com diferença média de 6% entre a taxa real e a estimada. Nenhuma origem foi limitada estando abaixo do limite; três passaram estando acima, todas a menos de 15% acima. Dois cuidados ao citar o número. Ele vem do tráfego da Cloudflare, e o seu pode ser mais concentrado (o pior caso é um cliente que manda tudo no fim de cada minuto). E o armazenamento deles não era Redis: era Twemcache, um derivado do Memcached, atrás de um proxy, com uma contagem separada em cada ponto de presença (PoP, cada data center da rede deles). O algoritmo só precisa de `GET`, `INCR` e prazo de validade, o que funciona em qualquer um dos dois.
+
+Na ClassDojo, a troca levou a CPU do Redis de cerca de 40% para cerca de 1% no mesmo teste de carga. O preço, segundo eles: menos resolução e o fim da distância mínima entre ações. A solução que propõem é empilhar um segundo limite curto, como 2 por segundo junto de 100 por minuto.
+
+Um detalhe de Redis: são duas chaves por cliente (`:anterior` e `:atual`). Num Redis Cluster, um script que toca as duas só funciona se caírem no mesmo slot, a fatia do cluster que decide qual primário guarda a chave. Isso pede uma *hash tag*, o trecho entre chaves no nome que faz o cluster calcular o slot só com ele: `rl:{cliente:42}:1430` e `rl:{cliente:42}:1431`. O [artigo sobre atomicidade](/blog/redis-atomico-nao-e-transacional/) explica a regra.
+
+### Token bucket: separar a taxa da rajada
+
+O token bucket (balde de fichas) muda a pergunta. Em vez de contar o passado, ele guarda um saldo. O balde tem capacidade *b* e ganha fichas a uma taxa *r*; cada requisição gasta uma ficha; sem ficha, recusa. São dois botões independentes: *r* é a taxa sustentada, *b* é a maior rajada que você aceita. O diagrama acima mostra o efeito: com *b* = 100, o cliente parado pode mandar 100 de uma vez, e depois só o que a recarga permite, sem relógio que vire.
+
+Mas cuidado com a conta, porque o diagrama mostra só um segundo. Em qualquer janela de *W* segundos, o token bucket deixa passar até *b* + *r* × *W*. Com *b* = 100 e *r* = 100 por minuto, o cliente parado passa 100 de uma vez e mais 100 ao longo do minuto: 200 em 60 segundos, o mesmo teto da janela fixa, só que espalhado em vez de concentrado num segundo. A vantagem do balde é limitar a **rajada instantânea**, não a média da janela. Daí a regra para escolher *b*: ele é a maior rajada que o seu serviço aguenta receber de um cliente de uma vez, e não precisa ter nada a ver com o limite por minuto. Se o contrato diz "no máximo 100 por minuto" de forma estrita, use *b* bem menor que a taxa (10, por exemplo), e o teto por minuto fica em 110; se o objetivo é absorver o pico legítimo de um cliente que acorda e sincroniza, *b* maior.
+
+A implementação ingênua imagina um processo que, a cada segundo, soma fichas em milhões de baldes. A ClassDojo de 2015 descartou o token bucket exatamente por isso: recarregar milhões de baldes seria uma carga de escrita insustentável. A saída, na minha leitura, é que ninguém precisa recarregar nada: guarde o saldo e o instante da última atualização, e, quando chegar uma requisição, calcule quantas fichas o tempo decorrido teria somado. A recarga é preguiçosa, feita na leitura. O outro problema que eles apontaram (dois workers leem o mesmo saldo e os dois passam) é falta de atomicidade, e se resolve com um script, como veremos.
+
+É o que aparece nos casos públicos que li. A Stripe [descreveu em 2017](https://stripe.com/blog/rate-limiters) um token bucket em Redis como o seu limitador principal, e destaca justamente a rajada: deixar o cliente passar um pouco acima do limite num pico legítimo, como uma venda relâmpago. O API Gateway da AWS também [limita com token bucket](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-request-throttling.html), com padrão de 10 mil requisições por segundo por conta e região e um balde de 5 mil para rajadas, segundo a [página de cotas](https://docs.aws.amazon.com/apigateway/latest/developerguide/limits.html).
+
+### Leaky bucket: duas coisas com o mesmo nome
+
+O leaky bucket (balde furado) aparece com dois significados, e a confusão é comum.
+
+**Como fila.** As requisições entram num balde que esvazia a uma taxa constante; o que transborda é recusado. O efeito é suavizar: o servidor recebe um fluxo regular, e o cliente, em vez de ser recusado na rajada, espera. É o que o nginx faz com o [`limit_req`](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html), que a documentação descreve como "leaky bucket": com `rate=1r/s burst=5`, até 5 requisições acima da taxa esperam na fila, e a sexta é recusada; com `nodelay`, as que cabem no `burst` passam na hora em vez de esperar. Atrasar é uma decisão de produto: para uma API consultada por um humano, segurar a resposta 3 segundos pode ser pior que recusar e dizer quando voltar.
+
+**Como medidor.** Sem fila: o balde só mede o "volume" acumulado e recusa o que transbordaria. É o token bucket visto do avesso, e o GCRA é a forma econômica de implementá-lo, sem o processo que "pinga" o balde, cuja queda, [lembra Brandur Leach](https://brandur.org/rate-limiting), limita clientes sem motivo.
+
+### GCRA: um número por chave
+
+O GCRA (*Generic Cell Rate Algorithm*) nasceu nas redes ATM, de telecomunicações, [descrito pelo ATM Forum e pela recomendação I.371 da ITU-T](https://en.wikipedia.org/wiki/Generic_cell_rate_algorithm) para controlar o ritmo de células de dados. Ele faz o mesmo que o token bucket, guardando um único número: o TAT (*theoretical arrival time*), o instante em que a próxima requisição chegaria se o cliente andasse exatamente no ritmo permitido.
+
+Dois parâmetros, derivados do limite:
+
+- **T, o intervalo de emissão:** o período dividido pelo limite. Para 30 por minuto, T = 2 segundos. É o espaçamento "ideal" entre duas requisições.
+- **τ (tau), a tolerância:** quanto o cliente pode se adiantar ao ritmo ideal. Para aceitar uma rajada de *B* requisições de uma vez, τ = (*B* − 1) × T.
+
+A regra: uma requisição que chega no instante *t* passa se *t* ≥ TAT − τ. Se passa, o TAT avança: TAT = max(TAT, *t*) + T. Se não passa, nada muda, e a resposta para "quando tento de novo?" sai de graça: em TAT − τ − *t*.
+
+Vale fazer a conta uma vez. Limite de 30 por minuto (T = 2 s) com rajada de 5 (τ = 4 × 2 = 8 s), cliente parado, cinco requisições no instante 0:
+
+| Requisição | TAT antes | Condição: 0 ≥ TAT − 8? | Resultado | TAT depois |
+|---|---|---|---|---|
+| 1 | 0 | 0 ≥ −8 | passa | 2 |
+| 2 | 2 | 0 ≥ −6 | passa | 4 |
+| 3 | 4 | 0 ≥ −4 | passa | 6 |
+| 4 | 6 | 0 ≥ −2 | passa | 8 |
+| 5 | 8 | 0 ≥ 0 | passa | 10 |
+| 6 | 10 | 0 ≥ 2 | recusa, tente em 2 s | 10 |
+
+Cinco passam de uma vez, a sexta espera 2 segundos, e daí em diante passa uma a cada 2 segundos: exatamente o token bucket de capacidade 5 e recarga de 30 por minuto, com um número guardado em vez de dois e sem recarga para calcular.
+
+Brandur Leach escreveu o módulo [redis-cell](https://github.com/brandur/redis-cell), que implementa o GCRA num comando só, `CL.THROTTLE chave max_burst quantidade periodo [custo]` (atenção: `max_burst` é a rajada menos um; para aceitar 5 de uma vez, passe 4), e devolve tudo o que os cabeçalhos HTTP precisam: se foi limitado, o limite total, o restante, os segundos até poder tentar de novo e os segundos até o limite encher. A justificativa no README é honesta: limitadores feitos à mão sobre o Redis costumam precisar de algumas tentativas até ficarem certos. Dois cuidados. O próprio README diz que o projeto está em manutenção de "melhor esforço", sem desenvolvimento ativo. E é um módulo, que você precisa poder carregar no servidor; num serviço gerenciado, confira se o provedor oferece. Na minha leitura, o script da próxima seção é a opção mais portátil.
+
+### Lado a lado
+
+| Algoritmo | Estado por chave | Rajada permitida | Precisão | Idas ao Redis por requisição |
+|---|---|---|---|---|
+| Janela fixa | 1 inteiro | Até 2× o limite na virada da janela | Exata dentro da janela, cega na borda | 1 com script ou `MULTI`; 2 com `INCR` e `EXPIRE` soltos (e a janela de falha do artigo anterior) |
+| Log de janela deslizante | 1 entrada por requisição na janela (sorted set) | Nenhuma além do limite | Exata | 1, com `MULTI` ou script; CPU cresce com o tráfego do cliente |
+| Contador de janela deslizante | 2 inteiros (2 chaves) | Pequena, depende de como o tráfego se distribui | Aproximada (0,003% de decisões erradas no tráfego da Cloudflare) | 1, com script ou pipeline; hash tag no Cluster |
+| Token bucket | 2 números (saldo e instante) | Até *b* de uma vez; até *b* + *r* × *W* numa janela *W* | Exata para o modelo | 1, com script |
+| Leaky bucket como fila | Contador e instante, mais a fila | Absorvida como atraso | Exata, e suaviza | Normalmente fica no proxy (nginx), não no Redis |
+| GCRA | 1 número (TAT) | Configurável por τ; mesma conta do token bucket | Exata para o modelo | 1, com script ou `CL.THROTTLE` |
+
+Se eu tivesse de escolher um padrão para um time sem histórico, seria GCRA (ou token bucket, que é a mesma coisa explicada de outro jeito): estado mínimo, rajada explícita, custo constante por requisição e o "tente de novo em" calculado de graça. O contador deslizante é uma boa segunda opção quando o time prefere `INCR` a aritmética de tempo. O log fica para limites pequenos e exatos.
+
+## O script, linha por linha
+
+Qualquer algoritmo acima feito como "ler no cliente, decidir no cliente, gravar no Redis" tem a corrida que a ClassDojo encontrou em 2015: dois workers leem o mesmo estado e os dois passam. A correção é a mesma que a série vem defendendo: levar a decisão para dentro do Redis, num script, que roda inteiro sem nenhum outro comando no meio.
+
+Este é o GCRA em Lua, com os tempos em milissegundos.
+
+```lua
+-- KEYS[1]: a chave do limitador, ex.: rl:{api-key:abc123}
+-- ARGV[1]: T, o intervalo de emissão (período ÷ limite), em ms
+-- ARGV[2]: tau, a tolerância de rajada ((rajada − 1) × T), em ms
+-- ARGV[3]: custo desta requisição: inteiro ≥ 1 e no máximo a rajada
+-- Devolve {passou (1 ou 0), ms até poder tentar, restante, ms até encher}
+local T = tonumber(ARGV[1])
+local tau = tonumber(ARGV[2])
+local cost = tonumber(ARGV[3])
+if T * cost > tau + T then
+  return redis.error_reply('custo maior que a rajada: nunca passaria')
+end
+
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+
+local tat = tonumber(redis.call('GET', KEYS[1]))
+if not tat or tat < now then tat = now end
+
+local new_tat = tat + T * cost
+local allow_at = new_tat - tau - T
+if now < allow_at then
+  local left = math.max(0, math.floor((tau + T - (tat - now)) / T))
+  return {0, allow_at - now, left, tat - now}  -- recusa: não grava nada
+end
+
+local left = math.floor((tau + T - (new_tat - now)) / T)
+redis.call('SET', KEYS[1], string.format('%.0f', new_tat),
+           'PX', math.ceil(new_tat - now))
+return {1, 0, left, new_tat - now}
+```
+
+O que cada parte faz, e por quê:
+
+- **Custo impossível vira erro.** Com rajada de 5, uma requisição de custo 6 nunca passa, por mais que o cliente espere. Sem a primeira verificação, o script devolveria "tente em 2 segundos" para sempre; com ela, o erro aparece na hora, no teste.
+- **`TIME` dentro do script.** O [`TIME`](https://redis.io/docs/latest/commands/time/) devolve segundos e microssegundos do relógio do servidor. Todos os pods passam a usar o mesmo relógio, o do primário, e a deriva entre as máquinas da aplicação sai da conta. A alternativa (cada pod manda o seu `now` como argumento) funciona enquanto os relógios concordam; um pod adiantado empurra o TAT para o futuro, e os outros passam a recusar o cliente sem motivo.
+- **`GET` e o "se o TAT ficou no passado".** Chave inexistente ou TAT vencido significam cliente em dia; o TAT parte de agora. É o `max(TAT, t)` da regra.
+- **`allow_at = new_tat − tau − T`.** Com custo 1, isso é `tat − tau`, a condição da tabela acima. Com custo *c*, a requisição consome *c* intervalos, e precisa que a tolerância cubra os *c* − 1 adicionais.
+- **Recusa não grava.** Diferente do log da ClassDojo, aqui a requisição recusada não piora a situação do cliente, e não custa escrita. É uma decisão: se você quer punir quem insiste, ela muda.
+- **Os quatro valores de volta.** Passou ou não, em quantos milissegundos tentar de novo (o `Retry-After`), quantas unidades restam e em quanto tempo o balde volta a encher: o que os cabeçalhos da seção sobre o cliente precisam, sem segunda consulta.
+- **`SET ... PX`.** O prazo de validade é exatamente o tempo até o TAT voltar a "agora". Depois disso, a chave não guarda informação nenhuma (o cliente estaria em dia de qualquer forma), e o Redis a apaga. Sem processo de limpeza, sem chave eterna.
+- **Milissegundos e `string.format('%.0f', ...)`.** Inteiros grandes são o ponto fraco do Lua embutido no Redis: todo número é ponto flutuante, e a conversão para texto pode usar notação científica (o `tostring` transforma 1796947200123456 em `1.7969472001235e+15`). Em milissegundos o instante tem 13 dígitos, e o `'%.0f'` grava o inteiro por extenso em qualquer plataforma. Evite `'%d'`: no Lua 5.1 ele passa por um tipo que, em algumas plataformas, tem 32 bits, e grava um número negativo; o limitador então deixa tudo passar, sem erro. (Se você precisa de limites acima de mil por segundo numa chave, T fica fracionário em milissegundos e o arredondamento passa a pesar; aí vale trocar para microssegundos, mantendo o `'%.0f'`.)
+- **Uma chave, declarada em `KEYS`.** Exigência do Cluster, e o que faz o script ir para o primário certo.
+
+A aplicação carrega o script uma vez e chama `EVALSHA` com o SHA1 (a impressão digital do código). Esse cache some num failover e devolve `NOSCRIPT`, como mostrou o [artigo sobre atomicidade](/blog/redis-atomico-nao-e-transacional/); confira se a sua biblioteca recarrega sozinha, porque o failover é justamente o momento em que você não quer um limitador respondendo erro.
+
+### Mas `TIME` num script que escreve não era proibido?
+
+Era, e texto antigo ainda diz isso. Desde o Redis 5.0 a réplica recebe, por padrão, só os comandos de escrita que o script gerou (`SET chave 1796947200123 PX 2000`, um valor fixo), e desde o 7.0 é o único modo, também no Valkey; com isso, diz a [documentação de scripts](https://redis.io/docs/latest/develop/programmability/eval-intro/), o `TIME` pode ser usado em qualquer ponto do script. O [artigo sobre atomicidade](/blog/redis-atomico-nao-e-transacional/) conta a história completa.
+
+### O relógio do servidor também tem dono
+
+Usar `TIME` não é unanimidade, e o contraponto vem de um caso real. O GitHub [contou em 2021](https://github.blog/engineering/infrastructure/how-we-scaled-github-api-sharded-replicated-rate-limiter-redis/) como reescreveu o limitador da API em Redis, com Lua, e dois defeitos de tempo que apareceram.
+
+O primeiro: o cabeçalho que diz quando o limite renova oscilava um segundo entre requisições. O código lia o prazo restante da chave no Redis e o somava ao relógio da aplicação; se um segundo virava entre as duas leituras, o resultado saía um segundo maior. A correção foi gravar no Redis o instante de renovação calculado uma vez, dobrando o espaço por chave. O texto diz que consideraram usar o `TIME` do Redis como fonte única e desistiram, em parte porque o relógio da aplicação permitia testes com "viagem no tempo" (uma biblioteca que finge a hora nos testes).
+
+O segundo é mais traiçoeiro: clientes recebiam recusa com o cabeçalho dizendo que ainda tinham 5.000 requisições. A verificação lia de uma réplica, que ainda tinha a janela vencida; o incremento ia para o primário, que já tinha expirado a chave e começado uma janela nova. Réplicas não expiram chaves por conta própria: esperam o primário mandar apagar. A lição de desenho é direta: **leitura e escrita do limitador vão para o mesmo primário, na mesma operação.** O script acima faz isso por construção.
+
+E o failover? O relógio do novo primário não é o do antigo. Uma diferença de alguns milissegundos entre servidores bem sincronizados desloca o TAT de todos os clientes por esse tanto, o que, para um limitador, é ruído. Uma diferença de minutos é outro problema, e não do limitador.
+
+## A chave: quem está sendo contado
+
+Voltando à PostHog: o algoritmo era irrelevante, porque a chave estava errada. As escolhas comuns, e onde cada uma engana:
+
+**Por IP.** É a única chave disponível antes de autenticar, e por isso protege login, cadastro e envio de código por SMS. Engana em três direções. Muitos usuários atrás de um IP: redes corporativas e operadoras móveis usam NAT (tradução de endereços, que faz muitos aparelhos saírem com o mesmo IP público), e no CGNAT (o NAT em escala de operadora) isso pode ser um bairro inteiro. Um usuário com muitos IPs: no IPv6, a [RFC 7934](https://www.rfc-editor.org/rfc/rfc7934) recomenda que as redes deem vários endereços a cada dispositivo, e um atacante com um bloco /64 tem mais endereços do que você tem memória; a prática comum entre quem opera limites é agrupar IPv6 pelo prefixo /64 (é convenção, não norma). E o IP errado: atrás de um balanceador ou CDN, o IP da conexão é o do balanceador, e o do cliente vem num cabeçalho que só é confiável se quem o escreveu for seu. Confiar em `X-Forwarded-For` vindo da internet deixa o atacante escolher a própria chave.
+
+**Por usuário ou chave de API.** Depois da autenticação, é a chave certa para justiça e cotas. O GitHub limita por IP só o tráfego sem autenticação (60 por hora) e por usuário o autenticado (5.000 por hora), segundo a [documentação da API](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). Engana quando a chave de API é compartilhada por todos os servidores de um cliente grande: o limite que parecia por pessoa é por empresa.
+
+**Por tenant.** Num produto que atende várias empresas, o limite que protege os vizinhos é por tenant, acima do limite por usuário. Sem ele, um cliente com 5 mil usuários consome 5 mil vezes a cota de quem tem um.
+
+**Por rota.** Uma busca com filtro custa cem vezes um `GET` por ID. Um limite único por cliente trata os dois igual.
+
+### Limites em camadas, e custo por requisição
+
+Por isso limitadores maduros são vários. A Stripe descreve quatro: taxa por usuário, requisições simultâneas por usuário (20 em andamento, no exemplo do texto, para proteger endpoints que gastam muita CPU), um descarte de carga que reserva parte da frota para requisições críticas (20% no exemplo, recusando com 503 o que não é crítico) e, por último, um descarte por utilização dos workers que só aparece em incidentes graves. Os números de disparo no texto mostram o papel de cada um: o limitador de taxa recusou milhões de requisições num mês; o de concorrência, 12 mil; o último, 100.
+
+O GitHub, além do limite por hora, tem limites secundários: no máximo 100 requisições simultâneas, 900 "pontos" por minuto na API REST e 90 segundos de CPU a cada 60 segundos de relógio. Os pontos são o custo por requisição: a maioria das leituras vale 1, a maioria das escritas, 5. É o parâmetro `cost` do script acima, e é a forma de fazer o limite refletir o que de fato custa caro.
+
+Uma ordem que eu sugeriria para uma API pública: limite por IP (ou prefixo) na borda, antes de autenticar, generoso e só contra abuso; limite por chave de API e por tenant depois da autenticação, que é o limite do contrato; custo por rota nas operações caras; e um limite de concorrência local, em cada instância, que não depende de rede nenhuma.
+
+## Local ou central
+
+Se o serviço roda em 20 instâncias, cada uma pode limitar sozinha, em memória, ou todas podem perguntar ao Redis.
+
+**Local.** Limite global *L* dividido por *N* instâncias: cada uma aceita *L*/*N*. Custo zero de rede, nenhuma dependência nova. Erra quando o balanceador não divide por igual (um cliente com conexões persistentes pode cair sempre na mesma instância e ser limitado a 1/*N* do que comprou) e quando *N* muda: escalar de 20 para 40 instâncias dobra o limite efetivo se ninguém atualizar a divisão. Para limites de proteção ("não deixe ninguém derrubar o serviço"), costuma bastar. Para um limite que o cliente comprou e vai medir, não.
+
+**Central.** Uma ida ao Redis por requisição: em geral na casa de décimos de milissegundo dentro da mesma zona (meça no seu ambiente), mas que entra no caminho de toda requisição, e que vira o tempo limite inteiro quando o Redis fica lento. O Envoy, cujo filtro de limite global consulta um serviço externo, usa [20 ms como prazo padrão](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/ratelimit/v3/rate_limit.proto): é uma boa ordem de grandeza para o orçamento que um limitador pode gastar.
+
+**Chave quente.** No central, um cliente enorme é uma chave só, num slot só, num primário só, num thread só. Se ele manda 50 mil requisições por segundo, são 50 mil execuções de script por segundo no mesmo primário, por mais primários que o cluster tenha. Dois remédios, ambos aproximados. Reserva em lote: cada instância tira do Redis um punhado de fichas de uma vez (digamos, 100) e as gasta localmente, voltando ao Redis só quando acabarem; a precisão cai na proporção do lote. E a decisão em cache: quando um cliente estoura, a instância guarda localmente "recusar até tal instante" e nem pergunta ao Redis até lá. A Cloudflare faz isso: quando uma origem passa do limite, uma marca de mitigação com instante de fim é gravada, e os servidores a guardam em memória e deixam de consultar o contador daquele cliente.
+
+Com mais de uma região, o central fica pior: ou cada requisição atravessa regiões até o Redis, ou cada região tem o seu. O caminho comum, na minha leitura, é limite por região, com a cota dividida entre elas e ajustada de tempos em tempos a partir do uso de cada uma.
+
+Na minha leitura, a pergunta que decide é: **quem perde, e quanto, se o limite efetivo for o dobro do configurado por alguns minutos?** Se a resposta é "ninguém, o serviço aguenta", local. Se é "o cliente que pagou pelo plano maior está sendo limitado como o menor", ou "a conta do fornecedor dobra", central.
+
+## Quando o limitador cai
+
+O limitador depende do Redis. O Redis vai ficar indisponível ou lento em algum momento: um failover, uma rede ruim, um comando pesado de outro time no mesmo servidor. A pergunta é o que o limitador responde nesse minuto, e há duas respostas puras:
+
+- **Fail-open (falhar aberto):** se não consigo consultar, deixo passar.
+- **Fail-closed (falhar fechado):** se não consigo consultar, recuso.
+
+A Stripe recomenda, no texto de 2017, capturar exceções em todos os níveis para que qualquer erro de código ou de operação falhe aberto e a API continue funcionando. É um conselho ao leitor, e a lógica é sólida para um limitador que protege capacidade: ele protege a capacidade, e um Redis fora do ar por um minuto não torna os clientes abusivos de repente. Recusar tudo nesse minuto transformaria a falha de um componente auxiliar numa queda total da API, causada pela peça que existia para evitar quedas. O Envoy segue a mesma linha: o campo `failure_mode_deny`, que faz o proxy negar tráfego quando o serviço de limite falha, precisa ser ligado de propósito.
+
+Mas fail-open puro não serve para todo limite, e aqui a decisão depende da primeira pergunta do artigo, o que está sendo protegido:
+
+| O limite protege | Se falhar aberto | Recomendação |
+|---|---|---|
+| Capacidade própria | O serviço fica sem um dos freios por alguns minutos | Aberto, com um limite de concorrência local por baixo |
+| Justiça entre clientes | Um cliente grande consome mais que a parte dele por alguns minutos | Aberto |
+| Cota contratual | O cliente usa mais do que comprou | Aberto; a cobrança sai de um registro durável, não do limitador |
+| Custo com terceiros (SMS, modelo de IA cobrado por chamada) | A conta cresce sem freio enquanto durar | Cair para um limite local conservador |
+| Defesa contra abuso (senha, código de verificação) | O atacante ganha tentativas ilimitadas na janela | Cair para um limite local conservador |
+| Algo em que deixar passar é pior que recusar (uma operação irreversível sob ataque ativo) | O dano acontece e não se desfaz | Fechado, com alerta imediato |
+
+Lida em ordem, a tabela dá o padrão que eu defenderia. Para proteção de capacidade e justiça, **aberto, com alarme** (o limitador fora do ar é um incidente a resolver, não um estado normal). Para custo com terceiros e abuso, **um limite local conservador**: cada instância passa a aplicar *L*/*N* em memória, impreciso, mas nunca zero e nunca infinito. **Fechado** só onde deixar passar é pior que recusar. O limite local tem preço: precisa do *N* certo na hora da falha, pode recusar um cliente legítimo se o tráfego estiver desigual entre instâncias, e é um caminho de código que quase nunca roda, então só vale se você o testar derrubando o Redis.
+
+E o detalhe que transforma tudo isso em realidade é o **prazo curto**. Um limitador "aberto" que espera 2 segundos pelo Redis antes de desistir não falha aberto; falha lento, em todas as requisições, e lento é muitas vezes pior que fora. Prazo de poucos milissegundos, e um disjuntor (*circuit breaker*: depois de algumas falhas seguidas, para de tentar por um tempo e vai direto para o plano B) em volta da chamada, para que um Redis doente não custe o prazo inteiro em cada requisição.
+
+Dois riscos que não parecem falha do limitador, e são:
+
+- **Despejo de chaves (eviction).** O GitHub saiu do Memcached em parte porque o pool era compartilhado com caches da aplicação, e o despejo de chaves às vezes apagava dados do limitador ainda ativos. No Redis, o mesmo acontece com uma política `allkeys-lru` num servidor que também é cache: a chave do limitador some, o cliente ganha cota nova, e ninguém vê. É um fail-open silencioso.
+- **Failover.** A replicação é assíncrona, então um failover pode desfazer os últimos incrementos ou TATs. Para um limite de proteção, o efeito é alguns clientes ganharem um pouco de cota. Para uma cota contratual, é mais um motivo para a cobrança não sair dali.
+
+Por fim, o limitador tem de poder ser desligado em segundos. A Stripe recomenda pôr limitadores atrás de chaves de funcionalidade (o *kill switch*) e lançá-los no escuro (*dark launch*): rodar o limitador contando o que recusaria, sem recusar, até ajustar os limites ao uso real. O nginx tem isso pronto, com o [`limit_req_dry_run`](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html). A PostHog levou cerca de uma hora para chegar à causa e resolveu desligando o limitador; segundo o postmortem, a validação tinha sido feita direto no serviço, sem os balanceadores de produção. Um lançamento no escuro pelo caminho real, com alerta sobre a taxa de recusas que "teríamos dado", teria mostrado os 97% antes de qualquer cliente ver um 429.
+
+## Como o cliente fica sabendo
+
+Recusar é metade do trabalho. A outra metade é fazer o cliente recusado se comportar, e isso depende do que a resposta diz.
+
+**O código.** O 429 (*Too Many Requests*) foi definido na [RFC 6585](https://www.rfc-editor.org/rfc/rfc6585#section-4), de 2012. A RFC diz que a resposta deve explicar a condição, pode trazer um `Retry-After` dizendo quanto esperar e não pode ser guardada em cache. Também diz, de propósito, que não define como identificar o usuário nem como contar: isso fica com você. E, nas considerações de segurança, admite que sob ataque responder 429 a cada requisição consome recursos, e que derrubar a conexão pode ser mais adequado. Duas armadilhas de padrão: o nginx recusa com 503 se você não configurar `limit_req_status 429`, e um 503 diz ao cliente "o servidor está com problema", não "você passou do limite". A Stripe aconselha escolher entre os dois conforme o caso, e no exemplo do descarte de carga que reserva capacidade para requisições críticas recusa o resto com 503, que não é culpa do cliente.
+
+**Quando voltar.** O [`Retry-After`](https://www.rfc-editor.org/rfc/rfc9110#field.retry-after) aceita segundos ou uma data. O GCRA o calcula de graça (o segundo valor que o script devolve, em milissegundos; arredonde para cima ao converter para segundos). Na janela fixa, o natural é "o começo do próximo minuto", e aí está uma armadilha sutil: todos os clientes recusados recebem o mesmo instante e voltam juntos, recriando a rajada que o limitador tentou evitar. No GCRA cada cliente tem o seu TAT, então os retornos se espalham sozinhos. Na janela fixa, somar um pequeno valor aleatório ao `Retry-After` ajuda.
+
+**Quanto resta, antes de recusar.** Hoje cada API inventa os seus cabeçalhos; o GitHub usa `x-ratelimit-limit`, `x-ratelimit-remaining`, `x-ratelimit-used`, `x-ratelimit-reset` e `x-ratelimit-resource`. Há anos o IETF tenta padronizar isso, e o texto mudou bastante no caminho. A versão em vigor em dezembro de 2026 é a [draft-ietf-httpapi-ratelimit-headers-12](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers), de 20 de novembro de 2026, ainda um rascunho (Internet-Draft), não uma RFC. Ela define dois campos principais, com políticas nomeadas:
+
+```http
+RateLimit-Policy: burst;q=100;w=60,"daily";q=1000;w=86400
+RateLimit: default;a=50;w=30
+```
+
+O `RateLimit-Policy` anuncia as regras: a política `burst` dá uma cota (`q`) de 100 numa janela (`w`) de 60 segundos; a `daily`, 1.000 em um dia. O `RateLimit` diz o estado: na política `default`, restam (`a`, de *available*) 50 unidades, numa janela efetiva de 30 segundos. Há ainda parâmetros para a unidade da cota (requisições, bytes ou requisições simultâneas), para a chave de partição e para o custo da requisição (`c`), o mesmo conceito dos pontos do GitHub. Três regras do rascunho que vale seguir mesmo antes de virar padrão: se a resposta tem `RateLimit` e `Retry-After`, vale o `Retry-After`; o cliente não deve tratar a cota disponível como garantia de que será atendido; e o servidor pode baixar os valores sob carga. O rascunho ainda pode mudar antes de virar RFC (a sintaxe já mudou mais de uma vez); se for implementar hoje, fixe a versão na documentação da sua API. O terceiro e o quarto valores do script acima dão o `a` e uma janela efetiva.
+
+**O lado do cliente.** Tudo isso só funciona se o cliente respeitar. Um cliente bem escrito lê o `Retry-After`, espera, e, sem ele, recua com espera exponencial e jitter (um componente aleatório na espera, para que milhares de clientes não tentem de novo no mesmo milissegundo), como discutido no artigo sobre [latência e vazão](/blog/latencia-e-vazao/). O GitHub escreve a ordem na documentação: `retry-after` se houver; senão, o instante de reset se o restante for zero; senão, pelo menos um minuto; e avisa que insistir durante o limite pode banir a integração. Se você também escreve o cliente (o SDK da sua API, o serviço que consome a API de um parceiro), é ali que metade do rate limiting acontece.
+
+## Como falha em produção
+
+Os sintomas, em ordem de quanto me preocupam:
+
+- **Chave errada.** Sintoma: taxa de 429 alta para todo mundo ao mesmo tempo, ou um cliente grande reclamando de limite que não bate com o plano. Causa típica: IP do balanceador no lugar do cliente, chave de API compartilhada, NAT. Defesa: alerta sobre a taxa de 429 por rota e por chave, e lançamento no escuro.
+- **Limitador que amplifica o ataque.** Sintoma: CPU do Redis subindo junto com o tráfego de um único cliente. Causa: custo por requisição que cresce com o volume (o log em sorted set da ClassDojo). Defesa: algoritmo de custo constante.
+- **Limitador no caminho crítico sem prazo.** Sintoma: um Redis lento deixa toda a API lenta, e o rastreamento mostra a chamada ao limitador ocupando o tempo. Defesa: prazo de milissegundos, disjuntor e plano B local.
+- **Cota que reaparece.** Sintoma: clientes passando do limite sem padrão claro. Causas: eviction num Redis compartilhado com cache, ou failover. Defesa: instância (ou banco lógico com política própria) dedicada a coordenação, com `noeviction`.
+- **Os mecanismos já descritos:** leitura em réplica (recusas com "restante: 5.000"), retorno sincronizado (pico no começo de cada minuto), limite local que desliza com o número de instâncias e `NOSCRIPT` no failover. Dois sinais pegam todos: a taxa de 429 por rota e por chave, e a latência e os erros do próprio limitador.
+
+## Quando usar e quando evitar
+
+Um limitador central em Redis faz sentido quando:
+
+- O limite é global por cliente e o cliente vai notar se ele valer o dobro (plano pago, contrato com parceiro).
+- Muitas instâncias precisam concordar, e o número delas muda ao longo do dia.
+- Você já opera Redis e pode isolar o limitador do cache.
+
+Evite, ou prefira outra peça, quando:
+
+- O objetivo é proteger a própria instância. Um limite de concorrência em memória protege melhor, sem rede.
+- Um gateway ou proxy que você já usa faz o limite que você precisa.
+- A cota é cobrança. O limitador protege; o que se cobra sai de um registro durável de uso, conferido depois.
+- O orçamento de latência não comporta mais uma ida à rede por requisição, e um limite aproximado local basta.
+
+## Do tamanho do seu problema
+
+Os preços de ElastiCache abaixo são da região US East (N. Virginia), sob demanda, da [lista de preços oficial](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/us-east-1/index.json) de 10 de dezembro de 2026, a mesma dos artigos irmãos, com mês de 730 horas. Os do API Gateway e do WAF são das páginas de preço consultadas em 11 de dezembro de 2026. Trate tudo como ordem de grandeza.
+
+**O mais simples: o limite no proxy ou gateway que já existe.** Se o tráfego já passa por um nginx, o `limit_req` resolve proteção por IP sem peça nova. A documentação diz que 1 MB de zona guarda cerca de 8 mil estados em plataformas de 64 bits, então uma zona de 10 MB acompanha uns 80 mil clientes. Custo adicional: zero. A limitação, que deduzo da forma como o módulo guarda os estados (numa zona de memória compartilhada do servidor; a sincronização entre servidores existe só na versão comercial): com três réplicas do nginx, cada uma conta sozinha, e o limite efetivo é até três vezes o configurado. Para proteção contra abuso, serve.
+
+Se o tráfego passa pelo API Gateway da AWS, ele já limita por conta, por estágio e por método, com token bucket; a REST API limita também por cliente, com chaves de API em planos de uso. A HTTP API custa US$ 1,00 por milhão de requisições (nos primeiros 300 milhões do mês) e a REST API, US$ 3,50 por milhão (nos primeiros 333 milhões); 100 milhões de requisições por mês saem por uns US$ 100 ou US$ 350. Mas esse é o preço do gateway, que você paga de qualquer forma se o usa. O aviso que importa está na [página de planos de uso](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-api-usage-plans.html): limites e cotas são aplicados com "melhor esforço", clientes podem passar deles, e a AWS diz para não confiar neles para controlar custo nem para bloquear acesso. Ou seja, é proteção, não contrato. Para isso, a própria página indica o AWS WAF, que tem [regras por taxa](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-rate-based.html) agregadas por IP, por IP encaminhado ou por chaves próprias. A documentação avisa que elas não servem para limite preciso: a taxa é estimada, e o tráfego pode passar do limite por até alguns minutos antes da regra agir (normalmente menos de 30 segundos). Pela [página de preços](https://aws.amazon.com/waf/pricing/) consultada em 11 de dezembro de 2026, são US$ 5 por mês por conjunto de regras (*web ACL*), US$ 1 por regra e US$ 0,60 por milhão de requisições: para 100 milhões de requisições por mês, uns US$ 66 com uma regra.
+
+**O meio-termo: um script no Redis que você já opera.** Custo de infraestrutura: zero. Memória: uma chave de GCRA tem um nome curto e um número; com a estrutura interna do Redis, fica na casa de algumas dezenas a uma centena de bytes por chave (meça com `MEMORY USAGE` numa amostra), então um milhão de clientes ativos ao mesmo tempo ocupa algo da ordem de 100 MB. Cabe com folga num `cache.t4g.small` com Valkey, que custa US$ 0,0256 por hora, uns US$ 19 por mês, sem réplica. O risco é dividir o servidor com o cache: eviction e comandos lentos de outro uso viram problema do limitador.
+
+**Um Redis dedicado à coordenação.** Quando o limite vira contrato (um plano pago, uma API de parceiro), separe-o do cache, com `noeviction`. Um `cache.r7g.large` com Valkey sai por US$ 0,1752 por hora, uns US$ 128 por mês, ou uns US$ 256 com uma réplica para failover. É superdimensionado em memória para um limitador, mas é o mesmo nó que os outros usos de coordenação da série (locks, filas, buffer de IDs) podem dividir.
+
+**A escala: híbrido.** Muitas instâncias, clientes enormes e limite contratual: reserva de fichas em lote por instância, decisão de recusa em cache local, limite local como plano B e o Redis central como árbitro. O custo aqui é de desenho e de teste, não de máquina.
+
+Sinais de troca:
+
+- **Do proxy para o Redis:** o limite passa a ser por cliente autenticado e alguém vai medir se ele é cumprido, ou o número de réplicas do proxy faz o limite efetivo variar mais do que o produto tolera.
+- **Do Redis compartilhado para o dedicado:** a pergunta "e se a chave do limitador for despejada?" tem como resposta "um cliente usa o que não pagou" ou "a conta do fornecedor estoura".
+- **Do central para o híbrido:** a chave de um único cliente aparece entre as mais acessadas do Redis, ou o limitador aparece no p99 (o tempo abaixo do qual ficam 99% das requisições) da API.
+- **E o sinal para descer:** se nenhum cliente nunca recebeu um 429 e o limitador central existe "por precaução", um limite por IP no proxy e um limite de concorrência em memória fazem o mesmo trabalho, com uma dependência a menos.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de limitador, eu começaria longe do algoritmo, pela primeira das quatro perguntas: **o que este limite protege?** Capacidade, justiça, contrato, custo com terceiros ou abuso. A resposta escolhe todo o resto: a chave, o comportamento quando o limitador cai e até se o limite deve morar no Redis. Um desenho que não sabe dizer o que protege costuma ter um limite só, por IP, com um número redondo, e é exatamente o desenho da PostHog.
+
+A segunda pergunta é a da chave, feita de forma concreta: "na produção de hoje, qual valor essa chave tem para uma requisição que chega pelo balanceador, de um cliente atrás de NAT, com IPv6?". Eu pediria para ver o valor logado, não a intenção no código.
+
+A terceira é a linha escrita para a falha, que a série vem pedindo para cada estrutura: "se o Redis não responder em X milissegundos, este limitador faz Y, e quem fica sabendo é Z". Aberto, fechado ou local, mas escrito, testado (derrube o Redis em homologação e veja) e com prazo.
+
+A quarta é o contrato com o cliente: que código, que cabeçalhos, se o `Retry-After` espalha ou sincroniza os retornos, e se a documentação da API diz ao cliente o que fazer. Um 429 sem `Retry-After` é um convite para tentar de novo agora.
+
+A quinta é a observabilidade: taxa de recusa por rota e por chave, com alerta; a latência do próprio limitador; quantas vezes o plano B foi usado. Um limitador nega serviço a alguém por definição, e precisa de mais alerta que a média, não de menos.
+
+Só então o algoritmo. E aí, na minha leitura, a resposta é curta: GCRA ou token bucket por padrão, contador deslizante se o time preferir `INCR`, log só para limites pequenos e exatos, janela fixa só quando a rajada na borda não importa. É a decisão mais documentada e a menos perigosa do limitador inteiro, e por isso pode ficar para o fim.
+
+## Para aprofundar
+
+- [Scaling your API with rate limiters](https://stripe.com/blog/rate-limiters), Paul Tarjan (Stripe), 2017. Os quatro limitadores em camadas e as recomendações de fail-open, lançamento no escuro e kill switch.
+- [How we built rate limiting capable of scaling to millions of domains](https://blog.cloudflare.com/counting-things-a-lot-of-different-things/), Cloudflare, 2017. O contador deslizante, a medição de precisão e a decisão em cache.
+- [Better Rate Limiting With Redis Sorted Sets](https://engineering.classdojo.com/2015/02/06/rolling-rate-limiter) (2015) e [Even Better Rate Limiting](https://engineering.classdojo.com/2021/08/25/even-better-rate-limiting) (2021), ClassDojo. O mesmo time, o algoritmo exato e o preço que ele cobrou seis anos depois.
+- [Rate Limiting, Cells, and GCRA](https://brandur.org/rate-limiting), Brandur Leach, 2015, e o módulo [redis-cell](https://github.com/brandur/redis-cell). A melhor explicação curta do GCRA.
+- [How we scaled the GitHub API with a sharded, replicated rate limiter in Redis](https://github.blog/engineering/infrastructure/how-we-scaled-github-api-sharded-replicated-rate-limiter-redis/), Robert Mosolgo (GitHub), 2021. Relógio, réplica e eviction num limitador real.
+- [Postmortem dos feature flags](https://posthog.com/handbook/company/post-mortems/2025-10-21-feature-flags-recurring-outages.md), PostHog, 2025. A chave errada e o alerta que faltava.
+- [RateLimit header fields for HTTP](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers), IETF (rascunho 12, novembro de 2026), e a [RFC 6585](https://www.rfc-editor.org/rfc/rfc6585#section-4). O que o cliente deve receber.
+- [Rate limits for the REST API](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), GitHub Docs. Um exemplo completo de limites em camadas, custo por requisição e instrução ao cliente.

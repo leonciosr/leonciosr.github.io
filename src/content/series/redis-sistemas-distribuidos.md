@@ -22,6 +22,7 @@ items:
   - title: Rate limiting de verdade
     level: S+
     summary: Token bucket, janela deslizante e GCRA, e o que fazer quando o limitador cai.
+    slug: redis-rate-limiting
   - title: Lock distribuído
     level: Staff
     summary: Eficiência ou correção, Redlock, a pausa que quebra o lock e o fencing token.
