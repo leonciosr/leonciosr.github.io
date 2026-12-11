@@ -78,6 +78,7 @@ items:
   - title: 'Observar sistemas assíncronos: lag, correlação e tracing'
     level: S+
     summary: Idade da mensagem, consumer lag e seguir uma requisição que atravessa filas.
+    slug: observar-sistemas-assincronos
   - title: Quando não usar eventos
     level: Staff
     summary: O custo escondido da arquitetura orientada a eventos e os sinais de que ela não paga.

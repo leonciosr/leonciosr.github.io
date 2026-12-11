@@ -1,0 +1,333 @@
+---
+title: 'Observar sistemas assíncronos: lag, correlação e tracing'
+description: 'Num fluxo com fila, o painel da API fica verde enquanto o cliente espera. A idade da mensagem como sinal principal, lag em offsets e em tempo, DLQ, atraso de ponta a ponta, SLO de frescor, alarme que sobrevive ao dado ausente, tracing com OpenTelemetry e quanto custa cada camada.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'Observabilidade']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine a mesma loja online de eletrônicos dos artigos anteriores desta série. Quando o pagamento é aprovado, Pedidos publica `OrderPaid` (pedido pago) numa fila SQS, e o serviço Fiscal consome: emite a nota fiscal eletrônica no provedor, grava o número e libera o pedido para a separação. O exemplo é hipotético, montado com peças comuns.
+
+Na última Black Friday, a fila chegou a 30 mil mensagens no pico. O alarme de profundidade, configurado em 10 mil, acordou o plantão às 21h. Quando alguém abriu o painel, a fila já tinha drenado: os consumidores estavam processando no limite e ninguém tinha esperado mais que 40 segundos. Na revisão do incidente, decidiu-se que o alarme era ruidoso, e o limite subiu para 50 mil.
+
+Numa terça-feira comum, às 14h10, sai um deploy do Fiscal. Uma atualização de biblioteca faz a linha de execução que busca mensagens na fila morrer com uma exceção na primeira chamada. O processo continua de pé, o endpoint de saúde responde `200`, o Kubernetes não reinicia nada, a CPU cai para perto de zero. A API de Pedidos continua respondendo em 80 ms no p99 (o percentil 99, o tempo abaixo do qual ficam 99% das requisições), com 0,1% de erro. Todos os painéis estão verdes.
+
+Numa terça à tarde, entram 3 pedidos pagos por segundo. Para chegar a 50 mil mensagens, a fila precisa de 50.000 ÷ 3 ≈ 16.700 segundos: umas 4 horas e 40 minutos. O alarme dispararia perto das 18h50. Às 16h, o atendimento já tem uma dúzia de reclamações de clientes sem nota e sem previsão de entrega, e a primeira pessoa da engenharia a perceber o problema é quem lê o canal do atendimento.
+
+Nada estava quebrado no sentido que os painéis entendem; quebrada estava a promessa, com gente esperando a nota há quase duas horas. A tese deste artigo é que **num sistema assíncrono, a pergunta de saúde não é "quão rápido eu respondo", é "há quanto tempo alguém espera pelo efeito".** Os sinais certos medem tempo (a idade da mensagem mais antiga, o atraso entre o fato e o efeito), não quantidade (profundidade da fila, lag em número de mensagens). E precisam sobreviver ao pior caso, que é o consumidor parado, justamente quando muitas métricas param de existir. Tracing distribuído ajuda a explicar para onde foi o tempo de uma amostra de mensagens, mas não responde, sozinho, "onde está o pedido 123?". Essa resposta é estado de negócio, e mora em outro lugar.
+
+## Por que o painel de requisições mente
+
+O painel clássico de um serviço mede o que acontece *dentro da requisição*: taxa, erros e duração. Num fluxo síncrono, isso é quase tudo o que o cliente sente. Num fluxo assíncrono, a requisição termina quando a mensagem entra na fila. Pedidos responde `202 Accepted` (aceito, processamento depois), e o painel registra 80 ms de sucesso. O trabalho que o cliente quer, a nota e a entrega, acontece depois, em outro processo, sem requisição nenhuma esperando por ele. O [artigo sobre síncrono e assíncrono](/blog/sincrono-ou-assincrono/) chamou isso de desacoplamento no tempo. Para a observabilidade, desacoplar no tempo quer dizer que **a latência que o cliente sente deixou de passar por qualquer requisição**.
+
+O painel do consumidor também engana, de um jeito mais sutil. A duração do processamento (quanto tempo o Fiscal leva para tratar uma mensagem) só é medida para mensagens que foram processadas. Um consumidor parado não processa nada, então não emite nada, e um gráfico de duração sem pontos parece um gráfico de duração baixa. A taxa de erro do consumidor, pelo mesmo motivo, fica em zero. **Ausência de dado não é zero**, e boa parte dos incidentes silenciosos em mensageria é isso: um alarme que avalia "erro acima de 1%" sobre uma série que deixou de existir.
+
+E há o erro de escolher a métrica fácil. Profundidade da fila é o número que todo broker (o servidor de mensageria) mostra primeiro, e a própria AWS, nas [dicas da página de métricas do SQS](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-available-cloudwatch-metrics.html), sugere alarme em `ApproximateNumberOfMessagesVisible` (mensagens visíveis na fila) para pegar o crescimento do acúmulo. Para capacidade, faz sentido. Para saber se alguém está esperando demais, não: o número de mensagens não carrega a unidade que importa, o tempo.
+
+## Os sinais que importam
+
+Cinco sinais cobrem quase tudo o que você precisa saber de um fluxo assíncrono. Nenhum deles é novo; o que costuma faltar é usar cada um para a pergunta certa.
+
+### 1. A idade da mensagem mais antiga
+
+É a métrica principal de uma fila, como o [artigo sobre falhas](/blog/falhas-retry-dlq-e-backpressure/) já adiantou: há quanto tempo a mensagem que está esperando há mais tempo está esperando. Ela não depende do volume. Se a idade é 15 minutos, alguém está esperando 15 minutos, seja numa terça à tarde ou na Black Friday.
+
+David Yanacek, no texto da Builders' Library sobre [backlogs de fila](https://builder.aws.com/content/3EuRcgkTP1MI0c7zM8W6HL3WIqA/avoiding-insurmountable-queue-backlogs), descreve a escolha da AWS de medir a idade das mensagens, mais do que o tamanho da fila, usando o horário em que cada mensagem chegou. E conta um detalhe que vale copiar: o AWS IoT emite uma métrica chamada `AgeOfFirstAttempt`, a idade da mensagem na *primeira* tentativa de processamento, como aviso precoce de problema sistêmico. A separação importa, porque uma mensagem na terceira tentativa é velha por definição; misturar as duas faz o retry normal parecer acúmulo.
+
+No SQS, a métrica pronta é `ApproximateAgeOfOldestMessage`, em segundos, sem custo, no CloudWatch (o serviço de métricas e alarmes da AWS). A [página de métricas](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-available-cloudwatch-metrics.html) tem três ressalvas que todo dono de fila deveria saber de cor:
+
+- **A mensagem venenosa fica de fora.** Na fila Standard, uma mensagem recebida três ou mais vezes sem ser apagada vai para o fim da fila, e a métrica passa a mostrar a idade da próxima que ainda não chegou a esse limite. A mensagem que quebra o consumidor em toda entrega não aparece na idade até ser processada. Isso acontece mesmo com fila de mensagens mortas (DLQ, *dead-letter queue*) configurada.
+- **Na DLQ, a idade zera.** Quando a mensagem é movida para a DLQ, a métrica da DLQ conta desde a mudança, não desde o envio original. A idade da DLQ diz há quanto tempo ninguém olha para ela, não há quanto tempo o cliente espera.
+- **A FIFO não reordena.** Na fila que garante ordem, a mensagem que falha bloqueia o grupo dela até ser apagada ou expirar, e a idade sobe de verdade.
+
+Com as fair queues (filas justas, lançadas em 2025, que tratam o `MessageGroupId` como identificador do cliente numa fila compartilhada), há uma variante útil: `ApproximateAgeOfOldestMessageInQuietGroups`, a idade da mais antiga excluindo os grupos barulhentos. Se a idade geral sobe e a dos grupos quietos não, o problema é um cliente só.
+
+A métrica da fila tem um ponto cego que a métrica do consumidor não tem, e vice-versa, por isso eu emitiria as duas. Do lado do consumidor, ao receber cada mensagem, peça os atributos de sistema `SentTimestamp` (quando a mensagem entrou na fila) e `ApproximateReceiveCount` (quantas vezes ela já foi recebida) e registre `agora − SentTimestamp` num histograma (uma métrica que guarda a distribuição dos valores, e não só a média, para você ler o p99), separando a primeira tentativa das demais. É o `AgeOfFirstAttempt` de Yanacek, feito em dez linhas. Ela some quando o consumidor para; publicando idade 0 a cada leitura que volta vazia, a ausência de dado passa a significar uma coisa só, consumidor parado.
+
+### 2. O lag no Kafka: em offsets e em tempo
+
+No Kafka não há "mensagem mais antiga na fila", porque nada sai do log. O que existe é a distância entre o fim do log de cada partição e o offset (a posição de leitura) confirmado pelo grupo de consumidores: o *consumer lag*, a métrica número um de quem opera Kafka, como mostrou a [parte 1 sobre Kafka](/blog/kafka-parte-1-log-e-consumer-groups/). E aquele artigo deixou a pergunta que interessa aqui: lag em mensagens não diz nada sobre tempo. Dez mil mensagens são três segundos num tópico de pedidos na Black Friday e uma semana num tópico de alteração de cadastro.
+
+Vale separar três números que muita gente chama de "lag" sem distinguir:
+
+**Lag em offsets.** Fim do log menos offset confirmado, por partição. É o que o `kafka-consumer-groups.sh` mostra e o que o broker sabe calcular sem ler nenhuma mensagem. A métrica do próprio cliente, `records-lag-max`, é parecida mas não igual: segundo a [documentação de métricas do consumidor](https://kafka.apache.org/41/generated/consumer_metrics.html), ela mede o maior lag em registros na janela de amostragem a partir da posição *atual* do consumidor, não do offset confirmado. Um consumidor que leu e não confirmou parece em dia para o cliente e atrasado para o broker. E, de novo, consumidor morto não emite métrica de cliente.
+
+**Lag em tempo, como idade.** Há quanto tempo foi produzida a primeira mensagem que o grupo ainda não processou: agora menos o timestamp do registro no offset confirmado. É o equivalente exato da idade da mensagem mais antiga do SQS, e é o número que responde "há quanto tempo o cliente espera". Calcular exige ler o timestamp desse registro (o timestamp do produtor, `CreateTime`, ou o do broker, `LogAppendTime`, conforme o `message.timestamp.type` do tópico) ou estimá-lo. O [Kafka Lag Exporter](https://github.com/seglo/kafka-lag-exporter) popularizou a estimativa por interpolação a partir dos offsets observados e exporta `kafka_consumergroup_group_lag_seconds`. Um aviso: o repositório foi arquivado em março de 2024, e eu não adotaria a ferramenta hoje. A ideia continua boa, e dá para ter a versão mínima sem ferramenta nenhuma: um job de umas 50 linhas que, a cada minuto e por partição, lê o registro no offset confirmado do grupo e publica `agora − timestamp` (0 quando o offset confirmado já é o fim do log). É o `AgeOfFirstAttempt` do Kafka, e não some quando o consumidor para, porque quem mede é o job, não o consumidor.
+
+**Lag em tempo, como tempo para drenar.** Quanto tempo o grupo levaria para alcançar o fim do log no ritmo atual. É uma pergunta diferente, de capacidade, e é o que o MSK (o Kafka gerenciado da AWS) entrega: a [tabela de métricas](https://docs.aws.amazon.com/msk/latest/developerguide/metrics-details.html) define `EstimatedMaxTimeLag` como a estimativa, em segundos, do tempo para drenar o `MaxOffsetLag`. Útil para saber se a recuperação vai levar cinco minutos ou cinco horas. Perigoso como alarme principal. A documentação não diz como a estimativa é calculada; na minha leitura, ela depende de uma taxa de consumo, e com o consumidor parado a conta perde a base enquanto a idade real sobe. Um artigo no re:Post, o fórum técnico da AWS, tem no título a mesma crítica (a métrica de tempo sozinha deixa passar consumidor parado), e o resumo que achei em busca fala de grupo parado mostrando zero por horas. Não consegui abri-lo: trate o mecanismo como inferência; a conclusão, não alarmar só nela, vale de qualquer jeito.
+
+O MSK tem duas pegadinhas a mais, ambas da [página de lag](https://docs.aws.amazon.com/msk/latest/developerguide/consumer-lag.html). As métricas de lag só são emitidas quando o grupo está em estado `STABLE` ou `EMPTY`; num grupo instável, elas simplesmente não aparecem. Ou seja: durante uma tempestade de rebalanceamento (o grupo redistribuindo partições sem parar, um dos modos de falha mais comuns do Kafka), a métrica de lag *some* exatamente quando o lag explode. E grupo com dois-pontos no nome não tem métrica nenhuma; com caractere fora do ASCII, o CloudWatch descarta a dimensão (o rótulo que separa a métrica por grupo) e o efeito é o mesmo. Um grupo chamado `nota-fiscal-emissão` passa a vida sem lag no painel.
+
+Por fim, o nível de detalhe custa. No nível `DEFAULT`, gratuito, vêm `MaxOffsetLag`, `SumOffsetLag` e `EstimatedMaxTimeLag` por grupo e tópico. As métricas por partição (`OffsetLag`, `EstimatedTimeLag` e `RollingEstimatedTimeLag`) só vêm no nível `PER_TOPIC_PER_PARTITION`, pago. A conta está na seção de custo.
+
+Para os share groups, o Kafka como fila que ficou pronto para produção na [versão 4.2, de fevereiro de 2026](https://kafka.apache.org/blog/2026/02/17/apache-kafka-4.2.0-release-announcement/) (tema da [parte 2 sobre Kafka](/blog/kafka-parte-2-retencao-compactacao-e-share-groups/)), o lag passou a ser calculado e guardado no broker, por partição, pelo KIP-1226. O conceito de offset confirmado muda (mensagens são confirmadas uma a uma, fora de ordem), mas a lição é a mesma: o número que sai é em mensagens.
+
+#### Avaliar a tendência, não o número: a lição do Burrow
+
+Em 2015, Todd Palino, do LinkedIn, abriu o código do [Burrow](https://github.com/linkedin/Burrow), um monitor de lag construído sobre uma ideia simples: limite fixo de lag não funciona. O limite certo para um tópico é absurdo para outro, e o mesmo tópico tem lag alto e saudável no pico. Em vez de comparar com um número, o Burrow guarda uma janela deslizante dos últimos offsets confirmados de cada partição (10 por padrão; com commit a cada 60 segundos, uns 10 minutos) e avalia o *comportamento*. As [regras de avaliação](https://github.com/linkedin/Burrow/wiki/Consumer-Lag-Evaluation-Rules), em resumo:
+
+- Se o lag chegou a zero em algum momento da janela, está tudo bem: o consumidor alcançou o fim do log.
+- Se o offset confirmado não anda e o lag fica igual ou sobe, a partição está **parada** (*stalled*): o consumidor está vivo, confirmando, mas não lê aquela partição. Erro.
+- Se o offset anda mas o lag nunca cai entre um ponto e outro, o consumidor está **lento**: trabalha, mas perde a corrida. Aviso.
+- Se o último commit é mais velho que a janela inteira, o consumidor **parou**. Erro.
+
+Mesmo que você nunca rode o Burrow, as quatro regras valem como desenho de alarme para qualquer broker: "chegou a zero recentemente?", "está andando?", "está ganhando ou perdendo?", "está vivo?". São perguntas sobre tendência e movimento, não sobre tamanho. No SQS, as mesmas perguntas se fazem com a idade (subindo sem parar há dez minutos?) e com a vazão de saída (zero com fila não vazia?).
+
+### 3. Vazão de entrada contra vazão de saída
+
+A fila só cresce quando entra mais do que sai. Pôr as duas curvas no mesmo gráfico responde duas perguntas que a profundidade sozinha não responde: o acúmulo está crescendo ou drenando, e em quanto tempo acaba. Com 30 mil mensagens acumuladas, saída de 800 por segundo e entrada de 300, a fila drena a 500 por segundo e some em um minuto (e a mais antiga tem uns 38 segundos, 30.000 ÷ 800). Com saída igual à entrada, ela não drena nunca, e qualquer pico vira acúmulo permanente.
+
+No SQS, a entrada é `NumberOfMessagesSent` e a saída é `NumberOfMessagesDeleted`, com duas ressalvas da documentação. A deleção conta toda deleção bem-sucedida, inclusive a mesma mensagem apagada duas vezes (depois de um prazo de invisibilidade vencido e de uma reentrega), então ela superestima a saída quando há reprocessamento. E `NumberOfMessagesSent` não conta as mensagens movidas automaticamente para a DLQ, o que leva à próxima seção.
+
+### 4. A DLQ: profundidade e taxa
+
+A DLQ é o único lugar onde profundidade é o sinal de saúde certo, porque ali qualquer mensagem é um problema com dono. Yanacek é direto: a AWS dispara alarme se houver qualquer mensagem na DLQ, porque isso quer dizer um bug a corrigir. O [artigo sobre falhas](/blog/falhas-retry-dlq-e-backpressure/) tratou do dono, do procedimento e da devolução; aqui interessa como medir.
+
+O detalhe que pega quase todo mundo: a métrica óbvia para "quantas mensagens caíram na DLQ por minuto" seria `NumberOfMessagesSent` da DLQ, e ela fica em zero para sempre, porque a documentação diz que mensagens movidas pela política de reenvio *não* contam. A AWS recomenda `ApproximateNumberOfMessagesVisible` na DLQ. Para a taxa (está caindo uma por hora ou mil por minuto?), ou você deriva da variação da profundidade, ou o consumidor emite a própria métrica de "desisti desta mensagem", com o motivo como dimensão de poucos valores (transitório esgotado, permanente, venenosa). A segunda é melhor: diz *por que* está caindo, e é o que separa um provedor fora do ar de um CPF inválido.
+
+### 5. O atraso de ponta a ponta: do fato ao efeito
+
+Os quatro sinais anteriores olham para uma fila. O cliente não vê fila; vê o pagamento aprovado às 14h12 e a nota chegando às 14h19. O sinal que mede a promessa é o **atraso de ponta a ponta**: do momento em que o fato aconteceu (o campo `time` do envelope, que o [artigo sobre comando, evento e documento](/blog/comando-evento-e-documento/) pôs em toda mensagem) até o momento em que o efeito ficou pronto (a nota emitida). Quem emite é o último passo do fluxo, ao terminar: um histograma com `agora − time do evento original`.
+
+Ele é o único dos cinco que enxerga o fluxo inteiro, inclusive o tempo que a mensagem passou em retries, em filas intermediárias e em consumidores que nem sabem que fazem parte do mesmo pedido. O Kafka Streams tem uma versão pronta desde o [KIP-613](https://cwiki.apache.org/confluence/display/KAFKA/KIP-613:+Add+end-to-end+latency+metrics+to+Streams), as métricas `record-e2e-latency-avg`, `-min` e `-max`, do timestamp do registro de origem ao processamento. E carrega a mesma limitação de qualquer conta assim: ela compara relógios de máquinas diferentes. Com relógios sincronizados por NTP (o protocolo de sincronização de horário), o erro fica em milissegundos e não importa para uma promessa em minutos; para promessas em milissegundos, ele domina a medida.
+
+Um caso real mostra até onde a ideia vai. Em 2016, a Uber publicou como audita o pipeline de Kafka de ponta a ponta com o [Chaperone](https://www.uber.com/blog/chaperone-audit-kafka-messages/). Cada camada do pipeline conta as mensagens que viu em janelas de 10 minutos, agrupadas pelo **tempo do evento** embutido na mensagem (menos o cliente e o servidor do proxy, que usam o tempo de processamento), e calcula estatísticas como a contagem total e o p99 de atraso. Comparar as contagens entre camadas revela perda; comparar os timestamps revela atraso. O sistema auditava cerca de um trilhão de mensagens por dia na época, e o relato registra duas lições. A primeira: o job de detecção de perda achou um bug no replicador entre data centers (o uReplicator) quando nem o uReplicator nem o broker tinham disparado alerta (antes do Chaperone, o primeiro sinal de perda costumava ser o consumidor reclamar). Os componentes pareciam saudáveis; o fluxo, não. A segunda: as camadas do proxy usam o tempo de processamento em vez do tempo do evento, porque extrair o horário de dentro do JSON é caro, e isso pode gerar falsos alarmes de perda. Medir ponta a ponta só funciona se todo mundo concorda sobre qual relógio é o do fato.
+
+Você não precisa de um Chaperone. Mas a forma do sinal é a mesma: **contar e cronometrar pelo tempo do fato, no fim do fluxo, comparando com o começo.**
+
+## Por que a profundidade engana e a idade não
+
+O diagrama abaixo mostra a mesma fila do Fiscal em três momentos da história de abertura, com as duas métricas lado a lado e os limites de alarme que existiam em cada um.
+
+<StepDiagram
+  caption="A mesma fila em três momentos. A profundidade dispara no pico saudável e fica calada no consumidor parado; a idade faz o contrário, e acerta as duas vezes."
+  steps={[
+    { title: 'Terça, 13h: dia comum', text: 'Meia dúzia de pedidos na fila, entrando e saindo a 3 por segundo. A mensagem mais antiga tem 2 segundos. Nenhum alarme, e não deveria haver.' },
+    { title: 'Black Friday, 21h: o pico', text: 'A fila chega a 30 mil mensagens e passa do limite de 10 mil: o alarme de profundidade acorda o plantão. Mas os consumidores estão drenando no ritmo máximo e a mensagem mais antiga tem 40 segundos. Ninguém espera demais. Alarme falso, e a reação natural é subir o limite para 50 mil.' },
+    { title: 'Terça, 14h25: o consumidor parado', text: 'Quinze minutos depois do deploy que matou a busca de mensagens, a fila tem só 2.700 mensagens, longe dos 50 mil. A profundidade fica em silêncio por mais de quatro horas. A mensagem mais antiga tem 15 minutos e já passou do limite de 10 minutos: o alarme de idade é o único que avisa, e avisa cedo.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 260" role="img" aria-label="Duas barras horizontais para a mesma fila: profundidade, com limite de alarme, e idade da mensagem mais antiga, com limite de 10 minutos. No dia comum, as duas barras são mínimas. No pico da Black Friday, a profundidade chega a 30 mil e passa do limite de 10 mil, mas a idade é de 40 segundos. Com o consumidor parado, a profundidade é de 2.700, longe do limite de 50 mil, e a idade de 15 minutos passa do limite de 10 minutos.">
+    <g data-to="1">
+      <text class="dg-text" x="20" y="26">Terça, 13h: dia comum</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text" x="20" y="26">Black Friday, 21h: pico</text>
+    </g>
+    <g data-from="3">
+      <text class="dg-text" x="20" y="26">Terça, 14h25: consumidor parado há 15 min</text>
+    </g>
+
+    <text class="dg-text" x="20" y="80">Profundidade</text>
+    <text class="dg-text dg-text--soft" x="20" y="98">mensagens</text>
+    <rect class="dg-box dg-box--ghost" x="160" y="66" width="400" height="24" rx="3" />
+
+    <text class="dg-text" x="20" y="160">Idade da</text>
+    <text class="dg-text" x="20" y="178">mais antiga</text>
+    <rect class="dg-box dg-box--ghost" x="160" y="150" width="400" height="24" rx="3" />
+
+    <line class="dg-line dg-line--dashed" x1="360" y1="142" x2="360" y2="182" />
+    <text class="dg-text dg-text--soft" x="360" y="136" text-anchor="middle">alarme: 10 min</text>
+
+    <g data-to="2">
+      <line class="dg-line dg-line--dashed" x1="240" y1="58" x2="240" y2="98" />
+      <text class="dg-text dg-text--soft" x="240" y="52" text-anchor="middle">limite: 10 mil</text>
+    </g>
+    <g data-from="3">
+      <line class="dg-line dg-line--dashed" x1="560" y1="58" x2="560" y2="98" />
+      <text class="dg-text dg-text--soft" x="560" y="52" text-anchor="middle">limite: 50 mil</text>
+    </g>
+
+    <g data-to="1">
+      <rect class="dg-box dg-box--solid" x="160" y="66" width="4" height="24" rx="2" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="160" y="114">6</text>
+      <rect class="dg-box dg-box--solid" x="160" y="150" width="4" height="24" rx="2" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="160" y="198">2 s</text>
+      <text class="dg-text" x="20" y="238">Nenhum alarme. Tudo certo.</text>
+    </g>
+
+    <g data-from="2" data-to="2">
+      <rect class="dg-box dg-box--solid" x="160" y="66" width="240" height="24" rx="2" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="160" y="114">30.000: passou do limite</text>
+      <rect class="dg-box dg-box--solid" x="160" y="150" width="14" height="24" rx="2" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="160" y="198">40 s</text>
+      <text class="dg-text" x="20" y="238">Profundidade dispara; ninguém espera: alarme falso.</text>
+    </g>
+
+    <g data-from="3">
+      <rect class="dg-box dg-box--solid" x="160" y="66" width="22" height="24" rx="2" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="160" y="114">2.700: silêncio</text>
+      <rect class="dg-box dg-box--solid" x="160" y="150" width="300" height="24" rx="2" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="160" y="198">15 min: passou do limite</text>
+      <text class="dg-text" x="20" y="238">Profundidade calada; só a idade avisa, e avisa cedo.</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+A lição do segundo passo é a mais cara. O alarme de profundidade não estava só errado no pico; ele *ensinou o time a desligar o alarme*. Subir o limite para 50 mil foi a reação racional a um alarme ruidoso, e foi ela que transformou um consumidor parado em quatro horas de silêncio.
+
+## SLO para trabalho assíncrono: frescor, não disponibilidade
+
+Um SLO (*service level objective*, a meta de qualidade combinada para um serviço, medida por um indicador e uma janela) de API costuma falar de disponibilidade e latência: 99,9% das requisições com sucesso, 99% abaixo de 300 ms. Para trabalho assíncrono, essas duas perguntas viram uma só: **o efeito ficou pronto a tempo?** O nome que o Google dá a isso é frescor (*freshness*).
+
+O capítulo de pipelines de dados do [SRE Workbook](https://sre.google/workbook/data-processing/), o livro prático de confiabilidade do Google, sugere três formatos para um SLO de frescor, que servem bem para filas:
+
+- X% dos dados processados em até Y (segundos, minutos, dias).
+- O dado mais antigo não tem mais que Y.
+- O job terminou com sucesso em até Y.
+
+O primeiro é o atraso de ponta a ponta. O segundo é a idade da mensagem mais antiga. O terceiro descreve um job que termina, então serve a lote, não a fila. E o capítulo defende medir o fluxo inteiro em vez de cada etapa, porque os clientes só se importam com o SLO da soma das etapas. O Google Cloud traz um exemplo concreto na [documentação de SLIs de processamento de dados](https://docs.cloud.google.com/stackdriver/docs/solutions/slo-monitoring/sli-metrics/data-proc-metrics): 99% dos elementos processados em menos de 100 segundos, numa janela móvel de uma hora.
+
+Para o Fiscal, eu escreveria dois objetivos no primeiro formato, um para o caso comum e outro para a cauda, os dois em linguagem que o produto entende:
+
+**Atraso:** 99% dos pedidos pagos têm a nota emitida em até 10 minutos depois da aprovação do pagamento, medido em 28 dias. É o objetivo que orienta o trabalho e consome orçamento de erro (a fração de falha que o objetivo tolera, aqui 1% dos pedidos).
+
+**Cauda:** 99,9% dos pedidos pagos têm a nota em até 30 minutos, nos mesmos 28 dias. Se a média fosse de 3 pedidos por segundo, seriam uns 7,3 milhões de pedidos no período e umas 7 mil notas que podem passar de meia hora; mais que isso, e a cauda presa virou padrão, não exceção.
+
+Os números são do exemplo, não uma regra. O que importa é de onde eles vêm: do que o cliente e o negócio toleram (quanto tempo até a reclamação, até o prazo da transportadora, até a obrigação fiscal), e não da capacidade atual do consumidor. Um SLO derivado do que o sistema já entrega só confirma o que o sistema já entrega.
+
+Os alarmes saem dos objetivos. Se a mensagem mais antiga tem mais de 10 minutos, pedidos já estão estourando o primeiro objetivo naquele instante: é o alarme de idade do diagrama, e ele acorda alguém. O atraso de ponta a ponta alimenta o orçamento de erro dos dois objetivos e o alarme de queima rápida (que dispara quando o orçamento está acabando em horas, e não em semanas). E o pedido individual passando de 30 minutos é assunto da tabela de estado, que a seção sobre o pedido 123 trata.
+
+## Desenhar os alertas
+
+Com os sinais e os objetivos na mão, o desenho de alertas tem quatro regras. Nenhuma é sofisticada, e é por isso que quase todo mundo erra alguma.
+
+**Alerte na idade e na tendência, não na profundidade sozinha.** O alarme que acorda alguém deve ser sobre o objetivo do cliente: a idade da mensagem mais antiga passou de 10 minutos, ou o atraso de ponta a ponta está consumindo o orçamento de erro rápido demais. Profundidade, vazão e tempo para drenar vão para o painel e para o alarme de capacidade (que abre um chamado, não acorda ninguém). O Burrow mostrou a forma para o Kafka: idade subindo sem parar numa janela de dez minutos é sinal de que o consumidor está perdendo a corrida, mesmo antes de passar do limite.
+
+**Decida o que o dado ausente significa, métrica por métrica.** Os alarmes do CloudWatch têm uma opção, `TreatMissingData`, que diz o que fazer quando não chega ponto nenhum: considerar como violação (`breaching`), como normal (`notBreaching`), ignorar ou marcar como dado insuficiente (o padrão, `missing`). A escolha certa depende de *por que* o dado some. A `ApproximateAgeOfOldestMessage` só é reportada quando a fila tem mensagem; fila vazia é boa notícia, então `notBreaching`. A idade emitida pelo consumidor some quando o consumidor para; ali, ausência é a pior notícia possível, então `breaching`. Com uma condição: o consumidor precisa publicar idade 0 a cada leitura vazia. Sem isso, a madrugada sem pedidos vira alarme falso, e o time aprende a silenciar, o erro da abertura. O atraso de ponta a ponta não tem esse recurso (sem pedido, não há o que medir); para ele, o batimento da próxima regra. No MSK, a métrica de lag some quando o grupo fica instável; de novo, `breaching`, ou um alarme separado para "sem dado de lag há cinco minutos". O padrão (`missing`) deixa o alarme num estado de dado insuficiente que ninguém olha, e é assim que um alarme bem escrito fica mudo no único incidente que importava.
+
+**Tenha um sinal que não depende de tráfego.** Num fluxo de pouco volume, a madrugada inteira pode passar sem mensagem, e nenhuma métrica distingue "não chegou nada" de "chegou e ninguém processou". A saída é um batimento: uma mensagem sintética a cada minuto, que atravessa o fluxo e registra o atraso de ponta a ponta ao chegar ao fim. O SRE Workbook chama a ideia, no contexto de correção, de dados de ouro (*golden data*): entradas conhecidas cujo resultado esperado você confere. No Fiscal, a mensagem sintética não pode emitir nota de verdade; o consumidor a reconhece pelo tipo e encerra sem chamar o provedor. Ela testa o encanamento, não o provedor, e isso é uma limitação para escrever no alarme, não um motivo para não ter.
+
+**Todo alarme tem dono e procedimento.** O alarme de idade do Fiscal acorda o time do Fiscal, não o time de plataforma que opera a fila, porque quem sabe o que o consumidor deveria estar fazendo é quem o escreveu. O de DLQ abre chamado para o mesmo time, com o motivo da desistência. Um alarme sem nome de time escrito ao lado é um alarme que alguém vai silenciar na primeira madrugada.
+
+| Sinal | Pergunta que responde | O que fazer com ele |
+|---|---|---|
+| Idade da mais antiga (fila) | Há quanto tempo alguém espera? | Alarme que acorda; dado ausente = normal no SQS |
+| Idade na primeira tentativa (consumidor) | O consumidor está vivo e em dia? | Alarme; publica 0 na leitura vazia; dado ausente = violação |
+| Lag em offsets | Quanto trabalho falta? | Painel e capacidade; tendência numa janela |
+| Tempo para drenar | Quando a recuperação acaba? | Painel durante incidente; nunca sozinho |
+| Entrada contra saída | O acúmulo cresce ou drena? | Painel; alarme se a saída for zero com fila não vazia |
+| DLQ (profundidade e motivo) | Quem desistiu, e por quê? | Chamado para o dono do consumidor, com o motivo |
+| Atraso de ponta a ponta | A promessa ao cliente foi cumprida? | SLO e orçamento de erro; alarme de queima rápida, alimentado também pelo batimento |
+
+## Correlação e causa: o fio que liga as mensagens
+
+Métricas dizem que algo está errado com o fluxo. Para descobrir o que aconteceu com *um* pedido, você precisa de um fio que ligue todas as mensagens nascidas dele. Esse fio já existe na série: o [artigo sobre o envelope das mensagens](/blog/comando-evento-e-documento/) descreveu o `correlationId` (o identificador da conversa inteira, copiado de mensagem em mensagem) e o `causationId` (o `id` da mensagem que causou esta). A pergunta aqui é o que fazer com eles na observabilidade.
+
+A resposta mais barata e mais útil é a menos glamorosa: **todo registro de log de todo consumidor carrega o `correlationId`, o `causationId` e o `id` da mensagem em processamento**, como campos estruturados, e não dentro da frase. Nas bibliotecas de log que têm contexto por linha de execução (o MDC, *mapped diagnostic context*, no mundo Java), isso é configurado uma vez, no ponto em que o consumidor recebe a mensagem, e todo log daquela mensagem herda os campos. Com isso, "o que aconteceu com o pedido 123?" vira uma busca por um campo em todos os serviços, e o `causationId` reconstrói a árvore: este `InvoiceRejected` veio daquele `IssueInvoice`, que veio daquele `OrderPaid`.
+
+Um erro comum é tentar usar o identificador do trace como identificador de correlação, para ter um campo só. São coisas diferentes, com vidas diferentes. O `correlationId` é do negócio: nasce com o pedido, vale para sempre, está em 100% das mensagens e sobrevive a um reprocessamento feito semanas depois a partir da DLQ. O identificador do trace é técnico: pode não ter sido amostrado, expira com a retenção da ferramenta (30 dias no X-Ray, o tracing da AWS) e, como a próxima seção mostra, nem sempre atravessa a fila. Carregue os dois no log, e deixe cada um fazer o seu trabalho.
+
+## Tracing através de filas com OpenTelemetry
+
+Tracing distribuído é a técnica de seguir uma operação através de vários serviços, registrando cada trecho (um *span*, com início, fim e atributos) e ligando os trechos num *trace*. Num fluxo síncrono, o desenho é intuitivo: cada chamada HTTP leva no cabeçalho o contexto do trace (o `traceparent` do padrão [W3C Trace Context](https://www.w3.org/TR/trace-context/)), e o serviço chamado cria um span filho. O resultado é a cascata que todo mundo conhece, com o tempo de cada serviço aninhado no do anterior.
+
+Com fila no meio, três coisas mudam.
+
+### O contexto viaja na mensagem
+
+Não há requisição carregando o cabeçalho; quem carrega é a mensagem. As [convenções semânticas de mensageria do OpenTelemetry](https://opentelemetry.io/docs/specs/semconv/messaging/messaging-spans/) (o padrão aberto de instrumentação, que define nomes de spans e atributos para cada tipo de operação) dizem que o produtor deve anexar à mensagem um *contexto de criação*, de preferência de um jeito que intermediários não alterem. No Kafka, isso vai nos cabeçalhos do registro; no RabbitMQ, nas propriedades da mensagem; no SQS, num atributo de mensagem. A AWS tem um caminho próprio: o [atributo de sistema `AWSTraceHeader`](https://docs.aws.amazon.com/xray/latest/devguide/xray-services-sqs.html), que não conta no limite de atributos nem no tamanho da mensagem. A documentação faz uma distinção que costuma ser descoberta tarde: com Lambda como consumidora, a propagação é automática; com qualquer outro consumidor (um serviço em contêiner, por exemplo), você precisa extrair o cabeçalho e restaurar o contexto à mão. O Fiscal da abertura, rodando no Kubernetes, estaria no segundo caso; e o exemplo oficial usa o SDK do X-Ray, em manutenção desde 2026 (detalhe na seção de custo).
+
+As convenções nomeiam cinco operações: *create* (a mensagem é criada), *send* (uma ou mais mensagens são entregues ao broker), *receive* (o consumidor pede mensagens), *process* (o consumidor trata mensagens) e *settle* (o consumidor confirma ou rejeita). Cada uma tem um tipo de span definido. Na prática, o que você vai ver numa ferramenta é um span de envio no produtor e um span de processamento no consumidor, com um buraco de tempo entre os dois: **esse buraco é o tempo na fila**, e é a informação que o tracing tem de mais valioso num fluxo assíncrono.
+
+### Links, não pai e filho
+
+Aqui está a mudança que mais surpreende quem vem do síncrono. Para ligar o processamento ao envio, as convenções recomendam, por padrão, **links** (uma referência de um span a outro, sem relação de hierarquia) e não a relação de pai e filho. A especificação dá três razões. Links são a única estrutura que funciona de forma consistente em todos os modelos de mensageria. São a única opção para lote: um span de processamento que trata 50 mensagens de uma vez veio de 50 contextos diferentes, e um span só pode ter um pai. E funcionam quando o processamento já acontece dentro de outro contexto, como um span de servidor HTTP. A relação de pai e filho continua permitida, mas só quando se processa uma mensagem por vez, e não é a recomendação padrão.
+
+A consequência prática é que **a cascata bonita do pedido 123, do clique à nota, numa tela só, é a exceção**. O normal é um trace para a requisição de Pedidos, outro para cada processamento de consumidor, ligados por links. Algumas ferramentas seguem os links e montam a visão de ponta a ponta (o X-Ray faz isso para Lambda com SQS, segundo a documentação citada); outras mostram o link como um atalho para outro trace. Antes de vender tracing assíncrono para o time, abra a ferramenta que vocês usam e veja o que ela faz com um link.
+
+### O status das convenções em dezembro de 2026
+
+As convenções de mensageria do OpenTelemetry continuam com status **Development** (em desenvolvimento), assim como as [métricas de mensageria](https://opentelemetry.io/docs/specs/semconv/messaging/messaging-metrics/). E continuam mudando: a [versão 1.45.0 das convenções](https://github.com/open-telemetry/semantic-conventions/releases), de 2 de novembro, renomeou `messaging.system` para `messaging.system.name` e moveu os atributos específicos de cada broker para namespaces próprios (`messaging.kafka.*` virou `kafka.*`, por exemplo). Para não quebrar quem já usa, a especificação pede que as bibliotecas de instrumentação não mudem o que emitem por padrão até a convenção ficar estável, e oferece uma variável de ambiente, `OTEL_SEMCONV_STABILITY_OPT_IN`, com o valor `messaging` (emite só o novo) ou `messaging/dup` (emite os dois, para a transição).
+
+O que isso quer dizer para você: painéis, alertas e consultas presos a nomes de atributo de mensageria vão quebrar pelo menos uma vez nos próximos anos. Fixe a versão das bibliotecas de instrumentação, trate a atualização delas como mudança de contrato (com o `messaging/dup` ligado por um período) e não construa o alarme principal do fluxo em cima de um atributo de trace.
+
+Um detalhe que confirma a divisão de trabalho deste artigo: as métricas de mensageria do OpenTelemetry definem duração de operação, mensagens enviadas, mensagens consumidas e duração de processamento. **Não definem lag nem idade da mensagem.** A idade continua vindo do broker ou da sua própria métrica de consumidor. Tracing não substitui os cinco sinais; explica um caso depois que eles avisaram.
+
+### Amostragem: o trace que você não guardou
+
+Guardar o trace de toda mensagem é caro em volume alto, então quase todo mundo amostra. A [página de conceitos de amostragem](https://opentelemetry.io/docs/concepts/sampling/) do OpenTelemetry separa duas famílias. Na amostragem na cabeça (*head sampling*), a decisão é tomada no início, sem ver o resto do trace: barata e simples, mas cega para o que vai acontecer. Na amostragem na cauda (*tail sampling*), a decisão é tomada depois de ver todos ou quase todos os spans, o que permite guardar todo trace com erro ou lento; o preço, diz a própria página, é ser difícil de implementar e de operar, com componentes que guardam estado e processam muito volume.
+
+Em fluxo assíncrono, as duas pioram. Na cabeça, como o processamento é ligado por link e não por herança, o consumidor pode tomar a própria decisão de amostragem, e o link do trace guardado aponta para um trace de produtor que foi descartado, ou o contrário. Na cauda, o [processador de tail sampling](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/processor/tailsamplingprocessor/README.md) do coletor do OpenTelemetry (o serviço intermediário que recebe os spans das aplicações e os encaminha à ferramenta) espera, por padrão, 30 segundos (`decision_wait`) antes de decidir, guarda até 50 mil traces em memória e exige que todos os spans de um trace cheguem à mesma instância do coletor. Como o processamento é outro trace, a decisão sobre o trace do produtor sai uns 30 segundos depois do envio, muito antes de a mensagem ser consumida: ela não sabe que a mensagem vai ficar presa 15 minutos e não pode guardar o envio por causa disso. Cada lado decide sozinho, e é raro os dois sobreviverem. O resultado é que justamente os casos mais interessantes de um sistema assíncrono, a mensagem que ficou presa, a que foi para a DLQ e voltou três dias depois, são os que a amostragem tem mais chance de perder.
+
+A defesa é não depender do trace para esses casos. A mensagem que desistiu vai para a DLQ com `correlationId` e motivo; a mensagem velha aparece na idade; o pedido travado aparece no estado do fluxo. O trace é bônus quando existe.
+
+## "Onde está o pedido 123?": tracing ou tabela de estado
+
+A pergunta que abriu o [artigo sobre coreografia e orquestração](/blog/coreografia-ou-orquestracao/) teve lá uma resposta, o estado do fluxo, que vale aqui. Mas a tentação de usar o tracing no lugar dela é grande, então vale comparar.
+
+O tracing responde bem a uma pergunta de engenharia: **para onde foi o tempo deste pedido, tecnicamente?** Quanto ficou na fila, qual consumidor demorou, qual chamada ao provedor estourou o tempo. Para isso, é a melhor ferramenta que existe. Mas, como resposta para o atendimento, ele falha em quatro pontos. O pedido pode não ter sido amostrado. O trace expira (30 dias no X-Ray), e a reclamação do cliente pode chegar depois. Ele exige alguém da engenharia para ler. E, o mais importante, **ele é cego ao passo que não aconteceu**: um evento que ninguém publicou ou ninguém consumiu não gera span, e um trace sem o span da Logística parece igual a um trace de um pedido que ainda não chegou na Logística. É o mesmo limite do observador de eventos descrito no artigo de coreografia: a linha do tempo mostra o que aconteceu, não o que deveria ter acontecido.
+
+A tabela de estado responde a pergunta de negócio: **em que passo está o pedido 123, e ele está atrasado?** Ela tem 100% dos pedidos, guarda pelo tempo que o negócio quiser, é legível por quem não é da engenharia e, com um prazo por passo ("nota em até 30 minutos depois do pagamento"), detecta o pedido parado, coisa que nem métrica nem trace fazem por pedido individual. Na prática, a tabela de estado com prazo é a versão por pedido do objetivo de cauda: as métricas dizem que *algum* pedido passou de 30 minutos; a tabela diz *qual*.
+
+A divisão que eu recomendaria: **o atendimento consulta o estado; a engenharia usa o tracing para explicar o estado.** O `correlationId` é o fio entre os dois. O estado diz "pedido 123 parado em emissão de nota desde 14h12"; a busca pelo `correlationId` nos logs e o trace do processamento explicam que o Fiscal não consumia nada desde o deploy das 14h10.
+
+## Quando usar e quando evitar
+
+**Idade da mensagem mais antiga e DLQ com alarme:** sempre. Custo perto de zero, e não há fluxo assíncrono que não precise dos dois.
+
+**Atraso de ponta a ponta medido no último passo:** sempre que o fluxo tem uma promessa ao cliente em tempo (nota, entrega, notificação, reembolso). É o único sinal que mede a promessa; os outros medem peças.
+
+**Lag em tempo no Kafka:** quando há SLO em minutos e o volume varia muito ao longo do dia, que é quando lag em offsets mais engana. Num tópico de volume estável e sem promessa ao cliente, lag em offsets com avaliação de tendência resolve.
+
+**Tracing distribuído atravessando filas e tabela de estado:** quando o fluxo cresce, nos sinais do fim da próxima seção. Evite começar pelo tracing quando há uma fila, um consumidor e um time: logs estruturados com `correlationId` respondem as mesmas perguntas, sem coletor, sem amostragem e sem convenção instável.
+
+## Como falha em produção
+
+**O alarme calibrado pelo pico.** É a abertura deste artigo. Limite de profundidade ajustado para não disparar na Black Friday fica cego numa terça à tarde. O sintoma é sempre o mesmo: o problema é descoberto pelo atendimento, e a revisão do incidente encontra um alarme que "estava configurado".
+
+**Os pontos cegos de métrica.** Dado ausente sem decisão, a venenosa fora da idade, a taxa da DLQ que nunca sai do zero e o grupo com nome fora do ASCII já estão nas seções dos sinais e na tabela de alertas. Na prática, aparecem juntos: o alarme fica em "dado insuficiente" durante o incidente inteiro.
+
+**A cardinalidade que explode a conta.** Dimensão é o rótulo que separa uma métrica em séries, como o nome da fila; cardinalidade é quantos valores diferentes esse rótulo tem, e o CloudWatch cobra cada combinação como uma métrica. Alguém acrescenta o identificador do lojista como dimensão da métrica de idade "para saber qual lojista está atrasado", e a fatura do CloudWatch multiplica por milhares (a conta está na próxima seção). Identificador de alto número de valores vai para log e trace, nunca para dimensão de métrica.
+
+**O painel que quebra na atualização.** Alguém liga `OTEL_SEMCONV_STABILITY_OPT_IN=messaging` (ou atualiza para uma biblioteca que já emite só o nome novo), o atributo `messaging.system.name` aparece no lugar de `messaging.system`, e as consultas do painel de tracing ficam vazias. Ninguém mudou o sistema; mudou o nome do atributo.
+
+**O relógio do produtor.** O atraso de ponta a ponta usa o `time` do evento, gerado na máquina do produtor. Um nó com relógio adiantado em dois minutos faz o atraso parecer menor (ou negativo); atrasado, faz o SLO queimar sem motivo. Em promessa de minutos, sincronização de relógio resolve; em promessa de segundos, desconfie do número antes de agir.
+
+## Do tamanho do seu problema
+
+Preços da região us-east-1, nas tabelas públicas da AWS de dezembro de 2026: [CloudWatch](https://aws.amazon.com/cloudwatch/pricing/) com métrica personalizada a US$ 0,30 por mês nas primeiras 10 mil (US$ 0,10 até 250 mil, US$ 0,05 acima), alarme padrão a US$ 0,10 por métrica por mês, 10 métricas e 10 alarmes grátis, logs a US$ 0,50 por GB ingerido; X-Ray a US$ 5,00 por milhão de traces gravados, com 100 mil grátis por mês, e US$ 0,50 por milhão lido ou varrido, com 1 milhão grátis. Métricas do SQS são gratuitas, assim como as do nível `DEFAULT` do MSK. Ordem de grandeza, não orçamento.
+
+**O mais simples: SQS, quatro alarmes e log com correlação.** Para a loja do exemplo com um fluxo de nota fiscal: alarme na idade da mais antiga da fila de origem (`notBreaching` para dado ausente), alarme na profundidade da DLQ, a idade na primeira tentativa emitida pelo consumidor (com idade 0 quando a leitura volta vazia, para o `breaching` não disparar na madrugada) e o atraso de ponta a ponta, alimentado também por um batimento sintético a cada minuto. São quatro alarmes e duas métricas personalizadas, dentro da cota gratuita; o batimento soma umas 43 mil mensagens por mês, umas 130 mil requisições ao SQS (enviar, receber, apagar), alguns centavos de dólar. Logs estruturados com `correlationId`, `causationId` e `id` da mensagem custam o que os seus logs já custam. Se quiser tracing, o X-Ray grátis cobre 100 mil traces por mês; com links, cada processamento de consumidor é um trace próprio, então um pedido que atravessa a API e cinco consumidores gera uns seis traces, e a cota gratuita cobre por volta de 16 mil pedidos por mês. Um aviso de data: desde 25 de fevereiro de 2026, os SDKs e o daemon do X-Ray estão em [modo de manutenção](https://docs.aws.amazon.com/xray/latest/devguide/xray-sdk-daemon-timeline.html) (só correções de segurança), e a AWS recomenda instrumentar com OpenTelemetry e usar o X-Ray só como destino. O fim do suporte seria em 25 de fevereiro de 2027, data que só confirmei por busca. Código novo, eu instrumentaria com OpenTelemetry; as contas abaixo valem para o X-Ray como destino. Custo de infraestrutura: **praticamente zero**. O que custa é decidir o SLO, escrever o dono de cada alarme e ensinar o atendimento a consultar o estado do pedido.
+
+A conta para crescer, ainda no simples: com 1 milhão de pedidos por mês e os mesmos seis traces por pedido, são 6 milhões de traces, e (6 − 0,1) × US$ 5 ≈ **US$ 30 por mês** de X-Ray, sem amostragem. Métricas por fluxo, e não por pedido, ficam em dezenas de centavos. Até aqui, observabilidade é a linha mais barata do sistema.
+
+**Onde a conta muda: cardinalidade e volume.** Duas situações fazem a observabilidade virar linha relevante da fatura, e as duas vêm de decisões pequenas.
+
+A primeira é a dimensão errada. As duas métricas do consumidor, em seis fluxos, são 12 métricas. Acrescente o identificador do lojista como dimensão, com 2 mil lojistas: 24 mil métricas. As primeiras 10 mil a US$ 0,30 dão US$ 3.000; as outras 14 mil a US$ 0,10, US$ 1.400. São **cerca de US$ 4.400 por mês** para responder uma pergunta que um log com o identificador do lojista responde de graça. No MSK, o mesmo vale para o nível `PER_TOPIC_PER_PARTITION`: com 50 tópicos de 12 partições e três grupos lendo cada um, só as três métricas de lag por partição dão 50 × 12 × 3 × 3 = 5.400 métricas. A página do MSK remete o preço das métricas pagas à tabela do CloudWatch; se forem cobradas como métricas personalizadas, que é como eu as orçaria, são uns US$ 1.600 por mês, antes das outras métricas que esse nível também liga. O nível gratuito, com lag máximo e soma por grupo e tópico, mais o job de lag em tempo descrito na seção do Kafka, costuma bastar.
+
+A segunda é o volume de traces. Num Kafka com 100 mil mensagens por segundo, um mês de 30 dias tem 100.000 × 2.592.000 ≈ 259 bilhões de processamentos. Sem amostragem, a US$ 5 por milhão, seriam uns US$ 1,3 milhão por mês de X-Ray: ninguém faz isso. Com 1% de amostragem, uns **US$ 13 mil por mês**, e você perdeu 99% dos casos raros, que são os que interessam. É nesse ponto que a amostragem na cauda, a tabela de estado e a auditoria por contagem (a ideia do Chaperone) começam a valer o custo de operar: você para de tentar guardar tudo e passa a guardar o que é anormal.
+
+**O sinal de troca.** Do simples para o de escala: a pergunta "onde está o pedido X?" chega à engenharia mais de uma vez por semana (é hora da tabela de estado); um incidente que atravessa três serviços leva mais de uma hora só para localizar onde o tempo foi (é hora do tracing); o alarme de lag em offsets dispara toda semana no pico e ninguém age (é hora do lag em tempo e da avaliação por tendência). E o sinal para descer: se o painel de tracing não é aberto há um mês e os incidentes são resolvidos pelo log com `correlationId`, a amostragem pode cair, e o coletor talvez nem precise existir.
+
+## Como decidir (visão staff)
+
+Nas entrevistas de System Design que conduzo, uma das perguntas que menos aparece, inclusive entre candidatos sênior e staff, é "como eu sei que isso está funcionando?". O desenho tem fila, consumidores, DLQ, às vezes até retry com espera crescente, e nenhuma palavra sobre como alguém descobriria que o consumidor parou. Num sistema assíncrono, essa ausência é mais grave que num síncrono, porque o sistema síncrono quebrado reclama na cara do usuário, e o assíncrono quebrado fica quieto. Observabilidade aqui é parte do desenho, não um item para depois do lançamento.
+
+As perguntas que eu faria numa revisão de desenho de qualquer fluxo com fila:
+
+**Qual é a promessa em tempo deste fluxo, e quem a assinou?** "A nota sai em até 10 minutos em 99% dos casos e em até 30 em 99,9%" é uma resposta. "O mais rápido possível" não é. Sem a promessa, não há limite certo para nenhum alarme, e os limites acabam calibrados pelo último incidente.
+
+**Qual métrica responde "há quanto tempo alguém espera", e o que ela faz quando o consumidor para?** Se a resposta é a profundidade, pergunte quanto tempo leva para ela passar do limite numa tarde tranquila. Se é uma métrica do consumidor, pergunte o que o alarme faz com dado ausente.
+
+**Quem acorda, e com qual procedimento?** Um nome de time por alarme, escrito. E o time que acorda precisa ser o que consegue consertar.
+
+**Onde está escrito o estado do pedido 123, e quem consegue lê-lo sem chamar a engenharia?** Se a resposta é "no tracing", pergunte sobre amostragem, retenção e o passo que não aconteceu.
+
+**Quanto custa observar mil pedidos, e o que acontece com esse custo quando o volume multiplicar por dez?** Se a resposta envolve uma dimensão por cliente ou 100% de traces, a conta vai chegar antes do volume.
+
+O ponto de staff por trás de tudo isso é que, num sistema assíncrono, ninguém está esperando na linha. O cliente que espera a nota não tem conexão aberta com o seu serviço, não gera erro `500`, não aparece em nenhuma requisição. Ele só existe nos seus dados se você desenhou uma métrica que mede a espera dele.
+
+## Para aprofundar
+
+- [Avoiding insurmountable queue backlogs](https://builder.aws.com/content/3EuRcgkTP1MI0c7zM8W6HL3WIqA/avoiding-insurmountable-queue-backlogs), David Yanacek (AWS Builders' Library). Por que medir idade, o `AgeOfFirstAttempt` e o comportamento bimodal das filas.
+- [Available CloudWatch metrics for Amazon SQS](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-available-cloudwatch-metrics.html), AWS. As ressalvas de cada métrica, que valem mais que a tabela.
+- [Consumer Lag Evaluation Rules](https://github.com/linkedin/Burrow/wiki/Consumer-Lag-Evaluation-Rules), Burrow (LinkedIn). Quatro regras de tendência que servem para qualquer broker.
+- [Monitor consumer lags](https://docs.aws.amazon.com/msk/latest/developerguide/consumer-lag.html), Amazon MSK. Quando as métricas de lag somem.
+- [Introducing Chaperone](https://www.uber.com/blog/chaperone-audit-kafka-messages/), Xiaobing Li e Ankur Bansal (Uber, 2016). Auditoria de ponta a ponta pelo tempo do evento, em escala.
+- [Data Processing Pipelines](https://sre.google/workbook/data-processing/), SRE Workbook (Google). Os formatos de SLO de frescor e o argumento para medir ponta a ponta.
+- [Semantic conventions for messaging spans](https://opentelemetry.io/docs/specs/semconv/messaging/messaging-spans/), OpenTelemetry. Operações, propagação de contexto e por que links são o padrão.
+- [Coreografia ou orquestração](/blog/coreografia-ou-orquestracao/), nesta série. Onde mora o estado do pedido 123.
