@@ -16,6 +16,7 @@ items:
   - title: 'Assíncrono com pouco dinheiro, parte 1: fila no Postgres'
     level: S+
     summary: SKIP LOCKED, a transação junto com o dado e como isso falha.
+    slug: fila-no-postgres
   - title: 'Assíncrono com pouco dinheiro, parte 2: Redis, SQS e a hora do Kafka'
     level: S+
     summary: A escada das filas, quanto custa cada degrau e os sinais para subir.

@@ -1,0 +1,422 @@
+---
+title: 'Assíncrono com pouco dinheiro, parte 1: fila no Postgres'
+description: 'Uma fila de tarefas no Postgres que você já paga: a tabela, o SKIP LOCKED, o prazo de reserva, retentativas e quarentena, por que gravar a tarefa no mesmo COMMIT do dado vale mais que o preço, e como ela falha quando a transação longa de outra pessoa trava a limpeza do banco.'
+date: 2026-12-11
+tags: ['Mensageria', 'Arquitetura', 'Custo']
+series: arquitetura-do-tamanho-certo
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um time de três pessoas que cuida do sistema de uma rede de lojas pequena. Depois que o pedido é confirmado, o sistema precisa mandar o e-mail de confirmação, pedir a nota fiscal a um serviço externo e avisar o estoque. Nada disso deveria travar a resposta para quem comprou. Alguém do time abre a página do SQS, a fila gerenciada da AWS, e faz a pergunta certa: "precisamos mesmo de mais uma peça, ou dá para fazer isso no Postgres que já temos?".
+
+Este artigo responde com uma tese que vai além do "é mais barato". A fila no Postgres é a escolha certa para a maioria dos times pequenos, e o motivo principal não é o preço: é que a tarefa entra no mesmo `COMMIT` que o dado que a gerou. O preço dessa escolha também não é o que costuma aparecer nos debates. Nos experimentos públicos e no que foi reproduzido para este artigo, não é o volume que derruba uma fila no Postgres. É a convivência: a fila passa a depender da saúde do banco inteiro, e quem a estraga é a transação longa de outro processo. Por isso o sinal de troca que eu proponho no fim é sobre isolamento, não sobre tarefas por segundo.
+
+O [artigo de abertura da série](/blog/a-bazuca-e-o-carro-basico/) mostrou a escada: o que você já tem, o gerenciado pago por uso, a plataforma de escala. Este é o primeiro degrau, para fila, visto por dentro. A parte 2 trata dos degraus de cima (Redis, SQS e a hora do Kafka) e de quanto custa subir cada um.
+
+## O que a fila no banco compra de verdade
+
+O argumento de custo é o mais fraco dos três, e vale começar por ele para tirá-lo da frente. Com pouco volume, o SQS também sai de graça: o primeiro milhão de requisições do mês não é cobrado. Uma conta que fecha em zero dos dois lados não decide nada.
+
+O que decide é a transação. Pense no pedido da loja. O código grava o pedido no banco e precisa registrar a tarefa "mandar o e-mail". Se a tarefa vai para um broker separado (o servidor de mensagens, como o SQS ou o RabbitMQ), são duas escritas em dois sistemas, e qualquer uma pode falhar sozinha. Grave o pedido e caia antes de publicar: o pedido existe e o e-mail nunca sai. Publique antes e o `COMMIT` falhe: o cliente recebe a confirmação de um pedido que não existe. O nome técnico disso é escrita dupla, e o artigo sobre [outbox e CDC](/blog/outbox-e-cdc/) (CDC é a captura de mudanças: ler o log do banco para publicar cada alteração) mostra o que é preciso para resolver com broker: uma tabela de saída no banco, gravada na mesma transação, e um processo relé que a lê e publica.
+
+Repare no que sobra quando a fila está no próprio Postgres. A tabela de saída já é a fila. Não há relé, não há segunda escrita, não há janela entre as duas. O pedido e a tarefa nascem juntos ou não nascem:
+
+```sql
+BEGIN;
+
+INSERT INTO orders (customer_id, total)
+VALUES (7781, 199.90)
+RETURNING id;  -- digamos que voltou 42
+
+INSERT INTO jobs (queue, payload)
+VALUES ('emails', '{"kind": "order_confirmation", "order_id": 42}');
+
+SELECT pg_notify('jobs_emails', '');  -- opcional: acorda quem está ouvindo
+
+COMMIT;
+```
+
+Um `ROLLBACK` em qualquer ponto leva os dois embora. (O `pg_notify` é opcional por um motivo que a seção sobre `LISTEN/NOTIFY` explica: ele cobra uma trava no commit, e aqui o commit é o do pedido.) Para um time pequeno, a fila no banco é uma outbox que dispensa o broker; essa é a forma mais curta de dizer o que ela compra.
+
+A terceira vantagem é de conceitos. O time já sabe consultar uma tabela, já tem backup, já tem permissão, já sabe olhar o painel do banco. Uma tarefa travada se investiga com um `SELECT`. A [37signals](https://dev.37signals.com/introducing-solid-queue/) contou que depurar ficou mais fácil quando os jobs passaram a morar no banco, com tudo consultável no mesmo lugar.
+
+Duas ressalvas, porque o argumento da transação tem limites que costumam ser esquecidos.
+
+A primeira: ele vale para o que acontece dentro do banco. O e-mail em si sai por um provedor externo, e entre "o provedor aceitou" e "marquei a tarefa como feita" sempre existe uma janela. A fila no Postgres entrega pelo menos uma vez, como qualquer outra; o efeito precisa aguentar repetição, e o artigo sobre [idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/) trata dessa janela com cuidado.
+
+A segunda: a garantia só existe se a fila estiver no mesmo banco e na mesma conexão do dado. O [Solid Queue](https://github.com/rails/solid_queue), que vem configurado por padrão nas aplicações novas do Rails 8, é o exemplo mais citado de fila em banco, e por padrão ele fica num banco separado. Não é descuido: o README descreve manter os jobs no mesmo banco da aplicação como uma ferramenta poderosa, mas afiada. Se você depende da integridade transacional, o comportamento muda debaixo de você no dia em que a fila for para outro banco ou outra biblioteca (o Rails 8 oferece `enqueue_after_transaction_commit` como alternativa que não depende disso). É uma escolha consciente da equipe do Rails, e ela mostra que a vantagem principal da fila no Postgres precisa ser escolhida de propósito, não presumida.
+
+## A tabela
+
+Antes de falar de bibliotecas, vale ver o desenho cru, porque todas elas são variações dele e porque é no desenho que moram os modos de falha.
+
+```sql
+CREATE TABLE jobs (
+  id           bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  queue        text        NOT NULL,
+  payload      jsonb       NOT NULL,
+  status       text        NOT NULL DEFAULT 'ready'
+                           CHECK (status IN ('ready', 'running', 'dead')),
+  run_at       timestamptz NOT NULL DEFAULT now(),
+  attempts     int         NOT NULL DEFAULT 0,
+  max_attempts int         NOT NULL DEFAULT 5,
+  locked_by    text,
+  locked_until timestamptz,
+  last_error   text,
+  created_at   timestamptz NOT NULL DEFAULT now()
+);
+
+-- só as linhas prontas: é o índice que o worker percorre a cada busca
+CREATE INDEX jobs_ready_idx ON jobs (queue, run_at) WHERE status = 'ready';
+-- só as reservadas: é o índice do processo que devolve prazos vencidos
+CREATE INDEX jobs_running_idx ON jobs (locked_until) WHERE status = 'running';
+```
+
+Cada coluna está ali por um motivo. `run_at` é quando a tarefa pode rodar: serve para agendar ("mande o lembrete amanhã às 9h") e para adiar a retentativa. `locked_by` e `locked_until` são a reserva com prazo, que a seção seguinte explica. `attempts` e `max_attempts` decidem quando desistir. `status` tem só três valores, e não há `done`: a tarefa concluída é apagada.
+
+Esta última escolha merece defesa, porque muita gente faz o contrário e guarda tudo com `status = 'done'` "para ter histórico". O problema é que a tabela de fila é a tabela mais quente do banco: cada tarefa nasce, muda e morre em segundos. Manter milhões de linhas concluídas nela faz toda varredura, toda limpeza e todo índice que não seja parcial carregarem peso morto. Se você precisa de histórico, grave-o em outro lugar (uma tabela de execuções particionada por dia, ou simplesmente o log da aplicação). A fila deve ter o tamanho do trabalho pendente, não do trabalho feito.
+
+Os índices são parciais (`WHERE status = 'ready'`) por um motivo parecido. Um índice comum em `status` teria uma entrada para cada linha, inclusive as reservadas e as mortas, e o worker atravessaria todas para achar as poucas prontas. O índice parcial contém só o que interessa à busca, e fica pequeno enquanto a fila estiver saudável.
+
+## Pegar trabalho sem pisar no colega: SKIP LOCKED
+
+Com vários workers (os processos que executam as tarefas) lendo a mesma tabela, o problema é óbvio: dois leem a mesma linha pronta e os dois mandam o e-mail. O `SELECT ... FOR UPDATE` resolve a duplicidade travando a linha, mas cria outro problema: o segundo worker fica parado esperando o primeiro terminar, e todos acabam fazendo fila atrás da mesma linha.
+
+O `SKIP LOCKED`, que chegou no PostgreSQL 9.5, muda o comportamento: em vez de esperar, a consulta pula as linhas que outra transação já travou e segue para as próximas. A [documentação do `SELECT`](https://www.postgresql.org/docs/current/sql-select.html) avisa que isso dá uma visão inconsistente dos dados, imprópria para uso geral, e diz para que serve: evitar disputa de trava entre vários consumidores de uma tabela usada como fila. Os artigos sobre [fila, tópico e log](/blog/fila-topico-e-log/) e sobre [síncrono ou assíncrono](/blog/sincrono-ou-assincrono/) já apresentaram a ideia. Aqui vai a versão que eu usaria em produção:
+
+```sql
+WITH next AS (
+  SELECT id
+    FROM jobs
+   WHERE queue = $1
+     AND status = 'ready'
+     AND run_at <= now()
+   ORDER BY run_at
+   LIMIT $2
+   FOR UPDATE SKIP LOCKED
+)
+UPDATE jobs j
+   SET status       = 'running',
+       attempts     = j.attempts + 1,
+       locked_by    = $3,
+       locked_until = now() + interval '5 minutes'
+  FROM next
+ WHERE j.id = next.id
+RETURNING j.id, j.payload, j.attempts;
+```
+
+Três detalhes fazem diferença.
+
+**A reserva acontece num comando só e a transação termina logo.** O worker roda isso, recebe as tarefas e confirma. Só depois, fora de qualquer transação, faz o trabalho (chamar o provedor de e-mail, gerar o PDF). O desenho ingênuo, que trava a linha com `FOR UPDATE` e segura a transação aberta durante o trabalho, funciona em teste e cobra em produção: cada worker vira uma transação longa, e transação longa é exatamente o que mais adoece uma fila no Postgres, como a seção de falhas vai mostrar.
+
+**O `SELECT` com a trava fica dentro de um `WITH`.** Um CTE (a consulta nomeada do `WITH`) com `FOR UPDATE` é executado uma vez e materializado, então o `LIMIT` vale de verdade e o `UPDATE` age sobre exatamente as linhas travadas. Escrever o mesmo com `WHERE id IN (SELECT ... LIMIT ...)` costuma funcionar, mas deixa o planejador livre para escolher a forma de executar a subconsulta, e numa consulta que distribui trabalho entre processos eu prefiro não depender disso.
+
+**O `LIMIT` pega um lote.** Buscar dez tarefas por ida ao banco em vez de uma divide por dez o número de transações de reserva. Isso não é só desempenho: cada transação que grava consome um número de transação do Postgres, e esse contador tem limite (voltamos a isso).
+
+Um alerta sobre ordem: com `SKIP LOCKED`, a ordem por `run_at` é aproximada. O worker A pega as tarefas 1 a 10, o B pula as travadas e pega 11 a 20, e nada garante que A termine antes de B. Se duas tarefas do mesmo pedido precisam rodar em ordem, a fila não resolve sozinha; o artigo sobre [outbox e CDC](/blog/outbox-e-cdc/) mostra as saídas para ordem por agregado com vários consumidores.
+
+## O prazo de reserva, as retentativas e a quarentena
+
+Um worker pega uma tarefa e morre: o processo foi reiniciado no deploy, a máquina caiu, o contêiner estourou a memória. Se a reserva fosse só `status = 'running'`, a tarefa ficaria presa para sempre. Por isso a reserva tem prazo (`locked_until`), o mesmo papel do *visibility timeout* do SQS: durante o prazo, ninguém mais vê a tarefa; vencido o prazo, ela volta para a fila.
+
+<StepDiagram
+  caption="Dois workers reservam lotes diferentes com SKIP LOCKED; um deles cai, o prazo da reserva vence e a tarefa volta para a fila."
+  steps={[
+    { title: 'A fila', text: 'Seis tarefas prontas na tabela jobs, com o índice parcial apontando só para elas.' },
+    { title: 'O worker A reserva', text: 'A consulta com FOR UPDATE SKIP LOCKED pega as tarefas 1 e 2, marca como running com prazo até 10:05 e confirma a transação na hora.' },
+    { title: 'O worker B pula as travadas', text: 'Ao mesmo tempo, B roda a mesma consulta. Em vez de esperar pelas linhas de A, pula e reserva 3 e 4. Ninguém esperou ninguém.' },
+    { title: 'O worker B cai', text: 'O processo de B morre no meio do trabalho. As tarefas 3 e 4 continuam marcadas como running, com prazo até 10:05. Ninguém as executa.' },
+    { title: 'O prazo vence', text: 'Às 10:06, o processo que devolve reservas vencidas encontra 3 e 4 pelo índice de running e as devolve para ready. A tentativa 1 já está contada.' },
+    { title: 'O worker A pega de novo', text: 'A terminou 1 e 2, que foram apagadas, e reserva 3 e 4 na tentativa 2. Se B tinha chegado a mandar o e-mail antes de cair, ele sai duas vezes: por isso o efeito precisa ser idempotente (repetir não muda o resultado).' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 270" role="img" aria-label="Dois workers, A e B, à esquerda; no centro, a tabela jobs com seis tarefas; à direita, o processo que devolve reservas vencidas. A reserva as tarefas 1 e 2 até 10:05; B reserva 3 e 4 até 10:05 e cai; às 10:06 o prazo vence e 3 e 4 voltam para pronto na tentativa 1; no fim, 1 e 2 foram concluídas e A reserva 3 e 4 na tentativa 2, enquanto 5 e 6 seguem prontas.">
+    <defs>
+      <marker id="dg-arrow-fila-pg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text dg-text--soft" x="200" y="26">tabela jobs</text>
+    <text class="dg-text dg-text--mono" x="630" y="26" text-anchor="end" data-to="4">relógio 10:00</text>
+    <text class="dg-text dg-text--mono" x="630" y="26" text-anchor="end" data-from="5">relógio 10:06</text>
+
+    <rect class="dg-box" x="10" y="52" width="110" height="40" rx="6" />
+    <text class="dg-text" x="65" y="77" text-anchor="middle">Worker A</text>
+    <rect class="dg-box" x="10" y="200" width="110" height="40" rx="6" />
+    <text class="dg-text" x="65" y="225" text-anchor="middle">Worker B</text>
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M14 204 L116 236" />
+      <text class="dg-text dg-text--soft" x="65" y="260" text-anchor="middle">caiu</text>
+    </g>
+
+    {[1, 2, 3, 4, 5, 6].map((n, i) => (
+      <g>
+        <rect class="dg-box" x="200" y={40 + i * 36} width="260" height="28" rx="4" />
+        <text class="dg-text dg-text--mono" x="212" y={59 + i * 36}>job {n}</text>
+      </g>
+    ))}
+
+    {[0, 1].map((i) => (
+      <g>
+        <text class="dg-text dg-text--soft" x="290" y={59 + i * 36} data-to="1">pronto</text>
+        <text class="dg-text" x="290" y={59 + i * 36} data-from="2" data-to="5">A · até 10:05</text>
+        <text class="dg-text dg-text--soft" x="290" y={59 + i * 36} data-from="6">concluído, apagado</text>
+      </g>
+    ))}
+    {[2, 3].map((i) => (
+      <g>
+        <text class="dg-text dg-text--soft" x="290" y={59 + i * 36} data-to="2">pronto</text>
+        <text class="dg-text" x="290" y={59 + i * 36} data-from="3" data-to="4">B · até 10:05</text>
+        <text class="dg-text dg-text--soft" x="290" y={59 + i * 36} data-from="5" data-to="5">pronto · tentativa 1</text>
+        <text class="dg-text" x="290" y={59 + i * 36} data-from="6">A · tentativa 2</text>
+      </g>
+    ))}
+    {[4, 5].map((i) => (
+      <text class="dg-text dg-text--soft" x="290" y={59 + i * 36}>pronto</text>
+    ))}
+
+    <path class="dg-line" d="M120 72 L196 72" marker-end="url(#dg-arrow-fila-pg)" data-from="2" data-to="5" />
+    <path class="dg-line" d="M120 220 L196 144" marker-end="url(#dg-arrow-fila-pg)" data-from="3" data-to="3" />
+    <path class="dg-line dg-line--thick" d="M120 84 L196 140" marker-end="url(#dg-arrow-fila-pg)" data-from="6" />
+
+    <g data-from="5" data-to="5">
+      <rect class="dg-box" x="500" y="122" width="130" height="44" rx="6" />
+      <text class="dg-text" x="565" y="141" text-anchor="middle">devolve prazos</text>
+      <text class="dg-text" x="565" y="158" text-anchor="middle">vencidos</text>
+      <path class="dg-line dg-line--dashed" d="M500 144 L464 144" marker-end="url(#dg-arrow-fila-pg)" />
+    </g>
+  </svg>
+</StepDiagram>
+
+Concluir, falhar e devolver são três comandos curtos. Repare que os dois primeiros conferem o dono da reserva:
+
+```sql
+-- concluiu: apaga a tarefa, se a reserva ainda for minha
+DELETE FROM jobs
+ WHERE id = $1
+   AND locked_by = $2
+   AND status = 'running';
+
+-- falhou: volta para a fila com espera crescente, ou vai para a quarentena
+UPDATE jobs
+   SET status       = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'ready' END,
+       run_at       = now() + make_interval(
+                        secs => least(3600, 5 * power(2, attempts)) * (0.5 + random() / 2)
+                      ),
+       locked_by    = NULL,
+       locked_until = NULL,
+       last_error   = $3
+ WHERE id = $1
+   AND locked_by = $2
+   AND status = 'running';
+
+-- a cada minuto, um processo devolve as reservas vencidas
+UPDATE jobs
+   SET status       = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'ready' END,
+       run_at       = now(),
+       locked_by    = NULL,
+       locked_until = NULL,
+       last_error   = 'lease expired'
+ WHERE status = 'running'
+   AND locked_until < now();
+```
+
+**A conferência de dono (`locked_by = $2`) é o que impede o worker atrasado de estragar a fila.** Imagine que B não morreu: ficou lento, o prazo venceu, a tarefa voltou e A a reservou. Quando B finalmente termina e tenta apagar, o `DELETE` não encontra a linha com o nome dele e afeta zero linhas. O worker deve tratar esse zero como "perdi a reserva" e registrar. Para tarefas que demoram mais que o prazo, o worker estende a própria reserva de tempos em tempos (um `UPDATE jobs SET locked_until = now() + interval '5 minutes' WHERE id = $1 AND locked_by = $2 AND status = 'running'`), o que o mercado chama de *heartbeat*, um sinal de vida. O prazo deve ficar acima do tempo da tarefa mais lenta que você aceita, não da média: prazo curto demais duplica trabalho, prazo longo demais atrasa a recuperação de quem caiu.
+
+**A espera cresce a cada falha e tem um pouco de acaso.** Com `attempts` já contado na reserva, a primeira falha espera de 5 a 10 segundos, a segunda de 10 a 20, e assim por diante, com teto de uma hora. O fator `0.5 + random() / 2` é o *jitter* (variação aleatória): sem ele, mil tarefas que falharam juntas porque o provedor de e-mail caiu voltam todas no mesmo segundo e derrubam o provedor de novo. O artigo sobre [falhas, retry, DLQ e backpressure](/blog/falhas-retry-dlq-e-backpressure/) aprofunda por que retentativa é carga extra apontada para quem já está fraco e quando nem deveria acontecer (um erro de validação não melhora com espera).
+
+**A quarentena é só um status.** Num broker, a DLQ (*dead-letter queue*, a fila para onde vão as mensagens que falharam vezes demais) é uma fila à parte, com configuração própria. Aqui é `status = 'dead'`, com o último erro na mesma linha, consultável com um `SELECT`. Reenviar para a fila depois de corrigir o defeito (o *redrive*) é um `UPDATE`:
+
+```sql
+UPDATE jobs
+   SET status   = 'ready',
+       attempts = 0,
+       run_at   = now()
+ WHERE status = 'dead'
+   AND queue = 'emails';
+```
+
+Simples não quer dizer sem dono. Uma quarentena que ninguém olha é um lugar onde tarefas morrem em silêncio; ela precisa de alerta e de alguém responsável, como qualquer DLQ.
+
+Todos os comandos desta seção e da anterior foram executados num PostgreSQL 19.0 local antes de entrar no artigo: dois workers com transações abertas reservaram lotes disjuntos, a conclusão com o dono errado afetou zero linhas, o processo de devolução recolocou as tarefas vencidas na fila e a quinta falha levou a tarefa para `dead`. Não foram testados sob carga nem em versões antigas; `GENERATED ... AS IDENTITY` pede PostgreSQL 10 ou mais novo (`make_interval` existe desde o 9.4).
+
+## Acordar sem perguntar: LISTEN/NOTIFY e seus limites
+
+Um worker que procura trabalho a cada segundo faz 86.400 consultas por dia, a maioria voltando vazia. Isso é o *polling* (perguntar em intervalos se há algo novo). A consulta vazia é barata com o índice parcial, e uma consulta só de leitura nem consome número de transação, mas a conta cresce com o número de workers e o intervalo vira um piso de latência: com polling a cada 5 segundos, a tarefa espera em média 2,5 segundos antes de alguém notar.
+
+O Postgres tem um mecanismo para avisar: `LISTEN canal` numa sessão, `NOTIFY canal` (ou `pg_notify`) em outra. O [Graphile Worker](https://worker.graphile.org/) usa isso para começar tarefas, segundo a documentação, tipicamente em menos de 3 milissegundos. O exemplo do começo do artigo já fazia o `pg_notify` dentro da transação do pedido, e o teste confirmou o comportamento que a [documentação do `NOTIFY`](https://www.postgresql.org/docs/current/sql-notify.html) descreve: a notificação só é entregue depois do `COMMIT`, e só se ele acontecer. Isso é bom: o worker nunca acorda para uma tarefa que ainda não existe.
+
+Os limites, também da documentação, decidem como usar:
+
+- **Não é durável.** Só recebe quem está ouvindo naquele momento. Worker reiniciando perde o aviso. Por isso o `NOTIFY` é um despertador, não a fila: o worker mantém um polling lento (a cada 10 ou 30 segundos) como rede de segurança, e a tabela continua sendo a fonte da verdade.
+- **Mensagem pequena.** O conteúdo precisa ter menos de 8.000 bytes na configuração padrão. Mande o nome da fila ou nada; nunca o payload.
+- **Avisos iguais na mesma transação viram um.** Ótimo para um despertador.
+- **A fila de avisos tem 8 GB** e, se encher, as transações que chamam `NOTIFY` falham no `COMMIT`. Ela enche quando uma sessão que ouve fica parada dentro de uma transação longa, impedindo a limpeza.
+- **Precisa de uma conexão de verdade.** O PgBouncer, o *pooler* (programa que reparte poucas conexões do banco entre muitos clientes) mais comum, [não suporta `LISTEN`](https://www.pgbouncer.org/features.html) no modo de pool por transação. A conexão que ouve precisa ir direto ao banco ou por um pool de sessão.
+
+E há o limite que só aparece em escala. A Recall.ai contou em julho de 2025 que [o `NOTIFY` não escalou para eles](https://www.recall.ai/blog/postgres-listen-notify-does-not-scale): segundo o relato, quando uma transação que chamou `NOTIFY` confirma, o Postgres pega uma trava global que, na prática, serializa esses commits. Com dezenas de milhares de escritores simultâneos, isso causou três quedas entre 19 e 22 de março de 2025. Eles tiraram o `NOTIFY` em menos de um dia, porque só um caminho do código dependia dele. O post foi atualizado em maio de 2026 dizendo que um [commit de Joel Jacobson](https://github.com/postgres/postgres/commit/282b1cde9dedf456ecf02eb27caf086023a7bb71), que entrou no PostgreSQL 19, eliminou o gargalo. Eu leria com cuidado: a mensagem do commit fala em deixar de acordar sessões que não ouvem aquele canal, com ganho grande quando há muitos ouvintes, e não menciona a trava no commit. Uma [proposta de patch na lista de desenvolvedores do Postgres](http://www.mail-archive.com/pgsql-hackers@lists.postgresql.org/msg245727.html), de 25 de novembro de 2026, descreve a trava como ainda presente no PostgreSQL 19: ela vale para o cluster inteiro, dura até o fim do commit (inclusive a gravação do WAL, o log de escrita do banco) e é o que garante que os avisos cheguem na ordem dos commits; aquele commit tornou o despertar mais barato, mas não mexeu nela. A proposta cria um `NOTIFY` sem ordem entre transações, que pula a trava, e não consta como aceita. Eu trataria a trava como existente. É por isso que o `pg_notify` dentro da transação do pedido, no primeiro exemplo, tem custo: cada pedido que avisa passa a confirmar em fila indiana com os outros pedidos que avisam. Para um time pequeno, com dezenas de pedidos por segundo, isso não aparece; a conclusão prática é a mesma: use `NOTIFY` como atalho de latência, chame-o uma vez por transação, e mantenha o polling, para que desligá-lo seja uma linha de configuração e não um incidente.
+
+## Não escreva a sua: as bibliotecas
+
+O desenho acima existe para você entender o que as bibliotecas fazem e onde elas quebram, não para você reescrevê-lo. Toda biblioteca madura já resolveu os detalhes que eu deixei de fora: tarefas agendadas recorrentes (o *cron*), prioridade, deduplicação na entrada, limpeza, painel, desligamento gracioso dos workers no deploy. Versões conferidas nos registros de pacotes em 11 de dezembro de 2026:
+
+| Biblioteca | Linguagem | Versão (data) | O que vale saber |
+|---|---|---|---|
+| [pg-boss](https://github.com/timgit/pg-boss) | Node.js | 12.41.0 (4 dez. 2026) | Baseada em `SKIP LOCKED`; cria a tarefa dentro da transação que você já tem, com adaptadores para ORMs (bibliotecas que mapeiam tabelas para objetos) como Prisma, Drizzle e Knex; `LISTEN/NOTIFY` opcional; DLQ com redrive e backoff exponencial. |
+| [Graphile Worker](https://github.com/graphile/worker) | Node.js | 0.18.1 (2 dez. 2026) | `SKIP LOCKED` e `LISTEN/NOTIFY`; tarefas podem ser criadas de dentro do banco (gatilhos, funções SQL). A própria documentação diz que existe para manter a infraestrutura simples até o time crescer o bastante para operar uma fila dedicada. |
+| [River](https://github.com/riverqueue/river) | Go | 0.51.2 (9 nov. 2026) | Postgres ou SQLite; enqueue transacional como filosofia declarada, e também conclusão transacional (marcar a tarefa como feita no mesmo commit do efeito no banco). Ainda em versão 0.x. |
+| [Oban](https://github.com/oban-bg/oban) | Elixir | 2.24.2 (14 out. 2026) | PostgreSQL 14+, MySQL 8.4+ ou SQLite; tarefa na mesma transação das outras mudanças. |
+| [Solid Queue](https://github.com/rails/solid_queue) | Ruby (Rails) | 1.7.2 (3 nov. 2026) | Padrão no Rails 8; `SKIP LOCKED` quando o banco tem; por padrão em banco separado (a ressalva da primeira seção). |
+| [PGMQ](https://github.com/pgmq/pgmq) | Extensão SQL (qualquer linguagem) | 1.13.2 (18 nov. 2026) | Modelo de fila de mensagens no estilo do SQS: ler com prazo de visibilidade, depois apagar ou arquivar. "Exatamente uma vez" só dentro do prazo, o que, traduzido, é pelo menos uma vez. |
+
+Dois critérios para escolher. Primeiro, a linguagem que o time já usa: uma fila que se configura no mesmo código, com os mesmos testes, é menos um conceito. Segundo, se a biblioteca permite criar a tarefa na sua transação; sem isso, você ficou com metade da vantagem. E, como no artigo de abertura: esconda a biblioteca atrás de uma interface sua (`enqueue(queue, payload, { tx })`). É o que torna possível trocar de degrau em dias, e não em meses, quando o sinal chegar.
+
+## Como falha em produção
+
+O que segue é a parte que os textos de "use Postgres para tudo" costumam pular. Antes, uma peça de vocabulário: o Postgres usa MVCC (controle de concorrência por múltiplas versões). Um `UPDATE` não altera a linha no lugar; grava uma versão nova e deixa a antiga como tupla morta (*dead tuple*, a versão de linha que ninguém mais deveria ver). Um `DELETE` também deixa a linha morta no lugar. Quem limpa é o `VACUUM`, normalmente disparado sozinho pelo autovacuum. Uma tarefa no desenho deste artigo deixa pelo menos duas tuplas mortas na vida: a reserva (um `UPDATE`) e a conclusão (um `DELETE`). Cada retentativa soma mais uma ou duas.
+
+### 1. A transação longa de outra pessoa
+
+Este é o modo de falha que mais importa, e ele quase nunca vem da fila. O `VACUUM` só pode remover uma tupla morta se nenhuma transação aberta ainda puder enxergá-la. Basta uma transação aberta há uma hora, em qualquer tabela do mesmo banco (um relatório pesado, uma migração, uma sessão de console esquecida em `BEGIN`, o estado que o `pg_stat_activity` mostra como *idle in transaction*), para que todas as tuplas mortas criadas nessa hora fiquem onde estão.
+
+Na tabela de fila, isso vira uma espiral. O índice B-tree não sabe quais entradas apontam para linhas mortas, então cada worker, a cada busca, atravessa as entradas mortas até achar uma viva. A busca fica mais lenta, as tarefas acumulam, o acúmulo gera mais reservas e mais tuplas mortas. Brandur Leach descreveu o mecanismo em 2015, em [Postgres Job Queues & Failure By MVCC](https://brandur.org/postgres-queues): com cerca de 50 tarefas por segundo e uma transação longa aberta, a fila passou de dezenas de milhares de tarefas e o tempo para travar uma tarefa subiu de menos de um centésimo para mais de um décimo de segundo, em menos de uma hora.
+
+O Postgres de hoje limpa índices melhor, mas nenhuma melhoria ajuda enquanto uma transação aberta segura o horizonte de limpeza, e o mecanismo continua. Em abril de 2026, a PlanetScale [refez o teste de Brandur no Postgres 18](https://www.planetscale.com/blog/keeping-a-postgres-queue-healthy). A 50 tarefas por segundo, a fila continuou perto de zero, mas o tempo de trava foi de 1 a 3 milissegundos para 9 a 29 e as tuplas mortas passaram de 42 mil enquanto a transação longa durou. A 800 tarefas por segundo, com três consultas analíticas de 120 segundos sobrepostas no mesmo banco, a fila acumulou 155 mil tarefas, o tempo de trava passou de 300 milissegundos e as tuplas mortas chegaram a 383 mil. Um aviso de leitura: a PlanetScale vende o recurso que, no mesmo post, resolve o problema; os números servem para ver o formato da falha, não como régua.
+
+O mesmo efeito, reproduzido para este artigo num notebook (PostgreSQL 19.0, autovacuum desligado para a medida ser repetível; com a transação aberta o autovacuum também não removeria nada, então o exagero está só no ritmo, 100 mil tarefas em segundos): 100 mil tarefas passaram pela fila enquanto outra sessão segurava uma transação aberta. O `VACUUM` encontrou 200 mil tuplas mortas e não pôde remover nenhuma ("dead but not yet removable"). A busca (um `SELECT ... LIMIT 10` que achava uma única tarefa pronta) passou de 2 para 917 páginas lidas e de 0,03 para 6,9 milissegundos, e o comando de reserva completo foi de 0,7 para 48 milissegundos em média. Depois que a transação longa terminou e o `VACUUM` rodou, a busca voltou a 0,035 milissegundo. A fila tinha uma tarefa. O banco percorria 200 mil fantasmas para achá-la.
+
+Uma ressalva de honestidade: na pesquisa para este artigo não apareceu caso público recente e verificado de queda causada só por fila em Postgres. O que existe são experimentos como esses três, e é por isso que eu os trato como o formato da falha, não como estatística.
+
+Duas fontes de transação longa costumam surpreender, porque não aparecem como consulta lenta no primário. Uma réplica de leitura com `hot_standby_feedback` ligado avisa ao primário quais versões as consultas dela ainda enxergam, e o primário as segura; o relatório de duas horas que você mandou para a réplica "para não pesar no banco" pesa assim mesmo. E um slot de replicação abandonado também pesa: o de uma réplica física desligada que usava `hot_standby_feedback` segura a limpeza das tabelas de todo mundo; o de uma ferramenta de CDC desligada (um slot lógico) segura o WAL no disco e a limpeza do catálogo do sistema, e entra na conta do congelamento da seção 3. Nos dois casos, vale um alerta para slots inativos.
+
+As defesas, em ordem de custo: `idle_in_transaction_session_timeout` para matar sessões esquecidas em `BEGIN`; `statement_timeout` e, a partir do PostgreSQL 17, `transaction_timeout` para limitar o tempo de consultas e transações nos usuários da aplicação; relatórios pesados fora do banco da fila, ou numa réplica sem `hot_standby_feedback` (aceitando que consultas longas lá podem ser canceladas); e um alerta na idade da transação mais antiga, que é o sinal que antecede o inchaço:
+
+```sql
+-- as transações abertas há mais tempo, em qualquer lugar do banco
+SELECT pid, state, now() - xact_start AS xact_age, left(query, 60) AS query
+  FROM pg_stat_activity
+ WHERE xact_start IS NOT NULL
+ ORDER BY xact_start
+ LIMIT 5;
+
+-- tuplas mortas da tabela e a última passagem do autovacuum
+SELECT n_live_tup, n_dead_tup, last_autovacuum
+  FROM pg_stat_user_tables
+ WHERE relname = 'jobs';
+```
+
+### 2. O autovacuum que não acompanha
+
+Mesmo sem transação longa, a tabela de fila tem um perfil que as configurações padrão não esperam: poucas linhas vivas e muita rotatividade. O autovacuum decide quando agir por uma fração do tamanho da tabela; numa tabela que tem sempre umas mil linhas vivas, a conta funciona, mas o ritmo de limpeza é limitado por um orçamento de custo que vale para o banco inteiro. Se a fila gera tuplas mortas mais rápido do que a limpeza remove, a tabela e os índices crescem e não voltam ao tamanho original sem um `VACUUM FULL` ou uma ferramenta como o `pg_repack` (o `VACUUM` comum libera espaço para reuso, mas raramente devolve ao disco).
+
+Para a tabela de fila, vale ajustar o autovacuum só nela, com parâmetros por tabela (`ALTER TABLE jobs SET (autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 1000)`, por exemplo, para que ele rode a cada mil tuplas mortas em vez de esperar uma fração da tabela). Os valores certos dependem do seu volume; o ponto é que a tabela mais quente do banco merece configuração própria, e que `last_autovacuum` e `n_dead_tup` precisam estar num painel. Em volumes altos, a saída estrutural é particionar a fila por tempo e descartar partições inteiras, que não geram tupla morta nenhuma; nesse ponto, porém, você já está construindo uma fila, e vale reler a seção sobre o sinal de troca.
+
+### 3. O contador de transações
+
+Cada transação que grava recebe um número, o XID, de 32 bits. A [documentação do PostgreSQL 19](https://www.postgresql.org/docs/current/routine-vacuuming.html) explica que, por causa disso, toda tabela precisa passar por um `VACUUM` que "congela" as linhas antigas pelo menos a cada 2 bilhões de transações. O autovacuum faz isso sozinho, por padrão quando a tabela mais antiga chega a 200 milhões de transações de idade (`autovacuum_freeze_max_age`). Se ele não conseguir, o banco começa a emitir avisos quando faltam 100 milhões e recusa novas transações de escrita quando faltam 3 milhões. É o *wraparound*, a volta do contador.
+
+A fila consome esses números depressa. Com 100 tarefas por segundo e três transações por tarefa (criar, reservar e concluir, sem lote), são 300 por segundo, perto de 26 milhões por dia: a marca dos 200 milhões chega em uns oito dias, e a dos 2 bilhões em uns 77, se nada congelar. Com 1 milhão de tarefas por dia, criação junto com o pedido e reserva em lotes de 10, a conta cai para cerca de 1,1 milhão de números por dia, e o risco praticamente some. O ritmo raramente é o problema, porque o autovacuum dá conta dele. O problema é o mesmo da seção anterior: a transação longa ou o slot esquecido que impede o congelamento.
+
+O caso público mais didático é o do Mandrill, o serviço de e-mail transacional da Mailchimp. No [relato publicado em março de 2019](https://mailchimp.com/what-we-learned-from-the-recent-mandrill-outage/), a empresa conta que os dados ficavam num conjunto de bancos Postgres que funcionava como um armazenamento de chave e valor dividido pela chave, e que um deles (o shard4) recebia mais escrita que os outros por causa do algoritmo que distribuía as chaves; o autovacuum provavelmente ficou para trás (o relato admite que pode ter falhado de vez), e às 05:35 UTC de 4 de fevereiro de 2019 o contador chegou ao limite e o banco entrou em modo de proteção. A queda durou cerca de 40 horas, e durante ela só 80% dos e-mails da fila saíam. Esse banco também guardava tabelas de fila. Dois detalhes do relato valem mais que o incidente: o risco tinha sido identificado em novembro de 2018 e virado um ticket de monitoramento no backlog, e o alerta de wraparound só existiu depois. A consulta é uma linha:
+
+```sql
+-- quão perto cada banco está do limite de transações
+SELECT datname, age(datfrozenxid) AS xid_age
+  FROM pg_database
+ ORDER BY xid_age DESC;
+```
+
+Alerta quando passar de algumas centenas de milhões e investigue o que está segurando o congelamento. Muitos provedores gerenciados já trazem esse alerta; confira se o seu traz, em vez de presumir.
+
+### 4. Conexões
+
+Cada worker segura uma conexão, cada conexão do Postgres é um processo no servidor, e a sessão que faz `LISTEN` precisa de uma conexão só dela. No RDS para PostgreSQL (o Postgres gerenciado da AWS), o máximo padrão de conexões é a [memória da instância dividida por cerca de 9,5 MB](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html), limitado a 5.000, e a memória considerada já desconta o que a AWS reserva para o sistema. Numa db.t4g.micro, de 1 GiB, isso dá menos de 112 conexões para a aplicação, os workers, as migrações e você no console. O erro clássico é escalar workers como se fossem de graça: dez réplicas do serviço, cada uma com um pool de 20 conexões, já chegam a 200, quase o dobro do que a micro aguenta. Defina a concorrência dos workers pelo que o banco aguenta, não pelo que a fila acumulou, e use um pooler para a aplicação (lembrando que a conexão de `LISTEN` fica fora dele).
+
+### 5. O teto de vazão, e como ler os benchmarks
+
+Quanto aguenta? Os números públicos, todos de quem mantém a ferramenta:
+
+| Quem mediu | Resultado | Em quê |
+|---|---|---|
+| [River](https://riverqueue.com/docs/benchmarks) | cerca de 46 mil tarefas por segundo | MacBook Air M2, tarefas vazias, página sem data |
+| [Oban](https://oban.pro/articles/one-million-jobs-a-minute-with-oban) (jun. 2022) e [Graphile Worker](https://worker.graphile.org/docs/performance) | cerca de 17,7 mil e 183 mil por segundo | Máquinas locais, com ressalvas dos próprios autores: confirmação assíncrona no Oban, lotes e banco na mesma máquina no Graphile |
+| [37signals (Solid Queue no HEY)](https://dev.37signals.com/solid-queue-v1-0/), set. 2024 | cerca de 20 milhões de tarefas por dia | Produção, 800 workers, 74 máquinas virtuais, MySQL, num banco só da fila (separado do banco do produto) |
+
+Os três primeiros medem o teto do mecanismo: tarefas que não fazem nada, banco sem outra carga, rede de zero metros. Servem para uma conclusão só: a fila em si não é o gargalo de quem processa centenas por segundo. O número de produção é o mais útil, e ele é menor do que parece: 20 milhões por dia dão cerca de 230 por segundo em média. E vale notar onde ele foi medido: no HEY a fila mora num banco só dela, então o número diz o que uma fila em banco relacional aguenta quando não divide o banco com o produto, não o que sobra depois dele. Quem processa isso tem uma operação madura por trás, como o artigo de abertura lembrou.
+
+O teste da PlanetScale completa o quadro. A fila não morreu por causa de 800 tarefas por segundo; morreu por causa de 800 tarefas por segundo convivendo com consultas analíticas no mesmo banco. O caso do HEY e o da PlanetScale, lidos juntos, dizem a mesma coisa por lados opostos: a fila sozinha num banco vai longe; dividindo o banco, o teto passa a ser o que sobra depois do produto.
+
+## Do tamanho do seu problema
+
+Dois cenários hipotéticos, com preços do [arquivo oficial de preços do RDS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.csv) publicado em 11 de dezembro de 2026 (us-east-1, sob demanda, PostgreSQL) e do [SQS](https://aws.amazon.com/sqs/pricing/) na mesma data (US$ 0,40 por milhão de requisições na fila Standard, com 1 milhão grátis por mês). Meses de 730 horas. Servem como ordem de grandeza.
+
+**A loja pequena: 10 mil tarefas por dia.** Uns 300 mil por mês, com picos de poucas por segundo. O banco que o sistema já usa, uma db.t4g.small (2 GiB) com 20 GB de disco gp3, custa uns US$ 23 por mês de instância (US$ 0,032 por hora) e US$ 2,30 de disco (US$ 0,115 por GB-mês), e a fila não muda essa conta. No SQS, 300 mil tarefas a três requisições cada (enviar, receber, apagar) são 900 mil requisições. Os consumidores esperando mensagem também gastam requisições (cada recebimento que volta vazio é cobrado; com espera longa de 20 segundos, um consumidor ocioso faz uns 130 mil por mês), então a conta passa do milhão grátis por alguns centavos: na prática, zero também. Nesse tamanho o dinheiro empata, e a decisão é sobre a transação e sobre ter uma peça a menos. Fila no Postgres, com uma biblioteca.
+
+Um cuidado: as instâncias t4g têm crédito de CPU, e uso médio acima da linha de base é cobrado a [US$ 0,075 por vCPU-hora](https://aws.amazon.com/rds/postgresql/pricing/); muitos workers em polling agressivo gastam esse crédito sem fazer trabalho útil, e `LISTEN/NOTIFY` com polling lento resolve melhor que uma instância maior.
+
+**O sistema médio: 1 milhão de tarefas por dia.** Uns 30 milhões por mês, 12 por segundo em média e, digamos, 100 por segundo no pico. Em mecanismo, a fila aguenta com folga. A pergunta é se o banco aguenta a fila junto com o produto. Suponha que sim, mas que o pico das duas cargas somadas peça uma instância maior com réplica em outra zona: de uma db.t4g.medium Multi-AZ (US$ 0,129 por hora, uns US$ 94 por mês) para uma db.m7g.large Multi-AZ (US$ 0,337 por hora, uns US$ 246). A fila custaria então uns US$ 150 por mês, na forma de uma instância maior. No SQS, 90 milhões de requisições menos o milhão grátis dão cerca de US$ 36 por mês; recebendo e apagando em lotes de 10, uns US$ 14. Mais barato, em dinheiro. Mas a garantia do `COMMIT` único não vem junto: para tê-la com o SQS, você volta para a outbox e o relé, que continuam gravando no mesmo banco. A carga de escrita não some; muda de tabela.
+
+Se o banco for um Aurora (a variante de Postgres da AWS com armazenamento próprio), a configuração Standard cobra US$ 0,20 por milhão de operações de I/O, e uma fila com muita rotatividade as gera aos montes; compare com a I/O-Optimized, que não cobra por operação. E workers em polling impedem que um Aurora Serverless pause por ociosidade, se você contava com isso.
+
+O resumo da conta: no tamanho pequeno, as duas opções custam zero e a fila no Postgres ganha pela transação e pela simplicidade. No tamanho médio, o SQS é mais barato em dinheiro e mais caro em conceitos, e o que decide é se o banco tem folga para a fila sem prejudicar o produto, medido, não presumido.
+
+**O sinal de troca.** Não é um número de tarefas por segundo. É qualquer um destes, medido:
+
+- A fila começa a afetar a latência do produto: as consultas de reserva aparecem entre as mais caras do banco, ou a latência das consultas do produto sobe junto com o acúmulo da fila.
+- O `n_dead_tup` da tabela de fila cresce de forma sustentada entre passagens do autovacuum, ou a tabela e os índices crescem mês a mês sem voltar.
+- Você não consegue mais impedir transações longas no mesmo banco (relatórios, migrações, ferramentas de outros times) e já viu a idade da tarefa mais antiga subir por causa delas.
+- Aparece uma necessidade que a fila não resolve: reler o passado, muitos consumidores independentes do mesmo fato, ordem por chave com vazão alta.
+
+Os três primeiros apontam para tirar a fila do banco principal: um banco separado só para a fila (que mantém a biblioteca e perde o `COMMIT` único) ou uma fila gerenciada. O último aponta para outra categoria de ferramenta. É o assunto da parte 2.
+
+## Quando usar e quando evitar
+
+Use a fila no Postgres quando:
+
+- O sistema já tem um Postgres e o time sabe operá-lo.
+- A tarefa nasce de uma mudança no banco, e perder ou fabricar tarefas na falha seria um defeito (o e-mail de um pedido que não existe, a nota fiscal que nunca foi pedida).
+- O volume cabe com folga no banco junto com o produto, e você tem como medir isso.
+- Cada tarefa tem um consumidor e ninguém precisa reler o passado.
+
+Evite quando:
+
+- O banco já mostra, hoje, os três primeiros sinais de troca da seção anterior (gargalo do produto, inchaço que não volta, transações longas que você não controla). Começar a fila ali é começar já do lado errado do sinal.
+- As tarefas são muitas e muito pequenas, sem valor transacional (métricas, eventos de clique). Aí o `COMMIT` único não compra nada e a rotatividade cobra tudo.
+- Você precisa de fan-out (o mesmo fato para muitos consumidores), retenção ou reprocessamento. Uma tabela pode imitar isso; uma ferramenta feita para isso faz melhor.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho, eu levaria cinco perguntas.
+
+**A tarefa precisa nascer junto com o dado?** Se sim, a fila no mesmo banco é a solução mais simples que existe para esse requisito, e qualquer alternativa precisa explicar como o resolve (outbox, CDC) e quanto isso custa. Se não, a vantagem principal desaparece e a decisão vira de custo e de operação. E se a resposta for sim, a configuração precisa refletir isso: biblioteca que aceita a sua transação, fila no mesmo banco, teste que prova que um `ROLLBACK` leva a tarefa junto.
+
+**Quem pode abrir uma transação longa neste banco?** Essa pergunta vale mais que "quantas tarefas por segundo". Liste os usuários do banco, ponha `idle_in_transaction_session_timeout` e `statement_timeout` nos que são seus, e descubra os que não são.
+
+**Quais cinco números estão no painel, e com quem está o alerta?** A idade da tarefa pronta mais antiga, por fila (o sinal principal, como o artigo sobre [observar sistemas assíncronos](/blog/observar-sistemas-assincronos/) defende para qualquer fila); a quantidade de tarefas na quarentena; o `n_dead_tup` da tabela; a idade da transação mais antiga e o `age(datfrozenxid)`. A primeira se consulta assim:
+
+```sql
+-- idade do job pronto mais antigo, por fila: o sinal principal
+SELECT queue, count(*) AS ready, max(now() - run_at) AS oldest_age
+  FROM jobs
+ WHERE status = 'ready'
+   AND run_at <= now()
+ GROUP BY queue;
+```
+
+**O efeito aguenta repetir?** A fila entrega pelo menos uma vez, por construção: o prazo vence, o worker lento conclui atrasado, o provedor aceita e a conexão cai antes do `DELETE`. Se a resposta for "não aguenta", o problema não é a fila, e nenhuma fila resolve.
+
+**Quanto custa sair?** Uma interface sua na frente da biblioteca, um formato de payload versionado e o sinal de troca escrito com número e dono. Com isso, mover a fila para um banco próprio ou para o SQS é trabalho de dias. Sem isso, é um projeto.
+
+Um time pequeno que responde bem a essas cinco perguntas pode ficar no primeiro degrau por muito mais tempo do que a intuição sugere, e vai saber, por um número e não por ansiedade, o dia de subir.
+
+## Para aprofundar
+
+- [Postgres Job Queues & Failure By MVCC](https://brandur.org/postgres-queues), Brandur Leach (2015): o mecanismo da espiral, com um experimento que qualquer um pode refazer.
+- [Keeping a Postgres queue healthy](https://www.planetscale.com/blog/keeping-a-postgres-queue-healthy), Simeon Griggs, PlanetScale (abr. 2026): o mesmo teste no Postgres 18, com cargas concorrentes. Fornecedor, com produto no final.
+- [Routine Vacuuming](https://www.postgresql.org/docs/current/routine-vacuuming.html) e [NOTIFY](https://www.postgresql.org/docs/current/sql-notify.html), documentação do PostgreSQL: wraparound, limites e comportamento do aviso.
+- [Postgres LISTEN/NOTIFY does not scale](https://www.recall.ai/blog/postgres-listen-notify-does-not-scale), Recall.ai (2025, atualizado em 2026).
+- [What we learned from the recent Mandrill outage](https://mailchimp.com/what-we-learned-from-the-recent-mandrill-outage/), Mailchimp (2019): wraparound em produção, com o alerta que ficou no backlog.
+- [Introducing Solid Queue](https://dev.37signals.com/introducing-solid-queue/) e [Solid Queue v1.0](https://dev.37signals.com/solid-queue-v1-0/), 37signals: por que trocar Redis por banco numa empresa com operação madura, e em que escala.
+- Nesta série e nas vizinhas: [A bazuca e o carro básico](/blog/a-bazuca-e-o-carro-basico/), [Outbox e CDC](/blog/outbox-e-cdc/), [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/), [Falhas: retry, backoff, DLQ e backpressure](/blog/falhas-retry-dlq-e-backpressure/), [Observar sistemas assíncronos](/blog/observar-sistemas-assincronos/), [Como escolher o broker](/blog/como-escolher-o-broker/).
