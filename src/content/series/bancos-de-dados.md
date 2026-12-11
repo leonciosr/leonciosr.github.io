@@ -3,9 +3,9 @@ title: Bancos de Dados para Quem Decide
 description: SQL ou NoSQL sem moda. Postgres com JSONB ou MongoDB, DynamoDB, Cassandra, analítico e distribuído, com prós e contras reais, como cada um falha e quanto custa.
 draft: true
 items:
-  - title: O que um banco promete de verdade
+  - title: 'O que um banco promete quando a energia cai'
     level: S
-    summary: Modelo de dados, durabilidade e consistência, e o que acontece quando a promessa falha.
+    summary: 'WAL, fsync, flush e padrões de fábrica: o que se perde num desligamento e como testar.'
   - title: 'SQL ou NoSQL: a pergunta errada'
     level: S+
     summary: Padrão de acesso, consistência e operação decidem; o rótulo não.
@@ -18,6 +18,9 @@ items:
   - title: 'Isolamento e anomalias: o que a transação não protege'
     level: S+
     summary: Read committed, snapshot e serializable, lost update e write skew no Postgres e no MySQL.
+  - title: 'Escalar o relacional: réplicas, conexões e particionamento'
+    level: S+
+    summary: Pool de conexões, réplica atrasada, partição por tempo, o VACUUM que derruba e o limite de uma máquina.
   - title: 'Postgres com JSONB ou MongoDB, parte 1: o documento'
     level: S+
     summary: Modelagem, índices, validação de esquema e o custo de atualizar um documento.
@@ -30,12 +33,12 @@ items:
   - title: 'Cassandra e ScyllaDB: escrita em massa e o que se perde'
     level: S+
     summary: Wide-column, quórum, tombstones e quando a troca vale.
-  - title: 'Escalar o relacional: réplicas, conexões e particionamento'
-    level: S+
-    summary: Pool de conexões, réplica atrasada, partição por tempo e o limite de uma máquina.
-  - title: 'Sharding e SQL distribuído: Citus, Vitess, Spanner e companhia'
+  - title: 'Sharding, parte 1: fatiar o seu Postgres ou MySQL'
     level: Staff
-    summary: Quando fatiar, a chave de shard e o que o SQL distribuído cobra.
+    summary: A chave de shard, Citus e Vitess, e o que Instagram, Notion, Figma e Shopify fizeram.
+  - title: 'Sharding, parte 2: o SQL distribuído que fatia por você'
+    level: Staff
+    summary: 'Spanner, CockroachDB e Aurora DSQL: o que resolvem e o que cobram em retry, hotspot e licença.'
   - title: 'Transacional ou analítico: quando o relatório sai do banco principal'
     level: S+
     summary: OLTP e OLAP, armazenamento colunar, ClickHouse, DuckDB e o data warehouse.
