@@ -71,6 +71,14 @@ Encurtador de URL (S) · Rate limiter distribuído (S) · Notificações (S+) ·
 ### 14. Redis em Sistemas Distribuídos
 Roteiro em `src/content/series/redis-sistemas-distribuidos.md`. Inclui o caso real do autor (buffer de IDs consumido por muitos pods, recarga a 60%), em duas partes.
 
+### 15. Arquitetura do Tamanho Certo
+Nasce da experiência do autor como fundador: quem trabalha numa empresa grande usa ferramentas poderosas (Kafka, clusters gerenciados) porque o volume e o orçamento pedem; quem empreende precisa resolver o mesmo problema com pouco dinheiro e pouca gente. A série mostra a ferramenta do tamanho do problema, quanto custa de verdade e o sinal de que chegou a hora de trocar. Roteiro a definir com o dossiê (`docs/curadoria/serie-15-tamanho-certo/`). Candidatos: Postgres para quase tudo (fila, busca, vetores) · Assíncrono com pouco dinheiro: Postgres como fila, Redis, SQS e quando chega a hora do Kafka · Monolito primeiro · Serviço gerenciado ou autogerenciado: a conta completa · Como Instagram, WhatsApp e Stack Overflow começaram (e com quantas pessoas) · Os sinais de que é hora de migrar.
+
+### 16. System Design na Era da IA: o caminho para 2027
+O System Design clássico é necessário, mas não basta: cada vez mais software tem IA no caminho do valor. A série trata de como desenhar sistemas conectados à IA com a mesma robustez (custo, latência, avaliação, falha, governança) e de como construir a cultura de engenharia em volta disso. Usa os InfoQ Trends Reports de arquitetura (e como os itens se moveram ano a ano) e o Technology Radar como bússola, sempre com evidência de produção. Roteiro a definir pelo dossiê (`docs/curadoria/serie-16-system-design-era-ia/`), que também diz como ela se sobrepõe às séries 5 e 6 (manter, fundir ou redefinir).
+
+**Princípio transversal (vale para todas as séries técnicas):** todo artigo de ferramenta ou padrão tem a seção "Do tamanho do seu problema": a opção mais simples e barata que resolve, a opção de escala, o custo aproximado de cada uma (com data da tabela de preços) e o sinal de troca. Nos projetos clássicos (série 13), cada caso mostra a versão inicial com pouco recurso antes da versão em escala.
+
 ### Interação e animação
 Referência de qualidade: https://designed-to-scale.vercel.app/ (curso interativo em inglês; não copiar). Diferencial nosso: texto completo legível sem JavaScript (busca, prévia de link, leitor de tela), animação como ilha que só ensina, preto e branco por tokens, profundidade de trade-off e casos reais.
 - **Nível 1, diagrama estático em SVG** com fluxo animado por CSS. Zero JavaScript.
