@@ -30,6 +30,7 @@ items:
   - title: Consistência por operação, não por banco
     level: S+
     summary: Modelos de consistência, o mito do CAP e consenso na intuição.
+    slug: consistencia-por-operacao
   - title: Comunicar o desenho e pedir revisão
     level: S+
     summary: Quadro, narrativa e tempo, e por que pedir crítica da solução é força, não fraqueza.

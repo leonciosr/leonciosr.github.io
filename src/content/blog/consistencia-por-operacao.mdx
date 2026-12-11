@@ -1,0 +1,303 @@
+---
+title: 'Consistência por operação, não por banco'
+description: 'Por que "esse banco é CP ou AP?" é a pergunta errada e qual é a certa: que garantia cada operação precisa. Modelos de consistência, o mito do CAP, consenso e quórum na intuição, o que os bancos prometem de fato e o que dizer numa entrevista, com a agenda de uma rede de clínicas como exemplo.'
+date: 2026-12-11
+tags: ['System Design', 'Entrevistas', 'Sistemas Distribuídos']
+series: system-design-metodo
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Em [Do enunciado aos requisitos](/blog/do-enunciado-aos-requisitos/), a agenda de uma rede de clínicas ganhou duas linhas que parecem contraditórias na mesma tabela. Uma diz que nunca pode haver dois pacientes com horários sobrepostos do mesmo médico. A outra diz que a busca pode mostrar um horário já ocupado por alguns segundos. No [primeiro desenho de ponta a ponta](/blog/primeiro-desenho-de-ponta-a-ponta/), as duas viraram coisas concretas: uma restrição de exclusão no Postgres primário para a reserva e a ideia, anotada para depois, de uma réplica de leitura para a busca.
+
+Não há contradição. Há duas operações diferentes, cada uma com a sua garantia. E é aí que muita conversa sobre consistência se perde, na entrevista e no trabalho: discute-se o banco ("Postgres é CP", "Cassandra é AP", "DynamoDB é eventual") quando o que precisa ser decidido é a operação.
+
+A tese deste artigo:
+
+**A pergunta certa não é "esse banco é CP ou AP?", e sim "que garantia esta operação precisa, e o que acontece com o usuário se ela falhar?". A mesma aplicação mistura operações que exigem um único dono da verdade, operações que aceitam um dado velho por alguns segundos e operações que só precisam que o usuário veja o que ele próprio acabou de fazer. Quem escolhe um modelo só para o sistema inteiro paga caro onde não precisa ou quebra a regra onde não podia.**
+
+A convenção da série vale aqui: o que tem link vem da fonte citada; o que não tem é leitura minha.
+
+## A pergunta errada
+
+Imagine a cena (é inventada). O candidato chega à parte de dados e diz: "Vou usar um banco AP, porque disponibilidade é mais importante que consistência para uma agenda". O entrevistador pergunta: "Então dois pacientes podem ficar com o mesmo horário?". O candidato hesita, diz que não, e propõe "uma trava distribuída". Em dois minutos, a escolha do banco foi desfeita pela primeira operação que importa.
+
+O erro não foi escolher mal o banco. Foi responder a uma pergunta sobre o sistema inteiro quando o requisito falava de uma operação. A reserva precisa de uma garantia forte; a busca, não; a tela "minhas consultas", de uma terceira coisa. Nenhum rótulo de duas letras dá conta disso, e as próprias pessoas que criaram e estudaram esses rótulos dizem o mesmo.
+
+Três razões fazem o rótulo "CP ou AP" ser pouco útil.
+
+**O rótulo fala de um momento raro.** Eric Brewer, autor da conjectura CAP, escreveu doze anos depois, em [CAP Twelve Years Later](https://www.infoq.com/articles/cap-twelve-years-later-How-the-Rules-Have-Changed) (2012), que a fórmula "2 de 3" "was always misleading", porque simplifica demais as tensões entre as propriedades. Como partições de rede são raras, o sistema pode oferecer consistência e disponibilidade quase o tempo todo; a escolha só aparece quando a rede parte. E ele a localiza num lugar bem prático: a essência do CAP acontece durante um timeout. Quando uma réplica pergunta algo à outra e a resposta não vem, o código precisa decidir entre esperar (e ficar indisponível) ou seguir sozinho (e arriscar divergir).
+
+**As definições são estreitas demais para descrever bancos reais.** Martin Kleppmann, em [Please stop calling databases CP or AP](https://martin.kleppmann.com/2015/05/11/please-stop-calling-databases-cp-or-ap.html) (2015), lembra que o C do CAP é linearizabilidade, um modelo muito específico e muito forte, e que o A exige que todo nó que não falhou responda sem erro. Por essa régua, um Postgres com um primário e réplicas assíncronas não é nem C (a réplica devolve dado velho) nem A (do lado da partição sem o primário, ninguém escreve). Muitos sistemas, conclui ele, não são nem consistentes nem disponíveis pelas definições do teorema. O pedido do título é literal: pare de falar em CP e AP, porque não faz sentido.
+
+**O mesmo banco oferece garantias diferentes por operação.** O DynamoDB faz leitura eventual por padrão e leitura forte quando você pede, chamada a chamada ([AWS, Read consistency](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html)). O MongoDB muda de garantia conforme o [*read concern*](https://www.mongodb.com/docs/manual/reference/read-concern/) e o [*write concern*](https://www.mongodb.com/docs/manual/reference/write-concern/) (as opções que dizem de quantas réplicas uma leitura ou escrita depende), que vão de "o que este nó tiver" até `linearizable`. O Postgres dá uma resposta se você lê do primário e outra se lê da réplica. "Que tipo de banco é esse?" tem uma resposta diferente para cada linha do seu código.
+
+## O que acontece fora da partição
+
+Se a partição é rara, o que pesa todo dia? Daniel Abadi respondeu em 2010, num [post no blog dele](http://dbmsmusings.blogspot.com/2010/04/problems-with-cap-and-yahoos-little.html), e formalizou em 2012 no artigo [Consistency Tradeoffs in Modern Distributed Database System Design](https://cs.umd.edu/~abadi/papers/abadi-pacelc.pdf), na *IEEE Computer*. Ele reescreve o CAP como **PACELC**: se há partição (P), como o sistema troca disponibilidade (A) por consistência (C); senão (E, de *else*), no funcionamento normal, como troca latência (L) por consistência (C).
+
+A segunda metade é a que importa no dia a dia. Abadi argumenta que essa troca entre consistência e latência existe mesmo sem partição nenhuma, só porque o dado está replicado, e que ela pode ter influenciado o desenho dos bancos mais do que o próprio CAP. A intuição é simples: para ler o dado mais recente, ou você pergunta ao único lugar que o tem (que pode estar longe ou ocupado), ou pergunta a várias cópias e espera a maioria responder. As duas coisas custam tempo. Ler da cópia mais próxima é rápido e pode devolver o passado.
+
+A classificação dele, para as configurações padrão da época: Dynamo, Cassandra e Riak são PA/EL (cedem consistência na partição e, no dia normal, cedem consistência por latência); VoltDB, Megastore, BigTable e HBase são PC/EC (pagam disponibilidade e latência para não ceder consistência). O próprio artigo avisa que esses sistemas têm ajustes que mudam a troca do dia normal. Ou seja: mesmo no texto que propõe a classificação, ela é do padrão de fábrica, não do banco.
+
+Traduzindo para a agenda: o primeiro desenho nunca vai enfrentar uma escolha de CAP no sentido estrito, porque tem um primário só e a reserva vai sempre a ele. E, por enquanto, também não enfrenta a de PACELC: todas as leituras, inclusive a busca, vão ao primário, então toda operação é forte sem custo extra. A escolha aparece no dia em que a busca crescer e for para uma réplica de leitura. A partir daí ela é diária e por operação: esta leitura vai ao primário (mais carga nele, resposta sempre atual) ou à réplica (alivia o primário, pode estar atrasada)?
+
+## As operações da agenda, uma a uma
+
+Antes dos nomes técnicos, o exercício que proponho em qualquer desenho: liste as operações e pergunte, para cada uma, o que dá errado se ela enxergar o mundo um pouco atrasado, e quem sofre com isso. Vale fazer antes de a réplica existir: é esse exercício que diz o que vai poder ir para ela e o que não vai.
+
+| Operação | Se ler algo velho... | Garantia que precisa | Onde mora (hoje → com réplica de leitura) |
+|---|---|---|---|
+| Reservar um horário (50/s no pico) | Dois pacientes no mesmo horário; o requisito proíbe | Uma decisão única e atual sobre o horário (linearizável sobre o invariante) | Restrição de exclusão no primário, sempre |
+| Buscar horários livres (1.000/s no pico) | Mostra um horário já tomado; a reserva recusa e oferece vizinhos | Eventual, com atraso de poucos segundos | Primário → pode ir para a réplica |
+| "Minhas consultas" logo depois de reservar | A paciente não vê a consulta que acabou de marcar e tenta de novo | Ler o que eu escrevi | Primário → continua no primário |
+| Lista do dia na tela da recepção (hipótese: atualiza a cada minuto) | Uma consulta aparece, some na atualização seguinte e volta | Leituras monotônicas, com atraso curto | Primário → se for para réplicas, sempre a mesma |
+| Remarcar (cancelar um horário e reservar outro) | Paciente fica sem nenhum dos dois, ou com os dois | Atomicidade de uma transação com duas linhas | Uma transação no primário, sempre |
+| Enviar o lembrete | Lembrete de consulta já cancelada | Estado atual no momento do envio | O laço de lembretes lê do primário, sempre |
+
+Repare no que a tabela faz: ela não escolhe um banco. Ela diz que, no mesmo Postgres, a reserva precisa ir ao primário, a busca poderá ir a uma réplica quando ela entrar, e a tela da paciente não poderá, o que pede um cuidado no roteamento. (A lista da recepção desta tabela é a tela conectada; a cópia que o aplicativo da recepção baixa toda manhã, para continuar legível com o sistema fora, é uma fotografia assumidamente velha, e por isso mesmo traz a hora em que foi baixada.) E diz o preço de errar cada linha em termos de pessoa: um 409 a mais (a resposta "horário ocupado" que o desenho anterior definiu) é incômodo; dois pacientes na mesma sala é um problema da clínica.
+
+A tabela também mostra que um requisito do artigo anterior ainda não tem número. O F3 diz que o horário cancelado volta para a busca "em poucos segundos", e a linha da busca aceita atraso de alguns segundos. As duas frases combinam, mas "poucos" e "alguns" não se medem. Vale combinar com o dono do produto e escrever o número: "o horário cancelado aparece na busca em até 5 segundos" é um requisito que dá para acompanhar com a métrica de atraso da réplica.
+
+## Os modelos, com intuição
+
+Os nomes abaixo vêm do [mapa de modelos de consistência do Jepsen](https://jepsen.io/consistency/models), o projeto de Kyle Kingsbury que testa bancos distribuídos sob falha e publica o que encontra. O mapa é a melhor referência que conheço porque, para cada modelo, diz também o quanto ele pode continuar disponível quando a rede parte. Vou do mais forte ao mais fraco, com um exemplo da agenda em cada um.
+
+**Linearizável.** Cada operação parece acontecer de forma atômica, num instante, e numa ordem que respeita o tempo real: se A terminou antes de B começar, B enxerga o efeito de A ([Jepsen, linearizable](https://jepsen.io/consistency/models/linearizable)). Na intuição, é como se existisse uma cópia só do dado, e todo mundo falasse com ela. É o que a reserva precisa: quando a recepção pergunta "o 9h00 do Dr. Paulo está livre?" e logo depois tenta reservar, a resposta tem de refletir a reserva que o aplicativo confirmou um milissegundo antes. Preço: segundo o Jepsen, esse modelo não pode ser totalmente disponível nem "sticky" disponível (disponível para o cliente que fica preso ao mesmo servidor); numa partição, parte dos nós deixa de responder. Note que é um modelo de **objeto único**. Para várias linhas ao mesmo tempo, o nome é outro.
+
+**Sequencial.** Todos concordam sobre uma ordem única das operações, e essa ordem respeita a ordem de cada processo, mas não o relógio ([Jepsen, sequential](https://jepsen.io/consistency/models/sequential)). Um processo pode estar muito atrasado em relação aos outros, lendo um estado arbitrariamente velho; o que ele não pode é ver as coisas fora de ordem nem voltar no tempo depois de ter visto algo. Na minha leitura, uma réplica física do Postgres lida isoladamente lembra isso: ela aplica o log do primário na mesma ordem, então quem lê dela sempre vê um estado que de fato existiu no primário, só que atrasado. Para a agenda, isso significa que a busca na réplica nunca mostra uma remarcação pela metade, mas pode mostrar a agenda de três segundos atrás. O Jepsen, aliás, classifica o sequencial como incapaz de ser totalmente ou "sticky" disponível.
+
+**Causal.** Operações com relação de causa e efeito aparecem na mesma ordem para todos; operações independentes podem aparecer em ordens diferentes para pessoas diferentes ([Jepsen, causal](https://jepsen.io/consistency/models/causal)). Um exemplo hipotético na agenda: a paciente cancela; a clínica, vendo o cancelamento, avisa uma pessoa da lista de espera que o horário abriu. Se essa pessoa toca na notificação e o aplicativo lê de uma réplica que ainda não aplicou o cancelamento, ela vê o efeito (o aviso) antes da causa (o horário livre). Causal impede isso. Fica disponível para o cliente que mantém o mesmo servidor ("sticky").
+
+**Ler o que eu escrevi** (*read your writes*). Se um processo escreve e depois lê, a leitura enxerga a escrita ([Jepsen, read your writes](https://jepsen.io/consistency/models/read-your-writes)). Só isso: não diz nada sobre o que outros processos veem. É a garantia da tela "minhas consultas" logo depois de reservar. Parece pouco e é o modelo cuja falta o usuário mais percebe, porque é a falha que acontece com ele, na tela dele, dois segundos depois de ele ter agido.
+
+**Leituras monotônicas** (*monotonic reads*). Uma leitura posterior nunca devolve um estado mais antigo do que o refletido numa leitura anterior do mesmo processo ([Jepsen, monotonic reads](https://jepsen.io/consistency/models/monotonic-reads)). É a garantia da lista do dia da recepção: com duas réplicas atrás de um balanceador, cada atualização pode cair numa réplica com atraso diferente, e uma consulta recém-marcada aparece, some, volta. Ninguém perde dado, mas a recepcionista perde a confiança na tela. Entre os modelos acima, este é o único que o Jepsen diz poder ser totalmente disponível: dá para garantir mesmo durante partição.
+
+**Eventual.** Se as escritas param, todas as cópias acabam convergindo para o mesmo valor. Não diz quando, nem o que você vê enquanto isso. A [documentação do Postgres](https://www.postgresql.org/docs/current/hot-standby.html) usa exatamente essa palavra para a réplica: os dados demoram a chegar do primário, a mesma consulta feita quase ao mesmo tempo nos dois pode devolver resultados diferentes, e por isso o dado da réplica é "eventually consistent" com o primário. É o que a busca aceita, desde que o "eventualmente" tenha um número.
+
+Dois desvios de vocabulário causam boa parte da confusão em entrevista.
+
+O primeiro: o C de ACID (as propriedades clássicas de uma transação) não é o C do CAP. No ACID, "consistência" quer dizer que a transação leva o banco de um estado válido a outro, respeitando as regras declaradas, como a restrição de exclusão. No CAP, quer dizer linearizabilidade entre cópias. Mesma palavra, assuntos diferentes.
+
+O segundo: linearizabilidade não é serializabilidade. Serializável é uma garantia sobre **transações com várias linhas**: o resultado é o de alguma execução em fila, uma de cada vez, mas não necessariamente na ordem do relógio. Linearizável é sobre **um objeto**, e respeita o relógio. A remarcação (cancelar um horário e reservar outro, numa transação só) é um problema de isolamento de transação (o que cada transação enxerga do que as outras estão fazendo ao mesmo tempo); a reserva de um horário contra outras reservas é um problema de "quem chegou primeiro, de verdade". O modelo que junta os dois se chama *strict serializable*, e é o topo do mapa do Jepsen. O formalismo (a prova de Gilbert e Lynch, o catálogo de anomalias de isolamento) fica para o artigo "CAP e além", da série de dados e consistência; aqui interessa o vocabulário que decide o desenho.
+
+## Na prática: a réplica atrasada
+
+No primeiro desenho, a busca lê do primário. O diagrama abaixo mostra o momento seguinte: a busca cresceu e passou a ler de uma réplica de leitura, a otimização que o desenho anterior anotou para quando o p99 da busca (o tempo que 99% das buscas respeitam) passasse de 500 ms. É nesse dia que a decisão por operação deixa de ser exercício e vira roteamento. Siga duas pessoas: Ana reserva pelo aplicativo, Bruno procura o mesmo horário logo depois.
+
+<StepDiagram
+  caption="Quando a busca passa a ler de uma réplica de leitura atrasada: a busca vê o passado sem quebrar o invariante, porque a reserva vai ao primário; a tela da própria paciente é a que quebra."
+  steps={[
+    { title: 'A busca vai para a réplica', text: 'A busca cresceu e passou a ler de uma réplica de leitura; a reserva continua no primário. Primário e réplica mostram o 9h00 do Dr. Paulo livre. Ana busca horários e vê o 9h00.' },
+    { title: 'Ana reserva no primário', text: 'A reserva vai sempre ao primário. A restrição de exclusão aceita, a transação confirma e Ana recebe 201. A réplica ainda não aplicou essa mudança: está alguns segundos atrás.' },
+    { title: 'Bruno vê o passado', text: 'Bruno busca o mesmo dia. A busca lê da réplica atrasada e mostra o 9h00 como livre. Isso é leitura eventual, e o requisito aceita.' },
+    { title: 'O invariante segura', text: 'Bruno toca em reservar. O pedido vai ao primário, a restrição recusa a sobreposição com o erro 23P01 e a API responde 409 com os horários vizinhos. Custo: um 409 a mais, nenhum paciente duplicado.' },
+    { title: 'A falha que o usuário vê', text: 'Ana abre "Minhas consultas". Se essa tela também lê da réplica, a consulta dela ainda não está lá. Ela acha que deu erro e tenta reservar de novo. Aqui faltou ler o que eu escrevi.' },
+    { title: 'A réplica alcança', text: 'A réplica aplica o log e passa a mostrar o 9h00 com Ana. Todos convergem. O atraso foi de segundos, mas ele já gerou um 409 aceitável e uma tela que confundiu a paciente.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 310" role="img" aria-label="Duas pessoas e um banco com primário e réplica de leitura. Ana busca na réplica e vê o horário das 9h00 livre, reserva no primário e recebe 201; a réplica fica atrasada. Bruno busca na réplica e ainda vê o horário livre, tenta reservar no primário e recebe 409 pela restrição de exclusão. Ana abre a lista das suas consultas na réplica e não encontra a reserva. Por fim a réplica aplica a mudança e todos veem o horário com Ana.">
+    <defs>
+      <marker id="dg-arrow-consistencia" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="10" y="50" width="96" height="40" rx="6" />
+    <text class="dg-text" x="58" y="75" text-anchor="middle">Ana</text>
+    <rect class="dg-box" x="10" y="220" width="96" height="40" rx="6" />
+    <text class="dg-text" x="58" y="245" text-anchor="middle">Bruno</text>
+
+    <rect class="dg-box" x="290" y="20" width="180" height="100" rx="8" />
+    <text class="dg-text" x="380" y="44" text-anchor="middle">Primário</text>
+    <rect class="dg-box dg-box--ghost" x="305" y="60" width="150" height="40" rx="4" />
+
+    <rect class="dg-box" x="290" y="190" width="180" height="100" rx="8" />
+    <text class="dg-text" x="380" y="214" text-anchor="middle">Réplica de leitura</text>
+    <rect class="dg-box dg-box--ghost" x="305" y="230" width="150" height="40" rx="4" />
+
+    <path class="dg-line dg-line--dashed" d="M380 120 L380 188" marker-end="url(#dg-arrow-consistencia)" />
+
+    <g data-from="1" data-to="1">
+      <text class="dg-text dg-text--mono" x="380" y="85" text-anchor="middle">9h00 · livre</text>
+      <text class="dg-text dg-text--soft" x="392" y="158">em dia</text>
+      <path class="dg-line dg-line--dashed" d="M106 78 L288 236" marker-end="url(#dg-arrow-consistencia)" />
+      <text class="dg-text dg-text--soft" x="490" y="245">Ana busca: 9h00 livre</text>
+    </g>
+
+    <g data-from="2">
+      <rect class="dg-box dg-box--solid" x="305" y="60" width="150" height="40" rx="4" />
+      <text class="dg-text dg-text--on dg-text--mono" x="380" y="85" text-anchor="middle">9h00 · Ana</text>
+    </g>
+
+    <g data-from="1" data-to="5">
+      <text class="dg-text dg-text--mono" x="380" y="255" text-anchor="middle">9h00 · livre</text>
+    </g>
+
+    <g data-from="2" data-to="5">
+      <text class="dg-text dg-text--soft" x="392" y="158">atrasada</text>
+    </g>
+
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--thick" d="M106 66 L288 66" marker-end="url(#dg-arrow-consistencia)" />
+      <text class="dg-text dg-text--soft" x="490" y="62">reserva: 201</text>
+      <text class="dg-text dg-text--soft" x="490" y="80">commit no primário</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--dashed" d="M106 240 L288 240" marker-end="url(#dg-arrow-consistencia)" />
+      <text class="dg-text dg-text--soft" x="490" y="236">Bruno busca:</text>
+      <text class="dg-text dg-text--soft" x="490" y="254">9h00 ainda livre</text>
+    </g>
+
+    <g data-from="4" data-to="4">
+      <path class="dg-line dg-line--dashed" d="M106 230 L288 98" marker-end="url(#dg-arrow-consistencia)" />
+      <path class="dg-line" d="M290 110 L110 246" marker-end="url(#dg-arrow-consistencia)" />
+      <text class="dg-text dg-text--soft" x="212" y="200">409</text>
+      <text class="dg-text dg-text--soft" x="490" y="62">23P01 → 409</text>
+      <text class="dg-text dg-text--soft" x="490" y="80">horário ocupado</text>
+    </g>
+
+    <g data-from="5" data-to="5">
+      <path class="dg-line dg-line--dashed" d="M106 84 L288 232" marker-end="url(#dg-arrow-consistencia)" />
+      <text class="dg-text dg-text--soft" x="490" y="236">Minhas consultas</text>
+      <text class="dg-text dg-text--soft" x="490" y="254">da Ana: vazia</text>
+    </g>
+
+    <g data-from="6">
+      <rect class="dg-box dg-box--solid" x="305" y="230" width="150" height="40" rx="4" />
+      <text class="dg-text dg-text--on dg-text--mono" x="380" y="255" text-anchor="middle">9h00 · Ana</text>
+      <text class="dg-text dg-text--soft" x="392" y="158">aplicada</text>
+      <text class="dg-text dg-text--soft" x="490" y="236">réplica alcança:</text>
+      <text class="dg-text dg-text--soft" x="490" y="254">todos veem Ana</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O passo 4 é o que justifica o desenho inteiro: a busca pode errar porque a reserva não erra. A garantia forte mora num lugar só, e todas as leituras baratas podem ser tão velhas quanto o requisito permitir, porque nenhuma delas decide nada.
+
+O passo 5 é o que costuma passar despercebido. E a segunda tentativa da Ana não é inofensiva: é uma intenção nova, então o aplicativo gera uma chave de idempotência nova, e a chave não a protege. Se ela escolher o mesmo horário, recebe um 409 que não entende ("ocupado por quem? por mim?"); se escolher outro, fica com duas consultas, e uma delas vira falta, justamente o problema de negócio que deu prioridade máxima ao lembrete.
+
+Três jeitos de dar "ler o que eu escrevi" à Ana, do mais simples ao mais refinado:
+
+1. **Ler do primário o que é da própria pessoa.** "Minhas consultas" é uma consulta indexada por paciente, dezenas por segundo no pico; o primário aguenta com folga. É o que eu faria no começo.
+2. **Ler do primário por uma janela depois de escrever.** O servidor marca na sessão o instante da última escrita da pessoa e, por alguns segundos (mais que o atraso típico da réplica), manda as leituras dela ao primário. Barato, mas depende de o atraso ficar abaixo da janela.
+3. **Levar a posição da escrita junto.** No commit, a API guarda a posição no log de escrita (o WAL, o registro em que o Postgres anota cada mudança antes de aplicá-la) com `pg_current_wal_lsn()`; antes de ler da réplica, confere com `pg_last_wal_replay_lsn()` se ela já passou daquele ponto, e, se não passou, lê do primário. É a versão exata, e a mesma ideia serve para garantir a ordem causal do exemplo da lista de espera.
+
+Há uma quarta opção, que o Postgres oferece pronta: `synchronous_commit = remote_apply`. A [documentação](https://www.postgresql.org/docs/current/runtime-config-wal.html) diz que, assim, o commit espera a réplica síncrona aplicar a transação, de modo que ela fique visível a consultas na réplica, e avisa que isso causa atrasos de commit muito maiores, porque espera a reaplicação do log. Na agenda, a réplica síncrona é a de espera, em outra zona, não a de leitura; e pôr a de leitura como síncrona faria cada reserva depender da saúde dela. Eu não pagaria esse preço para resolver uma tela que o item 1 resolve de graça.
+
+## Consenso na intuição
+
+Até aqui, a garantia forte morou num primário só. Ela vale enquanto existe exatamente um primário. O dia em que isso fica difícil é o dia do failover: o primário parou de responder, e alguém precisa decidir quem assume. Se dois nós acreditam ao mesmo tempo que são o primário, cada um aceita reservas, a restrição de exclusão vale dentro de cada um, e o invariante quebra entre eles. É o *split brain*, o "cérebro dividido".
+
+Decidir quem é o primário, de um jeito em que todos concordem mesmo com mensagens perdidas e máquinas caindo, é o problema do **consenso**. O algoritmo que eu usaria para explicar numa entrevista é o Raft, de Diego Ongaro e John Ousterhout, porque foi desenhado para ser entendido ([In Search of an Understandable Consensus Algorithm](https://raft.github.io/raft.pdf), 2014). Três ideias bastam.
+
+**Um líder.** Em operação normal há exatamente um líder, e ele recebe todas as escritas; os outros nós são seguidores, que só respondem ao líder e aos candidatos. Um seguidor que fica um tempo sem ouvir o líder vira candidato e pede votos. Para que dois não se candidatem sempre juntos, cada nó sorteia o próprio prazo de espera; no artigo, os testes usaram prazos sorteados entre 150 e 300 ms.
+
+**Maioria.** Um candidato só vira líder com votos da maioria do grupo, e cada nó vota em no máximo um candidato por eleição. Como duas maiorias de um mesmo grupo sempre têm pelo menos um nó em comum, não há como dois candidatos vencerem a mesma eleição. A mesma regra vale para as escritas: uma entrada do log só é considerada confirmada quando está gravada na maioria. E um nó nega o voto a um candidato cujo log é menos atualizado que o seu, o que garante que o novo líder tem tudo o que foi confirmado.
+
+**Termo.** O tempo é dividido em termos numerados, e cada termo começa com uma eleição. O número funciona como um relógio lógico: um nó que recebe uma mensagem de termo mais antigo a recusa, e um líder que descobre um termo mais novo volta a ser seguidor. É assim que o líder antigo, que ficou isolado e voltou achando que ainda manda, é desautorizado sem ninguém precisar de relógio sincronizado.
+
+Daí sai a pergunta clássica: **por que 3 ou 5 nós, e não 2 ou 4?** Com maioria, o grupo tolera a queda de menos da metade. Três nós precisam de dois para decidir e toleram uma falha. Cinco precisam de três e toleram duas; o artigo do Raft usa cinco como tamanho típico por isso. Quatro precisam de três e toleram só uma, como três: o quarto nó acrescenta custo e uma máquina a mais para falhar, sem acrescentar tolerância. E dois nós não toleram nenhuma falha com segurança: se um some, o outro não tem como saber se o colega morreu ou se só a rede entre eles caiu. É o motivo do terceiro nó que o artigo de requisitos puxou quando discutiu quatro noves.
+
+Há uma sutileza que separa quem leu o artigo de quem leu um resumo: **ler do líder não é automaticamente linearizável.** Um líder isolado por uma partição pode continuar achando que é líder enquanto o resto do grupo já elegeu outro e aceitou escritas novas. Se ele responde leituras com o estado local, devolve o passado. O artigo do Raft trata disso de forma explícita: para uma leitura linearizável sem passar pelo log, o líder precisa confirmar com a maioria que ainda é líder antes de responder (ou confiar num prazo de liderança, o que passa a depender de relógio). Isso não é preciosismo. Em 2014, o Jepsen mostrou que as leituras ditas "consistentes" do etcd e do Consul devolviam o estado local de quem se considerava líder, e flagrou uma leitura velha depois de uma escrita confirmada ([Jepsen: etcd and Consul](https://aphyr.com/posts/316-call-me-maybe-etcd-and-consul)). O post descreve três níveis de leitura, com nomes e custos diferentes: de qualquer nó, só do líder, e do líder depois de confirmar a liderança com uma ida e volta a mais. Consistência por operação, de novo, agora dentro do próprio sistema de consenso. Isso é de 2014; confira o comportamento atual da versão que você usa.
+
+Onde o consenso aparece na agenda, se ninguém vai implementar Raft? No failover automático do Postgres. Ferramentas como o [Patroni](https://patroni.readthedocs.io/en/latest/) apoiam a decisão de quem é o primário num armazenamento de configuração distribuído (etcd, Consul, ZooKeeper ou o próprio Kubernetes), que roda consenso por baixo. Serviços gerenciados fazem algo equivalente por dentro. Você não escreve o algoritmo; você precisa saber que a pergunta "quem é o primário agora?" tem de ter uma resposta só, e que ela custa pelo menos três votantes. O terceiro votante não precisa ser uma terceira cópia do banco: no Patroni, ele pode ser um membro pequeno do etcd, que custa uma fração de um nó de banco. Isso refina a conta do artigo de requisitos, que puxou um terceiro nó de banco para os quatro noves por dois motivos: eleger sem empate e manter o RPO zero (nenhuma reserva confirmada perdida) mesmo com uma réplica síncrona fora do ar. O primeiro motivo se resolve com um votante barato; o segundo, não: confirmar quando qualquer uma de duas réplicas gravar exige duas réplicas de verdade, com dado.
+
+## Quórum, e por que R + W > N não basta
+
+Os bancos que nasceram da linhagem do Dynamo, da Amazon (Cassandra, Riak e parecidos), usam outra ideia, que fica aqui em um parágrafo de mecanismo; o detalhe (réplicas de reserva, relógios vetoriais, reparo na leitura) fica para o artigo do armazenamento chave-valor distribuído, na série de projetos clássicos: sem líder, cada dado fica em N réplicas, uma escrita espera a confirmação de W delas e uma leitura consulta R delas. Se R + W > N, todo conjunto de leitura cruza todo conjunto de escrita em pelo menos uma réplica. Com N = 3, W = 2 e R = 2, qualquer leitura toca pelo menos uma réplica que recebeu a última escrita confirmada.
+
+É tentador concluir que isso é consistência forte. O próprio Abadi, no artigo de 2012, diz que aumentar R + W dá mais consistência ao custo de latência, mas que esses sistemas não chegam à consistência do CAP, a linearizabilidade, "even if R + W > N". O artigo só afirma, sem demonstrar; a explicação abaixo é minha, a partir do mecanismo.
+
+O problema é a escrita que ainda está a caminho. Imagine N = 3 e a reserva da Ana sendo gravada: ela já chegou à réplica 1 e ainda não chegou às réplicas 2 e 3. A leitura do Bruno consulta as réplicas 1 e 2, vê a versão nova na 1 e devolve "ocupado". Um instante depois, a leitura da Carla consulta 2 e 3, nenhuma tem a versão nova, e devolve "livre". Bruno leu antes de Carla, e Carla viu o passado. Nenhuma regra de quórum foi violada, e o resultado não é linearizável.
+
+Isso vale para o protocolo de quórum em si. Implementações podem fechar essa brecha específica: o Cassandra faz o *read repair* (a correção de réplicas atrasadas feita pela própria leitura) de forma bloqueante, antes de responder ao cliente, e a [documentação](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/read_repair.html) chama a garantia de "monotonic quorum reads": a segunda de duas leituras por quórum nunca devolve algo mais velho que a primeira, mesmo quando uma escrita falhou e chegou só a uma minoria. A versão 4.0 tornou isso configurável por tabela, e o modo bloqueante é o padrão. No exemplo, a leitura do Bruno teria corrigido a réplica 2 antes de responder, e a Carla veria "ocupado". Isso evita a leitura que volta no tempo, mas não dá linearizabilidade, porque sobra o que o quórum não decide: conflitos de escritas concorrentes resolvidos por "a última escrita vence", com "última" decidida pelo relógio de cada máquina, que pode estar adiantado. Se o aplicativo e a recepção gravam a mesma chave quase juntos, as duas gravações são aceitas e uma delas é descartada em silêncio depois, sem que ninguém receba erro. E há um terceiro agravante em outros sistemas da família, como o Dynamo original e o Riak: o quórum "relaxado" (*sloppy*), em que, com réplicas fora do ar, a escrita é aceita temporariamente por outros nós, e o cruzamento entre leitura e escrita deixa de ser garantido.
+
+Quem precisa de uma decisão única num banco assim usa o mecanismo que existe para isso. No Cassandra, são as *lightweight transactions* (escritas condicionais, do tipo "grave só se ainda não existir"), que a [documentação](https://cassandra.apache.org/doc/latest/cassandra/architecture/guarantees.html) descreve como implementadas com Paxos (outro algoritmo de consenso) para dar consistência linearizável. É consenso de novo, por operação, e com o custo de várias idas e voltas. A reserva da agenda, num banco desses, seria uma *lightweight transaction*; a busca, uma leitura com quórum baixo.
+
+## O que os bancos prometem de fato
+
+A documentação diz uma coisa; o Jepsen às vezes encontra outra. Quatro exemplos, que conferi nas fontes, mostram por que "o banco garante" precisa de versão, configuração e operação na frase.
+
+**Postgres, primário e réplica.** No primário, com a restrição de exclusão, a reserva tem um único lugar de decisão. A réplica, nas palavras da [documentação](https://www.postgresql.org/docs/current/hot-standby.html), é eventualmente consistente. A replicação síncrona com o padrão `synchronous_commit = on` garante que o commit foi gravado em disco na réplica, não que ele já esteja visível para consultas nela; visibilidade é o `remote_apply`, com o custo que vimos. O atraso se mede: a coluna `replay_lag` de `pg_stat_replication` dá o tempo entre gravar o log no primário e saber que a réplica o aplicou ([documentação](https://www.postgresql.org/docs/current/monitoring-stats.html)). Uma pegadinha da mesma página: sem escrita nova, as colunas de atraso guardam o último valor por um tempo e depois viram NULL. Numa agenda que funciona 12 horas por dia, de madrugada o alerta "atraso acima de 5 s" fica cego. Trate NULL como "sem dado", nunca como zero, e complemente com um alerta que não dependa de haver escrita: a idade da última transação aplicada na réplica (`now() - pg_last_xact_replay_timestamp()`) comparada com a da última escrita no primário, ou uma linha de batimento que o primário atualiza a cada poucos segundos e a réplica lê. Em serviços gerenciados, a ordem de grandeza varia com a arquitetura: a AWS diz que o atraso das réplicas do Aurora costuma ficar bem abaixo de 100 ms e cresce em períodos de muita escrita ([AWS, Replication with Amazon Aurora](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Replication.html)). "Costuma" é a palavra: é comportamento típico, não promessa.
+
+**Postgres, isolamento serializável.** Em 2020, o Jepsen testou o Postgres 12.3 e encontrou, em operação normal, sem falha nenhuma, anomalias proibidas no nível SERIALIZABLE: seis casos numa execução de dois minutos, mais frequentes sob disputa alta ([Jepsen, PostgreSQL 12.3](https://jepsen.io/analyses/postgresql-12.3)). A causa era um erro na detecção de conflitos presente desde 2011, corrigido no [Postgres 12.4](https://www.postgresql.org/docs/release/12.4/), de 13 de agosto de 2020. A mesma análise lembra que o "repeatable read" do Postgres é, na verdade, *snapshot isolation* (cada transação trabalha sobre uma fotografia do banco tirada no início), que permite anomalias que leituras mais rígidas do padrão SQL proibiriam. Duas lições. Mesmo o banco mais respeitado teve um bug de isolamento por nove anos. E a reserva da agenda não depende do nível de isolamento. Na minha leitura do mecanismo, a restrição de exclusão vale em qualquer nível, porque a verificação acontece no índice, contra as linhas gravadas e as que transações em andamento estão gravando, e não contra a fotografia da transação; vale confirmar com um teste de dois terminais antes de apostar nisso. É mais um motivo para pôr o invariante numa restrição sempre que der.
+
+**MongoDB 4.2.6.** Na [análise de 2020](https://jepsen.io/analyses/mongodb-4.2.6), o Jepsen viu transações que não davam *snapshot isolation* nem nas configurações mais fortes; o read concern `snapshot` só cumpria o que promete quando combinado com write concern `majority`; e o write concern padrão do cliente, `w: 1`, podia perder escritas confirmadas. O dado mais revelador é do próprio MongoDB, citado na análise: cerca de 80% dos usuários hospedados mantinham o write concern padrão. Onze dias depois, a empresa atribuiu as anomalias a um bug de retentativa, com correção prevista para a versão 4.2.8. A lição não é sobre o MongoDB de hoje, cuja [documentação](https://www.mongodb.com/docs/manual/reference/write-concern/) dá agora `w: "majority"` como padrão implícito (com exceção para conjuntos com árbitros). É que o padrão de fábrica é a garantia que a maioria das pessoas tem, quer saiba disso ou não.
+
+**DynamoDB.** A [documentação](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html) é clara e vale ler inteira: leitura eventual é o padrão; leitura forte é o parâmetro `ConsistentRead` em `GetItem`, `Query` e `Scan`; a leitura eventual custa metade da forte; e os índices secundários globais (as cópias da tabela organizadas por outra chave, os GSIs) e os streams só oferecem leitura eventual. Esse último ponto é uma armadilha de desenho: se a tela "minhas consultas" fosse servida por um índice global por paciente, nenhum parâmetro daria "ler o que eu escrevi" nela. Para várias regiões, as *global tables* têm dois modos: o padrão, que replica entre regiões em geral em até um segundo e é eventual, e um modo de consistência forte entre regiões, em que a escrita é replicada de forma síncrona para outra região antes de retornar.
+
+## Quando usar e quando evitar garantias fortes
+
+Use a garantia forte (um lugar só decide, leitura atual) onde o erro cria um estado que viola uma regra de negócio e não se desfaz sozinho: horário com dono único, saldo que não pode ficar negativo, estoque do último item, nome de usuário único, a decisão de quem é o primário. O teste é perguntar: se duas pessoas agirem sobre um dado velho ao mesmo tempo, alguém precisa ligar para alguém pedindo desculpas?
+
+Evite a garantia forte onde o dado velho só custa um pouco de experiência e a próxima operação forte corrige: busca, listas, contadores de exibição, recomendações, painéis. Ali, o que vale escrever é o **atraso tolerado com número** ("até 5 segundos") e o **que acontece quando ele estoura** (a busca mostra um horário já ocupado e a reserva recusa).
+
+E desconfie de duas tentações opostas. A primeira é pôr tudo no primário "por segurança": funciona até o dia em que a leitura barata esgota o banco e derruba a reserva junto. A segunda é pôr tudo na réplica "porque escala": funciona até o dia em que a tela de confirmação mostra que nada foi confirmado.
+
+## Como falha em produção
+
+Cada item tem um mecanismo; a maioria só aparece com carga ou com falha.
+
+- **Tela de confirmação lida da réplica.** O usuário age, não vê o resultado e repete. Com intenção nova, a idempotência não protege. O sintoma nos dados: pares de reservas do mesmo paciente com segundos de diferença.
+- **Lista que pisca.** Leituras balanceadas entre réplicas com atrasos diferentes violam as leituras monotônicas. Ninguém perde dado, e a equipe que usa a tela passa a desconfiar do sistema.
+- **Conferir na réplica e escrever no primário.** "Está livre?" lido da réplica e "então grave" sem restrição no primário: a corrida do desenho anterior, agora com segundos de janela em vez de milissegundos.
+- **Failover com réplica assíncrona.** Escritas confirmadas que não chegaram à réplica ficam só no primário antigo: ou somem na promoção, ou criam dois históricos. O caso público mais didático é o do GitHub, em outubro de 2018 (num MySQL, não num Postgres, mas o mecanismo é o mesmo): uma perda de conexão de 43 segundos entre o hub de rede da Costa Leste e o datacenter principal levou a ferramenta de failover a promover primários na Costa Oeste; alguns segundos de escritas da Costa Leste não tinham sido replicados, 954 num dos clusters mais movimentados, e não dava mais para voltar com segurança, porque cada lado tinha escritas que o outro não tinha. O resultado foram 24 horas e 11 minutos de serviço degradado e usuários vendo dados inconsistentes ([GitHub, análise pós-incidente](https://github.blog/news-insights/company-news/oct21-post-incident-analysis/)). Repare que a ferramenta decidiu por quórum; o que faltou foi a garantia de que o novo primário tinha tudo o que o antigo confirmara, e o resultado não foi perda silenciosa: foi divergência entre os dois lados, reconciliada à mão.
+- **Líder deposto que continua respondendo.** Leituras "do líder" sem confirmação de liderança devolvem o passado durante uma partição, como no etcd e no Consul de 2014.
+- **Quórum tratado como linearizável.** R + W > N com escritas em andamento, relógios fora de sincronia e quórum relaxado: leituras que voltam no tempo e "a última escrita vence" escolhendo a errada.
+- **Índice ou cache que só sabem ser eventuais.** Um GSI do DynamoDB, uma visão materializada, um cache com validade longa: a garantia da operação passa a ser a do caminho mais fraco que ela atravessa.
+- **Padrão de fábrica não lido.** Write concern `w: 1`, `synchronous_commit` desligado "para ganhar desempenho", réplica configurada como síncrona sem que ninguém tenha decidido o que acontece quando ela cai.
+- **Confiança no nível de isolamento em vez de restrição.** Um bug como o do Postgres 12.3 passa despercebido por anos; uma restrição declarada é verificada a cada escrita.
+
+## Na entrevista, em dois minutos
+
+Quando o entrevistador perguntar "e a consistência?", não comece pelo banco. Uma resposta que cabe em dois minutos, para a agenda:
+
+"Eu não escolhi um modelo para o sistema; escolhi por operação. A reserva precisa de uma decisão única e atual sobre o horário, então ela vai sempre ao primário e a regra é uma restrição do banco, que recusa intervalos sobrepostos do mesmo médico. Hoje tudo lê do primário. A busca aceita um dado de alguns segundos atrás, porque quem decide é a reserva; por isso, quando o volume pedir, é ela que vai para uma réplica de leitura, e eu monitoro o atraso, com alerta acima de 5 segundos. A tela de 'minhas consultas' precisa que a pessoa veja o que acabou de fazer, então ela lê do primário, que aguenta com folga. A lista da recepção não pode voltar no tempo: hoje lê do primário e, se um dia for para réplicas, fica presa a uma só. Para o failover não perder reserva confirmada, a réplica de espera é síncrona, e com quatro noves eu poria um terceiro votante para eleger o primário por maioria, mais um terceiro nó de banco se o RPO zero tiver de sobreviver à queda de uma réplica. CAP aqui quase não aparece: com um primário, a troca do dia a dia é latência contra consistência em cada leitura."
+
+Repare no que a resposta mostra: requisito, operação, garantia, mecanismo e número, nessa ordem. Se o entrevistador puxar para "e se tivesse duas regiões?", a conversa vai para a próxima seção.
+
+## Do tamanho do seu problema
+
+**A opção simples resolve muito.** Um Postgres primário com uma réplica síncrona de espera em outra zona, o desenho dos artigos anteriores, dá decisão única para tudo o que passa pelo primário e não perde reserva confirmada no failover. O artigo de requisitos fez a conta com as referências unitárias do [napkin-math](https://github.com/sirupsen/napkin-math) (preços sob demanda consultados em dezembro de 2026: US$ 30 por vCPU, US$ 2,50 por GB de memória e US$ 0,15 por GB de SSD, por mês): uns US$ 670 por mês com duas instâncias de aplicação. Nesse desenho, todas as operações da tabela são fortes, porque todas leem do primário. A 1.000 buscas por segundo, com o conjunto quente em memória, o primeiro desenho já mostrou que isso cabe. Consistência forte, aqui, é o que sai mais barato.
+
+**A réplica de leitura muda o jogo, de propósito.** Ela entra quando o p99 da busca passar de 500 ms no pico, e é a partir daí que este artigo começa a valer: cada operação precisa dizer de onde lê. Uma réplica do tamanho do primário (4 vCPUs, 32 GB e 500 GB) custa, pela mesma tabela, 4 × 30 + 32 × 2,5 + 500 × 0,15 = US$ 275 por mês. O custo real não é esse: é o roteamento de leitura por operação, a métrica de atraso (`replay_lag`) com alerta e a decisão escrita de quais telas nunca vão à réplica.
+
+**Mais de uma região muda o jogo de verdade.** Uma rede de clínicas num só país provavelmente nunca precisa disso: pela [tabela de 2026](/blog/estimativa-de-guardanapo/), cruzar regiões custa de 50 a 200 ms por ida e volta, e o usuário que está no mesmo país da região não ganha nada. Se um dia o produto atender clínicas em outro continente, há dois caminhos. O barato é manter um primário numa região e réplicas de leitura nas outras: a busca fica local e eventual, e a reserva atravessa o oceano, pagando 100 a 200 ms a mais, o que, a 50 reservas por segundo e com p99 de 1 s no requisito, ainda cabe. O caro é escrever em mais de uma região com a regra valendo entre elas, o que pede consenso entre regiões (bancos distribuídos como Spanner ou CockroachDB, ou o modo de consistência forte das global tables do DynamoDB): no mínimo três réplicas em regiões diferentes, uns US$ 825 por mês só em máquinas pela mesma tabela, mais a transferência entre regiões, e cada reserva pagando uma ida e volta entre regiões no caminho crítico. Não pus preço desses serviços porque o modelo de cobrança de cada um muda a conta; faça com a tabela vigente.
+
+**Os sinais de troca:**
+
+- **p99 da busca acima de 500 ms no pico:** réplica de leitura, com o roteamento por operação deste artigo.
+- **`replay_lag` acima do atraso combinado (5 s, por exemplo) com frequência:** a réplica está subdimensionada ou a carga de escrita cresceu; antes de mexer no modelo, mexa na réplica.
+- **Reclamações de "minha consulta sumiu" ou pares de reservas a segundos de distância:** alguma tela de "ler o que eu escrevi" está lendo da réplica.
+- **Requisito de quatro noves:** failover automático com eleição por maioria. O terceiro votante pode ser um membro pequeno do etcd: 1 vCPU, 2 GB e 20 GB de disco saem por uns US$ 40 por mês pela mesma tabela (30 + 5 + 3), contra US$ 275 de um terceiro nó de banco. O nó de banco só se paga se o RPO zero tiver de sobreviver à queda de uma réplica síncrona, que é o caso da agenda pelo artigo de requisitos.
+- **Usuários com escrita em outro continente e p99 da reserva estourando:** só então consenso entre regiões, e só para as operações que precisam dele.
+
+## Como decidir (visão staff)
+
+O sênior chega à tabela de operações sozinho e sabe dizer qual garantia cada uma precisa e onde ela mora. O staff faz isso e cuida de que a decisão sobreviva ao tempo e às outras equipes: a próxima pessoa que criar uma tela nova precisa saber, sem perguntar, se pode ler da réplica.
+
+**Escreva a garantia junto com a operação.** No design doc, cada operação ganha uma linha: garantia, atraso tolerado com número, de onde lê, o que acontece quando falha. Sem isso, a escolha vive na cabeça de quem desenhou e se perde na primeira refatoração do acesso a dados. No código, ajuda ter dois caminhos com nomes explícitos (algo como `primaryDb` e `replicaDb`) em vez de um roteador "esperto" que decide sozinho.
+
+**Ponha o invariante numa restrição, não num nível de isolamento nem num algoritmo.** Restrição de exclusão, `UNIQUE`, `CHECK`: são verificadas a cada escrita, valem em qualquer nível de isolamento e não dependem de quantas instâncias existem. Isolamento serializável e travas distribuídas são ferramentas para quando a regra não cabe numa restrição.
+
+**Desconfie do padrão de fábrica e leia o Jepsen da sua versão.** Para cada banco em produção, alguém precisa saber qual é o write concern, o `synchronous_commit`, o tipo de leitura padrão e o que a última análise do Jepsen encontrou. Não para trocar de banco, e sim para saber qual garantia você tem de fato.
+
+**Meça o atraso e trate-o como requisito.** "Eventual" sem número não é requisito. "Até 5 segundos, medido por `replay_lag`, com alerta" é, desde que alguém tenha decidido o que o alerta faz quando a coluna vira NULL por falta de escrita. E teste o failover de verdade: a garantia que mais importa é a que só aparece no dia ruim.
+
+**Gaste consenso só onde há disputa.** Consenso é caro em latência e em operação. Um primário só, com failover decidido por maioria, dá linearizabilidade para quase tudo o que um produto médio precisa. Consenso entre regiões é para quando a escrita precisa ser local em mais de um continente e a regra precisa valer entre eles, e mesmo então só para as operações que disputam o mesmo dado.
+
+## Para aprofundar
+
+- [Jepsen: Consistency Models](https://jepsen.io/consistency/models) (o mapa dos modelos, com a disponibilidade de cada um)
+- [Martin Kleppmann: Please stop calling databases CP or AP](https://martin.kleppmann.com/2015/05/11/please-stop-calling-databases-cp-or-ap.html) (2015)
+- [Eric Brewer: CAP Twelve Years Later](https://www.infoq.com/articles/cap-twelve-years-later-How-the-Rules-Have-Changed) (2012)
+- [Daniel Abadi: Consistency Tradeoffs in Modern Distributed Database System Design](https://cs.umd.edu/~abadi/papers/abadi-pacelc.pdf) (2012, o PACELC) e o [post original de 2010](http://dbmsmusings.blogspot.com/2010/04/problems-with-cap-and-yahoos-little.html)
+- [Diego Ongaro e John Ousterhout: In Search of an Understandable Consensus Algorithm](https://raft.github.io/raft.pdf) (2014) e a visualização em [raft.github.io](https://raft.github.io/)
+- [Jepsen: etcd and Consul](https://aphyr.com/posts/316-call-me-maybe-etcd-and-consul) (2014), [PostgreSQL 12.3](https://jepsen.io/analyses/postgresql-12.3) (2020) e [MongoDB 4.2.6](https://jepsen.io/analyses/mongodb-4.2.6) (2020)
+- [PostgreSQL: Hot Standby](https://www.postgresql.org/docs/current/hot-standby.html) e [synchronous_commit](https://www.postgresql.org/docs/current/runtime-config-wal.html)
+- [AWS: DynamoDB read consistency](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html)
+- [GitHub: October 21 post-incident analysis](https://github.blog/news-insights/company-news/oct21-post-incident-analysis/) (2018)
+- Martin Kleppmann e Chris Riccomini, *Designing Data-Intensive Applications*, 2ª edição (O'Reilly, 2026), a referência mais citada sobre replicação e consistência
