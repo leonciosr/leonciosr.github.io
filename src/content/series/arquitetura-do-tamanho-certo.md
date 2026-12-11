@@ -36,6 +36,7 @@ items:
   - title: Como sistemas famosos começaram pequenos
     level: S+
     summary: Instagram, WhatsApp, Stack Overflow, Discord e Figma, com quantas pessoas e o sinal que mudou tudo.
+    slug: como-sistemas-famosos-comecaram-pequenos
 ---
 
 Quem trabalha numa empresa grande usa ferramentas poderosas porque o volume e o orçamento pedem. Quem empreende, ou trabalha num time pequeno, precisa resolver o mesmo problema com pouco dinheiro e pouca gente. Esta série mostra a opção mais simples que resolve, quanto ela custa de verdade, a opção de escala e o sinal de que chegou a hora de trocar.

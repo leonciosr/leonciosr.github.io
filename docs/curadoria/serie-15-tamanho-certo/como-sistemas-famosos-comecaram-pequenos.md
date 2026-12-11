@@ -1,0 +1,67 @@
+# Dossiê: Como sistemas famosos começaram pequenos
+
+Série 15 (Arquitetura do Tamanho Certo), nível S+. Pesquisa em 11 de dezembro de 2026. Selos conforme `docs/curadoria/README.md` (Lido / Abstract / Não lido). Complementa a seção 4 de `00-referencias.md`.
+
+Regra deste dossiê: número só entra no artigo com fonte primária (blog de engenharia, palestra, slides do próprio time) e data. Número que só aparece em cobertura secundária vai marcado como tal.
+
+## Instagram (2010–2012)
+
+| Fonte | O que diz | Selo |
+|---|---|---|
+| [Sharding @ Instagram](https://media.postgresql.org/sfpug/instagram_sfpug.pdf), Mike Krieger, SFPUG, abr. 2012 (slides, PDF extraído com `pdftotext`) | "30+ million users in less than 2 years"; "2 product guys", "no real back-end experience"; começo com PG, Redis e Memcached "hosted on a single machine somewhere in LA", "less powerful than my MacBook Pro"; "25k signups in the first day"; mudança para EC2; papéis: dado canônico no PG, feeds no Redis, cache de objetos no memcache; réplica com streaming replication desde o início; três primeiros problemas de PG (configuração, `idle in transaction` do Django, pool de conexões com PgBouncer); "only 68GB of RAM on biggest machine in EC2" → particionamento vertical (roteadores de banco do Django); "photosdb > 60GB" → sharding; NoSQL avaliado e descartado ("none were up to task of being our primary DB"); requisitos "low operational & code complexity"; milhares de shards lógicos (schemas) em poucas máquinas; ID de 64 bits = 41 bits de tempo, 13 de shard, 10 de sequência, gerado por função PL/pgSQL; rejeitaram ticket servers, UUID, Snowflake; "don't shard until you have to (but don't over-estimate how hard it will be, either)". | **Lido** (primária) |
+| [Scaling Instagram](https://www.slideshare.net/iammutex/scaling-instagram), Mike Krieger, Airbnb Tech Talk, abr. 2012 (cópia no SlideShare) | Princípios: "1 simplicity", "2 optimize for minimal operational burden", "3 instrument everything"; "take tech/tools you know and try first to adapt them into a simple solution". | **Abstract** (só o texto dos slides, página truncada) |
+| [How To Scale A $1 Billion Startup](https://techcrunch.com/2012/04/12/how-to-scale-a-1-billion-startup-a-guide-from-instagram-co-founder-mike-krieger), Ingrid Lunden (TechCrunch), 12 abr. 2012 | Resumo da palestra: "The cleanest solution with the fewest moving parts as possible"; carro a 100 mph. Sem números de time. | **Lido** (secundária) |
+| [Instagram Architecture: 14 Million users…](https://highscalability.com/instagram-architecture-14-million-users-terabytes-of-photos/), High Scalability, 6 dez. 2011 | Resume o post oficial: 14 milhões de usuários em pouco mais de um ano, "just 3 Instaneers", 100+ instâncias EC2, 25+ servidores Django, 12 instâncias de PG "Quadruple Extra-Large memory" com 12 réplicas, Gearman com 200 workers; princípios "Keep it very simple", "Don't re-invent the wheel", "Go with proven and solid technologies when you can". | **Lido** (secundária) |
+| [What Powers Instagram](https://instagram-engineering.com/what-powers-instagram-hundreds-of-instances-dozens-of-technologies-adf2e22da2ad) e [Sharding & IDs at Instagram](https://instagram-engineering.com/sharding-ids-at-instagram-1cf5a71e5a5c), Instagram Engineering, 2011–2012 | Conexão recusada no domínio; 403 no espelho do Medium. Não contornei. | **Não lido** |
+| "13 funcionários" na compra pelo Facebook (abr. 2012, US$ 1 bilhão) | Só cobertura de imprensa ([CNBC](https://www.cnbc.com/2019/09/24/facebook-bought-instagram-because-it-was-scared-of-twitter-and-google.html), [City A.M.](https://www.cityam.com/facebook-pay-1bn-firm-13-staff/)); Inc. fala em "cerca de uma dúzia". | **Abstract** (trechos de busca) |
+
+## WhatsApp (2011–2014)
+
+| Fonte | O que diz | Selo |
+|---|---|---|
+| [1 million is so 2011](https://blog.whatsapp.com/1-million-is-so-2011), WhatsApp, 6 jan. 2012 | "over 2 million tcp connections" num servidor; FreeBSD 8.2, Erlang R14B03, 24 CPUs lógicas, ~100 GB de RAM. | **Lido** (primária) |
+| [Scaling to Millions of Simultaneous Connections](https://www.erlang-factory.com/upload/presentations/558/efsf2012-whatsapp-scaling.pdf), Rick Reed, Erlang Factory SF, 30 mar. 2012 (PDF extraído) | Ponto de partida: ~200 mil conexões por servidor, "cluster brittle in the face of failures/overloads"; meta 1 milhão; gargalos a partir de ~425 mil; 2 milhões um mês depois; pico de 2,8 milhões; "From 200k to 2M were all contention fixes", a maioria exigiu patches na BEAM; ferramentas: lock-counting da BEAM, pmcstat, dtrace; servidor padrão: 2× Westmere hex-core, 100 GB, SSD, FreeBSD 8.3. Reed: entrou em 2011, novo em Erlang, histórico em desempenho de sistemas C em FreeBSD e Linux, ex-Yahoo! e SGI. | **Lido** (primária) |
+| [That's 'Billion' with a 'B'](http://www.erlang-factory.com/static/upload/media/1394350183453526efsf2014whatsappscaling.pdf), Rick Reed, Erlang Factory SF, 7 mar. 2014 (PDF extraído) | Time "Small (~10 on Erlang)", "Handle development and ops"; 465 milhões de usuários mensais; 19 bi de mensagens entrando e 40 bi saindo por dia; 147 milhões de conexões simultâneas; ~550 servidores, ~150 de chat (~1 milhão de telefones cada), > 11.000 núcleos; FreeBSD 9.2 "No more patches"; Erlang R16B01 com patches; queda de 22/2/2014 com "full stop & restart (first time in years)" e um subsistema "overly-coupled". | **Lido** (primária) |
+| [Four numbers that explain…](https://sequoiacap.com/article/four-numbers-that-explain), Jim Goetz (Sequoia), 19 fev. 2014 | "more than 450 million active users"; "With only 32 engineers, one WhatsApp developer supports 14 million active users"; "No Ads! No Games! No Gimmicks!"; zero em marketing. | **Lido** (primária, mas de investidor no dia da venda) |
+| "35 engenheiros" (na época da venda, fev. 2014) e Wired, set. 2015, "Why WhatsApp Only Needs 50 Engineers for Its 900M Users" | 35 engenheiros na venda; 50 engenheiros com 900 milhões de usuários mensais em set. 2015. Só títulos e números em resultado de busca; nenhuma matéria aberta inteira. | **Abstract** |
+
+## Stack Overflow (2015–2025)
+
+| Fonte | O que diz | Selo |
+|---|---|---|
+| [Scaling Stack Overflow](https://www.slideshare.net/slideshow/scaling-stack-overflow-qcon-nyc-2015/49319571), David Fullerton, QCon NYC, 12 jun. 2015 | "34 developers, 6 sysadmins, 6 designers", "75% remote"; 45 milhões de visitantes únicos/mês; 3.000 req/s de pico; 800 milhões de consultas SQL/dia; "Monolith Plus"; extrair serviço só para problema real; começaram sem Redis; "Performance is a feature!", "Measure, don't guess". | **Abstract** (texto dos slides no SlideShare, sem a fala) |
+| [Stack Overflow: The Architecture, 2016 Edition](https://nickcraver.com/blog/2016/02/17/stack-overflow-the-architecture-2016-edition/), Nick Craver, 17 fev. 2016 | Dados de 9 fev. 2016: 209 milhões de requisições HTTP, 66,3 milhões de páginas, 504 milhões de consultas SQL; 4 SQL Server em dois clusters AlwaysOn (384 e 768 GB); 11 servidores web IIS (9 de produção); 2 Redis (256 GB, ~90 GB usados, < 2% de CPU); 3 Elasticsearch; 4 HAProxy; dois datacenters próprios (Nova York e Colorado); "Everything is redundant"; "we're down to needing only 1 web server", testado sem querer, "I'm not saying it's a good idea". | **Lido** (primária) |
+| [Moving the public Stack Overflow sites to the cloud, part 1](https://stackoverflow.blog/2025/08/28/moving-the-public-stack-overflow-sites-to-the-cloud-part-1/), Wouter de Kort e Jason Schwanz, 28 ago. 2025 | Gatilho: contrato do datacenter acabava em 31 jul. 2025, sem renovação, porque o datacenter ia fechar; as otimizações "couldn't last forever" e atrapalhavam serviços independentes e autonomia de times; app "deeply coupled with the datacenter, and mostly undocumented"; foram para Google Cloud; SQL Server mantido em VMs dedicadas. | **Lido** (primária) |
+| [The Great Unracking](https://stackoverflow.blog/2025/12/24/the-great-unracking-saying-goodbye-to-the-servers-at-our-physical-datacenter/), Stack Overflow, 24 dez. 2025 | Servidores desmontados em 2 jul. 2025; Colorado desligado em junho; empresa sem datacenter físico. | **Abstract** (trechos de busca) |
+
+## Discord (2015–2022)
+
+| Fonte | O que diz | Selo |
+|---|---|---|
+| [How Discord Stores Billions of Messages](https://discord.com/blog/how-discord-stores-billions-of-messages), Stanislav Vishnevskiy, 13 jan. 2017 | Primeira versão "built in just under two months in early 2015"; MongoDB num único replica set, de propósito; sinal: nov. 2015, ~100 milhões de mensagens, "the data and the index could no longer fit in RAM" e latência imprevisível; "only 4 backend engineers", sem DevOps dedicado; requisitos (escala linear, failover automático, pouca manutenção, tecnologia provada, p95 previsível sem cache); Cassandra; 40 milhões de mensagens/dia em jul. 2016, 100 milhões em dez. 2016; "build quickly to prove out a product feature, but always with a path to a more robust solution". | **Lido** (primária) |
+| [How Discord Stores Trillions of Messages](https://discord.com/blog/how-discord-stores-trillions-of-messages), Bo Ingram, 6 mar. 2023 | 12 nós de Cassandra em 2017; 177 nós no início de 2022; partições quentes, pausas de GC, compactação atrasada, plantão acionado com frequência; serviços de dados em Rust com agrupamento de requisições; ScyllaDB virou primário em mai. 2022; 72 nós; p99 de leitura histórica de 40–125 ms para 15 ms. | **Lido** (primária) |
+
+## Figma (2020–2023)
+
+| Fonte | O que diz | Selo |
+|---|---|---|
+| [How Figma scaled to multiple databases](https://www.figma.com/blog/how-figma-scaled-to-multiple-databases/), Tim Liang, 4 abr. 2023 | 2020: um banco RDS grande, tráfego crescendo ~3× ao ano, "upwards of 65% CPU utilization during peak traffic"; primeiro: r5.12xlarge → r5.24xlarge, réplicas de leitura, bancos novos para usos novos, PgBouncer; depois particionamento vertical medido por sessões ativas (`pg_stat_activity`); última operação em out. 2022 moveu 50 tabelas; NoSQL, Vitess e NewSQL descartados ("We didn't want to bear the burden of being the first customer to hit certain scaling issues"). | **Lido** (primária) |
+| [How Figma's databases team lived to tell the scale](https://www.figma.com/blog/how-figmas-databases-team-lived-to-tell-the-scale/), Sammy Steele, 14 mar. 2024 | Crescimento de quase 100× desde 2020; uma dúzia de bancos verticais no fim de 2022; tabelas de vários TB e bilhões de linhas, vacuum e limite de IOPS do RDS; CockroachDB, TiDB, Spanner e Vitess descartados por risco de migração e perda da experiência com RDS Postgres; ~9 meses até a primeira tabela fragmentada (set. 2023, ~10 s de disponibilidade parcial); colos, DBProxy em Go, sharding lógico antes do físico. Agradecimentos citam ~20 pessoas do time. | **Lido** (primária) |
+
+## Viés de sobrevivência e contraexemplos
+
+| Fonte | O que diz | Selo |
+|---|---|---|
+| [Scaling Pinterest](https://highscalability.com/scaling-pinterest-from-0-to-10s-of-billions-of-page-views-a/), High Scalability, abr. 2013 | Cinco tecnologias de banco com três engenheiros; voltaram a MySQL fragmentado. | **Lido** (secundária; já usado em `a-bazuca-e-o-carro-basico`) |
+| [Top reasons startups fail](https://www.cbinsights.com/research/report/startup-failure-reasons-top/), CB Insights | 403. Não contornei. | **Não lido** |
+| [The Legend of Abraham Wald](https://www.ams.org/samplings/feature-column/fc-2016-06), AMS Feature Column, 2016 | 403. Não contornei. Por isso o artigo não conta a história dos aviões de Wald. | **Não lido** |
+| Twitter, recorde de tweets por segundo (blog de engenharia, 2013) | 403. Não usado. | **Não lido** |
+
+## Análise crítica (própria)
+
+- **O padrão comum é pouca tecnologia e pouca gente, não pouco hardware nem amadorismo.** Instagram tinha 100+ instâncias em 2011; WhatsApp, ~550 servidores em 2014; Stack Overflow, servidores com 384–768 GB de RAM. "Pequeno" descreve o número de conceitos, não a conta.
+- **Todos os sinais foram físicos e medidos:** RAM (Instagram 68 GB, Discord índice fora da RAM), CPU (Figma 65% no pico), conexões por servidor (WhatsApp), IOPS e vacuum (Figma). Nenhum foi "crescemos" ou "a empresa ficou séria".
+- **A troca foi a menor possível, dentro da tecnologia que o time conhecia, e o que ficou foi maior que o que mudou.** Instagram e Figma fragmentaram o próprio Postgres; WhatsApp corrigiu a BEAM em vez de trocar de linguagem. O Discord é o caso que trocou de banco, e mesmo assim manteve o modelo de dados (canal + balde de tempo, IDs Snowflake).
+- **Os números de "usuários por engenheiro" são folclore útil para investidor.** 32 (Sequoia, no dia da venda) vs ~10 no Erlang (Reed) vs 35 e 50 em matérias; 3 engenheiros (2011) vs 13 funcionários (2012). Medem escopo de produto (WhatsApp: sem anúncios, sem jogos) e terceirização (AWS), não arquitetura.
+- **Viés de sobrevivência:** só lemos as histórias de quem sobreviveu, escritas por quem sobreviveu, em blogs que também servem para contratar. Startups que morreram com pilha simples não escrevem post de arquitetura. As cinco tinham produto com tração explosiva e, em vários casos, gente rara (Reed vinha de desempenho de sistemas em C na Yahoo! e na SGI).
+- **A simplicidade também cobra conta, só que mais tarde:** o Stack Overflow descreve em 2025 que as otimizações "couldn't last forever" e que a aplicação estava acoplada ao datacenter e pouco documentada. O gatilho da mudança foi externo (o datacenter fechou), não um gráfico.
