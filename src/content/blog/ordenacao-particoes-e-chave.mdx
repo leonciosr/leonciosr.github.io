@@ -1,0 +1,333 @@
+---
+title: 'Ordenação, partições e chave'
+description: 'Nenhum broker ordena o sistema inteiro; ele ordena por chave, e a chave decide ao mesmo tempo o que fica em ordem, quanto paralelismo existe e quem trava junto. O que quebra a ordem mesmo com a chave certa, a chave quente, a mensagem venenosa que para uma fila inteira e por que, muitas vezes, você não precisa de ordem: precisa de versão.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'System Design']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um marketplace de eletrônicos com três mil lojistas. Cada lojista integra o próprio sistema de gestão (o ERP) com a API de Ofertas do marketplace, que recebe atualizações de estoque e de preço e publica `OfferUpdated` (oferta atualizada) num tópico Kafka de 12 partições. O serviço de Catálogo consome e mantém a cópia que a vitrine e o carrinho consultam. O exemplo é hipotético, mas cada incidente nasce de um comportamento documentado, como o artigo mostra adiante.
+
+No primeiro mês, o produtor publica sem chave, e o Kafka espalha as mensagens entre as partições. Um lojista vende a última unidade de um notebook na loja física e o ERP dele manda duas atualizações com um segundo de diferença: estoque 3 (um ajuste de inventário atrasado) e, em seguida, estoque 0. As duas caem em partições diferentes, lidas por consumidores diferentes, e o 0 é aplicado antes do 3. A vitrine passa a tarde mostrando três notebooks que não existem. Três pedidos são cancelados, e a nota do lojista cai.
+
+A correção parece óbvia: usar o `seller_id` (o identificador do lojista) como chave, "para tudo do mesmo lojista chegar em ordem". Funciona até a Black Friday, quando o maior lojista liga uma ferramenta de precificação automática que reajusta as 400 mil ofertas dele a cada cinco ou seis minutos. Sozinho, ele passa a ser 30% do tráfego, e todo esse tráfego vai para uma única partição. O consumidor dela acumula horas de atraso, os outros onze ficam quase parados, e os lojistas pequenos que tiveram o azar de cair na mesma partição veem as próprias atualizações presas atrás das dele.
+
+Às onze da noite, quem está de plantão dobra o tópico para 24 partições. O atraso não cai: o lojista gigante continua sendo uma chave só, e uma chave vai para uma partição só. E, na hora seguinte, ofertas que já estavam zeradas voltam a mostrar estoque. Metade das chaves mudou de partição; as mensagens novas delas foram para partições vazias e processadas na hora, enquanto as velhas ainda esperavam na fila atrasada. Quando a fila andou, o estado antigo sobrescreveu o novo.
+
+Os três incidentes têm a mesma raiz, e não é o Kafka. **Nenhum broker ordena o sistema inteiro: ele ordena por chave, e a chave decide três coisas de uma vez, o que fica em ordem, quanto paralelismo existe e quem trava junto quando algo dá errado.** E essa ordem só vale enquanto a mensagem anda na linha: retry, partição nova, fila de retry, threads no consumidor e troca de dono de partição podem desfazê-la sem nenhum erro no log. Por isso, para eventos que carregam estado, a defesa que fecha o contrato é uma versão por entidade no consumidor, e a ordem do broker passa a ser otimização, não garantia de correção.
+
+## Três ordens que parecem uma
+
+Quando alguém diz "o Kafka garante a ordem", está falando de uma ordem específica. Há três, e elas só coincidem se cada passo for desenhado para isso: **a ordem dos fatos** (o estoque foi a 3 e depois a 0, no ERP do lojista), **a ordem de gravação** (a sequência em que as mensagens entram na partição, a única que o broker conhece, como o [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/) explicou) e **a ordem de processamento** (a sequência em que os efeitos acontecem no consumidor).
+
+O broker garante que a segunda vira a terceira, se o consumidor colaborar. Ele não tem como garantir que a primeira vira a segunda. Na API de Ofertas, com 20 instâncias atrás de um balanceador, as duas atualizações do ERP podem chegar a instâncias diferentes; a que recebeu o estoque 0 pode publicar primeiro se a outra estiver no meio de uma pausa do coletor de lixo. O broker vai preservar com toda a fidelidade a ordem que recebeu, que é a errada.
+
+Daí sai a primeira regra deste artigo: **a ordem nasce no produtor**. Ou existe um único escritor por entidade (o banco do dono, numa transação, decide quem veio antes), ou cada mensagem carrega uma versão atribuída por esse escritor, e o consumidor pode conferir. (Publicar a partir do banco do dono sem perder nem inventar mensagens é o assunto do artigo sobre *outbox*, mais adiante nesta série.) Se a mensagem sai do banco do dono com `offer_version = 8`, o resto da linha pode errar a ordem que o erro é detectável; se sai de uma instância qualquer da API, com o relógio daquela máquina, não é.
+
+## Por que não existe ordem total de graça
+
+Ordem total, todo consumidor vendo todas as mensagens do sistema na mesma sequência, exige uma fila única, com um único ponto que grava e, para manter a ordem no processamento, um único consumidor por vez. Não escala além do que uma máquina e uma linha de execução dão conta.
+
+Os fornecedores dizem isso em números (quando dizem), e os números são pequenos perto do que um sistema grande precisa:
+
+| Produto | A unidade de ordem | O teto dessa unidade |
+|---|---|---|
+| Kafka | Partição | Um consumidor por grupo, por partição; a vazão de uma partição é a do consumidor que a lê |
+| Amazon Kinesis Data Streams | Shard | [1.000 registros ou 1 MB por segundo de escrita](https://docs.aws.amazon.com/streams/latest/dev/key-concepts.html), por shard |
+| Amazon SQS FIFO | Grupo de mensagens | O grupo vai para uma partição, que aceita [300 mensagens por segundo por operação, 3.000 com lote](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/high-throughput-fifo.html); e só um lote do grupo em processamento por vez |
+| Google Pub/Sub | Chave de ordenação | [1 MB por segundo de publicação por chave](https://docs.cloud.google.com/pubsub/docs/ordering) |
+| Azure Event Hubs | Partição | A partição, e, com chave, [a disponibilidade da partição](https://learn.microsoft.com/en-us/azure/event-hubs/event-hubs-availability-and-consistency) |
+
+Repare na última linha. A Microsoft escreve que, sem chave, o Event Hubs manda o evento para a próxima partição disponível; com chave, se a partição estiver indisponível, o produtor recebe erro, e a documentação chama isso de escolha explícita entre disponibilidade e consistência. Ordem custa vazão e custa disponibilidade, nos dois casos para a fatia que você escolheu ordenar.
+
+Por isso todo broker sério faz a mesma troca: abre mão da ordem total e oferece ordem dentro de uma fatia. Quem escolhe a fatia é você, com a chave.
+
+## A chave em cada produto
+
+O mecanismo é o mesmo em todo lugar: um *hash* da chave (uma função que transforma o texto num número de forma determinística) escolhe a fatia, e tudo o que tem a mesma chave cai na mesma fatia, em ordem. Muda o nome e muda o que acontece quando algo falha.
+
+**Kafka e Kinesis.** Com chave, o produtor do Kafka escolhe a partição [por um hash da chave](https://kafka.apache.org/42/configuration/producer-configs/); sem chave, distribui as mensagens, sem ordem entre elas. No Kinesis, a chave passa por [MD5](https://docs.aws.amazon.com/streams/latest/dev/key-concepts.html) e cai na faixa de um shard. Nos dois, cada fatia tem um único leitor por vez dentro de um grupo.
+
+**Amazon SQS FIFO.** A chave se chama `MessageGroupId` e é obrigatória: a [lógica de entrega](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/FIFO-queues-understanding-logic.html) garante ordem estrita dentro do grupo e nenhuma entre grupos. O detalhe que muda o desenho: enquanto houver mensagens recebidas e não apagadas de um grupo, nenhuma outra mensagem desse grupo é entregue a ninguém, até a primeira ser apagada ou o tempo de visibilidade acabar. Por baixo, o SQS [passa o `MessageGroupId` por um hash para escolher a partição](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/high-throughput-fifo.html) e recomenda muitos valores distintos: a conversa do Kafka, com as partições escondidas.
+
+**Google Pub/Sub.** A chave se chama *ordering key*, e a ordem precisa ser ligada na assinatura (não dá para mudar depois). A documentação é a mais franca do mercado sobre o custo: numa assinatura *push* (o Pub/Sub chama um endpoint seu), só uma mensagem por chave fica pendente por vez; numa *pull*, um lote por chave. E a reentrega de uma mensagem [dispara a reentrega de todas as seguintes da mesma chave, inclusive as já confirmadas](https://docs.cloud.google.com/pubsub/docs/ordering). Voltaremos a isso.
+
+**RabbitMQ.** Uma fila clássica entrega em ordem de chegada, mas, [com vários consumidores, qualquer reentrega pode mudar a ordem](https://www.rabbitmq.com/docs/queues). Para ordem estrita, o recurso é o [*single active consumer*](https://www.rabbitmq.com/docs/consumers): vários consumidores registrados, só um ativo por vez, com troca automática se ele cair. Paralelismo com ordem pede várias filas (ou as partições de um *super stream*) roteadas por chave, cada uma com um consumidor ativo.
+
+Em todos, a unidade de paralelismo é a fatia, e a unidade de ordem também. Dá para ter muitas fatias pequenas, e é aí que a escolha da chave começa a importar.
+
+## Escolher a chave: três perguntas
+
+### Qual entidade precisa de ordem?
+
+A pergunta certa não é "o que eu gostaria que chegasse em ordem", é **qual regra do negócio (a invariante) quebra se duas mensagens trocarem de lugar**. No marketplace, o estoque de uma oferta: se 0 vem antes de 3, a vitrine vende o que não tem. Entre ofertas diferentes do mesmo lojista, nada quebra: nenhuma regra liga o estoque do notebook ao preço do fone de ouvido.
+
+O `seller_id` como chave respondia a uma pergunta que ninguém tinha feito. A entidade que precisava de ordem era a oferta. A chave certa era o `offer_id`.
+
+Esse é o erro mais comum na escolha da chave: escolher a entidade que organiza o código ou a integração (o lojista, o cliente, o tenant), em vez da entidade cujo estado muda. Quanto mais grossa a chave, mais coisas ficam em ordem sem precisar, e mais coisas travam juntas.
+
+### A chave tem valores suficientes, e bem distribuídos?
+
+Aqui entra a aritmética. Volte à Black Friday do exemplo, com números redondos e hipotéticos: pico de 4.000 mensagens por segundo, 12 partições, cada consumidor processando no máximo 500 por segundo. Se a carga se espalhasse por igual, cada partição receberia 333 por segundo, com folga.
+
+Com o lojista gigante respondendo por 30% do tráfego e a chave `seller_id`, a partição dele recebe as 1.200 mensagens por segundo do gigante mais a sua parte dos outros lojistas, uns 233 por segundo (as 2.800 restantes divididas por 12). São 1.433 por segundo para um consumidor que dá conta de 500. O atraso cresce 933 mensagens por segundo, mais de 3,3 milhões por hora, numa partição só, enquanto as outras onze trabalham a menos da metade da capacidade.
+
+Agora a parte que o plantão não viu: **dobrar as partições não ajuda uma chave quente**. Com 24 partições, o gigante continua sendo uma chave e indo para uma partição. Mais partições espalham chaves, não fracionam uma chave. A CrowdStrike, ao descrever como tratou atraso concentrado em poucas partições do Kafka, resume numa frase: [escalar não ajuda quando o atraso está concentrado num número pequeno de partições](https://www.crowdstrike.com/en-us/blog/how-crowdstrike-addressed-uneven-partition-lag-in-kafka/).
+
+O fenômeno não é do Kafka, é de toda estrutura particionada por chave. O Discord particiona as mensagens dos bancos de dados por canal e janela de tempo, e contou em 2023 que [servidores grandes criavam partições quentes que pioravam a latência do cluster inteiro](https://discord.com/blog/how-discord-stores-trillions-of-messages). O Pub/Sub define chave quente na própria documentação de ordenação: a fila acumulada (o *backlog*) de uma chave cresce mais rápido do que o assinante consegue processar, e a recomendação é usar chaves mais finas.
+
+A regra prática que eu usaria: antes de fixar a chave, olhe a distribuição real. Qual fração do tráfego a maior chave carrega no pico? Se ela passa da capacidade de um consumidor, nenhum número de partições resolve; só outra chave ou outro desenho para aquela entidade.
+
+### Quem trava junto?
+
+A terceira pergunta é a menos feita: quando uma mensagem não puder ser processada, o que mais para junto com ela? Chave grossa, estrago grande; a seção sobre a mensagem venenosa, adiante, mostra o tamanho desse estrago em cada produto.
+
+### Quando a chave certa é quente de verdade
+
+Às vezes a entidade que precisa de ordem é, ela mesma, desproporcional: uma conta de pagamentos de um grande cliente, um ativo negociado o dia todo, um canal com milhões de membros. As saídas, em ordem crescente de custo:
+
+**Afinar a chave sem perder o que importa.** Se o lojista gigante só precisava de ordem por oferta, `offer_id` resolve e a carga dele se espalha por 400 mil chaves.
+
+**Separar o gigante.** Um tópico ou uma fila só para ele, com consumidores próprios e, se preciso, outro desenho (lotes maiores, escrita agregada). É feio e funciona; e tem a vantagem de tirar o vizinho barulhento da partição dos pequenos.
+
+**Fatiar a chave com um sufixo** (*salting*: `seller-42#0` a `seller-42#7`). Espalha a carga e, por construção, desfaz a ordem entre os sufixos. Se sufixos diferentes nunca precisam de ordem entre si, a pergunta honesta é por que a chave não era mais fina desde o início.
+
+**Redistribuir a partir da partição atrasada.** Não é técnica de chave quente, e as duas fontes a seguir tratam de atraso desigual entre partições, sem falar de chave nem de ordem. A CrowdStrike descreveu um modo em que o consumidor republica as mensagens de uma partição atrasada em outra partição, do mesmo tópico ou de outro. A Agoda, que passa 1,8 trilhão de eventos por dia pelo Kafka, descreveu um produtor que manda menos mensagens para as partições mais atrasadas, segundo o [resumo da ByteByteGo](https://blog.bytebytego.com/p/18-trillion-events-per-day-with-kafka). Na minha leitura, as duas técnicas só servem a mensagens sem ordem, e são inúteis para as que têm: mandar a mensagem de uma chave para outra partição é abandonar a ordem daquela chave. Um leitor do resumo levanta exatamente essa objeção.
+
+E a saída que quase ninguém considera: **mensagens que não precisam de ordem não precisam de chave**. Contadores, telemetria, eventos que só alimentam uma agregação. Sem chave, o produtor espalha a carga e a partição quente desaparece.
+
+## O que quebra a ordem com a chave certa
+
+Escolher a chave é metade do trabalho. A outra metade é conferir que a ordem sobrevive a cada caminho, do produtor ao efeito.
+
+### No produtor: o retry que passa na frente
+
+O produtor do Kafka manda lotes para o broker sem esperar a resposta do anterior, até um limite de requisições em voo por conexão (`max.in.flight.requests.per.connection`, padrão 5). Se o lote com a versão 7 falha por um erro passageiro e o lote com a versão 8 dá certo, o retry do 7 entra depois do 8. A [documentação da configuração](https://kafka.apache.org/42/configuration/producer-configs/) avisa: com mais de uma requisição em voo e idempotência desligada, existe risco de reordenação depois de um envio que falhou e foi repetido.
+
+O produtor idempotente (no cliente Java, ligado por padrão desde o Kafka 3.0, como o [artigo sobre semânticas de entrega](/blog/semanticas-de-entrega/) contou) resolve isso: o número de sequência por lote deixa o broker recusar o que chega fora de ordem, e a ordem se mantém. A pegadinha: ela só vem ligada **se não houver configuração conflitante**; se houver, e ela não tiver sido pedida explicitamente, é desligada. Alguém troca `acks=all` por `acks=1` (o líder confirma sem esperar as réplicas) para ganhar latência, e, sem erro nenhum (só uma linha de log em nível INFO na inicialização), o produtor volta a poder reordenar. Se a ordem importa, ligue `enable.idempotence=true` de forma explícita: com o valor explícito, uma configuração incompatível passa a ser erro na inicialização, e não uma troca silenciosa.
+
+### No produtor: dois produtores, dois hashes
+
+O cliente Java do Kafka e a librdkafka (a biblioteca em C por baixo dos clientes oficiais da Confluent para Go, Python, .NET e JavaScript) não usam o mesmo hash por padrão. A [librdkafka usa `consistent_random`](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md), baseado em CRC32; a opção equivalente ao cliente Java é `murmur2_random`. Se a API de Ofertas, em Java, e um importador em lote, em Python, publicam no mesmo tópico com a mesma chave, a mesma oferta pode cair em partições diferentes, e a ordem entre elas deixa de existir. Quando mais de uma linguagem publica no mesmo tópico, o particionador é parte do contrato, e alguém precisa fixá-lo por escrito.
+
+A diferença entre os dois clientes não para no hash. Na [librdkafka](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md), `enable.idempotence` vem desligada, com `max.in.flight.requests.per.connection` em 1.000.000 e `retries` no máximo, e a própria documentação avisa que a nova tentativa pode reordenar a menos que a idempotência seja ligada. O importador em Python precisa de `enable.idempotence=true` explícito, além do `murmur2_random`; sem isso, o primeiro dia de rede instável inverte versões da mesma oferta dentro da mesma partição.
+
+### No broker: mais partições, outro endereço
+
+É o terceiro incidente da abertura. O particionamento por hash é, essencialmente, `hash(chave) mod número_de_partições`. Mude o divisor e o endereço muda. De 12 para 24 partições, uma chave fica onde estava só se o resto da divisão por 24 for menor que 12, ou seja, metade das chaves muda de partição. O Kafka não move dados antigos: a [documentação de operação](https://kafka.apache.org/42/operations/basic-kafka-operations/) avisa que acrescentar partições não muda o particionamento dos dados existentes e pode atrapalhar consumidores que dependem dele. E não existe o caminho de volta: o Kafka não permite reduzir o número de partições de um tópico.
+
+<StepDiagram
+  caption="A oferta A-1042, com o tópico em 12 e depois em 24 partições. A mensagem nova vai para a partição nova, vazia, e é processada antes da mensagem velha, que ainda espera na partição atrasada."
+  steps={[
+    { title: 'Doze partições', text: 'O hash da chave A-1042 dividido por 12 dá resto 3: tudo da oferta vai para a P3. A P3 está atrasada (por um consumidor lento, não por chave quente), e a mensagem com estoque 5 (versão 7) espera na fila. O Catálogo ainda mostra a versão 6.' },
+    { title: 'O tópico vai para 24', text: 'O mesmo hash dividido por 24 dá resto 15. Daqui em diante, as mensagens da oferta vão para a P15, que acabou de nascer, vazia. A versão 7 continua na P3; o Kafka não move dados antigos.' },
+    { title: 'A nova passa na frente', text: 'A oferta zera. A mensagem com estoque 0 (versão 8) entra na P15 e é processada na hora. O Catálogo mostra estoque 0, o que está certo.' },
+    { title: 'A velha chega depois', text: 'O consumidor da P3 finalmente alcança a versão 7. Sem guarda, ele grava estoque 5 por cima do 0, e a vitrine volta a vender o que não existe. Com a guarda de versão, 7 é menor que 8, e a mensagem é confirmada e ignorada.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 330" role="img" aria-label="Duas partições do tópico e o estado do Catálogo para a oferta A-1042. Primeiro, com 12 partições, a oferta vai para a P3, atrasada, onde a versão 7 com estoque 5 espera. O tópico passa a ter 24 partições e a oferta passa a ir para a P15, nova e vazia. A versão 8, com estoque 0, entra na P15 e é aplicada na hora. Depois, a P3 chega à versão 7: sem guarda de versão, o Catálogo volta a mostrar estoque 5; com a guarda, a versão 7 é ignorada e o estoque continua 0.">
+    <defs>
+      <marker id="dg-arrow-opk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <text class="dg-text" x="10" y="64">P3</text>
+    <text class="dg-text dg-text--soft" x="10" y="82">atrasada</text>
+    <path class="dg-line" d="M90 70 L420 70" />
+    <rect class="dg-box dg-box--ghost" x="96" y="55" width="50" height="30" rx="4" />
+    <text class="dg-text dg-text--soft" x="121" y="75" text-anchor="middle">…</text>
+    <rect class="dg-box" x="156" y="55" width="60" height="30" rx="4" />
+    <text class="dg-text dg-text--mono" x="186" y="74" text-anchor="middle">B-77</text>
+    <g data-to="3">
+      <rect class="dg-box dg-box--solid" x="226" y="55" width="114" height="30" rx="4" />
+      <text class="dg-text dg-text--on" x="283" y="75" text-anchor="middle">v7 · estoque 5</text>
+    </g>
+    <text class="dg-text dg-text--soft" x="100" y="40">hash mod 12 = 3</text>
+
+    <g data-from="2">
+      <text class="dg-text" x="10" y="184">P15</text>
+      <text class="dg-text dg-text--soft" x="10" y="202">nova</text>
+      <path class="dg-line" d="M90 190 L420 190" />
+      <text class="dg-text dg-text--soft" x="100" y="160">hash mod 24 = 15</text>
+    </g>
+
+    <g data-from="3">
+      <rect class="dg-box dg-box--solid" x="100" y="175" width="114" height="30" rx="4" />
+      <text class="dg-text dg-text--on" x="157" y="195" text-anchor="middle">v8 · estoque 0</text>
+      <path class="dg-line" d="M214 190 L462 150" marker-end="url(#dg-arrow-opk)" />
+    </g>
+
+    <g data-from="4">
+      <rect class="dg-box dg-box--solid" x="306" y="55" width="114" height="30" rx="4" />
+      <text class="dg-text dg-text--on" x="363" y="75" text-anchor="middle">v7 · estoque 5</text>
+      <path class="dg-line dg-line--dashed" d="M420 70 L462 108" marker-end="url(#dg-arrow-opk)" />
+    </g>
+
+    <rect class="dg-box" x="470" y="90" width="200" height="80" rx="6" />
+    <text class="dg-text dg-text--soft" x="570" y="80" text-anchor="middle">Catálogo, oferta A-1042</text>
+    <g data-to="2">
+      <text class="dg-text" x="570" y="135" text-anchor="middle">estoque 2 (v6)</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text" x="570" y="135" text-anchor="middle">estoque 0 (v8)</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text" x="570" y="122" text-anchor="middle">sem guarda: 5 (v7)</text>
+      <text class="dg-text" x="570" y="148" text-anchor="middle">com versão: 0 (v8)</text>
+      <text class="dg-text dg-text--soft" x="90" y="260">sem guarda, o estado velho sobrescreve o novo</text>
+      <text class="dg-text dg-text--soft" x="90" y="284">com guarda, 7 &lt; 8: confirma e ignora</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O Kinesis trata o mesmo problema de outro jeito, e a comparação ensina. Quando um shard é dividido, ele vira "pai" de dois shards "filhos", e os dados antigos ficam no pai. A [documentação](https://docs.aws.amazon.com/streams/latest/dev/kinesis-using-sdk-java-after-resharding.html) avisa que ler os filhos antes de esgotar o pai pode entregar uma chave fora de ordem, e recomenda ler o pai até o fim; a biblioteca cliente da AWS (a KCL) só começa os filhos depois que o pai termina. O Kinesis guarda a linhagem e, com ela, a ordem. No Kafka, quem garante que a partição velha esvaziou antes de a nova ser lida é você.
+
+Na prática, sobram três caminhos no Kafka: criar o tópico já com folga de partições para os próximos anos (partição a mais tem custo de operação, mas o número de partições é a única coisa difícil de mudar depois); quando for preciso crescer, parar os produtores, esperar o atraso zerar, acrescentar as partições e só então religar os produtores (um produtor que ficar vivo só descobre as partições novas no refresh de metadados, `metadata.max.age.ms`, [5 minutos por padrão](https://kafka.apache.org/42/configuration/producer-configs/), e até lá a mesma chave vai para partições diferentes, conforme o produtor); ou migrar para um tópico novo, drenando o antigo primeiro. E, em qualquer um, ter a guarda de versão no consumidor para o caso de alguém fazer o que o plantão fez às onze da noite.
+
+### Na saída: a fila de retry que tira a mensagem da linha
+
+O consumidor falha numa mensagem. Para não travar a partição, ele a publica num tópico de retry e segue. É um padrão clássico, e a Uber o descreveu em 2018 com [tópicos de retry em cascata e uma fila de mensagens mortas no fim](https://www.uber.com/blog/reliable-reprocessing/). O mesmo texto tem uma frase que quase ninguém copia junto com o desenho: a aplicação precisa aceitar tratar eventos fora da ordem exata em que aconteceram. Se a versão 7 vai para o retry e a 8 passa, a 7 é aplicada por último.
+
+Os fornecedores dizem o mesmo sobre a fila de mensagens mortas (a DLQ, *dead-letter queue*). A AWS: [não use DLQ numa fila FIFO se não quiser quebrar a ordem exata das mensagens](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html). O Google, na página de ordenação: a ordem pode não ser preservada quando mensagens vão para o tópico de mensagens mortas.
+
+Não é motivo para não ter DLQ. É motivo para decidir, por tipo de evento, se a mensagem seguinte da mesma chave pode passar enquanto a anterior está fora, assunto da seção sobre bloqueio adiante.
+
+### Na saída: o consumidor que ganha threads
+
+O consumidor está lento. Alguém entrega as mensagens de cada `poll` (a chamada que busca o próximo lote) a um pool de 16 threads. A vazão sobe, e a ordem acaba: as versões 7 e 8 da mesma oferta rodam em paralelo, e quem termina por último vence.
+
+O conserto que preserva a ordem é paralelizar por chave, não por mensagem: todas as mensagens de uma chave vão para a mesma thread (por exemplo, `hash(chave) mod 16`), e chaves diferentes rodam em paralelo. É o que o [Parallel Consumer da Confluent](https://github.com/confluentinc/parallel-consumer) oferece no modo `KEY`: ordem por chave dentro da partição, com concorrência maior que o número de partições. O próprio README avisa hoje que o projeto não é mais mantido e aponta alternativas, então eu trataria a biblioteca como referência de desenho, não como dependência nova. O que ela ensina vale para qualquer implementação: a posição de leitura confirmada (o offset) só pode avançar até a última mensagem cujas anteriores já terminaram todas.
+
+Os *share groups* do Kafka e as filas sobre o Kinesis, do [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/), fazem essa troca de forma declarada, sem ordem garantida; não servem para a oferta A-1042.
+
+### Na saída: a partição que troca de dono
+
+Num grupo de consumidores do Kafka, o rebalanceamento redistribui as partições quando um consumidor entra, sai ou é considerado morto. O novo dono começa do último offset confirmado, e tudo o que o anterior processou sem confirmar é processado de novo. Isso é duplicata, assunto do [artigo sobre idempotência](/blog/idempotencia-e-deduplicacao/), e não inverte a ordem final por si só (sem a guarda, o estado volta à versão antiga por alguns instantes, até o consumidor alcançar de novo a mais nova).
+
+A inversão aparece com o consumidor zumbi. O consumidor da P3 está aplicando a versão 7 quando uma chamada ao banco trava (ou o processo inteiro congela por mais que o `session.timeout.ms`, [45 segundos por padrão](https://kafka.apache.org/42/configuration/consumer-configs/)). Passam-se mais de cinco minutos entre duas chamadas de `poll` (`max.poll.interval.ms`) ou a sessão expira, ele é dado como morto, como o [artigo sobre semânticas de entrega](/blog/semanticas-de-entrega/) descreveu, e a P3 vai para outro consumidor, que processa a 7 e a 8. Aí o zumbi acorda e termina de gravar a 7, por cima da 8. O commit do offset dele vai falhar, mas a escrita no banco já aconteceu. Contra isso, a versão faz o papel do token de *fencing* (a ficha numerada que barra o dono antigo, do [artigo sobre lock distribuído](/blog/redis-lock-distribuido/)): a escrita do zumbi carrega o 7, o banco já viu o 8 e recusa. Verificar "ainda sou dono da partição?" antes de escrever reduz a janela, mas não a fecha. As transações do Kafka fazem o fencing do produtor, com uma época por `transactional.id`, mas só para escritas no próprio Kafka.
+
+## A mensagem venenosa trava a chave inteira
+
+Ordem estrita tem um custo que só aparece no dia ruim. Se a versão 7 não pode ser processada (formato errado, um bug que só acontece com aquele dado), o broker que garante ordem não tem como entregar a 8. É o bloqueio na cabeça da fila (*head-of-line blocking*), e cada produto o expressa do seu jeito:
+
+- **SQS FIFO:** o grupo fica travado enquanto a mensagem é recebida, falha e volta, até o `maxReceiveCount` mandá-la para a DLQ, que quebra a ordem.
+- **Google Pub/Sub:** mensagens sem confirmação seguram a chave; e a reentrega de uma mensagem reentrega todas as seguintes da chave, inclusive as já confirmadas.
+- **Kafka com consumidor padrão:** trava a partição inteira, com todas as chaves dela. É o problema que levou a Uber a construir o [Consumer Proxy](https://www.uber.com/blog/kafka-async-queuing-with-consumer-proxy/), citado no artigo sobre fila, tópico e log.
+
+No Pub/Sub, a mesma lógica vale para o produtor: [depois de um erro irrecuperável na publicação, a biblioteca cliente falha todas as publicações seguintes daquela chave](https://docs.cloud.google.com/pubsub/docs/samples/pubsub-resume-publish-with-ordering-keys) até o código chamar `resumePublish`. É o comportamento correto (publicar a 8 depois de perder a 7 seria entregar a ordem errada), e é uma surpresa: se o tratamento de erro só registra a falha e segue, aquela oferta nunca mais é atualizada, e as outras seguem normais.
+
+As saídas, da mais rígida à mais flexível:
+
+**Parar e chamar alguém.** O consumidor para a partição ou a chave e dispara um alarme. A Confluent, num texto sobre [padrões de tratamento de erro no Kafka](https://www.confluent.io/blog/error-handling-patterns-in-kafka/), recomenda esse caminho para fluxos em que a ordem é tudo, como a captura de mudanças de um banco (CDC, *change data capture*, a cópia contínua das alterações de um banco para outro sistema). É honesto e caro: o atraso cresce até alguém agir.
+
+**Estacionar a chave.** A mensagem que falhou vai para um lugar de espera, e toda mensagem seguinte da **mesma chave** vai para lá também, até a primeira ser resolvida; as outras chaves seguem normais. É o quarto padrão do mesmo texto da Confluent. Custa uma consulta por mensagem ("esta chave está estacionada?") e um processo para drenar o estacionamento em ordem. Na minha leitura, é o desenho certo para eventos que carregam mudança e não podem ser pulados.
+
+**Pular e deixar a versão cuidar.** A mensagem vai para a DLQ e a fila segue. Para eventos que carregam o estado completo e uma versão, isso é mais seguro do que parece: a versão 8 traz o estado inteiro da oferta, então pular a 7 não perde informação, e, se a 7 for reprocessada depois, a guarda a descarta. O que se perde é o estado intermediário, que, para uma cópia do catálogo, ninguém precisava.
+
+Repare que a escolha não é técnica. Ela depende do que a mensagem carrega. Evento de estado com versão tolera pular; evento de mudança ("some 50 unidades", "debite R$ 30") não tolera, e pede estacionar ou parar. É o argumento do [artigo sobre os três sabores de evento](/blog/tres-sabores-de-evento/), visto pelo lado da operação: o sabor do evento decide quanto custa uma mensagem ruim às três da manhã.
+
+## Ordem entre entidades diferentes
+
+O marketplace tem dois eventos ligados por causa e efeito. O time de Cadastro publica `SellerSuspended` (lojista suspenso) com chave `seller_id`; o time de Ofertas publica `OfferUpdated` com chave `offer_id`. Um lojista é suspenso por fraude às 14h00, e um minuto depois o ERP dele ainda manda uma redução de preço. O Catálogo recebe a atualização de preço, de outra partição, antes da suspensão, e a oferta suspensa aparece na vitrine com desconto, no topo da busca por preço, por alguns minutos.
+
+Nenhum broker resolve isso de graça: a ordem por chave não diz nada sobre chaves diferentes. Ordem entre fatos de entidades diferentes é o que se chama de ordem causal, construída sobre a relação "aconteceu antes" que Leslie Lamport definiu em 1978: o fato B depende de o fato A ter sido visto. Para tê-la, alguém precisa carregar a dependência. As opções, na prática:
+
+**A mesma chave para fatos que precisam de ordem entre si.** Se a suspensão também for publicada como um evento por oferta (o Cadastro gera um `OfferBlocked` para cada oferta do lojista, com chave `offer_id`), ela entra na mesma linha que as atualizações. Funciona quando o volume cabe; para um lojista com 400 mil ofertas, é uma rajada de 400 mil mensagens, que precisa ser planejada.
+
+**Consultar o dono na hora de decidir.** O Catálogo, antes de exibir a oferta, confere o estado do lojista na fonte, ou numa cópia com garantia de atualização. É a notificação "que volta como chamada" do artigo sobre os sabores de evento, usada de propósito.
+
+**Carregar a dependência no evento.** A atualização de preço leva a versão do lojista que a API de Ofertas viu quando aceitou a mudança. O consumidor que ainda não viu aquela versão do lojista espera ou reprocessa depois. É o mais correto e o mais caro: o consumidor ganha um estado de "esperando dependência", com o seu próprio monitoramento.
+
+**Tolerar e corrigir.** Aceitar a janela de minutos e ter uma reconciliação que remove ofertas de lojistas suspensos. É a resposta certa mais vezes do que se admite, desde que alguém tenha escrito qual é a janela e quanto ela custa.
+
+A pergunta que separa essas opções é sempre a mesma: quanto custa, em dinheiro ou em confiança, o minuto em que o sistema mostra o estado errado? Para uma oferta suspensa visível por um minuto, reconciliação basta; para um pagamento autorizado numa conta bloqueada, nenhuma ordem de mensageria basta, e a decisão consulta a fonte da verdade.
+
+## Muitas vezes você não precisa de ordem: precisa de versão
+
+O [artigo sobre idempotência](/blog/idempotencia-e-deduplicacao/) mostrou a guarda: o consumidor só aplica o evento se a versão dele for maior que a que já tem, numa única instrução (`INSERT ... ON CONFLICT (offer_id) DO UPDATE ... WHERE offers.version < EXCLUDED.version`, em que o `INSERT` cobre o primeiro evento da entidade, que não encontra linha para atualizar). O porquê de cada parte está lá; não vou repetir. Quero defender uma ideia que vai além dele: para eventos que carregam estado, **a versão torna a ordem do broker desnecessária para a correção**.
+
+Veja os incidentes deste artigo com a guarda instalada. O 3 depois do 0, o estado velho na partição atrasada, o retry que passa na frente, o zumbi que acorda, a mensagem que volta da DLQ: todos descartados, porque são mais velhos. A guarda não impede nenhuma inversão; ela torna todas inofensivas. A ordem por chave continua útil, porque faz a guarda descartar pouco, mas deixou de separar o certo do errado.
+
+Para isso funcionar, três condições, e é nelas que os desenhos falham:
+
+**A versão vem da fonte da verdade, não do relógio.** Um número inteiro que cresce na mesma transação que muda a oferta (`offer_version = offer_version + 1`), no banco do dono. Horário não serve como versão: duas máquinas têm relógios diferentes, duas mudanças no mesmo milissegundo empatam, e um relógio que anda para trás depois de uma sincronização produz versões menores para fatos mais novos.
+
+**O evento carrega o estado inteiro do que a versão protege.** Se o evento traz só o preço e outro traz só o estoque, com a mesma versão compartilhada, pular um para aplicar o outro perde dados. Ou cada evento traz o estado completo da oferta, ou cada campo tem a sua versão. A segunda raramente compensa.
+
+**Eventos de mudança não entram nessa regra.** Como o artigo sobre idempotência mostrou, ali a versão vira sequência e o consumidor só aplica a próxima esperada; o que este artigo acrescenta é o custo: uma lacuna trava a chave inteira até alguém decidir, com todo o custo de bloqueio da seção anterior. A pergunta de desenho, então, vem antes da escolha do broker: **dá para transformar este evento de mudança num evento de estado?** O saldo de pontos depois do crédito, em vez do crédito. Quando dá, a ordem deixa de ser requisito.
+
+## Quando usar e quando evitar
+
+**Use ordem por chave** quando o consumidor precisa ver as transições, não só o último estado: pedido criado, pago, enviado, entregue; captura de mudanças de um banco; eventos de mudança que não podem virar eventos de estado.
+
+**Use a chave mais fina que preserva a invariante.** A oferta, não o lojista; a conta, não o cliente; o pedido, não a loja.
+
+**Não use chave** em mensagens que não têm invariante de ordem: telemetria, contadores, tarefas independentes, notificações que se resolvem sozinhas. A chave nesses casos só compra partição quente e bloqueio.
+
+**Evite depender da ordem do broker para correção** sempre que o evento puder carregar estado e versão. A ordem continua útil como otimização; a correção fica na guarda.
+
+**Evite ordem total.** Um grupo único na FIFO, uma partição única no Kafka, uma chave constante no Pub/Sub. Quase sempre é ordem por alguma entidade que ninguém nomeou; quando é mesmo total (um razão contábil único), o volume costuma caber numa tabela com sequência, sem broker no caminho crítico.
+
+## Como falha em produção
+
+Seis falhas já apareceram ao longo do texto; cada uma tem um sinal que a denuncia:
+
+- **A chave que ninguém escolheu** (sem chave, ou a do tutorial): estado errado de vez em quando na cópia, que "se corrige sozinho" na próxima atualização.
+- **A chave grossa:** a razão entre o atraso da partição mais atrasada e a mediana das outras, que num tópico saudável fica perto de 1, dispara nos picos.
+- **Partições acrescentadas com o sistema rodando:** estado que volta no tempo logo depois da mudança, quase sempre num pico.
+- **A idempotência desligada** (por `acks=1`, por configuração herdada ou pelo cliente que nunca a ligou, como a librdkafka): inversões que só aparecem em dias de rede instável.
+- **O retry que tira da linha:** o estado volta no tempo minutos depois de um erro passageiro.
+- **O pool de threads sem afinidade por chave:** a vazão subiu na mesma semana em que o estado começou a errar.
+
+Duas merecem mais espaço, porque não aparecem em painel nenhum.
+
+**A chave que parou e ninguém viu.** No Pub/Sub, a publicação de uma chave pausada depois de um erro, sem `resumePublish`; no SQS FIFO, um grupo travado por uma mensagem que falha sempre. O sistema está verde e uma entidade parou no tempo. A métrica que denuncia: a idade da mensagem mais antiga sem confirmação (`oldest_unacked_message_age` no Pub/Sub, `ApproximateAgeOfOldestMessage` no SQS), com alarme.
+
+**A guarda que ninguém mede.** O consumidor com versão descarta eventos velhos em silêncio. Isso é correto, e o volume descartado é informação: se ele sobe, alguma coisa na linha (um retry, um reparticionamento, um zumbi) está invertendo a ordem. Conte os descartes por motivo.
+
+## Do tamanho do seu problema
+
+Para ter números, o mesmo marketplace num dia comum, hipotético: 100 atualizações por segundo em média, 1 KB cada, um consumidor. Num mês de 30 dias são 259,2 milhões de mensagens. Preços da região us-east-1, das tabelas públicas da AWS de dezembro de 2026 ([SQS](https://aws.amazon.com/sqs/pricing/), [Kinesis](https://aws.amazon.com/kinesis/data-streams/pricing/) e [MSK](https://aws.amazon.com/msk/pricing/)), os mesmos usados nos artigos anteriores desta série. Ordem de grandeza, não orçamento.
+
+**O mais simples: versão no evento e guarda no consumidor, na fila que você já tem.** Custo de infraestrutura adicional: zero. Uma coluna de versão no banco do dono e a guarda no consumidor. Resolve os eventos de estado com qualquer fila, inclusive a SQS Standard, que não promete ordem nenhuma: sem lote, três requisições por mensagem a US$ 0,40 por milhão dão cerca de **US$ 311 por mês**; com recebimento e exclusão em lote, cerca de **US$ 124**. Se eu pudesse deixar uma única recomendação, seria esta: antes de escolher um broker pela ordem, ponha a versão no evento.
+
+**Ordem por chave gerenciada: SQS FIFO com `MessageGroupId` igual ao `offer_id`.** As mesmas contas a US$ 0,50 por milhão: cerca de **US$ 389 por mês** sem lote e **US$ 156** com lote no recebimento e na exclusão. O que pesa não é a fatura: são os limites (300 mensagens por segundo por operação em cada partição interna, teto de qualquer chave) e o bloqueio por grupo. Vale quando os eventos são de mudança, ou quando o efeito é visível ao usuário em sequência (as notificações "pago", "enviado", "entregue"), e o volume por chave é modesto.
+
+**O log com ordem por chave: Kinesis sob demanda ou Kafka.** No Kinesis sob demanda, gravação a US$ 0,08 por GB (259,2 GB no mês: cerca de US$ 21), US$ 0,04 por hora de stream (US$ 29) e leitura a US$ 0,04 por GB (US$ 10): perto de **US$ 60 por mês** para um consumidor, com 24 horas de retenção e a linhagem de shards resolvendo o reparticionamento por você. No MSK, três brokers `kafka.m7g.large` a US$ 0,204 por hora dão perto de **US$ 450 por mês** num mês de 730 horas, mais uns US$ 18 de disco para sete dias com três réplicas (8,64 GB por dia × 7 × 3 a US$ 0,10 por GB-mês). Os dois compram replay e vários leitores; nenhum compra uma chave bem escolhida. No Kafka, o custo maior está em quem sabe que acrescentar partições inverte a ordem.
+
+**Os sinais de troca:**
+
+- **Da versão sem ordem para a ordem por chave:** apareceram eventos de mudança que não dá para transformar em estado, ou um efeito em sequência visível ao usuário, ou a taxa de eventos descartados pela guarda ficou alta o bastante para pesar no processamento.
+- **Da chave grossa para a fina:** a partição ou o grupo mais atrasado carrega várias vezes o atraso mediano nos picos, ou uma única chave passa de uma fração relevante do tráfego (meça a maior chave antes de discutir partições).
+- **Da FIFO para o log:** mais de um consumidor precisa das mesmas mensagens em ordem, o reprocessamento virou rotina, ou uma chave legítima se aproxima do teto por grupo.
+- **E o sinal de que a ordem virou dívida:** o time evita acrescentar partições, reiniciar consumidores ou mexer na DLQ "porque pode bagunçar a ordem". A ordem deveria ser propriedade do desenho, não um medo da operação.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho que envolve ordem, eu faria cinco perguntas, nesta ordem.
+
+**Qual invariante quebra se duas mensagens trocarem de lugar, e para qual entidade?** Peça o exemplo concreto: "se o estoque 0 vier antes do 3, a vitrine vende o que não tem". Se ninguém consegue dar o exemplo, provavelmente não há invariante, e a mensagem não precisa de chave. Se o exemplo aparece, a entidade dele é a chave.
+
+**Onde a ordem nasce?** Aponte no diagrama quem decide que a versão 7 veio antes da 8. Se a resposta é "o broker", a ordem é herdada de onde não existe. Nas entrevistas de System Design que conduzo, um padrão frequente é desenhar como se houvesse uma instância só de cada coisa. Na minha leitura, o mesmo hábito aparece em ordenação (é extrapolação minha, não uma frase que eu tenha ouvido assim) como "o produtor publica em ordem", sem notar que o produtor são vinte instâncias atrás de um balanceador.
+
+**Qual a distribuição da chave no pior dia?** A maior chave no pico, como fração do tráfego, comparada com a capacidade de um consumidor. E quem trava junto com uma mensagem venenosa: só a chave, ou a partição inteira?
+
+**A ordem sobrevive a cada caminho?** Percorra a lista: retry do produtor e idempotência explícita; particionador igual em todos os produtores; o que acontece quando o número de partições muda; retry e DLQ; paralelismo dentro do consumidor; troca de dono de partição. Para cada item, ou ele preserva a ordem, ou a guarda de versão torna a inversão inofensiva. Item sem nenhuma das duas respostas é o próximo incidente.
+
+**Como saber que está funcionando?** Atraso por partição (o máximo, não a média), idade da mensagem mais antiga por grupo ou chave, e a contagem de eventos descartados pela guarda de versão. O último conta quantas vezes a ordem quebrou e o desenho segurou.
+
+O que quero que fique deste artigo é uma mudança na pergunta. "Este broker garante ordem?" tem sempre a mesma resposta, sim, por chave, e não leva a lugar nenhum. A pergunta útil é "**ordem de quê, nascida onde, e o que acontece quando ela quebrar?**". A chave responde à primeira, a versão vinda do dono à segunda, e a terceira, que quase nunca é feita, separa o sistema que depende de a ordem nunca quebrar do sistema que sabe o que fazer quando ela quebra, que é o único tipo que existe em produção.
+
+## Para aprofundar
+
+- [Order messages](https://docs.cloud.google.com/pubsub/docs/ordering), Google Cloud. A documentação de fornecedor mais franca sobre o custo da ordem: reentrega das mensagens seguintes, uma pendente por chave, chave quente e DLQ que não preserva ordem.
+- [FIFO queue delivery logic](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/FIFO-queues-understanding-logic.html) e [High throughput for FIFO queues](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/high-throughput-fifo.html), AWS. Como o grupo de mensagens vira partição e por que ele bloqueia.
+- [Complete the resharding action](https://docs.aws.amazon.com/streams/latest/dev/kinesis-using-sdk-java-after-resharding.html), AWS. Shards pais e filhos: a resposta do Kinesis para o problema que o Kafka deixa para você.
+- [Error Handling Patterns for Apache Kafka Applications](https://www.confluent.io/blog/error-handling-patterns-in-kafka/), Gerardo Villeda (Confluent), 2021. Os quatro padrões, incluindo o que mantém a ordem dos eventos desviados para retry.
+- [Building Reliable Reprocessing and Dead Letter Queues with Kafka](https://www.uber.com/blog/reliable-reprocessing/), Ning Xia (Uber), 2018. Tópicos de retry em cascata, com a condição que costuma ficar de fora das cópias: aceitar eventos fora de ordem.
+- [Availability and consistency in Event Hubs](https://learn.microsoft.com/en-us/azure/event-hubs/event-hubs-availability-and-consistency), Microsoft. Uma página curta que diz por escrito que a chave troca disponibilidade por ordem.
+- [Time, Clocks, and the Ordering of Events in a Distributed System](https://lamport.azurewebsites.net/pubs/time-clocks.pdf), Leslie Lamport, 1978. O texto que dá nome à ordem causal, para quem quiser o fundamento por trás da seção sobre ordem entre entidades.

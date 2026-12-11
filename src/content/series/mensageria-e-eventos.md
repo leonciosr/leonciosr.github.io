@@ -30,6 +30,7 @@ items:
   - title: Ordenação, partições e chave
     level: S+
     summary: Ordem só existe dentro de uma partição, e a escolha da chave decide quase tudo.
+    slug: ordenacao-particoes-e-chave
   - title: 'Falhas: retry, backoff, DLQ e backpressure'
     level: S+
     summary: Mensagem venenosa, tempestade de retry e o que fazer com o que não dá para processar.
