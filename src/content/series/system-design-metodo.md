@@ -26,6 +26,7 @@ items:
   - title: Aprofundar sem esperar ser levado
     level: S+
     summary: Achar o gargalo, propor alternativas e escolher com argumento.
+    slug: aprofundar-sem-esperar-ser-levado
   - title: Consistência por operação, não por banco
     level: S+
     summary: Modelos de consistência, o mito do CAP e consenso na intuição.
