@@ -50,7 +50,7 @@ Nascem da análise de infográficos que circulam no LinkedIn (REST vs eventos, c
 Substitui o artigo único "Orientada a eventos" da série 1 e absorve o Transactional Outbox da série 2.
 - **Fundamentos:** Síncrono ou assíncrono: o que muda de verdade (S) · Fila, tópico e log (S) · Comando, evento e documento: nomes, intenção e dono (S) · Os três sabores de evento: notificação, transferência de estado e event sourcing (S+)
 - **Garantias:** Semânticas de entrega e o mito do "exatamente uma vez" (S+) · Idempotência e deduplicação (S+) · Ordenação, partições e chave (S+) · Falhas: retry, backoff, DLQ, mensagem venenosa e backpressure (S+) · Publicar sem perder: dual write, Outbox e CDC (Staff)
-- **Ferramentas:** SQS, SNS e EventBridge (S+) · RabbitMQ: exchanges, quorum queues e streams (S+) · Kafka, partes 1 e 2: o log, consumer groups, retenção, compactação e share groups (S+) · Redis como fila: Lists, Pub/Sub, Streams e BullMQ (S) · Como escolher o broker (Staff)
+- **Ferramentas:** SQS, SNS e EventBridge (S+) · RabbitMQ: exchanges, quorum queues e streams (S+) · Kafka, partes 1 e 2: o log, consumer groups, retenção, compactação e share groups (S+) · Redis como fila: coberto por "Filas no Redis" (série Redis), retirado daqui para não duplicar · Como escolher o broker (Staff)
 - **Contratos:** Esquemas, compatibilidade e schema registry (S+) · Versionar eventos e comandos (Staff)
 - **Arquitetura:** Coreografia ou orquestração (S+) · Consistência eventual na experiência do usuário (S+) · Observar sistemas assíncronos: lag, correlação e tracing (S+) · Quando não usar eventos (Staff)
 

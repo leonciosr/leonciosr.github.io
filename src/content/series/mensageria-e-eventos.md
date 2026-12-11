@@ -55,9 +55,6 @@ items:
     level: S+
     summary: Guardar para reprocessar, tópicos compactados e o Kafka virando fila.
     slug: kafka-parte-2-retencao-compactacao-e-share-groups
-  - title: 'Redis como fila: Lists, Pub/Sub, Streams e BullMQ'
-    level: S
-    summary: O que cada estrutura entrega, o que perde e quando ela basta.
   - title: Como escolher o broker
     level: Staff
     summary: Volume, retenção, ordem, operação e custo, e a opção mais barata que resolve.

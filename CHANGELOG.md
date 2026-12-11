@@ -33,6 +33,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - `AGENTS.md` e `CLAUDE.md` com o contexto do projeto para agentes de IA.
 
 ### Changed
+- Roteiro da série Mensageria: sai o item "Redis como fila", já coberto por "Filas no Redis" na série Redis.
 - `ui/StepDiagram`: elemento só com `data-to` passa a valer do passo 1 até o passo indicado (antes nunca sumia).
 - `ui/StepDiagram`: ao avançar ou voltar, o leitor de tela ouve o número e o texto do passo (antes só o contador era anunciado).
 - `ui/StepDiagram`: sem JavaScript, o desenho mostra só o estado final (grupos com `data-to` somem), em vez de sobrepor todos os passos.
