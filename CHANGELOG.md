@@ -30,6 +30,9 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - Deploy pelo GitHub Actions (`.github/workflows/deploy.yml`).
 - `AGENTS.md` e `CLAUDE.md` com o contexto do projeto para agentes de IA.
 
+### Changed
+- Foto do autor (início, sobre e rodapé) trocada pela ilustração `src/assets/images/profile.png`, com texto alternativo descrevendo a ilustração.
+
 ### Removed
 - Seção Projetos, substituída por Séries.
 - Site Jekyll (tema Lokmont), com os posts e projetos placeholder. O conteúdo antigo continua no histórico da `main`.
