@@ -58,6 +58,7 @@ items:
   - title: Como escolher o broker
     level: Staff
     summary: Volume, retenção, ordem, operação e custo, e a opção mais barata que resolve.
+    slug: como-escolher-o-broker
   - title: Esquemas, compatibilidade e schema registry
     level: S+
     summary: Compatibilidade para trás e para frente e quem quebra quem.

@@ -1,0 +1,259 @@
+---
+title: 'Como escolher o broker'
+description: 'Dez perguntas com número para escolher entre tabela no banco, SQS, SNS, EventBridge, RabbitMQ, Redis, Kinesis, Pub/Sub e Kafka: o custo de cada um no mesmo cenário, onde um passa a valer mais que o outro e como desenhar para poder trocar depois.'
+date: 2026-12-11
+tags: ['Mensageria', 'Arquitetura', 'Custo', 'System Design']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma revisão de desenho numa empresa de venda de ingressos. O serviço de Pedidos vai começar a publicar `OrderPlaced` (pedido feito), e três times querem reagir: Emissão gera o ingresso, Financeiro concilia o pagamento e Antifraude analisa as compras grandes. A sala tem três propostas. A primeira é Kafka, "porque é o que as empresas grandes usam e um dia vamos precisar". A segunda é o barramento novo do EventBridge, "porque desde setembro ele guarda os eventos e deixa reler". A terceira é RabbitMQ, "porque o time já conhece". Os três argumentos são verdadeiros. Nenhum dos três responde à pergunta. O exemplo é hipotético, e a reunião, eu diria, é das mais comuns que existem.
+
+O que falta na sala não é conhecimento de produto. É uma página com números: quantos eventos por segundo num dia comum e no pior dia, de que tamanho, quantos consumidores hoje e daqui a um ano, se alguém vai precisar reler o mês passado, se a ordem importa e para qual chave, e quem atende o telefone quando o consumidor parar às três da manhã. Com essa página escrita, metade das propostas cai sozinha; sem ela, a discussão vira gosto.
+
+A tese deste artigo é simples de dizer e difícil de praticar: **o broker certo é o mais barato que atende os requisitos que você consegue escrever com número. Escolher pela fama é pagar operação por uma garantia que ninguém pediu.** E tem um corolário que, na minha leitura, é o que separa uma decisão de staff de uma decisão de sênior: como você quase nunca tem todos os números no começo, o desenho em volta do broker (o contrato da mensagem, a outbox, o consumidor idempotente) vale mais que a escolha do broker, porque é ele que deixa você trocar depois sem reescrever o sistema.
+
+Já contei em [A bazuca e o carro básico](/blog/a-bazuca-e-o-carro-basico/) como é decidir o básico quando não há uma empresa grande por trás; não vou repetir. O que importa aqui é a lição para a sala da abertura: empresas grandes, com fluxo transacional intenso, rodam Kafka e acertam, porque o volume e o orçamento pagam o cluster e o time que o opera. O erro não está na ferramenta; está em importar a conclusão delas sem importar as premissas. As dez perguntas abaixo são a lista dessas premissas, com número.
+
+Este é o artigo de síntese da série. A mecânica de cada peça já foi coberta, e vou linkar em vez de repetir: o que muda ao pôr uma fila no meio ([síncrono ou assíncrono](/blog/sincrono-ou-assincrono/)), os três modelos de consumo ([fila, tópico e log](/blog/fila-topico-e-log/)), o que cada fornecedor quer dizer com "exatamente uma vez" ([semânticas de entrega](/blog/semanticas-de-entrega/)), a chave de idempotência ([idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/)), a chave de partição ([ordenação](/blog/ordenacao-particoes-e-chave/)), retentativa e DLQ, a fila onde caem as mensagens que falharam demais ([falhas](/blog/falhas-retry-dlq-e-backpressure/)), a publicação sem perda ([Outbox e CDC](/blog/outbox-e-cdc/)) e os produtos: [SQS, SNS e EventBridge](/blog/sqs-sns-e-eventbridge/), [RabbitMQ](/blog/rabbitmq-exchanges-quorum-e-streams/), [Kafka, parte 1](/blog/kafka-parte-1-log-e-consumer-groups/) e [parte 2](/blog/kafka-parte-2-retencao-compactacao-e-share-groups/), e [Redis como fila](/blog/redis-filas/).
+
+## Os números antes do nome
+
+Proponho um roteiro de dez perguntas. Cada uma pede um número (ou um nome, no caso de quem opera), e cada resposta elimina opções. A ordem importa pouco; o que importa é que as dez estejam escritas no documento de desenho antes de qualquer logotipo aparecer no diagrama.
+
+**1. Vazão média e de pico.** Eventos por segundo num dia comum e no pior dia do ano, e a razão entre os dois. A média decide a fatura; o pico decide se você bate em alguma cota. E as cotas mordem antes do que se imagina: o SNS publica, por padrão, [300 mensagens por segundo numa conta em São Paulo](https://docs.aws.amazon.com/general/latest/gr/sns.html) (contra 30 mil no Norte da Virgínia); a fila FIFO do SQS (a fila que preserva a ordem por grupo) tem teto de 300 chamadas por segundo por partição interna no modo comum; o EventBridge clássico aceita [600 requisições `PutEvents` por segundo em São Paulo](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-quota.html). Todas ajustáveis, e todas costumam ser descobertas no primeiro pico de promoção, como `ThrottlingException` no produtor, quando o teste de carga rodou em us-east-1 e ninguém pediu o aumento antes. O que o produtor faz nessa hora está no [artigo sobre falhas](/blog/falhas-retry-dlq-e-backpressure/); as cotas, no [artigo sobre SQS, SNS e EventBridge](/blog/sqs-sns-e-eventbridge/).
+
+**2. Tamanho da mensagem.** Em KB, médio e máximo. Multiplicado pela vazão, vira MB por segundo, que é a unidade em que os logs cobram e dimensionam. E o tamanho muda o vencedor de um jeito que pouca gente percebe: SQS e o EventBridge clássico cobram por requisição, com cada 64 KB contando como uma (o SNS cobra a publicação por requisição e, além disso, a transferência por GB até cada fila); o EventBridge novo, o Kinesis, o Pub/Sub do Google, o MSK Serverless e o Confluent cobram por byte (o MSK provisionado cobra por hora de broker). Com mensagens de 2 KB, uma operação no SQS sai por uns US$ 0,20 por GB (meio milhão de mensagens a US$ 0,40 por milhão); a leitura no Kinesis sob demanda sai por US$ 0,04 por GB. Com mensagens de 60 KB, a conta se inverte para o SQS e o EventBridge clássico (no cenário da série, uns US$ 630 contra uns US$ 3.100 do Kinesis); o SNS com filas, que paga transferência por GB em cada cópia, continua mais caro que o Kinesis. Acima de 1 MiB, o SQS e o SNS não aceitam a mensagem (o SNS, no padrão, 256 KiB), e o desenho passa a ser o do *claim check* (a fila leva a referência, o S3 guarda o corpo).
+
+**3. Retenção e reprocessamento.** Por quanto tempo alguém pode precisar reler, quem relê e com que frequência. "Nunca" é uma resposta válida e barata. "Uma vez por trimestre, depois de um defeito" é outra, e se resolve com a tabela da outbox guardando o que o seu tempo de detecção pedir (sete dias, se você acha o defeito na mesma semana; 30 dias no cenário da série são uns 520 GB de tabela) e um script que republica. "Todo consumidor novo precisa do histórico de seis meses" é a resposta que pede um log. A fila do SQS apaga o que foi consumido e guarda no máximo 14 dias o que não foi; ela não serve para reler. Os desenhos que guardam e relêem são o tópico FIFO do SNS com arquivo, o barramento novo do EventBridge (1 a 365 dias), o Kinesis (24 horas a 365 dias), os streams do RabbitMQ e o Kafka, que guarda o tempo que você pagar. A conta é sempre a mesma: **GB por dia × dias × réplicas × preço do GB-mês**, como no [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/).
+
+**4. Ordem.** Precisa? Para qual chave (o pedido, a conta, o cliente)? E qual a vazão da chave mais quente? Na maioria dos casos, o que o consumidor precisa não é ordem, é versão: um número no evento que deixa o consumidor descartar o que chegou atrasado, como no [artigo sobre ordenação](/blog/ordenacao-particoes-e-chave/). Se a versão resolve, a ordem sai da lista de requisitos, e com ela a FIFO, as partições e o medo de reparticionar. Se não resolve, a pergunta seguinte é se a chave mais quente cabe no teto de um grupo (300 mensagens por segundo por grupo no SNS FIFO; no SQS FIFO, 300 chamadas por segundo por partição, ou 3.000 mensagens com lote) ou de uma partição.
+
+**5. Fan-out: quantos consumidores querem cada mensagem.** Hoje e daqui a um ano. É o número que mais pesa na fatura e o que menos aparece nos documentos. Nos desenhos que **copiam** a mensagem para cada consumidor (SNS ou EventBridge na frente de uma fila por consumidor), o terceiro consumidor custa o mesmo que o segundo. Nos desenhos que deixam cada consumidor **ler** o mesmo registro (Kinesis, Kafka), o consumidor a mais custa só a leitura dele. Com um consumidor, a pergunta nem existe: é uma fila.
+
+**6. Garantia de entrega.** Esta é a pergunta que menos deveria decidir o broker, e a que mais aparece nas comparações. Todo broker sério entrega pelo menos uma vez, e todo "exatamente uma vez" vem com escopo: a janela de 5 minutos da FIFO, as transações dentro do Kafka, a "ingestão exatamente uma vez" do EventBridge novo. O [artigo sobre semânticas](/blog/semanticas-de-entrega/) mostra por que nenhum deles protege o consumidor que faz o efeito e cai antes de confirmar. A resposta certa é a mesma para qualquer broker: pelo menos uma vez, com consumidor idempotente. Se alguém escolher um broker "porque ele garante exatamente uma vez", peça para ver onde mora a chave de idempotência.
+
+**7. Latência de ponta a ponta.** Qual o percentil 99 aceitável entre publicar e o efeito acontecer? Para quase todo fluxo assíncrono, segundos estão ótimos, e a pergunta elimina pouco. Ela pesa em dois casos: cadeias de vários saltos que alguém espera na tela (o EventBridge clássico mede [129 ms no percentil 99](https://aws.amazon.com/about-aws/whats-new/2024/11/amazon-eventbridge-improvement-latency-event-buses/) até a primeira tentativa de entrega, por salto) e os produtos compatíveis com Kafka sobre armazenamento de objetos, como o WarpStream, que anuncia mediana de cerca de 500 ms ponta a ponta no perfil padrão.
+
+**8. Quem opera.** Um nome, não um time abstrato: quem recebe o alarme quando o disco do broker encher, quem faz o upgrade duas vezes por ano, quem sabe ler o atraso de um grupo de consumidores. Se a resposta é "o time de plataforma", pergunte se ele existe e se aceitou. Se é "a gente aprende", lembre do relato da Detectify, no [artigo sobre RabbitMQ](/blog/rabbitmq-exchanges-quorum-e-streams/): o time virou especialista em RabbitMQ por acidente, com poucas pessoas capazes de investigar mensagens presas, e acabou migrando para o gerenciado.
+
+**9. Nuvem e região.** Em que nuvem o resto do sistema roda, e em que região. Para quem está no Brasil, isso elimina opções de verdade. O barramento novo do EventBridge ainda não está em São Paulo (a [tabela de disponibilidade](https://docs.aws.amazon.com/eventbridge/latest/userguide/feature-availability.html) da AWS marca "No" para a região). O MSK Serverless só chegou lá em novembro de 2025 (a [página do produto](https://docs.aws.amazon.com/msk/latest/developerguide/serverless.html) ainda lista 14 regiões sem ela, e o [anúncio](https://aws.amazon.com/about-aws/whats-new/2025/11/amazon-msk-serverless-south-america-sao-paulo-region) fala em 15), e lá custa bem mais. E o mesmo produto custa diferente: um broker `kafka.m7g.large` do MSK sai por US$ 0,204 por hora no Norte da Virgínia e por [US$ 0,3253 em São Paulo](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonMSK/current/sa-east-1/index.json) (lista oficial publicada em 7 de dezembro de 2026), 59% a mais. Não é só ele: nas listas oficiais da mesma semana, o Kinesis sob demanda custa o dobro em São Paulo (US$ 0,08 por hora de stream, 0,16 por GB gravado, 0,08 por GB lido), o disco do broker do MSK custa 90% a mais (US$ 0,19 por GB-mês), o armazenamento em camadas do MSK, 76% a mais, e a hora de cluster do MSK Serverless passa de US$ 0,75 para 1,195. SQS, SNS (na publicação) e EventBridge clássico têm o mesmo preço nas duas regiões. No cenário da série, isso leva o Kinesis a uns US$ 266, o MSK provisionado a uns US$ 780 e o MSK Serverless a uns US$ 1.120. O teste de carga e a planilha feitos em us-east-1 não dizem nada sobre sa-east-1.
+
+**10. Custo total.** Fatura mais pessoas. A fatura é fácil de estimar com as perguntas 1, 2, 3 e 5. As pessoas são as horas por mês de operação, multiplicadas pelo custo da hora de quem opera, mais o custo de ensinar cada conceito novo a cada pessoa que entra. Não vou pôr um salário na conta, porque ele varia demais; mas faça a sua: poucos dias de um engenheiro por mês costumam apagar a diferença entre o broker gerenciado e o autogerenciado, como o [artigo sobre Kafka](/blog/kafka-parte-1-log-e-consumer-groups/) mostrou.
+
+Repare no que ficou de fora: "qual é o mais rápido", "qual é o mais moderno", "qual o mercado usa". Nenhuma dessas perguntas tem número que se compare com um requisito seu.
+
+## Da página de números ao desenho
+
+Com as dez respostas na mão, a escolha deixa de ser entre produtos e passa a ser entre quatro ou cinco desenhos. O diagrama abaixo é o caminho que eu faria numa revisão; os valores de custo usam o cenário da série (100 mensagens por segundo, 2 KB cada, três consumidores), explicado na próxima seção.
+
+<StepDiagram
+  caption="Árvore de decisão do broker: três perguntas levam a cinco desenhos, e a quarta vale para todos os ramos."
+  steps={[
+    { title: 'Um consumidor: fila', text: 'Se só um processo precisa de cada mensagem, isso é trabalho, não fato. Uma tabela no banco que você já tem, ou uma fila SQS, resolve: de zero a uns US$ 124 por mês no cenário da série, com lote no consumo.' },
+    { title: 'Reler ou ordenar: log', text: 'Se vários consumidores leem e alguém precisa voltar semanas no passado, ou ordem por chave com vazão alta, o modelo é log. Comece pelo log gerenciado pago por uso: no cenário com três consumidores, Kinesis perto de US$ 133 em us-east-1, Confluent Basic perto de US$ 115, Pub/Sub do Google perto de US$ 75.' },
+    { title: 'Kafka quando volume e times pedem', text: 'O cluster provisionado entra quando a vazão sustentada faz o preço por GB passar do preço fixo dos brokers, ou quando muitos times e o ecossistema (captura de mudanças do banco, processamento de fluxo) passam a depender dele. O piso no MSK é perto de US$ 485 por mês, mais quem opera.' },
+    { title: 'Sem releitura: tópico ou roteador com filas', text: 'Vários consumidores e ninguém precisa do passado: uma fila por consumidor atrás de quem espalha. Filtro simples por atributo: SNS com SQS, perto de US$ 630 no cenário. Roteamento por conteúdo ou por padrão: EventBridge ou RabbitMQ.' },
+    { title: 'A pergunta de todos os ramos', text: 'Quem fica de plantão? Se ninguém no time sabe operar o que foi escolhido, desça para a versão gerenciada do mesmo modelo. A diferença na fatura quase sempre é menor que o primeiro incidente.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 530" role="img" aria-label="Árvore de decisão. Pergunta 1: quantos consumidores querem cada mensagem? Um leva a fila única, tabela no banco ou SQS. Dois ou mais levam à pergunta 2: reler semanas, ou ordem por chave com vazão alta? Sim leva a log gerenciado por uso, Kinesis, Pub/Sub ou Confluent, e, com muita vazão e muitos times, a Kafka provisionado com time de plataforma. Não leva à pergunta 3: o roteamento é simples ou por conteúdo? Simples leva a tópico com filas, SNS e SQS; por conteúdo leva a roteador com filas, EventBridge ou RabbitMQ. Embaixo, a pergunta 4, válida para todos os ramos: quem fica de plantão? Sem resposta, fique no gerenciado.">
+    <defs>
+      <marker id="dg-arrow-broker" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="10" y="20" width="250" height="56" rx="6" />
+    <text class="dg-text" x="135" y="44" text-anchor="middle">1. Quantos consumidores</text>
+    <text class="dg-text" x="135" y="63" text-anchor="middle">querem cada mensagem?</text>
+
+    <g data-from="1">
+      <path class="dg-line" d="M260 48 L428 48" marker-end="url(#dg-arrow-broker)" />
+      <text class="dg-text dg-text--mono" x="344" y="40" text-anchor="middle">um</text>
+      <rect class="dg-box dg-box--solid" x="430" y="20" width="240" height="56" rx="6" />
+      <text class="dg-text dg-text--on" x="550" y="44" text-anchor="middle">Fila única</text>
+      <text class="dg-text dg-text--on" x="550" y="63" text-anchor="middle">tabela no banco ou SQS</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line" d="M135 76 L135 108" marker-end="url(#dg-arrow-broker)" />
+      <text class="dg-text dg-text--mono" x="145" y="97">dois ou mais</text>
+      <rect class="dg-box" x="10" y="110" width="250" height="56" rx="6" />
+      <text class="dg-text" x="135" y="134" text-anchor="middle">2. Reler semanas, ou ordem</text>
+      <text class="dg-text" x="135" y="153" text-anchor="middle">por chave com vazão alta?</text>
+      <path class="dg-line" d="M260 138 L428 138" marker-end="url(#dg-arrow-broker)" />
+      <text class="dg-text dg-text--mono" x="344" y="130" text-anchor="middle">sim</text>
+      <rect class="dg-box dg-box--solid" x="430" y="110" width="240" height="56" rx="6" />
+      <text class="dg-text dg-text--on" x="550" y="134" text-anchor="middle">Log gerenciado, por uso</text>
+      <text class="dg-text dg-text--on" x="550" y="153" text-anchor="middle">Kinesis, Pub/Sub, Confluent</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M550 166 L550 198" marker-end="url(#dg-arrow-broker)" />
+      <text class="dg-text dg-text--mono" x="560" y="187">vazão e times</text>
+      <rect class="dg-box dg-box--solid" x="430" y="200" width="240" height="56" rx="6" />
+      <text class="dg-text dg-text--on" x="550" y="224" text-anchor="middle">Kafka provisionado</text>
+      <text class="dg-text dg-text--on" x="550" y="243" text-anchor="middle">com time de plataforma</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line" d="M135 166 L135 288" marker-end="url(#dg-arrow-broker)" />
+      <text class="dg-text dg-text--mono" x="145" y="232">não</text>
+      <rect class="dg-box" x="10" y="290" width="250" height="56" rx="6" />
+      <text class="dg-text" x="135" y="314" text-anchor="middle">3. O roteamento é simples</text>
+      <text class="dg-text" x="135" y="333" text-anchor="middle">ou por conteúdo?</text>
+      <path class="dg-line" d="M260 318 L428 318" marker-end="url(#dg-arrow-broker)" />
+      <text class="dg-text dg-text--mono" x="344" y="310" text-anchor="middle">simples</text>
+      <rect class="dg-box dg-box--solid" x="430" y="290" width="240" height="56" rx="6" />
+      <text class="dg-text dg-text--on" x="550" y="314" text-anchor="middle">Tópico com filas</text>
+      <text class="dg-text dg-text--on" x="550" y="333" text-anchor="middle">SNS + SQS</text>
+      <path class="dg-line" d="M135 346 L135 408 L428 408" marker-end="url(#dg-arrow-broker)" />
+      <text class="dg-text dg-text--mono" x="290" y="400" text-anchor="middle">por conteúdo</text>
+      <rect class="dg-box dg-box--solid" x="430" y="380" width="240" height="56" rx="6" />
+      <text class="dg-text dg-text--on" x="550" y="404" text-anchor="middle">Roteador com filas</text>
+      <text class="dg-text dg-text--on" x="550" y="423" text-anchor="middle">EventBridge ou RabbitMQ</text>
+    </g>
+
+    <g data-from="5">
+      <rect class="dg-box dg-box--ghost" x="10" y="460" width="660" height="56" rx="6" />
+      <text class="dg-text" x="340" y="484" text-anchor="middle">4. Em qualquer ramo: quem fica de plantão?</text>
+      <text class="dg-text dg-text--soft" x="340" y="503" text-anchor="middle">Sem um nome, fique na versão gerenciada do mesmo modelo.</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+A árvore deixa de fora dois desenhos de propósito. O primeiro é o Redis como fila (List, Stream, BullMQ): é um atalho legítimo quando o Redis já existe e a mensagem é um lembrete que pode ser refeito, e um risco quando a mensagem é o próprio fato, porque o acúmulo mora na memória; o [artigo sobre filas no Redis](/blog/redis-filas/) faz essa conta e não vou repeti-la. O segundo é o Kafka usado como fila de tarefas, com share groups: é uma opção para quem já opera Kafka e tem trabalho sem ordem, nunca um motivo para adotar Kafka, como a [parte 2 sobre Kafka](/blog/kafka-parte-2-retencao-compactacao-e-share-groups/) discute.
+
+## Os desenhos lado a lado
+
+Para comparar com números, o cenário hipotético que a série inteira usa: **100 mensagens por segundo em média, 2 KB cada, três consumidores que querem todas as mensagens**. Num mês de 30 dias são 259,2 milhões de mensagens e 518,4 GB publicados. Preços da região us-east-1 (Norte da Virgínia), das tabelas públicas de dezembro de 2026 usadas nos artigos anteriores, salvo indicação; o Pub/Sub é do Google Cloud, com preço igual em todas as regiões. São ordens de grandeza, não orçamento, e cada linha tem a conta detalhada no artigo linkado.
+
+| Desenho | Modelo | Reler o passado | Ordem | Custo no cenário, por mês | Quem opera | Atenção em São Paulo |
+|---|---|---|---|---|---|---|
+| Tabela no banco (`SKIP LOCKED`, o recurso do PostgreSQL que deixa vários consumidores pegarem linhas diferentes) | Fila | Só o que você guardar | Se você ordenar | Perto de zero a mais (carga no banco) | Você, junto com o banco | Nada novo |
+| SQS, um consumidor | Fila | Não (até 14 dias sem consumir) | FIFO por grupo | US$ 124 com lote no consumo, US$ 310 sem | AWS | Mesmo preço; FIFO de alta vazão a 4.500 por segundo |
+| SNS + três filas SQS | Tópico com filas | Só com tópico FIFO e arquivo | FIFO por grupo | Perto de US$ 630 | AWS | Publicação padrão de 300 por segundo |
+| EventBridge clássico + três filas | Roteador com filas | Com arquivo e reenvio, fora de ordem | Não | Perto de US$ 630 | AWS | `PutEvents` padrão de 600 por segundo |
+| EventBridge novo + três filas | Roteador que guarda | 1 a 365 dias | FIFO por grupo de evento | Perto de US$ 540 | AWS | Ainda não disponível na região |
+| RabbitMQ | Roteador com filas; streams como log | Com streams (não no Amazon MQ) | Por fila | US$ 297 (CloudAMQP, 3 nós) a 600 (Amazon MQ, 3 nós); uns US$ 180 autogerenciado | Fornecedor ou você | Confira o tipo de instância |
+| Redis (Streams, BullMQ) | Fila ou log em memória | Enquanto couber na memória | Por stream | US$ 19 a 256, conforme a folga de memória | Você ou ElastiCache | Nada novo |
+| Kinesis sob demanda | Log | 24 h incluídas, até 365 dias | Por shard (a partição do Kinesis) | Perto de US$ 133 (sem o DynamoDB) | AWS | Preço 2x: perto de US$ 266 |
+| Pub/Sub (Google Cloud) | Tópico com assinaturas | Com retenção no tópico | Por chave de ordenação | Perto de US$ 75 | Google | Outra nuvem |
+| Kafka no MSK provisionado | Log | O que você pagar | Por partição | Perto de US$ 485 | AWS e você | Máquinas +59%, disco +90%: perto de US$ 780 |
+| MSK Serverless | Log | O que você pagar | Por partição | Perto de US$ 700 | AWS | Disponível desde nov. 2025; perto de US$ 1.120 (+60%) |
+| Confluent Cloud Basic | Log | O que você pagar | Por partição | Perto de US$ 115 (SLA de 99,5%) | Confluent | Confira a região |
+| WarpStream | Log sobre S3 | O que você pagar | Por partição | Taxa a partir de US$ 100, mais máquinas e S3 | Você e o fornecedor | Latência maior, em qualquer região |
+
+Algumas linhas pedem a conta que não estava em artigo anterior. O **Kinesis** com três consumidores é a conta do [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/) com um leitor a mais: US$ 41 de gravação, US$ 29 de hora de stream e US$ 21 de leitura por consumidor, uns US$ 133, mais a tabela do DynamoDB onde a biblioteca de consumo guarda a posição de cada leitor. O **MSK Serverless** e o **Confluent Basic** são as contas da [parte 1 sobre Kafka](/blog/kafka-parte-1-log-e-consumer-groups/) com um grupo consumidor a mais (US$ 26 de saída a mais em cada). O **Pub/Sub** é conta nova: a [tabela do Google](https://cloud.google.com/pubsub/pricing), consultada em dezembro de 2026, cobra US$ 40 por TiB de vazão, contando os bytes publicados e os lidos por cada assinatura, com 10 GiB grátis por mês e mínimo de 1 KB por requisição. Publicação mais três leituras dão uns 2.074 GB, perto de 1,9 TiB: uns US$ 75. Mensagem não confirmada fica 7 dias por padrão, e o armazenamento é cobrado (US$ 0,27 por GiB-mês) só para o que passa de um dia sem ser lido. A coluna de São Paulo usa as listas oficiais de preço de sa-east-1 de 7 a 10 de dezembro de 2026; nela, assumi a transferência do SNS até as filas pelo mesmo US$ 0,09 por GB de us-east-1, que não consegui confirmar na lista da região. Refaça essa linha com a sua fatura.
+
+Três coisas aparecem nessa tabela que não aparecem em nenhuma comparação de "Kafka contra RabbitMQ".
+
+**A primeira: copiar custa mais que ler.** Os desenhos que fazem uma cópia por consumidor e cobram por requisição (SNS ou EventBridge na frente de filas SQS) ficam entre US$ 540 e 630; os que cobram por byte lido ficam entre US$ 75 e 133. Refazendo a conta com a vazão como variável, o Kinesis sob demanda já fica mais barato que o SNS com três filas a partir de uns 7 eventos por segundo de 2 KB (abaixo disso, as faixas gratuitas do SQS e do SNS ainda pesam). Quase ninguém troca por esse motivo, e com razão, que é a segunda coisa.
+
+**A segunda: o que a cobrança por requisição compra.** A fila cobra por mensagem porque trata cada mensagem como unidade: ela tem tempo de visibilidade próprio, contagem própria de tentativas, vai sozinha para a fila de mensagens mortas e pode ser reprocessada sozinha. O log trata a partição (ou o shard) como unidade: o consumidor avança uma posição, e uma mensagem que falha sempre segura as de trás na mesma partição, como o [artigo sobre ordenação](/blog/ordenacao-particoes-e-chave/) mostrou. A DLQ, a retentativa com espera e o "pular esta e seguir" passam a ser código seu. Ou seja: no log, você paga menos na fatura e mais no consumidor. Para três consumidores escritos por um time só, o código a mais é pequeno. Para dez times, cada um reescrevendo a própria DLQ, deixa de ser. E não é uma lei: o Pub/Sub cobra por byte e mesmo assim confirma mensagem por mensagem, com retentativa e um [tópico de mensagens mortas por assinatura](https://docs.cloud.google.com/pubsub/docs/handling-failures), e por isso a linha de US$ 75 é a mais barata da tabela sem empurrar essa mecânica para o consumidor.
+
+**A terceira: a coluna de quem opera muda mais que a de custo.** Entre o RabbitMQ autogerenciado (US$ 180) e o Amazon MQ (US$ 600), a diferença de US$ 420 por mês paga poucas horas de alguém que entenda Raft (o protocolo de consenso das filas replicadas do RabbitMQ) e alarmes de memória. Entre o MSK provisionado e o Confluent Basic, a fatura favorece o segundo e o SLA favorece o primeiro. Em quase todas as linhas, a decisão de verdade é "quem acorda", e a fatura é desempate.
+
+## Onde um desenho passa a valer mais que o outro
+
+Uma tabela de custo num ponto só engana, porque os desenhos crescem em ritmos diferentes: os gerenciados por uso crescem com o volume; os clusters têm um piso fixo e crescem em degraus. Os pontos de troca que os artigos da série calcularam, juntos:
+
+**Da tabela no banco para a fila gerenciada.** Os sinais estão no [artigo sobre síncrono ou assíncrono](/blog/sincrono-ou-assincrono/) (consultas de polling entre as mais caras do banco, atraso dos jobs sob carga normal); até lá, a tabela guarda a tarefa na mesma transação do dado que a gerou, o que nenhum broker faz.
+
+**Da fila única para o tópico com filas.** O segundo consumidor do mesmo evento. Não antes; com o tópico na frente "para o futuro", você paga a publicação e não ganha nada.
+
+**Do tópico com filas para o Kafka no MSK.** Com três consumidores e mensagens de 2 KB, o empate de fatura com SNS e filas fica perto de 75 eventos por segundo, e com o EventBridge novo perto de 90, segundo a conta do [artigo sobre SQS, SNS e EventBridge](/blog/sqs-sns-e-eventbridge/). Repare que isso é contra o SNS: contra o Kinesis, o MSK só empata bem mais adiante (veja o degrau seguinte). Cada consumidor a mais puxa o empate para baixo, porque a cópia cresce com ele e o cluster não. Em São Paulo, com as máquinas do MSK 59% e o disco 90% mais caros, o empate sobe para perto de 125 eventos por segundo (supondo a transferência do SNS ao mesmo preço de us-east-1; refaça a conta com a sua fatura). E lembre que o empate é só de fatura: o cluster cobra em operação o que economiza na AWS.
+
+**Do tópico com filas para um log gerenciado por uso.** Pela fatura, muito cedo (os 7 eventos por segundo acima; uns 16 em São Paulo, onde o Kinesis custa o dobro). Pelo desenho, quando reler virou rotina ou quando os consumidores passam de um punhado. O Kinesis, o Pub/Sub com retenção no tópico e o Confluent Basic são o degrau que muita equipe pula, indo direto do SNS para um cluster.
+
+**Do log por uso para o Kafka provisionado.** Nesse cenário (três consumidores, 2 KB, us-east-1), o Kinesis só deixa de ser mais barato que os três brokers do MSK perto de 620 eventos por segundo (uns 1,2 MB/s), o Confluent Basic perto de 580 e o Pub/Sub perto de 1.140; em São Paulo, o Kinesis empata com o MSK perto de 470. Ou seja, o degrau do meio é largo. Sai dele quando a vazão sustentada faz o preço por GB passar do preço fixo de brokers, quando o SLA de 99,5% do Basic deixa de bastar, ou quando o ecossistema (conectores, captura de mudanças do banco, processamento de fluxo) virou o motivo. O MSK Serverless, repare, sai mais caro que o provisionado nesse volume: ele compra não ter de dimensionar, não economia.
+
+**Do Kafka provisionado para os produtos sobre armazenamento de objetos.** Quando o tráfego entre zonas de disponibilidade vira a maior linha da conta. A [parte 1 sobre Kafka](/blog/kafka-parte-1-log-e-consumer-groups/) fez a conta a 100 MB/s: só a replicação de um cluster autogerenciado em três zonas passa de US$ 10 mil por mês. É aí que as centenas de milissegundos a mais do WarpStream e similares passam a valer.
+
+**Quando o RabbitMQ deixa de caber.** Não é a vazão, que um cluster pequeno aguenta com folga no cenário. É o acúmulo: numa quorum queue, cada mensagem parada custa memória e disco em cada nó, e o [artigo sobre RabbitMQ](/blog/rabbitmq-exchanges-quorum-e-streams/) faz a conta. Quando o pior acúmulo plausível é "milhões, por dias", ou quando vários times querem ler meses de histórico, o desenho pede streams (fora do Amazon MQ, que não os suporta) ou um log.
+
+**Quando o Redis deixa de caber.** Quando o pior acúmulo, em horas de consumidor parado, não cabe na memória com folga. No cenário, um `cache.t4g.small` aguenta menos de uma hora e meia; um `cache.r7g.large`, umas 14 horas, segundo o [artigo sobre filas no Redis](/blog/redis-filas/).
+
+## Os anti-padrões, com número
+
+São os que eu procuraria numa revisão de desenho, cada um com a conta que o denuncia.
+
+**Kafka para 10 mensagens por segundo, com um consumidor.** Uma fila SQS faz isso por uns US$ 31 por mês sem lote; o MSK mínimo custa perto de US$ 485, quinze vezes mais, e traz partições, rebalanceamento, retenção e alguém que entenda os três. O sinal de que já aconteceu: o tópico tem um grupo só, ninguém relê o passado e o atraso nunca passa de segundos. Você está pagando um log para ter uma fila.
+
+**SQS para reprocessar o histórico.** A fila apaga o que foi consumido. Quem precisa reler o mês passado com SQS acaba montando, à mão, uma cópia no S3 e um republicador; é exatamente o que a Betclic tinha construído, no [caso do artigo sobre SQS](/blog/sqs-sns-e-eventbridge/). Se o reprocessamento é raro, a outbox com retenção do tamanho do seu tempo de detecção resolve. Se é rotina, você queria um log.
+
+**EventBridge como fila.** O barramento empurra, não deixa o consumidor ditar o ritmo: toda caixa que empurra precisa de uma fila na frente de quem não controla o próprio ritmo ([detalhe](/blog/sqs-sns-e-eventbridge/)).
+
+**Redis ou RabbitMQ como depósito.** Os dois foram feitos para mensagens que passam: no Redis, o acúmulo mora na memória e a réplica é assíncrona; no RabbitMQ, o alarme de memória ou de disco bloqueia os publicadores do cluster inteiro. Mensagem que é o próprio fato, ou que fica dias parada, pede disco e um log.
+
+**Fan-out com filtro no consumidor.** Copiar tudo para quem descarta 95% paga a cópia, a fila e a transferência para jogar fora; o filtro mora na junção.
+
+## Como a escolha falha em produção
+
+A escolha do broker raramente falha no dia da escolha. Falha meses depois, de um jeito que parece outro problema.
+
+**A limitação do gerenciado descoberta tarde.** O desenho contava com streams do RabbitMQ, e o Amazon MQ não os suporta. O time contava com o barramento novo do EventBridge em São Paulo, que não existe lá. O teste de carga rodou em us-east-1, e a cota de São Paulo apareceu no primeiro pico. O time contava com share groups num cliente que não é Java, e o cliente de produção ainda é só o Java. Cada uma dessas é uma linha de documentação que ninguém leu antes de escolher; a pergunta 9 do roteiro existe para isso.
+
+**A fatura que cresce com quem assina.** O fan-out por cópia começa barato com dois consumidores e, dois anos depois, tem oito, cada um com a sua fila, e ninguém refez a conta. Ninguém errou no dia da escolha; errou em não pôr um gatilho para revisitá-la.
+
+**O vocabulário do broker vazou para o domínio.** Esta é a falha que só aparece quando você tenta trocar. Os consumidores filtram por atributos do SNS com nomes que só fazem sentido no SNS; a routing key do RabbitMQ virou a taxonomia de eventos da empresa; o offset do Kafka é usado como identificador de negócio. Cada uma prende o sistema ao broker de um jeito que nenhum contrato registrou.
+
+**O especialista que saiu.** Imagine o broker autogerenciado que funciona porque uma pessoa sabe operá-lo, e essa pessoa muda de time. Depender de poucas pessoas foi o risco que pesou no caso da Detectify (pergunta 8); a versão comum é descobrir isso no incidente.
+
+## Migrar depois: o custo de trocar e como deixar a porta aberta
+
+Se o roteiro de dez perguntas fosse respondido sempre com números certos, não haveria migração. Na prática, você escolhe com metade dos números, e o sistema muda. A pergunta de staff, então, não é só "qual broker", é "quanto vai custar trocar este broker em dois anos, e o que eu faço hoje para que custe pouco".
+
+**O que custa trocar.** Não é a infraestrutura, que se cria numa tarde. É a semântica. Fila confirma por mensagem; log confirma por posição. Um tem DLQ nativa; o outro, código seu. Um tem deduplicação no envio por 5 minutos; o outro, produtor idempotente por sessão. Um roteia por routing key; o outro, por tópico. Cada consumidor escrito contra a semântica de um broker precisa ser revisado, e cada produtor que conhece o broker precisa mudar. E há o período em que os dois rodam juntos, que é onde as duplicatas e as perdas aparecem.
+
+**Um caso de migração bem feita.** A DoorDash contou em 2020 a [troca do RabbitMQ com Celery (a biblioteca de tarefas assíncronas do Python) por Kafka, sem indisponibilidade](https://doordash.engineering/2020/09/03/eliminating-task-processing-outages-with-kafka/), num post de Saba Khalilnaji e numa [apresentação](https://www.slideshare.net/slideshow/doordash-using-kafka-to-replace-rabbitmq-and-eliminate-task-processing-outages/240237983) com Ashwin Kachhara. Os problemas eram de disponibilidade (tarefas agendadas e picos de tráfego degradando o RabbitMQ, conexões abrindo e fechando sem parar, workers que paravam de processar sem motivo aparente), de escala (tinham chegado ao maior tamanho vertical disponível) e de operação (manter o RabbitMQ tomava tempo, e havia pouca gente que dominasse o broker). Três escolhas da migração ensinam. Mantiveram a mesma interface de tarefa, embrulhando a anotação do Celery, para que quem escrevia tarefas mudasse quase nada. Construíram primeiro o mínimo que atendia a maior parte das tarefas existentes, em duas semanas. E migraram tarefa por tarefa, com o roteamento entre os dois sistemas decidido em tempo de execução: assim que um recurso do Celery era portado, as tarefas que o usavam podiam mudar em segundos. Segundo a apresentação, a carga no RabbitMQ caiu 80% uma semana depois do lançamento. E um detalhe que confirma o roteiro: um dos motivos para escolher Kafka foi que a empresa já tinha gente experiente em Kafka. A pergunta 8 pesou tanto quanto a vazão.
+
+Os outros dois casos da série completam o quadro. A Detectify, do autogerenciado para o Amazon MQ, moveu os consumidores antes dos produtores e usou *shovels* (o mecanismo do RabbitMQ que copia mensagens de um broker para outro) no meio. A Betclic comparou o custo mensal de operar o SNS com SQS e o de operar o EventBridge com o volume real (cerca de 80% a mais no EventBridge, nos preços de 2022) e decidiu ficar, também porque já tinha construído o que faltava. O custo do que já existe entrou na conta, como deveria.
+
+**Como deixar a porta aberta.** Três peças, todas já discutidas na série, que juntas tornam o broker substituível.
+
+*O contrato da mensagem é seu, não do broker.* Um envelope com identificador único, tipo, origem, momento, chave de entidade e versão do esquema, dentro do corpo, e não espalhado em atributos do SNS, headers do Kafka ou routing keys. A especificação [CloudEvents](https://github.com/cloudevents/spec/blob/main/cloudevents/spec.md), da CNCF (a fundação que cuida do Kubernetes), é um bom ponto de partida: exige `id`, `source`, `specversion` e `type`, diz que o produtor deve garantir que `source` mais `id` seja único para cada evento, e que o consumidor pode tratar dois eventos com o mesmo par como duplicatas. Esse par é a sua chave de deduplicação em qualquer broker. Os atributos e as chaves de roteamento continuam existindo, mas como cópia de campos do envelope, não como a única fonte.
+
+*A outbox isola o produtor.* Com a [outbox](/blog/outbox-e-cdc/), o serviço grava o evento na própria base, e só o relé conhece o broker. Trocar de broker vira trocar o relé, e o período de convivência vira "o relé publica nos dois". Sem a outbox, cada serviço produtor tem um cliente do broker espalhado pelo código, e a migração é um projeto por serviço.
+
+*O consumidor idempotente torna a convivência segura.* Durante a migração, a mesma mensagem pode chegar pelos dois caminhos, ou ser reprocessada a partir de um ponto anterior por segurança. Um consumidor que [deduplica pela chave do envelope](/blog/idempotencia-e-deduplicacao/) atravessa isso sem efeito duplicado. Um que confia no "exatamente uma vez" do broker antigo descobre na migração que nunca teve essa garantia.
+
+Com as três peças, o broker vira um detalhe de transporte, e a decisão do começo deixa de ser irreversível. Na minha leitura, é por isso que a escolha do broker importa menos do que a sala da abertura achava: o que trava um sistema em mensageria raramente é o produto, é o acoplamento a ele que ninguém registrou.
+
+## Do tamanho do seu problema
+
+Três perfis hipotéticos, do pequeno ao grande, com a escolha que eu faria e o custo aproximado. Preços de dezembro de 2026, região us-east-1, das mesmas tabelas usadas acima.
+
+**Pequeno: um serviço de agendamento para salões de beleza.** Dois mil agendamentos por dia, e cada um gera três tarefas: lembrete por mensagem, e-mail de confirmação e um registro para o financeiro. São 6 mil tarefas por dia, 180 mil por mês, com pico de algumas por segundo no começo da manhã. Um consumidor por tarefa, nenhuma necessidade de reler, um time de três pessoas. **A escolha:** uma tabela de tarefas no PostgreSQL que o sistema já usa, com `FOR UPDATE SKIP LOCKED`, gravada na mesma transação que o agendamento. Custo adicional: zero. Se o banco não for opção, uma fila SQS: 180 mil tarefas com três requisições cada são 540 mil requisições, dentro do primeiro milhão gratuito do mês. Custo: zero também. **O sinal de troca:** as consultas da tabela aparecem entre as mais caras do banco, ou surge o segundo sistema interessado no mesmo fato. Kafka aqui seria pagar US$ 485 por mês e um plantão para mover 180 mil mensagens.
+
+**Médio: o cenário da série.** A empresa de ingressos da abertura, com 100 eventos por segundo de 2 KB, três consumidores (Emissão, Financeiro e Antifraude, que só quer as compras acima de R$ 1.000, uns 5% do total), um time de produto de oito pessoas, sem time de plataforma, na AWS. Reprocessar acontece uma vez por trimestre, depois de algum defeito. **A escolha:** SNS com três filas SQS, filtro por atributo na assinatura de Antifraude, DLQ em cada assinatura e em cada fila, lote no consumo. Perto de US$ 630 por mês sem o filtro; com ele, perto de US$ 470, porque a fila de Antifraude deixa de receber 95% do tráfego (uns US$ 118 a menos de fila e US$ 44 de transferência, pela conta do [artigo sobre SQS](/blog/sqs-sns-e-eventbridge/)). O reprocessamento trimestral sai da outbox, guardando 30 dias de eventos publicados (uns 520 GB) e um script que republica. **Por que não o Kinesis, que custaria uns US$ 133, mais o DynamoDB da biblioteca de consumo?** Porque, com oito pessoas e nenhum plantão de plataforma, a DLQ por mensagem e o *redrive* (reenviar à fila de origem o que foi para a DLQ) nativos valem os US$ 340 por mês (uns US$ 4 mil por ano) de diferença: escrever, testar e manter essa mecânica no consumidor custa mais que isso em horas. A AWS tem também [filas sobre o Kinesis](https://docs.aws.amazon.com/streams/latest/dev/queues-overview.html), com estado de entrega por registro; eu só olharia para elas depois de confirmar o que oferecem de DLQ. Eu revisitaria a decisão com dois gatilhos escritos: o quarto consumidor, ou o segundo reprocessamento no mesmo trimestre. Se o sistema estivesse no Google Cloud, o Pub/Sub, com uma assinatura por consumidor, faria o mesmo papel por uns US$ 75.
+
+**Grande: uma plataforma de pagamentos.** 50 mil eventos por segundo de 2 KB no pico sustentado, uns 100 MB/s, oito times consumidores, 30 dias de reprocessamento exigidos pela auditoria e captura de mudanças de bancos alimentando o mesmo fluxo. Existe um time de plataforma. **A conta do tópico com filas:** os custos do cenário médio crescem quase em linha com o volume, e 500 vezes o cenário, com oito consumidores, fica na casa das centenas de milhares de dólares por mês, mesmo com os descontos por faixa de uso. **A conta do Kafka:** só a retenção, com 8,64 TB por dia, daria uns 778 TB em disco local para 30 dias com três réplicas, perto de US$ 78 mil por mês a US$ 0,10 por GB-mês; com armazenamento em camadas (um dia no disco dos brokers e o resto numa cópia única a [US$ 0,06 por GB-mês](https://aws.amazon.com/msk/pricing/)), cai para perto de US$ 18 mil. Em São Paulo, com o disco a US$ 0,19 e a camada a US$ 0,1057 por GB-mês, as mesmas duas linhas dão perto de US$ 148 mil e US$ 31 mil. Some os brokers (não dimensionei o cluster para esse volume, e não vou inventar o número) e o tráfego entre zonas dos clientes, que a [parte 1](/blog/kafka-parte-1-log-e-consumer-groups/) estimou entre US$ 1.700 e 3.500 por mês por grupo consumidor, a menos que eles leiam da réplica da própria zona. O total fica na casa das dezenas de milhares de dólares por mês, mais o time. **A escolha:** Kafka, gerenciado ou não conforme o que o time de plataforma sabe operar, com armazenamento em camadas e leitura na mesma zona desde o primeiro dia. É o caso em que a empresa grande acerta ao escolher Kafka, e acerta pelos números, não pela fama. **O sinal de troca**, aqui, é para os lados: quando o tráfego entre zonas virar a maior linha, os produtos sobre armazenamento de objetos entram na conversa.
+
+Repare que, nos três perfis, a escolha saiu das mesmas dez perguntas. O que mudou foram os números.
+
+## Como decidir (visão staff)
+
+**Escreva os dez números antes de escrever o nome do produto.** Se o documento de desenho diz "Kafka" e não diz quantos eventos por segundo, a decisão foi tomada por outro critério, e a revisão deveria começar por aí. Numa entrevista de System Design, o padrão que eu vejo com frequência, mesmo em candidatos sênior e staff, é ir direto à ferramenta sem entender o problema e sem procurar a solução mais simples que o resolve. O equivalente em mensageria seria dizer "Kafka" no primeiro minuto, antes de perguntar quantos consumidores existem. A pergunta que eu gostaria de ouvir primeiro é essa.
+
+**Escolha o modelo por seta, e o produto pelo menor número de produtos.** Fila, tópico com filas ou log é decisão de cada seta do diagrama. O produto é decisão da empresa: cada broker novo é um plantão novo. Na minha leitura, a maior parte das empresas médias fica bem com dois, um para trabalho (uma fila gerenciada) e, quando os números pedirem, um para fatos (um log). Uma empresa média com SQS, RabbitMQ, Kafka e Redis Streams, cada um escolhido por um time num ano diferente, paga quatro curvas de aprendizado para resolver dois problemas.
+
+**Conte o que o time já sabe operar como custo, a favor ou contra.** Um RabbitMQ que o time opera bem há anos vale mais que um Kafka que ninguém conhece, até os números mostrarem o contrário. E a DoorDash escolheu Kafka, entre outros motivos, porque tinha gente que o conhecia. Familiaridade não é preguiça; é uma linha da conta.
+
+**Ponha gatilhos de revisão na decisão.** Toda escolha de broker deveria vir com dois ou três números que, cruzados, reabrem a discussão: o quarto consumidor, a vazão média passando de um valor, o segundo pedido de reprocessamento no trimestre, a fatura de fan-out passando do preço de um cluster. Sem gatilho, a decisão de dois anos atrás vira a arquitetura de hoje por inércia.
+
+**Desenhe para a troca, porque você vai errar algum número.** As três peças da seção sobre migrar depois transformam o broker errado numa migração de semanas, e não numa reescrita.
+
+**E pergunte quem acorda.** Se a resposta é um nome, com tempo reservado para isso, o desenho mais poderoso pode ser o certo. Se a resposta é um silêncio, o certo é o gerenciado mais simples que atende os números, mesmo que custe um pouco mais na fatura. O broker que ninguém opera não é barato; só ainda não mandou a conta.
+
+## Para aprofundar
+
+- [A bazuca e o carro básico](/blog/a-bazuca-e-o-carro-basico/). O mesmo raciocínio fora da mensageria: o custo de uma ferramenta poderosa em dinheiro, gente, conceitos e plantão.
+- [Eliminating Task Processing Outages by Replacing RabbitMQ with Apache Kafka Without Downtime](https://doordash.engineering/2020/09/03/eliminating-task-processing-outages-with-kafka/), Saba Khalilnaji (DoorDash), 2020, e a [apresentação](https://www.slideshare.net/slideshow/doordash-using-kafka-to-replace-rabbitmq-and-eliminate-task-processing-outages/240237983) com Ashwin Kachhara. Uma migração de broker feita tarefa por tarefa, com a interface preservada.
+- [Migrating critical messaging from self-hosted RabbitMQ to Amazon MQ](https://blog.detectify.com/best-practices/migrating-critical-messaging-from-self-hosted-rabbitmq-to-amazon-mq/), Detectify, 2025. O custo de operar um broker é, antes de tudo, pessoas.
+- [Should we consider migrating to Amazon EventBridge from Amazon SNS + SQS?](https://dev.to/aws-builders/should-we-consider-migrate-to-amazon-eventbridge-from-amazon-sns-sqs--4dgi), Guillaume Lannebere (Betclic), 2022. A decisão de não migrar, feita com o volume real.
+- [CloudEvents](https://github.com/cloudevents/spec/blob/main/cloudevents/spec.md), CNCF. Um envelope de evento que não pertence a nenhum broker.
+- [Pub/Sub pricing](https://cloud.google.com/pubsub/pricing), Google Cloud. A cobrança por byte publicado e lido, para comparar com a cobrança por requisição da AWS.
