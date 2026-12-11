@@ -1,0 +1,347 @@
+---
+title: 'Versionar eventos e comandos'
+description: 'Quando a mudança não cabe em nenhum modo de compatibilidade, versionar não é pôr um número no nome: é decidir quem paga a tradução entre a versão velha e a nova, por quanto tempo, e como provar que a velha morreu. Tipo novo, tópico paralelo, upcasting, cópia com transformação, o evento guardado que não morre e por que comando se versiona ao contrário.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'Arquitetura']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Volte à loja online do [artigo anterior](/blog/esquemas-compatibilidade-e-schema-registry/), o mesmo exemplo hipotético. O serviço de Pedidos publica `OrderPlaced` (pedido realizado) num tópico Kafka, em Avro, com registro de esquemas. Quatro times consomem: Estoque reserva os itens, Fidelidade dá pontos sobre o valor do pedido, Antifraude avalia o risco e Dados guarda tudo num lago de dados (o repositório analítico onde a empresa acumula histórico em arquivos baratos) há três anos.
+
+Depois do incidente daquele artigo, a loja adotou `FULL_TRANSITIVE` (o modo em que cada versão nova precisa ler e ser lida por todas as anteriores) e a regra de só fazer mudanças que passam nele. Funcionou por seis meses.
+
+Agora a empresa vai virar marketplace. O mesmo produto pode ser vendido por dois vendedores, com preços diferentes, e cada vendedor cuida do seu estoque, do seu frete e da sua entrega. Uma compra passa a gerar um pedido por vendedor, cada um com o seu `orderId`, agrupados por um `checkoutId`. O `OrderPlaced` v1 promete três coisas: uma compra é um pedido, o pedido tem um `orderId`, e a lista `items` tem um preço por produto. Nenhuma das três continua verdadeira. E o time de produto quer aproveitar para corrigir uma coisa antiga: `totalCents` sempre foi a soma dos produtos menos os descontos, sem frete, e o financeiro quer que o "total" seja o que o cliente pagou.
+
+Alguém propõe o atalho de sempre: pôr o subject em `NONE` (o modo que desliga a checagem) por um dia, publicar o esquema novo e avisar os times no canal. Outra pessoa propõe o atalho silencioso: manter `totalCents` com o mesmo nome e o mesmo tipo, só que agora com frete. Esse passa em todos os modos. E daria a Fidelidade pontos sobre o frete de todo pedido, a partir do dia do deploy, sem erro, sem alerta.
+
+Quando a mudança não cabe em nenhum modo, a resposta é versionar, e a minha tese é que **versionar não é numerar. É planejar a convivência e a morte.** Toda versão incompatível abre uma dívida de tradução: durante algum tempo, alguém precisa transformar o formato velho no novo, ou o novo no velho. Escolher a estratégia é escolher **quem paga essa tradução** (o produtor, cada consumidor, uma regra no registro ou uma migração) **e até quando**. E há uma assimetria que quase ninguém põe no plano: o evento publicado para fora morre por processo, com dono, inventário de quem lê, telemetria e data; o evento *guardado*, no log, no event store ou no lago, não morre sozinho.
+
+## Três tipos de mudança, três respostas
+
+Antes de escolher a estratégia, classifique a mudança. São três casos, e só os dois últimos são assunto deste artigo.
+
+**A mudança compatível.** Passa no modo escolhido, em geral porque acrescenta algo com valor padrão. Precisa só da ordem de deploy certa, assunto do artigo anterior.
+
+**A mudança estrutural incompatível.** A forma muda de um jeito que algum leitor real não consegue ler, ou que obrigaria a forma antiga a mentir: um campo obrigatório sai, um tipo muda sem promoção possível, uma compra deixa de ser um pedido. O registro recusa, e está certo em recusar. É o marketplace.
+
+**A mudança de significado.** A forma é a mesma, e o sentido mudou: `totalCents` com frete, um status `CONFIRMED` que antes queria dizer "pago" e agora quer dizer "pago e com estoque reservado". Nenhum registro vê isso, e Greg Young dá o exemplo clássico no capítulo "General Versioning Concerns" do livro aberto [Versioning in an Event Sourced System](https://leanpub.com/esversioning): um termostato que passa a mandar Fahrenheit no lugar de Celsius, no mesmo campo. O consumidor não tem como detectar a troca. Ou cada leitor passa a conhecer a data da mudança e a aplicar a regra certa a cada evento, inclusive nas releituras, ou o dado está corrompido.
+
+A regra que eu adotaria sem exceção: **significado novo pede nome novo.** Às vezes é só um campo novo (`paidTotalCents`, ao lado do `totalCents` antigo, que continua querendo dizer o que sempre quis); às vezes é um tipo novo. Nunca é o mesmo nome com outro sentido. Essa regra transforma o caso mais perigoso dos três num caso compatível: acrescentar `paidTotalCents` com padrão nulo passa em `FULL_TRANSITIVE` e não quebra ninguém.
+
+Fica a estrutura incompatível. Para ela, há seis estratégias.
+
+## As seis estratégias, e quem paga cada uma
+
+### 1. Não versionar: expandir e depois contrair
+
+A melhor versão nova é a que você não precisa criar. Oskar Dudycz abre o texto [Simple patterns for events schema versioning](https://event-driven.io/en/simple_events_versioning_patterns/) (dezembro de 2021) dizendo exatamente isso, e acrescenta um conselho que soa ingênuo e não é: antes de versionar, confira se o problema não se resolve conversando com o negócio.
+
+O padrão tem nome em migração de banco de dados, *expand and contract* (expandir e contrair): primeiro a forma nova convive com a antiga na mesma mensagem, depois a antiga sai. Numa versão mais branda do marketplace, em que cada produto tem um vendedor só e a compra continua sendo um pedido, ele bastaria. O v1 ganharia `sellerOrders` como campo opcional, com padrão nulo, *ao lado* de `items`; Pedidos preencheria os dois, e `items` continuaria verdadeira (a união dos itens de todos os vendedores). Quando ninguém mais lesse `items`, ele deixaria de ser preenchido, mas nunca de ser *declarado*: a regra 209 das [diretrizes da Zalando](https://opensource.zalando.com/restful-api-guidelines/) proíbe tirar o campo do esquema, justamente para que o nome não volte um dia com outro tipo. Quem paga é o produtor, com uma mensagem maior e campos mortos no esquema: quase sempre um preço baixo.
+
+No marketplace de verdade, não serve. O v1 tem um `orderId`, e a compra agora tem três; qualquer um que Pedidos escolha para preencher o campo é mentira para quem o lê. A lista `items` teria o mesmo produto duas vezes, com dois preços, sem dizer de qual vendedor é cada um, e Estoque reservaria no estoque errado. Quando a forma antiga deixa de ser verdade, preenchê-la não é compatibilidade: é mudança de significado disfarçada.
+
+### 2. Tipo novo
+
+Quando a forma não cabe, o evento ganha um nome novo: `OrderPlacedV2`, ou, na convenção de pontos, `order.placed.v2`. A regra 213 da Zalando põe a versão no fim do nome do tipo e a define como a versão maior de esquemas não compatíveis. O [Primer do CloudEvents](https://github.com/cloudevents/spec/blob/main/cloudevents/primer.md), guia da especificação de envelope da CNCF, vai na mesma linha: numa mudança incompatível, o `type` deve em geral mudar, junto com o `dataschema` (o endereço do esquema).
+
+O tipo novo tem uma virtude que nenhuma outra estratégia tem: ele é impossível de ignorar por acidente. O consumidor que só conhece `OrderPlaced` não vai ler um `OrderPlacedV2` achando que é a mesma coisa. Ele recebe um tipo desconhecido e, se for um leitor tolerante (o do artigo anterior, que ignora o que não conhece e usa padrão no que falta), descarta; se não for, falha alto. Os dois são melhores que ler errado.
+
+Sozinho, porém, o tipo novo não resolve nada: alguém precisa continuar publicando o velho enquanto existir quem o lê (a estratégia 4). E, com a estratégia de nome padrão da Confluent, um tópico tem um esquema só, como o [artigo anterior](/blog/esquemas-compatibilidade-e-schema-registry/) mostrou; na prática, tipo novo anda com tópico novo.
+
+Greg Young, no capítulo "Basic Type Based Versioning", registra o limite desse modelo quando ele vem com esquema forte (o consumidor precisa conhecer a classe exata para desserializar): toda versão nova exige que todo consumidor a conheça antes de o produtor começar a publicá-la. Com três consumidores, dá. Com trezentos, segundo ele, desmorona.
+
+### 3. Versão no envelope
+
+Em vez de mudar o nome, o evento leva um campo de versão, no envelope ou num cabeçalho: `OrderPlaced` com `schemaVersion: 2`. O consumidor olha a versão e escolhe o caminho.
+
+Funciona bem com um único consumidor disciplinado. Com quatro times, tem um defeito estrutural: a versão só protege quem a lê. Com JSON lido "na mão", o script do time de Dados que ignora o campo vai procurar `items`, não achar, e gravar um pedido sem itens. Na minha leitura, versão no envelope é boa *informação* (todo evento deveria dizer em que formato está, como defendeu o artigo sobre [comando, evento e documento](/blog/comando-evento-e-documento/)) e uma *estratégia* fraca com consumidores que você não controla.
+
+Há uma variante que muda essa conta, as [regras de migração da Confluent](https://docs.confluent.io/platform/current/schema-registry/fundamentals/data-contracts.html). O esquema leva a versão maior da aplicação, a checagem de compatibilidade só vale dentro da mesma versão maior, e entre versões maiores valem regras de transformação (`UPGRADE` do velho para o novo, `DOWNGRADE` do novo para o velho), escritas uma vez pelo produtor e guardadas no registro. Quem as executa é o desserializador de cada consumidor, encadeando versões quando precisa (3 para 2, depois 2 para 1). É o upcasting da estratégia 5, com uma regra só e sem que cada time escreva o seu tradutor, mas todo cliente precisa do serializador da Confluent, e um `DOWNGRADE` só existe se a informação couber na forma antiga.
+
+### 4. Tópico novo em paralelo, com publicação dupla e migração
+
+Esta é a estratégia de quem tem muitos consumidores e não manda em nenhum. O v2 nasce num tópico novo, o v1 continua no antigo, e durante uma janela combinada os dois recebem todas as compras. Cada consumidor migra quando puder. Quando o último migra, o v1 para de ser escrito e o tópico antigo morre.
+
+A Confluent descreve o padrão como [dual schema upgrades](https://developer.confluent.io/patterns/event-stream/schema-evolution): a fonte escreve em `payments-v1` e `payments-v2`, cada consumidor lê o que entende, e o stream antigo é aposentado quando todos atualizaram. A Yelp fazia isso automaticamente, como o artigo anterior contou. E a Wikimedia discutiu a decisão em público, na tarefa [T332212](https://phabricator.wikimedia.org/T332212) (março a junho de 2023): cada stream tem uma linhagem de esquema só, então uma quebra exige stream novo, e o time escolheu em abril de 2023 uma convenção de sufixo opcional (`mediawiki.page_change.v1`), com publicação nos dois streams durante a depreciação como o jeito de atravessar a quebra.
+
+O jeito ingênuo de publicar nos dois é o produtor escrever duas mensagens. É o *dual write* (gravar em dois lugares sem transação entre eles) que o artigo sobre [Outbox e CDC](/blog/outbox-e-cdc/) desmontou: se o produtor cai entre as escritas, os tópicos divergem sem alerta. Greg Young acrescenta que, em event sourcing, a publicação dupla quebra quando uma projeção é reconstruída, porque eventos anteriores à versão nova não têm par nela.
+
+O desenho que eu recomendo tem uma fonte de verdade só. Pedidos publica **só o v2**, pela outbox. Uma **ponte**, um consumidor pequeno, de propriedade do time de Pedidos, lê o v2 e escreve o v1 equivalente no tópico antigo. A tradução fica num lugar, com dono, com teste e com métrica. Quatro regras fazem a ponte funcionar:
+
+- **A tradução diz só o que o v1 consegue dizer sem mentir.** O v1 não sabe o que é uma compra com três vendedores, mas sabe o que é um pedido. A ponte escreve um `OrderPlaced` v1 por pedido de vendedor, com o seu `orderId`, os seus itens e o seu preço. Para isso, o v2 precisa carregar o bastante para reconstruir o sentido antigo: além de `paidTotalCents`, com frete, cada pedido de vendedor leva `itemsTotalCents`, sem frete, que vira o `totalCents` do v1. Sem isso, a ponte teria de recalcular uma regra de negócio que não é dela, ou mentir. O agrupamento da compra e o frete, que o v1 nunca teve, ficam de fora; quem precisa deles migra.
+- **Identificadores que se reconhecem.** Um v2 vira vários v1, então o `eventId` de cada v1 é derivado do v2 de forma determinística (o identificador do v2 mais o `orderId`). Reprocessar gera o mesmo identificador, e quem migra sabe de qual evento de origem cada v1 veio.
+- **A chave que preserva a ordem.** O v1 continua particionado por `orderId`; o v2, por `checkoutId`. Como cada `orderId` pertence a uma compra só e a ponte lê cada partição do v2 em ordem, a ordem por pedido do artigo sobre [ordenação e chave](/blog/ordenacao-particoes-e-chave/) se mantém.
+- **Uma virada sem buraco.** A troca é um deploy de Pedidos: o que já estava na outbox sai como v1, o que for gravado depois sai como v2, e a ponte começa no primeiro offset do tópico v2. Cada compra é escrita uma vez, numa das formas. Ligar a ponte no "fim" do v2, depois que o deploy já publicou, perde esses pedidos para sempre no v1.
+
+A ponte também cobra o seu preço. **Ela entrega pelo menos uma vez**, como a outbox: se cair entre escrever no v1 e confirmar a leitura do v2, republica, e quem ficou no v1 vê duplicatas, que o `eventId` derivado permite descartar como no artigo de [idempotência](/blog/idempotencia-e-deduplicacao/). Configurá-la como produtor transacional do Kafka (ler, traduzir, escrever e confirmar o offset na mesma transação) evita a duplicata dentro do Kafka. **Ela encontra mensagens que não sabe traduzir**, como um pedido sem `itemsTotalCents` por defeito do produtor. Se para, todo o v1 atrasa; se descarta, o v1 perde o pedido em silêncio, a divergência que ela existia para evitar. O caminho é a DLQ da ponte (a fila de quarentena do artigo sobre [falhas](/blog/falhas-retry-dlq-e-backpressure/)) com alerta por mensagem rejeitada. E **ela é um salto a mais e um ponto único** para todos os consumidores do v1, o que só é aceitável com um objetivo de atraso escrito (o SLO, o nível de serviço combinado) e alerta quando ele é violado.
+
+Quem paga a tradução é o produtor, por um prazo. E o prazo é a parte difícil, porque só termina quando o último consumidor migra.
+
+<StepDiagram
+  caption="A migração do OrderPlaced por tópico paralelo: a versão nova como fonte, uma ponte que deriva a antiga, a migração dos consumidores, a telemetria que mostra quem ficou para trás, o corte e o que sobra guardado."
+  steps={[
+    { title: 'Hoje', text: 'Pedidos publica OrderPlaced v1 no tópico order-placed.v1, uma compra por pedido. Estoque, Fidelidade, Antifraude e Dados leem dele. Com vários vendedores por compra, o v1 deixa de ser verdade.' },
+    { title: 'O v2 vira a fonte', text: 'Um deploy de Pedidos passa a gravar o v2 na outbox: o que já estava nela sai como v1, o que entra depois sai como v2 no tópico order-placed.v2. A ponte começa no primeiro offset do v2 e escreve um v1 por pedido de vendedor, com eventId derivado do v2 e chave orderId. Nenhum consumidor precisou mudar.' },
+    { title: 'Os consumidores migram', text: 'Estoque e Antifraude passam a ler o v2, recomeçando um pouco antes de onde estavam no v1 e descartando o que já processaram pelo evento de origem. Fidelidade e Dados continuam no v1, servidos pela ponte.' },
+    { title: 'Quem ainda lê o v1?', text: 'Fidelidade migrou. A telemetria mostra um único grupo consumidor ainda confirmando leitura no tópico v1: o carregador do time de Dados. Sem esse dado, ninguém saberia se dá para desligar a ponte.' },
+    { title: 'O corte', text: 'Dados migrou na data combinada. A ponte é desligada, mas fica pronta para voltar, porque o v2 continua sendo a fonte. O tópico v1 não recebe mais nada e fica legível até a retenção apagar o último segmento.' },
+    { title: 'O evento que não morre', text: 'O tópico v1 sumiu, mas o lago de dados guarda três anos de OrderPlaced v1. Quem consulta o histórico precisa de uma tradução na leitura, de v1 para o formato atual, por tanto tempo quanto esses arquivos existirem.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 310" role="img" aria-label="Migração em seis passos. Pedidos publica no tópico order-placed.v1, lido por Estoque, Fidelidade, Antifraude e Dados. Depois Pedidos publica só no tópico order-placed.v2, e uma ponte traduz cada v2 em um v1 por pedido de vendedor. Estoque e Antifraude migram para o v2; depois Fidelidade; a telemetria mostra que só Dados ainda lê o v1. No corte, a ponte é desligada e o tópico v1 fica sem escrita até a retenção. No fim, todos leem o v2, e o lago de dados ainda guarda três anos de v1, lidos por uma tradução.">
+    <defs>
+      <marker id="dg-arrow-ver" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="20" y="120" width="120" height="60" rx="6" />
+    <text class="dg-text" x="80" y="155" text-anchor="middle">Pedidos</text>
+
+    <rect class="dg-box" x="480" y="40" width="140" height="40" rx="6" />
+    <text class="dg-text" x="550" y="65" text-anchor="middle">Estoque</text>
+    <rect class="dg-box" x="480" y="100" width="140" height="40" rx="6" />
+    <text class="dg-text" x="550" y="125" text-anchor="middle">Fidelidade</text>
+    <rect class="dg-box" x="480" y="160" width="140" height="40" rx="6" />
+    <text class="dg-text" x="550" y="185" text-anchor="middle">Antifraude</text>
+    <rect class="dg-box" x="480" y="220" width="140" height="40" rx="6" />
+    <text class="dg-text" x="550" y="245" text-anchor="middle">Dados</text>
+
+    <g data-from="1" data-to="4">
+      <rect class="dg-box" x="230" y="60" width="170" height="44" rx="6" />
+      <text class="dg-text dg-text--mono" x="315" y="87" text-anchor="middle">order-placed.v1</text>
+    </g>
+    <g data-from="5" data-to="5">
+      <rect class="dg-box dg-box--ghost" x="230" y="60" width="170" height="44" rx="6" />
+      <text class="dg-text dg-text--mono" x="315" y="80" text-anchor="middle">order-placed.v1</text>
+      <text class="dg-text dg-text--soft" x="315" y="97" text-anchor="middle">sem escrita</text>
+    </g>
+    <g data-from="6">
+      <rect class="dg-box dg-box--ghost" x="230" y="60" width="170" height="44" rx="6" />
+      <text class="dg-text" x="315" y="80" text-anchor="middle">lago de dados</text>
+      <text class="dg-text dg-text--soft" x="315" y="97" text-anchor="middle">3 anos de v1</text>
+      <text class="dg-text dg-text--soft" x="315" y="126" text-anchor="middle">lido por tradução</text>
+      <path class="dg-line dg-line--dashed" d="M400 96 L478 232" marker-end="url(#dg-arrow-ver)" />
+    </g>
+
+    <g data-from="2">
+      <rect class="dg-box" x="230" y="196" width="170" height="44" rx="6" />
+      <text class="dg-text dg-text--mono" x="315" y="223" text-anchor="middle">order-placed.v2</text>
+      <path class="dg-line dg-line--thick" d="M140 160 L228 214" marker-end="url(#dg-arrow-ver)" />
+    </g>
+
+    <g data-from="1" data-to="1">
+      <path class="dg-line dg-line--thick" d="M140 140 L228 84" marker-end="url(#dg-arrow-ver)" />
+    </g>
+
+    <g data-from="2" data-to="4">
+      <rect class="dg-box dg-box--ghost" x="265" y="131" width="100" height="34" rx="6" />
+      <text class="dg-text" x="315" y="153" text-anchor="middle">ponte</text>
+      <path class="dg-line" d="M315 196 L315 167" marker-end="url(#dg-arrow-ver)" />
+      <path class="dg-line" d="M315 131 L315 106" marker-end="url(#dg-arrow-ver)" />
+    </g>
+
+    <g data-from="1" data-to="2">
+      <path class="dg-line" d="M400 76 L478 60" marker-end="url(#dg-arrow-ver)" />
+      <path class="dg-line" d="M400 88 L478 180" marker-end="url(#dg-arrow-ver)" />
+    </g>
+    <g data-from="1" data-to="3">
+      <path class="dg-line" d="M400 82 L478 120" marker-end="url(#dg-arrow-ver)" />
+    </g>
+    <g data-from="1" data-to="4">
+      <path class="dg-line" d="M400 94 L478 236" marker-end="url(#dg-arrow-ver)" />
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M400 206 L478 64" marker-end="url(#dg-arrow-ver)" />
+      <path class="dg-line" d="M400 214 L478 184" marker-end="url(#dg-arrow-ver)" />
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M400 210 L478 124" marker-end="url(#dg-arrow-ver)" />
+    </g>
+    <g data-from="5">
+      <path class="dg-line" d="M400 226 L478 244" marker-end="url(#dg-arrow-ver)" />
+    </g>
+
+    <g data-from="1" data-to="1">
+      <text class="dg-text" x="320" y="24" text-anchor="middle">Hoje: um tópico, uma versão, quatro leitores</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text" x="320" y="24" text-anchor="middle">O v2 é a fonte; a ponte deriva o v1</text>
+      <text class="dg-text dg-text--soft" x="320" y="290" text-anchor="middle">Um v1 por pedido de vendedor, eventId derivado do v2.</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text" x="320" y="24" text-anchor="middle">Estoque e Antifraude migram para o v2</text>
+      <text class="dg-text dg-text--soft" x="320" y="290" text-anchor="middle">Recomeçam um pouco antes e descartam duplicatas.</text>
+    </g>
+    <g data-from="4" data-to="4">
+      <text class="dg-text" x="320" y="24" text-anchor="middle">Telemetria: só Dados ainda lê o v1</text>
+      <text class="dg-text dg-text--soft" x="320" y="290" text-anchor="middle">A ponte só pode parar quando essa linha zerar.</text>
+    </g>
+    <g data-from="5" data-to="5">
+      <text class="dg-text" x="320" y="24" text-anchor="middle">Corte: ponte desligada, v1 sem escrita</text>
+      <text class="dg-text dg-text--soft" x="320" y="290" text-anchor="middle">O tópico v1 fica legível até a retenção vencer.</text>
+    </g>
+    <g data-from="6">
+      <text class="dg-text" x="320" y="24" text-anchor="middle">Todos no v2; o v1 continua guardado</text>
+      <text class="dg-text dg-text--soft" x="320" y="290" text-anchor="middle">O formato velho vive enquanto houver arquivo dele.</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### 5. Upcasting na leitura
+
+As quatro estratégias anteriores tratam de mensagens em trânsito. A quinta trata de mensagens guardadas, e o lugar onde ela nasceu é o event store, o banco de um serviço com event sourcing (o estado é a soma dos eventos gravados, como explicou o artigo sobre os [três sabores de evento](/blog/tres-sabores-de-evento/)).
+
+Suponha que Pedidos tenha event sourcing: por dentro, cada pedido é a soma dos seus eventos gravados num event store. Há três anos de `OrderPlaced` no formato antigo, e o código novo só entende o formato com `sellerOrders`. Os eventos guardados não se editam: são o registro do que aconteceu, e o event store só recebe acréscimos. O que se faz é traduzir na leitura. Um *upcaster* (algo como "promotor de versão") fica entre o banco e o código: lê o evento na versão em que ele foi gravado e entrega ao código a versão atual. O dado no disco não muda.
+
+No [Axon 4](https://docs.axoniq.io/axon-framework-reference/4.10/events/event-versioning/), cada evento é gravado com uma revisão, e cada upcaster leva da revisão `x` para a `x + 1`, podendo devolver zero, um ou vários eventos, numa cadeia em que a ordem importa. No [Marten](https://martendb.io/events/versioning.html), event store sobre PostgreSQL do mundo .NET, a documentação diz o que isso custa: como as linhas guardadas nunca mudam, o upcaster roda em toda leitura, enquanto elas existirem; por isso ela desencoraja chamadas de rede ou de disco dentro dele e observa que muitas versões do mesmo evento costumam indicar problema de modelagem. No Axon 5, os upcasters saíram (a 5.2 trouxe uma "transformação de eventos" declarada), e a [documentação da 5.3](https://docs.axoniq.io/axon-framework-reference/5.3/events/event-versioning/) resolve as mudanças simples convertendo o conteúdo na hora de tratar o evento, deixando para a transformação, sucessora do upcaster, os casos de dividir, juntar ou renomear eventos.
+
+O upcasting é a estratégia certa dentro do dono e a errada entre times, e Greg Young diz por quê no capítulo sobre esquema fraco: o sistema de upcasting é difícil de manter entre consumidores. Se Estoque, Fidelidade, Antifraude e Dados escrevem, cada um, o seu upcaster de v1 para v2, há quatro traduções da mesma regra, em quatro linguagens talvez, e uma delas vai estar errada. A tradução de um formato do produtor é conhecimento do produtor. Para dentro, ela mora no upcaster do serviço dono. Para fora, mora na ponte da estratégia 4, ou numa regra de migração escrita pelo produtor, como na estratégia 3. Nunca em cada consumidor.
+
+E o upcaster tem uma dívida que cresce. A cadeia v1 para v2 para v3 para v4 roda a cada leitura, precisa de teste para cada elo e nunca pode ser apagada enquanto existir um evento v1 no banco. É aí que entra a última estratégia.
+
+### 6. Copiar e transformar
+
+Se o upcaster é a tradução eterna, a cópia com transformação é a tradução feita uma vez. Greg Young chama de *Copy-Replace* a cópia fluxo a fluxo dentro do mesmo event store: lê o fluxo antigo, transforma os eventos (pode descartar, traduzir, juntar ou dividir) e grava num fluxo novo, depois apaga o original; há uma variante que regrava no fim do próprio fluxo e esconde o começo. Ele a classifica como a opção nuclear do versionamento, sobretudo com o sistema no ar, em que consumidores podem reprocessar o que foi regravado. A variante que faz o mesmo com o store inteiro, num sistema novo, ele chama de *Copy-Transform* e descreve com os custos à vista: precisa do dobro de hardware durante a migração (embora observe que a nuvem torna isso menos grave), exige acompanhar cada projeção (as visões derivadas dos eventos) até ela alcançar o store novo, e termina num "grande corte" de tráfego. Com 50 GB, diz ele, não é problema; com cem modelos de leitura espalhados pelo mundo, é.
+
+Há uma versão radical, a *versioning bankruptcy* (falência de versionamento): o store novo começa com um evento de saldo inicial por entidade, como um contador abrindo o ano, e o antigo vira arquivo só de leitura. Young avisa que vai mal em sistemas contínuos e em análises que atravessam períodos. No mundo Kafka, o equivalente é reprocessar o tópico antigo do início para um tópico novo, o que só existe se o passado ainda estiver lá, assunto da [parte 2 sobre Kafka](/blog/kafka-parte-2-retencao-compactacao-e-share-groups/).
+
+## Como escolher
+
+As seis estratégias respondem a perguntas diferentes, e a tabela abaixo é a que eu levaria para a revisão de desenho. A coluna que mais importa é a do meio.
+
+| Situação | Estratégia | Quem paga a tradução | Até quando |
+|---|---|---|---|
+| A forma antiga continua verdadeira | Expandir e contrair | O produtor, escrevendo as duas formas | Até ninguém ler o campo velho; o campo fica declarado para sempre |
+| O significado mudou | Campo novo ou tipo novo, nunca o mesmo nome | O produtor, mantendo o campo velho com o sentido velho | Enquanto houver quem leia o campo velho |
+| Forma incompatível, poucos consumidores que você coordena | Tipo novo, e cada consumidor sobe antes | Cada consumidor, uma vez | Até o deploy do último |
+| Forma incompatível, consumidores de vários times ou desconhecidos | Tópico paralelo, v2 como fonte, ponte para o v1 | O produtor, pela ponte | Até a telemetria zerar e a data de corte chegar |
+| Mesma situação, com Confluent Advanced ou Enterprise | Versão maior no esquema e regras de migração | O produtor escreve a regra; o desserializador de cada cliente a executa | Enquanto existir mensagem da versão antiga |
+| Event store do próprio serviço | Upcasting na leitura | O dono, a cada leitura | Enquanto existir evento antigo no store |
+| Cadeia de upcasters longa ou lenta | Copiar e transformar | O dono, uma vez, com o dobro de infraestrutura temporária | Até o corte |
+
+A leitura que faço da tabela: a estratégia barata no começo costuma ser cara no fim. O upcaster custa uma classe e cobra para sempre; a ponte custa um serviço pequeno e uma conversa com quatro times, e tem fim; a cópia custa caro, uma vez. A pergunta não é qual é a mais elegante; é **qual dívida você prefere ter, e se ela tem data para acabar.**
+
+Duas preferências que a tabela não mostra: com consumidores que você não controla, tipo novo em vez de campo de versão; e nada de ponte para mudança que cabe na expansão, porque ela só se paga numa quebra real. Duas coisas a evitar sempre: o `NONE` "por um dia", que empurra a quebra para quem não pode se defender, e o mesmo nome com significado novo, que esconde a quebra de todo mundo.
+
+## O evento que não morre
+
+Até aqui, a migração parece terminar no passo 5 do diagrama: a ponte desligada, o v1 sem escrita. Não termina. O formato v1 continua existindo em todos os lugares em que alguém guardou uma mensagem v1, e numa arquitetura orientada a eventos esses lugares são mais do que parecem.
+
+**O tópico com retenção.** O v1 sem escrita sai quando o último segmento vencer; a [parte 2 sobre Kafka](/blog/kafka-parte-2-retencao-compactacao-e-share-groups/) mostrou que, num tópico de baixo volume com retenção de 7 dias, uma mensagem pode ficar até cerca de 14. Com armazenamento em camadas e retenção de um ano, o v1 fica um ano. É a janela em que um consumidor atrasado ainda termina de ler, e precisa estar no plano.
+
+**O tópico compactado.** A armadilha mais bonita. Ele guarda a última mensagem de cada chave para sempre, então cada pedido que não mudou depois da migração continua lá em v1, indefinidamente. Um consumidor novo que carrega o tópico do início encontra v1 e v2 misturados, a menos que alguém republique cada chave no formato novo.
+
+**O event store.** Por definição, guarda tudo. A cadeia de upcasters vive enquanto ele viver, ou até uma cópia com transformação.
+
+**O lago de dados.** Três anos de `OrderPlaced` v1, consultados por analistas que nunca ouviram falar da migração. Formatos de tabela modernos ajudam na forma: o [Apache Iceberg](https://iceberg.apache.org/docs/latest/evolution/) rastreia cada coluna por um identificador, e por isso acrescenta, remove e renomeia colunas sem reescrever arquivos e sem trazer de volta, por engano, o valor de uma coluna removida. Nenhum formato ajuda no significado. Se o `totalCents` tivesse mudado de sentido, a tabela teria uma coluna com dois sentidos, divididos por uma data que só quem fez o deploy conhece. A tradução, ali, mora numa visão (uma consulta salva que apresenta o histórico no formato atual), e alguém precisa ser dono dela.
+
+**As cópias que ninguém lista.** A DLQ com um v1 parado há três semanas esperando alguém reenviar; a outbox com trinta dias de eventos para reprocessamento; o backup do cluster; o arquivo de teste de alguém. Cada uma é um v1 que pode voltar a circular depois que o último leitor de v1 foi apagado.
+
+Para cada lugar desses, só há três saídas, e vale escolher uma por escrito:
+
+1. **Traduzir na leitura, para sempre.** O upcaster no event store, a visão no lago, o leitor de v1 mantido no consumidor. Barato hoje, eterno.
+2. **Reescrever.** Cópia com transformação no store, republicação das chaves no tópico compactado, reprocessamento do lago. Caro uma vez.
+3. **Deixar vencer.** Retenção curta como decisão consciente: o v1 morre quando o prazo acabar, e quem precisar de mais que isso não terá. Só serve onde ninguém depende do histórico.
+
+A regra prática que eu tiraria disso: **o código que lê o v1 só pode ser apagado quando não existir mais nenhum v1 guardado em lugar nenhum que alguém ainda possa ler.** A data de corte da publicação e a data em que o formato morre são duas datas diferentes, e a segunda costuma vir anos depois da primeira.
+
+## Depreciar entre times: o v1 morre por processo
+
+A migração tecnicamente correta falha por um motivo que não é técnico: ninguém sabe quando ela acabou. O passo 4 do diagrama é o que separa uma migração que termina de uma ponte que fica no ar por três anos, porque desligá-la "pode quebrar alguém".
+
+As diretrizes da Zalando têm a melhor lista pública que conheço, e ela vale para eventos quase sem adaptação: cada tipo de evento tem time dono, audiência, esquema e modo de compatibilidade (regras 197 e 207); antes de desligar, o dono obtém a concordância dos clientes com a data e oferece guia de migração e cronograma (185), combina o prazo com parceiros externos (186) e monitora o uso do que vai ser desligado (188); e nenhum cliente novo começa a usar o que já está depreciado (191).
+
+Traduzido para o `OrderPlaced`, o processo tem cinco peças.
+
+**Um catálogo com dono.** Cada tipo de evento tem um time dono, escrito. Sem isso, não há quem anuncie a depreciação. O artigo sobre [comando, evento e documento](/blog/comando-evento-e-documento/) já pedia esse arquivo, mesmo que seja um arquivo no repositório.
+
+**Um inventário de quem lê.** Num pub/sub, o produtor não sabe quem o escuta, então o inventário vem do broker: no Kafka, os grupos consumidores que confirmam leitura (*commit* de offset) no tópico e as permissões de leitura de cada credencial; no SNS, as assinaturas; no EventBridge, as regras que casam com o evento. É um começo, não uma lista de times: um grupo chamado `etl-2022` não diz quem é o dono, e uma credencial compartilhada esconde três consumidores.
+
+**Telemetria de versão.** O inventário diz quem está conectado; a telemetria diz quem ainda usa o v1. Com tópico paralelo, ela quase vem de graça: o grupo que continua confirmando offsets no tópico v1 está lendo v1. Com tipo novo no mesmo tópico ou versão no envelope, a biblioteca de consumo da empresa conta as mensagens por tipo, versão e consumidor, num painel que o dono do evento vê. É a pergunta que eu faria numa revisão: como o dono do evento sabe, hoje, quem ainda lê a versão antiga? Se a resposta é "pergunto no canal", a migração não tem fim.
+
+**Datas, duas.** A de depreciação (ninguém novo lê o v1) e a de corte (o v1 não é mais escrito). Como referência, a Shopify publica a [política dela](https://shopify.dev/docs/api/usage/versioning) para APIs e webhooks: uma versão nova a cada trimestre, cada uma suportada por no mínimo 12 meses, com pelo menos 9 de sobreposição, e cada webhook diz num cabeçalho em que versão veio. É um prazo para clientes externos, que você não pode obrigar a nada. Entre times da mesma empresa, eu daria um ou dois ciclos de planejamento dos times, o que costuma dar um trimestre; é uma regra minha, não uma norma. E escreveria a data no catálogo, não numa mensagem de chat.
+
+**Um corte com volta.** Desligar a ponte, não apagá-la. Como o v2 é a fonte, religá-la regenera o v1 de onde parou, e o consumidor esquecido volta a ser servido em minutos. Apagar o código vem depois, quando a telemetria ficou zerada por um tempo que cubra o ciclo mais longo de leitura (um relatório mensal não aparece numa semana) e os lugares onde o v1 está guardado foram resolvidos.
+
+E uma observação de cultura, a mais importante desta seção. Depreciar é trabalho do dono do evento, mas migrar é trabalho de cada consumidor, com o próprio roteiro de entregas. Quem lidera a mudança precisa negociar essa prioridade com cada time, com antecedência, e não só anunciar a data. A ponte dá tempo; não dá prioridade.
+
+## Comandos: o versionamento ao contrário
+
+Tudo até aqui foi sobre eventos, em que o produtor é dono do formato e não sabe quem escuta. Comando é o caso inverso, e o [artigo sobre comando, evento e documento](/blog/comando-evento-e-documento/) já explicou por quê: o formato de um comando é definido por quem o recebe e executa, como uma API. Falo aqui de comandos por mensagem; comando por HTTP é versionamento de API, com a mesma lógica e outras ferramentas (versão na URL ou no cabeçalho).
+
+Imagine que Estoque recebe o comando `ReserveStock` (reservar estoque) de três remetentes: Pedidos, o serviço de trocas e uma ferramenta interna de ajuste. Com o marketplace, a reserva passa a precisar de `sellerId`, obrigatório, porque cada vendedor tem o seu estoque. É uma mudança incompatível no contrato de Estoque.
+
+**Quem sobe primeiro é o receptor.** Estoque passa a aceitar as duas versões: o `ReserveStock` antigo, sem vendedor, é tratado como reserva no estoque próprio da loja, que era o único que existia; o novo leva o vendedor. Na prática é uma expansão com padrão no receptor, a família `BACKWARD` do artigo anterior, e funciona porque o receptor é um só e conhecido. Com um cuidado: o padrão assumido precisa ser verdade para todo comando antigo ainda em trânsito, inclusive os agendados. Um `ReserveStock` sem vendedor criado depois da virada para marketplace pode não ser "estoque próprio", e o receptor precisa distinguir, pela data de criação, ou recusar.
+
+**O receptor sabe quem manda o quê.** Todo comando tem remetente, e um envelope com `source` (o campo do CloudEvents que diz quem emitiu a mensagem) dá a Estoque uma contagem de quem ainda manda a versão antiga. Mas o `source` é declarado pelo próprio remetente; para decidir o corte, cruze a contagem com a identidade autenticada de quem publicou, porque uma credencial compartilhada ou um campo copiado de outro serviço enganam a conta.
+
+**O receptor pode recusar.** Um evento só pode ser ignorado; um comando pode ser recusado, e a recusa é parte do contrato. Depois da data de corte, Estoque devolve um erro explícito de versão não suportada pelo canal de resposta ao remetente, ou manda o comando para a DLQ do próprio receptor, com o motivo. Ninguém lê errado em silêncio.
+
+**O comando vive pouco, exceto quando não vive.** Não há lago de comandos nem releitura de três anos, mas um comando antigo dorme em três lugares: a DLQ, com um `ReserveStock` v1 que alguém vai reenviar depois que o código que o lia foi apagado; o comando agendado para daqui a 30 dias; e a fila parada atrás de um consumidor fora do ar. Antes de remover a versão antiga, a pergunta é a do evento que não morre, em escala menor: existe algum v1 guardado, ou agendado para depois da data de corte?
+
+A tabela resume a inversão.
+
+| | Evento | Comando |
+|---|---|---|
+| Dono do formato | Quem publica | Quem recebe |
+| Quem sobe primeiro numa quebra | O produtor publica as duas versões (ou a ponte) | O receptor aceita as duas versões |
+| Quem precisa migrar | Cada consumidor, no seu tempo | Cada remetente, no seu tempo |
+| Como saber quem ainda usa o v1 | Inventário do broker e telemetria | Contador por remetente no receptor, cruzado com a identidade |
+| Como a versão antiga morre | Corte da publicação; o guardado continua | Recusa explícita depois da data |
+| Onde a versão antiga sobrevive | Retenção, compactação, event store, lago | DLQ, comandos agendados, filas paradas |
+
+## Como falha em produção
+
+**O significado trocado em silêncio.** `totalCents` passa a incluir frete, o registro aprova, Fidelidade dá pontos sobre o frete por semanas. Só aparece na conciliação dos pontos, e o lago passa a ter a mesma coluna com dois sentidos. É a falha mais cara da lista, porque vira decisão de negócio sobre dado errado.
+
+**A virada com buraco.** A ponte começa no fim do tópico v2 depois que o deploy já publicou alguns pedidos, e esses nunca chegam ao v1. Ou um consumidor migra começando do fim do v2 e perde o intervalo entre os dois tópicos; começando do início, reprocessa uma semana. Sem identificador que ligue as versões, não há troca certa.
+
+**A ponte que para ou que cala.** Um v2 que a ponte não sabe traduzir trava todo o v1 atrás dele; se ela descarta em vez de parar, o v1 perde o pedido e ninguém sabe. E, sem SLO de atraso, a ponte lenta vira lentidão de quatro times que não sabem de onde ela vem.
+
+**A ponte eterna.** Ninguém sabe quem ainda lê o v1, então ninguém desliga a ponte. Três anos depois, há três pontes, cada uma com um alerta sem dono.
+
+**O consumidor esquecido.** O corte acontece na data, e na semana seguinte um relatório mensal de um time que não estava no inventário quebra, porque lia o v1 uma vez por mês e não apareceu na telemetria da última semana.
+
+**O upcaster que faz consulta.** Um upcaster que busca o vendedor de cada item numa API, para preencher o v2, transforma a releitura de um fluxo em milhares de chamadas. A documentação do Marten avisa exatamente isso.
+
+## Do tamanho do seu problema
+
+O cenário de escala da série: cerca de 100 eventos por segundo de 2 KB, perto de 17,3 GB por dia, quatro consumidores. Preços de dezembro de 2026, Norte da Virgínia.
+
+**A opção mais simples que resolve.** Expansão aditiva como regra, nome novo para significado novo, e, para a quebra rara, tipo novo com tópico novo e uma ponte. Catálogo num arquivo do repositório, telemetria num contador da biblioteca de consumo. O custo de infraestrutura é o tópico extra durante a janela: com 7 dias de retenção e três réplicas no disco do broker do MSK, cerca de 363 GB, uns US$ 36 por mês, pela conta da [parte 2 sobre Kafka](/blog/kafka-parte-2-retencao-compactacao-e-share-groups/). A ponte cabe num contêiner que você já paga. O custo de verdade é de gente: o pull request de cada consumidor, a negociação de prioridade e alguém que acompanha a migração até o fim. Na minha estimativa, numa migração de quatro consumidores, isso leva semanas de calendário se todos os times colaborarem e a data estiver escrita desde o começo; o consumidor que não tem prioridade pode levar um trimestre.
+
+**A opção de escala.** Quando os consumidores são dezenas e de times que você não conhece, a regra de migração no registro passa a valer o preço. As regras da Confluent estão no pacote Advanced do [Stream Governance](https://docs.confluent.io/cloud/current/stream-governance/packages.html), que começa em US$ 1 por hora, perto de US$ 730 por mês (o mesmo valor do artigo anterior), ou no Confluent Enterprise autogerenciado, com licença comercial. Para event stores, é o da cópia com transformação: o dobro da infraestrutura do store durante a migração, mais o tempo de cada projeção alcançar o novo. Com 50 GB, é pouco; com terabytes e dezenas de projeções, é um projeto.
+
+**O sinal de troca.** Da expansão aditiva para o tópico paralelo: a primeira mudança que torna a forma antiga falsa. Da ponte feita à mão para as regras do registro: o dia em que vocês mantêm mais de uma ponte ao mesmo tempo, ou em que um consumidor que você não conhecia quebrou num corte. Do upcaster para a cópia com transformação: na minha leitura, a partir de três ou quatro elos na cadeia, ou quando a releitura de um fluxo ficou lenta por causa dela. E o primeiro incidente em que ninguém sabia quem ainda lia a versão antiga é o sinal de que catálogo e telemetria deixaram de ser opcionais.
+
+## Como decidir (visão staff)
+
+Nas entrevistas técnicas que conduzo, um erro aparece com frequência, mesmo entre candidatos sênior e staff: a solução é desenhada e ninguém volta para conferir se o problema foi de fato resolvido. Versionamento é o lugar onde esse erro custa mais caro, porque o v2 em produção dá a sensação de missão cumprida. A mudança só terminou quando o v1 morreu, e "morreu" tem uma definição verificável: nenhum leitor, nenhuma escrita e nenhuma cópia guardada que alguém ainda possa ler.
+
+Numa revisão de desenho de uma mudança incompatível, eu faria cinco perguntas, nesta ordem.
+
+1. **É mesmo incompatível?** Ou cabe numa expansão aditiva com um campo novo, sem que a forma antiga minta? Muitas "versões novas" cabem.
+2. **Mudou o significado de algum campo?** Se sim, nome novo, sem discussão. Esse é o único caso em que a regra vale mais do que o contexto.
+3. **Quem paga a tradução, e até quando?** Produtor, consumidor, regra no registro ou migração, com uma data escrita para a tradução acabar. Se não há data, a resposta real é "para sempre", e é melhor dizer isso em voz alta.
+4. **Como o dono vai saber quem ainda usa a versão antiga?** Inventário do broker, telemetria por versão, contador por remetente. Sem isso, não há corte, só esperança.
+5. **Onde a versão antiga está guardada, e o que acontece com cada cópia?** Retenção, tópico compactado, event store, lago, DLQ. Para cada uma: traduzir na leitura, reescrever ou deixar vencer.
+
+A visão de staff é tratar a versão como um projeto com fim, e não como uma propriedade do esquema. O esquema novo cabe num pull request. O difícil é a convivência (a ponte, a migração de cada time, a negociação de prioridade) e a morte (a telemetria, a data, as cópias guardadas). Uma empresa que não sabe fazer isso acumula pontes, upcasters e colunas com dois sentidos, e cada uma delas é uma decisão que alguém tomou sem escrever quando acabava.
+
+## Para aprofundar
+
+- [Versioning in an Event Sourced System](https://leanpub.com/esversioning), Greg Young (livro aberto, inacabado). A referência do assunto.
+- [Simple patterns for events schema versioning](https://event-driven.io/en/simple_events_versioning_patterns/), Oskar Dudycz (2021). Os padrões, com código.
+- [Events Versioning](https://martendb.io/events/versioning.html), Marten.
+- [Event Versioning](https://docs.axoniq.io/axon-framework-reference/4.10/events/event-versioning/), Axon 4, e a [página equivalente da 5.3](https://docs.axoniq.io/axon-framework-reference/5.3/events/event-versioning/).
+- [Data Contracts for Schema Registry](https://docs.confluent.io/platform/current/schema-registry/fundamentals/data-contracts.html), Confluent. Regras de migração entre versões maiores.
+- [Schema Evolution](https://developer.confluent.io/patterns/event-stream/schema-evolution), Confluent Developer. O padrão de dois streams.
+- [T332212: Major (API) versioning of Event Platform streams](https://phabricator.wikimedia.org/T332212), Wikimedia (2023). Uma decisão de versionamento discutida em público.
+- [CloudEvents Primer](https://github.com/cloudevents/spec/blob/main/cloudevents/primer.md), seção de versionamento.
+- [Zalando RESTful API Guidelines](https://opensource.zalando.com/restful-api-guidelines/), regras 185 a 191 (depreciação) e 197, 207, 209, 213, 245 e 246 (eventos).
+- [API versioning](https://shopify.dev/docs/api/usage/versioning), Shopify. Uma política pública de prazos.

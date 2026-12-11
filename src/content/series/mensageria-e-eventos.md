@@ -66,6 +66,7 @@ items:
   - title: Versionar eventos e comandos
     level: Staff
     summary: Evolução de contrato sem parar consumidores, upcasting e o evento que não morre.
+    slug: versionar-eventos-e-comandos
   - title: Coreografia ou orquestração
     level: S+
     summary: Quem coordena o fluxo e o que acontece quando um passo falha.
