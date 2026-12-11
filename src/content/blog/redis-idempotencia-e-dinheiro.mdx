@@ -1,0 +1,376 @@
+---
+title: 'Idempotência e dinheiro'
+description: 'A chave de idempotência de uma API de pagamento é um registro contábil, não um cache. Onde o Redis ajuda (trava, resposta guardada, filtro barato), por que ele não pode ser a única prova, e o desenho que garante: a chave no mesmo commit do débito, fases em volta do gateway e consulta antes de repetir.'
+date: 2026-12-11
+tags: ['Redis', 'Sistemas Distribuídos', 'APIs']
+series: redis-sistemas-distribuidos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma carteira digital. A Marina abre o app no metrô e toca em "Transferir R$ 200 para a Ana". O app manda a requisição com um cabeçalho `Idempotency-Key` (uma chave gerada pelo cliente para identificar a operação, e não a tentativa), espera 10 segundos, não recebe resposta e repete, com a mesma chave. O time mobile fez tudo certo. O exemplo é hipotético, montado com peças comuns.
+
+No servidor, o time de backend fez o que aparece em muitos tutoriais. Ao receber a requisição, grava a chave no Redis com `SET idem:marina:k-81 processing NX EX 86400` (grava só se não existir, com validade de 24 horas). Se gravou, debita a conta no PostgreSQL, credita a da Ana e troca o valor da chave no Redis pela resposta. Se não gravou, devolve a resposta guardada ou, se ela ainda não existe, um erro de conflito. Os testes de carga passam: toda repetição é pega. Fica assim por meses.
+
+Numa terça-feira, a janela de manutenção do serviço gerenciado troca o primário do Redis (o failover). Algumas dezenas de chaves recém-gravadas não chegam à réplica, justamente quando as repetições se concentram, porque o failover deixou tudo lento e os apps estouraram o prazo. As repetições encontram um Redis sem a chave, o `NX` grava, e o débito roda de novo: algumas dezenas de clientes transferem R$ 400 em vez de R$ 200. Na Black Friday seguinte, o mesmo cluster guarda o cache do catálogo, a memória enche, e a política de remoção apaga primeiro as chaves com validade que ninguém lê há tempo. As de idempotência são as candidatas perfeitas.
+
+O débito, o tempo todo, estava no PostgreSQL. A prova de que ele já tinha acontecido também poderia estar.
+
+A tese deste artigo: **a chave de idempotência de uma operação que move dinheiro é um registro contábil, não um cache. A prova de que o dinheiro saiu uma vez só precisa morar onde o efeito é gravado, no mesmo commit, com uma restrição de unicidade. O Redis pode entrar como trava de concorrência, como cópia rápida da resposta ou como filtro barato na frente, e em todos esses papéis o sistema precisa continuar correto se o Redis esquecer tudo.** Eu chamo isso de teste do `FLUSHALL` (o comando que apaga todas as chaves): apague o Redis em pensamento no pior momento. Se o sistema fica só mais lento, o Redis está no papel certo. Se ele cobra duas vezes, está no papel errado.
+
+Este artigo é o lado da API. O lado do consumidor de mensagens (tabela de processados, origem da chave, prazo, e os limites do `SET NX` como deduplicação) está no [artigo sobre idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/) da série de mensageria, e não vou repetir.
+
+## O que a chave promete ao cliente
+
+O problema que a chave resolve foi descrito por Brandur Leach, então na Stripe, em [Designing robust and predictable APIs with idempotency](https://stripe.com/blog/idempotency) (2017): uma chamada pela rede pode falhar antes de chegar ao servidor, no meio do processamento ou depois de o servidor terminar, quando só a resposta se perdeu. O cliente não sabe em qual dos três casos está. A única forma de repetir sem medo é o servidor reconhecer a repetição e devolver o resultado da primeira vez.
+
+O contrato parece simples e tem quatro cláusulas que quase todo desenho caseiro esquece alguma.
+
+**A mesma chave devolve a mesma resposta.** O mesmo código e o mesmo corpo, não só "não executa de novo". Na API v1, a [Stripe](https://docs.stripe.com/api/idempotent_requests) guarda o código e o corpo da primeira requisição depois que a execução começa, inclusive respostas 500, e marca a resposta repetida com o cabeçalho `Idempotent-Replayed: true`, segundo a [página de erros](https://docs.stripe.com/error-low-level).
+
+**A mesma chave com outro corpo é erro.** Sem essa conferência, um app com bug que reaproveita a chave para "transferir R$ 500" recebe o sucesso dos R$ 200. Para comparar, o servidor guarda uma impressão digital do corpo (um SHA-256 de uma forma canônica dos campos que definem a operação).
+
+**Uma cópia em andamento não roda em paralelo.** A repetição que chega durante a primeira recebe um conflito: espere e repita com a mesma chave. A Stripe usa o 409 para isso e avisa que uma chave nova nessa hora pode iniciar uma segunda operação.
+
+**A chave tem prazo.** Na v1, a Stripe remove chaves com pelo menos 24 horas, e depois disso a mesma chave é tratada como nova. Na v2, a janela é de 30 dias, e a repetição tenta levar ao fim o trabalho que falhou em vez de devolver o erro guardado.
+
+O padrão em construção é o rascunho da IETF [The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/), na versão 09, de 21 de novembro de 2026, ainda rascunho ativo, não RFC. Ele recomenda 400 quando falta a chave, 422 quando ela é reaproveitada com outro corpo e 409 quando a original ainda está em processamento; deixa a impressão digital como opcional e pede que, se houver expiração, ela seja publicada.
+
+Os fornecedores não concordam em tudo, e isso tem consequência para quem integra com mais de um:
+
+| | Stripe (v1) | Adyen | Rascunho IETF (09) | Brandur, no Postgres |
+|---|---|---|---|---|
+| Prazo da chave | pelo menos 24 h | 7 a 14 dias | opcional; se houver, publicado | 24 h a 72 h |
+| Tamanho máximo | 255 caracteres | 64 caracteres | não fixa | 100 caracteres |
+| Mesma chave, outro corpo | erro | não documentado | 422 | 409 |
+| Original em andamento | 409 | 422 ou 409, código 704 | 409 | 409 |
+| Erro guardado e repetido | sim, inclusive 500 | não detalha | não fixa | conforme a fase |
+
+Os dados vêm da [página de idempotência](https://docs.adyen.com/development-resources/api-idempotency) da Adyen e do texto de Brandur [Implementing Stripe-like Idempotency Keys in Postgres](https://brandur.org/idempotency-keys). A lição da tabela: o mesmo 409 quer dizer "espere" num fornecedor e "você mandou outro corpo" em outro, então o cliente decide pelo código de erro no corpo, não pelo HTTP. Há até fornecedores que usam 425 (*Too Early*) para a cópia em andamento, um código que nasceu para requisições enviadas antes do fim do aperto de mão do TLS ([RFC 8470](https://www.rfc-editor.org/rfc/rfc8470)) e que o rascunho não recomenda.
+
+Duas regras sobre a chave em si. Ela é **por usuário**: Brandur cria o índice único em `(user_id, idempotency_key)`, e um texto da Stripe, [Because nobody likes being charged twice](https://stripe.dev/blog/because-nobody-likes-being-charged-twice) (2025), lembra que reaproveitá-la entre usuários pode devolver a um cliente a resposta do pagamento de outro, o que, na prática, é vazamento de dado além de bug. E ela nasce **perto da execução**: gerada no carregamento da página, amarra um pedido que o usuário mudou a uma resposta velha.
+
+## Três estados, não dois
+
+Quem desenha a chave como "existe ou não existe" pensa em dois estados. São pelo menos três, e a diferença entre eles é onde mora quase todo bug.
+
+**Em andamento.** Alguém pegou a chave e está trabalhando. Se a outra cópia está no meio de uma transação, quem chega recebe 409 e volta depois. Se a chave está pendente porque o resultado de um gateway é desconhecido (o quarto estado, abaixo), quem chega recebe 202 com o estado atual, como mostra a seção do gateway. O estado precisa de prazo: se o processo que pegou a chave morre, ninguém mais a libera, e o cliente recebe 409 para sempre. Brandur resolve com uma coluna `locked_at` que vence depois de um tempo; uma repetição que encontra a trava vencida pode assumir o trabalho.
+
+**Concluída.** A resposta está gravada e é devolvida a toda repetição. A decisão que parece detalhe e não é: **quais respostas contam como conclusão?** O sucesso, claro. Na minha regra, a recusa de negócio também (saldo insuficiente, conta bloqueada): sem ela, a repetição automática do app, segundos depois de um depósito que chegou no meio, executa a transferência que o usuário já tinha visto recusada.
+
+**Falhou antes de produzir efeito.** Validação do corpo, limite de taxa, banco indisponível antes de qualquer escrita. Nada aconteceu, e a repetição com a mesma chave deve poder executar de verdade. A Stripe faz essa distinção: resultados só são guardados depois que a execução começa, e erros anteriores (parâmetro inválido, chave de API inválida, limite de taxa) não ficam presos à chave. No desenho deste artigo isso sai de graça: a transação que falha é desfeita, e a chave some junto com ela.
+
+Um [texto de 2026 na InfoWorld](https://www.infoworld.com/article/4191741/why-an-idempotency-key-isnt-an-idempotency-guarantee.html) chega a uma regra diferente da minha. É um incidente composto (a autora avisa que não descreve um sistema real específico): o sistema guardava toda resposta, inclusive uma recusa por saldo insuficiente; o cliente depositou, repetiu com a mesma chave e recebeu a recusa velha. A correção do texto foi guardar só o sucesso e liberar a chave em recusas brandas (saldo, validação). Discordo em parte: guardar a recusa é o que impede a repetição automática de executar o que o usuário já viu recusado. O incidente mostra a outra metade da regra, que mora no app, e é esta a regra do resto do artigo: **a chave guarda a resposta terminal (sucesso ou recusa de negócio) e, no app, morre com ela; o erro antes de qualquer efeito não deixa registro; só o resultado desconhecido mantém a chave aberta para repetição.** Depois do depósito, o toque seguinte é uma intenção nova, com chave nova.
+
+E há um quarto estado que só existe quando o dinheiro sai pela porta: **desconhecido**. O servidor chamou o gateway de pagamento e não recebeu resposta. Não é falha nem sucesso. Volto a ele na seção sobre o gateway, porque é ali que o desenho se prova.
+
+## Quatro papéis para o Redis, e o teste do FLUSHALL
+
+O Redis aparece nesse desenho em quatro papéis possíveis. Três passam no teste do `FLUSHALL`. Um não passa.
+
+**Trava de "em andamento".** `SET idem:lock:marina:k-81 <token> NX PX 30000`: só uma cópia ganha a trava por 30 segundos; as outras recebem 409 na hora, sem tocar no banco. É um lock de eficiência, na classificação do [artigo sobre lock distribuído](/blog/redis-lock-distribuido/): se a trava se perde num failover ou expira no meio do trabalho, duas cópias chegam ao banco ao mesmo tempo, e o banco precisa decidir sozinho. O valor aleatório e a liberação condicional (só quem tem o token apaga) são os mesmos daquele artigo.
+
+**Cópia da resposta.** Depois do commit, a resposta concluída vai também para o Redis, com validade curta. A repetição lê dali sem ir ao banco. Se a cópia some, a repetição vai ao banco e encontra a mesma resposta. É cache no sentido honesto: a verdade está em outro lugar.
+
+**Filtro barato.** Num incidente, milhares de apps repetem ao mesmo tempo, às vezes em laço por um bug de cliente. A trava e a cópia da resposta absorvem esse tráfego antes de ele virar conexões no banco. É o mesmo raciocínio de "o Redis como porteiro, o banco como juiz" do [artigo sobre atomicidade](/blog/redis-atomico-nao-e-transacional/).
+
+**Única prova de que já aconteceu.** É o desenho da abertura. O Redis decide sozinho se o débito roda, e o banco obedece. Ele falha de três jeitos, todos já medidos na série: o failover que devolve a chave (a janela está no [artigo sobre o que o Redis promete quando cai](/blog/redis-quando-cai/)), a remoção por memória que escolhe justamente chaves com validade pouco lidas (no [artigo de deduplicação](/blog/idempotencia-e-deduplicacao/)) e a validade menor que a repetição do cliente, como a fila offline de um app que reenvia na manhã seguinte.
+
+A falha é a mesma nos três: a ausência da chave é lida como "não aconteceu". Para um contador de visualizações, tudo bem. Para uma transferência, é dinheiro em dobro.
+
+Nem o ElastiCache com durabilidade síncrona, que não perde escrita confirmada num failover, resolve: a remoção por memória e a validade continuam, e, principalmente, ele continua sendo um segundo lugar. A chave no Redis e o débito no banco são duas escritas sem commit em comum, a [escrita dupla](/blog/outbox-e-cdc/): se o processo cai entre as duas, ou a chave existe sem o débito (e a repetição responde como se tivesse transferido), ou o débito existe sem a chave.
+
+## O desenho que garante: a chave no mesmo commit do débito
+
+Quando o efeito é todo interno (debitar uma conta e creditar outra no seu próprio banco), o desenho certo é surpreendentemente pequeno. A chave entra numa tabela com restrição de unicidade, **na mesma transação** que move o dinheiro.
+
+```sql
+CREATE TABLE idempotency_keys (
+  user_id        bigint      NOT NULL,
+  idem_key       text        NOT NULL,
+  request_hash   bytea       NOT NULL,   -- SHA-256 do corpo canônico
+  status         text        NOT NULL,   -- 'in_progress' | 'completed'
+  recovery_point text        NOT NULL DEFAULT 'started',
+  locked_until   timestamptz,
+  response_code  int,
+  response_body  jsonb,
+  created_at     timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, idem_key)
+);
+
+-- Partidas dobradas: cada transferência gera lançamentos que somam zero.
+CREATE TABLE ledger_entries (
+  id            bigserial   PRIMARY KEY,
+  transfer_id   uuid        NOT NULL,
+  account_id    bigint      NOT NULL,
+  amount_cents  bigint      NOT NULL,   -- negativo sai, positivo entra
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (transfer_id, account_id)
+);
+```
+
+E o endpoint, em pseudo-código:
+
+```python
+# resp: objeto com .code, .body e .is_final (sucesso e recusa de negócio são finais;
+# 202, 409, 422 de chave reaproveitada e 5xx não são)
+def transfer(user_id, idem_key, body):
+    h = sha256(canonical(body))
+    try:
+        with db.transaction() as tx:
+            tx.execute("SET LOCAL lock_timeout = '2s'")
+            claimed = tx.fetchone(
+                "INSERT INTO idempotency_keys (user_id, idem_key, request_hash, status) "
+                "VALUES (%s, %s, %s, 'in_progress') ON CONFLICT DO NOTHING RETURNING 1",
+                [user_id, idem_key, h],
+            )
+            if claimed is None:
+                k = tx.fetchone("SELECT request_hash, status, response_code, response_body "
+                                "FROM idempotency_keys WHERE user_id = %s AND idem_key = %s",
+                                [user_id, idem_key])
+                if k.request_hash != h:
+                    return Resp(422, {"error": "idempotency_key_reused"})
+                if k.status == "completed":
+                    return Resp(k.response_code, k.response_body, replayed=True)
+                return current_status(user_id, idem_key)   # 202: só no fluxo com gateway
+
+            # Trava as duas contas sempre em ordem de id: transferências cruzadas não se travam.
+            tx.execute("SELECT id FROM accounts WHERE id IN (%s, %s) ORDER BY id FOR UPDATE",
+                       [body.from_account, body.to_account])
+            debited = tx.execute(
+                "UPDATE accounts SET balance_cents = balance_cents - %s "
+                "WHERE id = %s AND balance_cents >= %s",
+                [body.amount_cents, body.from_account, body.amount_cents],
+            ).rowcount
+            if debited == 0:
+                resp = Resp(422, {"error": "insufficient_funds"}, final=True)  # recusa: fica guardada
+            else:
+                # Derivado da chave: o UNIQUE do ledger vira uma segunda barreira.
+                transfer_id = uuid5(TRANSFER_NS, f"{user_id}:{idem_key}")
+                tx.execute("UPDATE accounts SET balance_cents = balance_cents + %s WHERE id = %s",
+                           [body.amount_cents, body.to_account])
+                tx.execute("INSERT INTO ledger_entries (transfer_id, account_id, amount_cents) "
+                           "VALUES (%s, %s, %s), (%s, %s, %s)",
+                           [transfer_id, body.from_account, -body.amount_cents,
+                            transfer_id, body.to_account, body.amount_cents])
+                resp = Resp(201, {"transfer_id": str(transfer_id)}, final=True)
+            tx.execute("UPDATE idempotency_keys SET status = 'completed', "
+                       "response_code = %s, response_body = %s "
+                       "WHERE user_id = %s AND idem_key = %s",
+                       [resp.code, json(resp.body), user_id, idem_key])
+        return resp
+    except LockNotAvailable:   # SQLSTATE 55P03: outra cópia segura a chave há mais de 2 s
+        return Resp(409, {"error": "in_progress"})
+```
+
+Os pontos de queda são os do consumidor no [artigo de deduplicação](/blog/idempotencia-e-deduplicacao/): antes do commit, chave, débito e lançamentos somem juntos e a repetição executa como a primeira; depois do commit, a repetição encontra a chave concluída e devolve o 201 gravado; duas cópias simultâneas se resolvem no `INSERT`, em que a segunda espera a primeira confirmar e então devolve a resposta gravada.
+
+Três detalhes desse código merecem a atenção de quem revisa.
+
+**Num fluxo só interno, o estado "em andamento" quase não aparece.** A linha da chave ainda não confirmada faz esse papel: a cópia concorrente espera por ela no `INSERT`, e o `lock_timeout` de 2 segundos (o limite de espera por uma trava) transforma a espera longa num erro, o SQLSTATE `55P03`, que vira 409. O `in_progress` gravado e visível só é necessário quando o trabalho se divide em várias transações, ou seja, quando há uma chamada externa no meio. Na minha leitura, é a observação que mais simplifica desenhos: muita gente implementa a máquina de estados completa de Brandur para um endpoint que nunca sai do próprio banco.
+
+**O débito é uma escrita condicional.** `balance_cents >= %s` dentro do `UPDATE`, e não um `SELECT` do saldo seguido de conta na aplicação. É a mesma regra do artigo sobre atomicidade, agora no banco. E duas transferências cruzadas (Marina para Ana e Ana para Marina ao mesmo tempo) podem travar uma à outra (o *deadlock*, quando cada transação espera a trava que a outra segura). O `SELECT ... ORDER BY id FOR UPDATE` antes dos `UPDATE` trava as duas linhas sempre na mesma ordem, qualquer que seja o sentido da transferência, e isso evita o impasse.
+
+**O saldo é derivado; os lançamentos são a verdade.** A coluna `balance_cents` é uma soma pré-calculada que acelera a escrita condicional. Os lançamentos em partidas dobradas (o método contábil em que todo movimento sai de uma conta e entra em outra, e cada transferência soma zero) são o registro que não se edita. Como o PostgreSQL não tem `CHECK` que some várias linhas, a soma zero é garantida pelo código que grava o par e conferida por reconciliação. É a base do [Ledger da Stripe](https://stripe.dev/blog/ledger-stripe-system-for-tracking-and-validating-money-movement), descrito por Ilya Ganelin em 2024: um registro imutável em partidas dobradas, com cerca de 5 bilhões de eventos por dia, em que as contas de compensação devem zerar quando os fluxos terminam. A metáfora do texto é a da água presa nos canos: saldo parado numa conta de compensação é sinal de problema.
+
+Uma ressalva, que é análise minha: as partidas dobradas pegam o fluxo incompleto (o débito sem o crédito, o dinheiro que entrou na compensação e não saiu), mas **não pegam a duplicata interna**. Uma transferência executada duas vezes gera dois pares de lançamentos, cada um fechando em zero; os livros batem e a Marina perdeu R$ 200. Quem pega é a restrição de unicidade, antes, e a reconciliação com um registro de fora (o extrato do gateway, o arquivo de liquidação), depois. Por isso o `transfer_id` do código é derivado da chave (um UUID v5, sempre o mesmo para a mesma entrada): o `UNIQUE` do ledger rejeita a segunda execução mesmo que a tabela de chaves seja apagada por engano. Um UUID v7, novo a cada execução, não daria essa garantia.
+
+<StepDiagram
+  caption="A mesma transferência repetida depois de um timeout, com a chave de idempotência só no Redis e com a chave numa restrição de unicidade no banco, na mesma transação do débito. O failover acontece no mesmo ponto nas duas linhas."
+  steps={[
+    { title: 'A primeira tentativa', text: 'O app da Marina manda a transferência de R$ 200 com a chave k-81. Em cima, o servidor grava k-81 no Redis com SET NX e debita no banco. Embaixo, grava k-81 e o débito numa transação só, no banco.' },
+    { title: 'O débito é confirmado', text: 'Nas duas linhas, o débito de R$ 200 está gravado no PostgreSQL. A resposta 201 sai do servidor.' },
+    { title: 'Failover e timeout', text: 'O primário do Redis cai antes de copiar k-81 para a réplica, que é promovida sem a chave. Com tudo lento, a resposta não chega ao app em 10 segundos.' },
+    { title: 'O app repete com k-81', text: 'Em cima, o SET NX encontra o Redis novo sem a chave, grava e debita de novo: R$ 400 saíram da conta. Embaixo, o INSERT da chave conflita com a linha confirmada, e o servidor devolve o 201 gravado. O failover do Redis não mudou nada.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 310" role="img" aria-label="Duas linhas do tempo de uma transferência de 200 reais com a chave k-81. Na linha de cima, a chave fica só no Redis: o servidor grava a chave e debita, o Redis troca de primário e perde a chave, e a repetição do app debita de novo, somando 400 reais. Na linha de baixo, a chave fica no banco, na mesma transação do débito: depois do mesmo failover e do timeout, a repetição conflita com a chave gravada e recebe a resposta original.">
+    <text class="dg-text" x="10" y="45">Chave só</text>
+    <text class="dg-text dg-text--soft" x="10" y="63">no Redis</text>
+    <path class="dg-line" d="M150 70 L410 70" />
+
+    <text class="dg-text" x="10" y="195">Chave no banco</text>
+    <text class="dg-text dg-text--soft" x="10" y="213">mesmo commit</text>
+    <path class="dg-line" d="M150 210 L410 210" />
+
+    <rect class="dg-box dg-box--solid" x="150" y="55" width="96" height="30" rx="4" />
+    <text class="dg-text dg-text--on" x="198" y="75" text-anchor="middle">R$ 200</text>
+    <text class="dg-text dg-text--soft" x="198" y="38" text-anchor="middle">chave k-81</text>
+    <rect class="dg-box dg-box--solid" x="150" y="195" width="96" height="30" rx="4" />
+    <text class="dg-text dg-text--on" x="198" y="215" text-anchor="middle">R$ 200</text>
+    <text class="dg-text dg-text--soft" x="198" y="178" text-anchor="middle">chave k-81</text>
+
+    <g data-from="2">
+      <rect class="dg-box" x="258" y="48" width="104" height="44" rx="4" />
+      <text class="dg-text dg-text--mono" x="310" y="66" text-anchor="middle">SET NX</text>
+      <text class="dg-text dg-text--mono" x="310" y="84" text-anchor="middle">+ débito</text>
+      <text class="dg-text dg-text--soft" x="310" y="38" text-anchor="middle">dois lugares</text>
+      <rect class="dg-box" x="258" y="188" width="104" height="44" rx="4" />
+      <text class="dg-text dg-text--mono" x="310" y="206" text-anchor="middle">chave</text>
+      <text class="dg-text dg-text--mono" x="310" y="224" text-anchor="middle">+ débito</text>
+      <text class="dg-text dg-text--soft" x="310" y="178" text-anchor="middle">um commit</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M374 58 L398 82 M398 58 L374 82" />
+      <text class="dg-text dg-text--soft" x="386" y="104" text-anchor="middle">failover</text>
+      <path class="dg-line dg-line--thick" d="M374 198 L398 222 M398 198 L374 222" />
+      <text class="dg-text dg-text--soft" x="386" y="244" text-anchor="middle">timeout</text>
+      <text class="dg-text dg-text--soft" x="150" y="128">a réplica promovida não tem k-81</text>
+      <text class="dg-text dg-text--soft" x="150" y="268">a resposta não chega; o app repete</text>
+    </g>
+
+    <g data-from="4">
+      <rect class="dg-box dg-box--ghost" x="420" y="48" width="250" height="44" rx="6" />
+      <text class="dg-text" x="545" y="66" text-anchor="middle">repetição: o NX grava de novo</text>
+      <text class="dg-text" x="545" y="84" text-anchor="middle">R$ 400 debitados</text>
+      <rect class="dg-box" x="420" y="188" width="250" height="44" rx="6" />
+      <text class="dg-text" x="545" y="206" text-anchor="middle">repetição: a chave conflita</text>
+      <text class="dg-text" x="545" y="224" text-anchor="middle">devolve o 201 gravado</text>
+      <text class="dg-text dg-text--soft" x="150" y="290">apague o Redis: embaixo, nada muda</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### E o Redis, onde entra
+
+Com a garantia no banco, o Redis volta a ser opcional, e é assim que ele deve ser lido. A camada fica na frente do mesmo endpoint:
+
+```python
+def transfer_api(user_id, idem_key, body):
+    h = sha256(canonical(body))
+    cached = redis.get(f"idem:resp:{user_id}:{idem_key}")
+    if cached and cached.request_hash == h:
+        return cached.as_replay()                   # atalho: resposta concluída
+    token = random_token()
+    if not redis.set(f"idem:lock:{user_id}:{idem_key}", token, nx=True, px=30_000):
+        return Resp(409, {"error": "in_progress"})  # atalho: outra cópia trabalhando
+    try:
+        resp = transfer(user_id, idem_key, body)    # a garantia: o banco decide
+        if resp.is_final:
+            redis.set(f"idem:resp:{user_id}:{idem_key}", resp.with_hash(h), ex=3600)
+        return resp
+    finally:
+        release_if_owner(f"idem:lock:{user_id}:{idem_key}", token)
+```
+
+Passe o teste do `FLUSHALL` linha por linha. Sem a resposta guardada, a repetição vai ao banco e recebe a mesma resposta. Sem a trava, ou com uma trava que expira no meio do trabalho, duas cópias chegam ao banco, e uma delas espera no `INSERT`. Nenhum caminho cobra duas vezes; alguns ficam mais lentos.
+
+Repare na conferência do `request_hash` também na cópia do Redis. Sem ela, o atalho devolve uma resposta de sucesso para um corpo diferente e pula a regra do 422 que o banco aplicaria.
+
+E a pergunta incômoda: vale a pena? Na minha leitura, para a maioria dos sistemas, não. Repetições costumam ser uma fração pequena do tráfego (meça a sua), e para elas a leitura no banco é uma consulta por chave primária. O Redis na frente se paga quando tempestades de repetição (um incidente que faz todos os apps repetirem juntos) ameaçam esgotar as conexões do banco, ou quando um bug de cliente que você não controla manda a mesma chave muitas vezes por segundo. Fora disso, é uma peça a mais para operar e explicar.
+
+## Quando o dinheiro sai pela porta: o gateway
+
+A recarga da carteira com cartão de crédito muda o problema: a cobrança acontece no gateway de pagamento, fora do seu banco, e nenhuma transação sua cobre isso. A estrutura são as fases atômicas que o [artigo de deduplicação](/blog/idempotencia-e-deduplicacao/) resume a partir de Brandur e da Airbnb: uma transação antes da chamada, a chamada fora de qualquer transação, uma transação depois. O que muda quando é dinheiro cabe em três detalhes.
+
+**A chave do gateway nasce na fase 1.** A transação que grava a chave do cliente como `in_progress` (com `locked_until` alguns minutos à frente) cria também o pagamento com status `pending` e um identificador próprio, `payment_id`. A chamada ao gateway leva uma chave **derivada desse registro**, como `topup:<payment_id>`, nunca uma gerada a cada tentativa; Brandur faz exatamente isso com a Stripe. E o `payment_id` vai nos metadados do objeto criado no gateway, como a Stripe recomenda para casar webhooks com os seus registros.
+
+**A fase 2 grava os lançamentos com uma conta de compensação.** Crédito na carteira, débito numa conta de compensação do gateway que só zera quando o dinheiro for liquidado, e a chave marcada como `completed` com a resposta, tudo numa transação. Saldo parado nessa conta é a água presa nos canos do Ledger da Stripe: a forma contábil de achar o pagamento que ninguém fechou.
+
+**O contrato com o app tem uma resposta para "ainda não sei".** Se o gateway responde a tempo, a API devolve a resposta final. Se não responde, devolve um 202 (*Accepted*) com o status do pagamento, e não um erro. A repetição com a mesma chave enquanto o pagamento está pendente recebe o mesmo 202, com o estado atual, e não um 409: para o app, "ainda processando" tem uma resposta só. O 409 fica para a cópia que chega no meio de uma transação.
+
+Isso tem uma consequência de experiência do usuário que vale levar ao produto: **o app precisa mostrar "processando" e reaproveitar a chave, nunca "falhou, tente de novo"**. A tela de erro convida o usuário a tocar de novo, e o toque novo gera uma chave nova. Quatro cuidados completam a recomendação. A chave fica guardada no aparelho até a resposta terminal: se o app fechar no metrô e abrir de novo, ele repete com a mesma chave. Em vez de repetir o `POST`, o app pode consultar o estado (um `GET` do pagamento), o que é mais barato e não depende da janela da chave. O "processando" tem teto: depois de alguns minutos, a tela diz "não conseguimos confirmar; confira o extrato antes de tentar de novo". E a operação que o próprio usuário pede duas vezes não é assunto da idempotência: quem a mitiga é o produto, com o botão desabilitado enquanto processa e um aviso por heurística ("você acabou de enviar R$ 200 para a Ana, enviar de novo?").
+
+### O resultado desconhecido: consultar antes de repetir
+
+O timeout na chamada ao gateway é o quarto estado: a cobrança pode ter acontecido ou não. A Stripe, na [página de erros](https://docs.stripe.com/error-low-level), manda repetir com a mesma chave e os mesmos parâmetros nas primeiras 24 horas, tratar o 500 como indeterminado (sem chave nova até resolver) e, passada a janela, não repetir com chave nenhuma: recuperar o objeto, olhar os webhooks e, se nada esclarecer, falar com o suporte. A Adyen marca os erros sem efeito com o cabeçalho `transient-error: true`; sem ele, a orientação é não repetir.
+
+Do lado de dentro, um processo de reconciliação (o *completer* de Brandur) varre os pagamentos `pending` com mais de alguns minutos e, para cada um:
+
+1. Dentro da janela da chave do gateway (24 horas na Stripe v1, pelo menos 7 dias na Adyen), repete a chamada com **a mesma** chave derivada. O gateway devolve o resultado da primeira vez ou executa pela primeira vez. Se vier um resultado definitivo (aprovado ou recusado), a fase 2 roda. Se vier um 500 guardado (a Stripe v1 repete o 500 da primeira vez para a mesma chave), o resultado continua desconhecido: o caso segue para o passo 2, e repetir de novo não resolve nada.
+2. Fora da janela, não repete. Consulta: busca o objeto pelo identificador que você guardou, confere os webhooks recebidos, cruza com o relatório de liquidação. Cuidado com atalhos: a busca por metadados da Stripe [não serve para ler logo depois de escrever](https://docs.stripe.com/search), porque um objeto novo leva até cerca de um minuto para aparecer nela em condições normais. "Não achei na busca" não é "não existe".
+3. Se nem a consulta resolve, o pagamento vai para revisão humana. É raro e precisa existir.
+
+Foi o que faltou no incidente de cobrança da Twilio em 2013, contado no [artigo de deduplicação](/blog/idempotencia-e-deduplicacao/): a ausência do registro lida como "ainda não cobrei", e o cartão cobrado de novo.
+
+Onde o Redis entra nessa seção? Em lugar nenhum essencial. Ele pode continuar como trava e cópia da resposta na frente do endpoint de recarga, e o teste do `FLUSHALL` continua passando, porque o estado de cada fase está no banco.
+
+## Saldo no Redis: quando dá e quando não dá
+
+A outra tentação é guardar no Redis não a chave, mas o próprio valor. `DECRBY` é atômico, um script com piso garante que não fique negativo, e a resposta sai em microssegundos. O [artigo sobre atomicidade](/blog/redis-atomico-nao-e-transacional/) já mostrou o script de reserva com idempotência por pedido (`HEXISTS` antes de baixar); ele serve igual para um saldo, trocando estoque por centavos. A pergunta aqui não é como, é quando.
+
+O critério que eu uso cabe numa pergunta: **se o Redis voltar no tempo, quem paga a diferença, e quanto?** O "quanto" é uma conta, com a janela do [artigo sobre quedas](/blog/redis-quando-cai/):
+
+```text
+prejuízo máximo ≈ taxa de operações × janela de perda × valor médio
+```
+
+Um exemplo hipotético: um programa de cashback promocional em que cada resgate vale R$ 5, a 200 resgates por segundo no pico. Com a réplica em dia, um failover perde milissegundos, ou seja, uma ou duas dezenas de resgates que voltam a ficar disponíveis (200 por segundo numa janela de 50 a 100 ms): R$ 50 a R$ 100, aceitável. Com a réplica desconectada há 4 minutos, que o Sentinel ainda aceita promover com o `sentinel.conf` de exemplo (como aquele artigo mostrou), são 200 × 240 = 48 mil resgates dentro da janela, R$ 240 mil que podem ser resgatados de novo. A mesma estrutura de dados, o mesmo script, e a conta muda três ordens de grandeza com o estado da réplica no dia do incidente.
+
+Com essa conta, a divisão fica clara:
+
+**Dá para morar no Redis**, com reconciliação: cotas e limites de uso (quantas transferências por dia, quantos resgates por campanha), crédito promocional com teto por campanha, limites de risco que só freiam (um limite de velocidade que recusa a décima transferência em um minuto). O que eles têm em comum: perder um pouco devolve um pouco de cota, e a perda tem teto conhecido. É a mesma família do [rate limiting](/blog/redis-rate-limiting/).
+
+**Não dá:** o saldo real da carteira, o valor que o cliente pode sacar, qualquer número que alguém vá conciliar com um extrato. Ali a pergunta "quem paga a diferença?" tem como resposta "a empresa, sem teto" ou "o cliente, que não sabe que pagou".
+
+**O meio do caminho é a reserva.** O cartão tem o modelo: a autorização separa o valor sem movê-lo e a captura move depois; na Stripe, a [autorização online](https://docs.stripe.com/payments/place-a-hold-on-a-payment-method) normalmente vale 7 dias e, sem captura, o valor é liberado. No Redis: o porteiro reserva com validade, para recusar rápido no pico; a captura acontece no banco, com a escrita condicional e a chave única; e a reconciliação devolve ao Redis as reservas vencidas e corrige o contador quando ele diverge. Se o Redis perde a reserva, o banco recusa na captura. O banco decide; o Redis só antecipa.
+
+Um sinal de que alguém trocou os papéis sem perceber: o time passa a corrigir o banco a partir do Redis ("o contador no Redis diz 1.430, ajusta a tabela"). A direção da reconciliação diz quem é a verdade. Ela precisa ir sempre do banco para o Redis.
+
+## Quando usar e quando evitar
+
+**Use a chave de idempotência no banco, na mesma transação**, em toda operação que move dinheiro, cria obrigação ou não pode ser desfeita sem alguém perceber. Não é otimização; é o contrato da API.
+
+**Use o Redis na frente** quando tempestades de repetição ou clientes em laço ameaçam o banco, e só nos papéis que passam no teste do `FLUSHALL`: trava de eficiência, cópia da resposta, filtro.
+
+**Use estados explícitos e fases** só quando há chamada externa no meio. Para um fluxo todo interno, uma transação com a chave dentro basta.
+
+**Use o Redis como dono do valor** para cotas, limites e créditos promocionais em que a perda tem teto e alguém fez a conta do teto.
+
+**Evite** a chave só no Redis para dinheiro e a tela de "falhou, tente de novo" depois de um timeout.
+
+## Como falha em produção
+
+Os modos de falha que se repetem, com o sintoma que denuncia cada um:
+
+- **A chave como única prova no Redis.** Pares de débitos idênticos com a mesma chave e segundos de diferença, concentrados nos minutos de um failover ou de pressão de memória, ou em bloco quando uma fila offline reenvia além da validade. O alarme que pega: `evicted_keys` subindo no `INFO stats` de um Redis que guarda chaves de idempotência.
+- **A chave da tentativa.** O SDK do app ou o cliente HTTP do servidor gera um UUID novo a cada repetição. A camada de idempotência existe e não deduplica nada. Nos dados: pares de cobranças com chaves diferentes e mesmo valor, mesmo cartão, segundos de diferença.
+- **A tela de erro depois do timeout.** O usuário toca de novo e cria uma operação nova, legítima do ponto de vista do servidor. Nos dados, o par tem chaves diferentes e um intervalo de segundos a minutos, o tempo de ler a mensagem e tocar de novo.
+- **O erro passageiro guardado como resposta.** Um 503 do banco gravado na chave; todas as repetições recebem 503 até a chave vencer, com o banco já saudável.
+- **O "em andamento" sem prazo.** O processo morreu com a chave travada; o cliente recebe 409 ou 202 indefinidamente. O alarme: chaves `in_progress` com mais de alguns minutos.
+- **O timeout lido como falha.** O sistema marca o pagamento como falho e deixa o cliente tentar de novo com chave nova, sem consultar o gateway. Sintoma: cobranças no extrato do gateway sem pagamento correspondente no seu banco, ou com dois pagamentos para um pedido.
+
+## Do tamanho do seu problema
+
+Os preços são da região US East (N. Virginia), sob demanda, da [lista de preços oficial do ElastiCache em JSON](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/us-east-1/index.json) publicada em 10 de dezembro de 2026, com mês de 730 horas, os mesmos dos artigos irmãos; a regra da durabilidade está na [página de preços](https://aws.amazon.com/elasticache/pricing/). Ordem de grandeza, não orçamento.
+
+**O mais simples: só o banco.** A tabela `idempotency_keys` na mesma transação do débito e, com gateway, as fases e a reconciliação. Custo de infraestrutura: zero. Custo real: uma escrita indexada a mais por operação e a limpeza das chaves vencidas. Quanto ao prazo, um exemplo hipotético: com algumas centenas de bytes por linha, um milhão de transferências por dia guardadas por 30 dias são uns 30 milhões de linhas, na casa de 10 GB, barato perto de uma duplicata fora do prazo; escolha o prazo pelo maior tempo em que o seu cliente repete, medido. E um detalhe da Shopify, em [10 tips for building resilient payment systems](https://shopify.engineering/building-resilient-payment-systems), de Bart de Water: trocar UUID v4 por ULID (um identificador que começa com o horário e entra no fim do índice) reduziu pela metade a duração do `INSERT` num sistema de alto volume. Só vale se você gera a chave, como a derivada do `payment_id`; numa API pública, a chave é do cliente. É a resposta certa para quase todo sistema de pagamento que eu consigo imaginar.
+
+**O degrau seguinte: Redis como trava e cópia da resposta.** Como aqui o Redis não guarda nada que não possa perder, ele dispensa durabilidade e, para começar, réplica: um `cache.t4g.small` com Valkey custa US$ 0,0256 por hora, uns US$ 19 por mês, e zero se o Redis já existe. Se ele é compartilhado com cache, aceite que, sob pressão de memória, o atalho some e o banco absorve, ou separe as chaves. Um par de `cache.r7g.large` com Valkey sai por uns US$ 256 por mês (2 × 0,1752 × 730), e só se justifica se o volume de repetições ou de cotas pedir.
+
+**Quando o Redis é dono de um valor: durabilidade.** Para cotas e créditos promocionais, em que o Redis guarda o número, a conta do prejuízo máximo decide. Se ela der um valor que ninguém aceita perder, o ElastiCache com durabilidade síncrona custa 18% a mais por hora de nó: o mesmo par de `cache.r7g.large` vai a uns US$ 302 por mês (2 × 0,1752 × 1,18 × 730). Leia o que isso compra: nenhuma escrita confirmada perdida num failover. Não compra a remoção por memória (configure `noeviction`) nem transforma o Redis no lugar da chave de idempotência do dinheiro. O saldo real continua no banco.
+
+Sinais de troca:
+
+- **Do banco sozinho para o Redis na frente:** as leituras de chave e os conflitos aparecem entre as consultas mais frequentes do banco num incidente, ou as conexões se esgotam quando os clientes repetem em massa.
+- **Para a durabilidade síncrona:** a conta do prejuízo máximo de uma cota ou crédito no Redis passou do que o negócio aceita perder, e mover o valor para o banco custaria mais que os 18%.
+- **E o sinal para descer:** se a taxa de repetições é baixa e o banco nunca sentiu as tempestades, o Redis na frente é complexidade sem problema. Desligue, e o sistema continua correto, que é o ponto do desenho.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de um fluxo que move dinheiro, eu faria estas perguntas, nesta ordem.
+
+**Onde está a escrita que move o dinheiro, e a chave está no mesmo commit?** Aponte as duas no diagrama. Se estão em lugares diferentes (Redis e banco, dois bancos, banco e gateway), o desenho já tem uma janela; falta saber de que tamanho e o que acontece dentro dela.
+
+**O sistema passa no teste do `FLUSHALL`?** Apague o Redis no pior momento, em pensamento, e ande pelo fluxo. Se o resultado é "fica mais lento", ótimo. Se é "cobra de novo" ou "nega o que já foi pago", o Redis está no papel errado.
+
+**O que acontece quando o gateway não responde?** Siga o caminho do timeout até o fim: qual chave vai na repetição, por quanto tempo ela vale no fornecedor, quem consulta depois disso, e o que o app mostra enquanto isso. A resposta "o usuário tenta de novo" quase sempre esconde uma cobrança dupla.
+
+**Quais respostas ficam presas à chave?** Sucesso e recusa de negócio, sim. Erro antes de qualquer efeito não deixa registro. O "não sei" mantém a chave aberta, e nunca é gravado como falha.
+
+**Como saber que está funcionando?** Taxa de respostas repetidas (o `Idempotent-Replayed` do seu próprio servidor) por cliente e por versão do app; taxa de 409 e de 422 de chave reaproveitada, que denunciam bugs de cliente; idade da chave `in_progress` mais antiga; pagamentos `pending` além de alguns minutos; e a diferença entre o seu registro e o extrato do gateway, todo dia. É a pergunta que mais falta nas entrevistas de System Design que conduzo, e em pagamentos ela é metade do desenho, porque cada uma das falhas acima é silenciosa até alguém olhar o extrato.
+
+O que eu quero que fique é uma troca de pergunta. "Já vi este pedido?" leva ao `SET NX`, a uma resposta rápida e a um sistema que acerta enquanto o Redis lembra. "Onde está gravado que este dinheiro já se moveu, e esse registro está no mesmo commit do movimento?" leva ao desenho certo: a chave e o débito numa transação, fases em volta do que sai pela porta, consulta antes de repetir o que não se sabe. O Redis cabe bem nesse desenho, desde que o desenho continue de pé quando ele esquecer tudo.
+
+## Para aprofundar
+
+- [Implementing Stripe-like Idempotency Keys in Postgres](https://brandur.org/idempotency-keys), Brandur Leach, 2017. A tabela de chaves, as fases atômicas, os pontos de recuperação e o *completer*, com código. A leitura mais útil sobre o assunto.
+- [Designing robust and predictable APIs with idempotency](https://stripe.com/blog/idempotency), Brandur Leach, Stripe, 2017. O problema visto do cliente: os três modos de falha e a repetição com recuo exponencial.
+- [Tratamento de erros avançado](https://docs.stripe.com/error-low-level), Stripe. O que fazer com 409, 500 e timeout, e quando parar de repetir e reconciliar.
+- [The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/), IETF, rascunho 09. O contrato do cabeçalho em vias de padronização.
+- [Ledger: Stripe's system for tracking and validating money movement](https://stripe.dev/blog/ledger-stripe-system-for-tracking-and-validating-money-movement), Ilya Ganelin, Stripe, 2024. Partidas dobradas e contas de compensação como ferramenta de detecção.
+- [10 tips for building resilient payment systems](https://shopify.engineering/building-resilient-payment-systems), Bart de Water, Shopify. Chaves, timeouts e reconciliação, de quem processa pagamentos em volume.
+- [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/), o lado do consumidor de mensagens: origem da chave, tabela de processados, prazo e efeitos externos.
+- [O que o Redis promete quando cai](/blog/redis-quando-cai/), para medir a janela que o teste do `FLUSHALL` imagina.

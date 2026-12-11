@@ -38,6 +38,7 @@ items:
   - title: Idempotência e dinheiro
     level: S+
     summary: Onde o Redis ajuda e onde só o banco garante.
+    slug: redis-idempotencia-e-dinheiro
   - title: O que o Redis promete quando cai
     level: S+
     summary: RDB, AOF, replicação assíncrona, WAIT e a janela de perda.
