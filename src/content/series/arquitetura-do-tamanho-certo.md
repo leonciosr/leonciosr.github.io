@@ -20,6 +20,7 @@ items:
   - title: 'Assíncrono com pouco dinheiro, parte 2: Redis, SQS e a hora do Kafka'
     level: S+
     summary: A escada das filas, quanto custa cada degrau e os sinais para subir.
+    slug: assincrono-com-pouco-dinheiro-parte-2
   - title: 'Postgres para quase tudo: busca, vetores e cache'
     level: S+
     summary: Um banco para operar, o teto de cada função e quando trocar.

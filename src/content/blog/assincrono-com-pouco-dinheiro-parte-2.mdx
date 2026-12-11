@@ -1,0 +1,260 @@
+---
+title: 'Assíncrono com pouco dinheiro, parte 2: Redis, SQS e a hora do Kafka'
+description: 'A escada das filas para um time pequeno: o que cada degrau acima do Postgres compra e tira (o COMMIT único, o disco, a confirmação por mensagem), quanto custa por mês em us-east-1 e em São Paulo com preços de dezembro de 2026, quem fica de plantão e o sinal medido para subir, pular ou descer um degrau.'
+date: 2026-12-11
+tags: ['Mensageria', 'Arquitetura', 'Custo']
+series: arquitetura-do-tamanho-certo
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Volte ao time de três pessoas da [parte 1](/blog/fila-no-postgres/), o da rede de lojas pequena. Imagine que, alguns meses depois, o painel mostra um dos sinais de troca daquele artigo: um relatório mensal de outro time segura uma transação aberta por quarenta minutos no mesmo banco, e a idade da tarefa mais antiga sobe de segundos para minutos. Ao mesmo tempo, o time financeiro pediu para receber cada pedido confirmado, e o de marketing quer o mesmo. Alguém propõe Redis, "porque já temos um para cache". Alguém propõe SQS. E alguém propõe Kafka, "para não precisar trocar de novo". O exemplo é hipotético.
+
+A parte 1 terminou no primeiro degrau, com a tese de que a vantagem real da fila no Postgres é o `COMMIT` único e de que o sinal de troca é o isolamento, não a vazão. Esta parte começa onde aqueles sinais terminam: o time decidiu sair. Para onde?
+
+A resposta intuitiva organiza a escada por volume e preço: Postgres para pouco, Redis para mais, SQS para mais ainda, Kafka para muito. Para um time pequeno, em dezembro de 2026, essa régua não serve. Com um milhão de tarefas por dia, quase todas as opções de fila custam entre uns 3 e uns 200 dólares por mês (as contas estão no fim). O que separa os degraus não é a fatura; é o que cada um tira de você. Sair do Postgres tira o `COMMIT` único e cobra uma outbox (a tabela de saída, gravada no mesmo `COMMIT` que o dado, de onde um processo publica depois). O Redis em memória tira o disco. O Kafka tira a confirmação por mensagem. A tese sai daí, em três partes: **o degrau mais caro, em conceitos e não em dinheiro, é o primeiro passo para fora do banco, porque é ele que cobra a outbox; o Redis em memória não é um degrau acima, é um desvio para o lado; e o Kafka só se justifica quando o problema muda de natureza (um fato que muitos querem ler e reler), não quando ele cresce.**
+
+O detalhe de cada produto está em outros artigos da série de mensageria e da de Redis (a lista está no fim). Aqui o recorte é um time pequeno, uma fila de tarefas, pouco dinheiro e a pergunta de quando e para onde subir.
+
+## A escada, com o que cada degrau tira
+
+Para ver a escada inteira de uma vez, vale acompanhar a mesma carga subindo: o pedido que gera uma tarefa. Em cada degrau, repare no que aparece de novo no desenho e em quem passa a ser responsável por quê.
+
+<StepDiagram
+  caption="A mesma carga subindo a escada: o primeiro passo para fora do banco cria a outbox e o relé; depois disso, trocar de broker é trocar o relé; no fim, o desenho híbrido deixa cada tarefa onde ela nasce."
+  steps={[
+    { title: 'Degrau 1: um COMMIT', text: 'O pedido e a tarefa entram na mesma transação, na tabela jobs. Os workers leem a tabela. Nenhuma peça nova, nenhum conceito novo.' },
+    { title: 'Sair do banco cobra a outbox', text: 'Para a tarefa ir a um Redis, a tabela vira outbox: o registro do que precisa ser publicado, gravado no mesmo COMMIT. Um relé a lê e publica. O acúmulo de uma noite ruim agora mora na memória.' },
+    { title: 'Trocar o broker é trocar o relé', text: 'Com a outbox no lugar, ir do Redis para o SQS muda o relé e os consumidores, não o código que grava o pedido. O acúmulo vai para disco, e a fila de mensagens mortas vira configuração.' },
+    { title: 'Kafka: o log', text: 'O relé publica num tópico. Vários grupos leem o mesmo fato e podem reler o passado. Em troca, retentativa e quarentena por mensagem viram código do consumidor, e a mensagem que falha segura a partição.' },
+    { title: 'O híbrido: a tarefa mora onde nasce', text: 'As tarefas que nascem com o pedido ficam na tabela jobs, com workers próprios. Só os fatos que vários sistemas querem saem pela outbox para um tópico com uma fila por leitor.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 290" role="img" aria-label="À esquerda, a aplicação grava no Postgres, que tem as tabelas orders, jobs e outbox, todas no mesmo COMMIT. No primeiro passo, workers de tarefa leem a tabela jobs. A partir do segundo, a tabela outbox é lida por um relé que publica num broker, e consumidores leem do broker; o broker é Redis no segundo passo, SQS no terceiro, Kafka no quarto. No estado final, híbrido, a tabela jobs volta a alimentar os workers de tarefa e a outbox alimenta, pelo relé, um SNS com uma fila SQS por leitor.">
+    <defs>
+      <marker id="dg-arrow-escada-filas" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="10" y="118" width="100" height="44" rx="6" />
+    <text class="dg-text" x="60" y="145" text-anchor="middle">Aplicação</text>
+    <path class="dg-line" d="M110 140 L146 140" marker-end="url(#dg-arrow-escada-filas)" />
+
+    <rect class="dg-box dg-box--ghost" x="150" y="30" width="190" height="250" rx="6" />
+    <text class="dg-text dg-text--soft" x="245" y="54" text-anchor="middle">Postgres</text>
+    <rect class="dg-box" x="166" y="70" width="158" height="34" rx="4" />
+    <text class="dg-text dg-text--mono" x="180" y="92">orders</text>
+
+    <g data-to="1">
+      <rect class="dg-box" x="166" y="118" width="158" height="34" rx="4" />
+      <text class="dg-text dg-text--mono" x="180" y="140">jobs</text>
+      <path class="dg-line" d="M324 135 L410 135 L410 62 L486 62" marker-end="url(#dg-arrow-escada-filas)" />
+      <rect class="dg-box dg-box--solid" x="490" y="40" width="180" height="44" rx="6" />
+      <text class="dg-text dg-text--on" x="580" y="67" text-anchor="middle">workers de tarefa</text>
+    </g>
+
+    <g data-from="2">
+      <rect class="dg-box" x="166" y="166" width="158" height="34" rx="4" />
+      <text class="dg-text dg-text--mono" x="180" y="188">outbox</text>
+      <path class="dg-line" d="M324 183 L366 183" marker-end="url(#dg-arrow-escada-filas)" />
+      <rect class="dg-box" x="370" y="161" width="100" height="44" rx="6" />
+      <text class="dg-text" x="420" y="188" text-anchor="middle">relé</text>
+      <path class="dg-line" d="M470 183 L486 183" marker-end="url(#dg-arrow-escada-filas)" />
+      <rect class="dg-box dg-box--solid" x="490" y="150" width="180" height="64" rx="6" />
+      <path class="dg-line" d="M580 214 L580 230" marker-end="url(#dg-arrow-escada-filas)" />
+      <rect class="dg-box" x="490" y="234" width="180" height="44" rx="6" />
+    </g>
+
+    <g data-from="2" data-to="2">
+      <text class="dg-text dg-text--on" x="580" y="176" text-anchor="middle">Redis</text>
+      <text class="dg-text dg-text--on" x="580" y="200" text-anchor="middle">acúmulo na memória</text>
+      <text class="dg-text" x="580" y="261" text-anchor="middle">consumidores</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text dg-text--on" x="580" y="176" text-anchor="middle">SQS</text>
+      <text class="dg-text dg-text--on" x="580" y="200" text-anchor="middle">disco, DLQ pronta</text>
+      <text class="dg-text" x="580" y="261" text-anchor="middle">consumidores</text>
+    </g>
+    <g data-from="4" data-to="4">
+      <text class="dg-text dg-text--on" x="580" y="176" text-anchor="middle">Kafka</text>
+      <text class="dg-text dg-text--on" x="580" y="200" text-anchor="middle">log com partições</text>
+      <text class="dg-text" x="580" y="261" text-anchor="middle">DLQ no consumidor</text>
+    </g>
+    <g data-from="5">
+      <rect class="dg-box" x="166" y="118" width="158" height="34" rx="4" />
+      <text class="dg-text dg-text--mono" x="180" y="140">jobs</text>
+      <path class="dg-line" d="M324 135 L410 135 L410 62 L486 62" marker-end="url(#dg-arrow-escada-filas)" />
+      <rect class="dg-box dg-box--solid" x="490" y="40" width="180" height="44" rx="6" />
+      <text class="dg-text dg-text--on" x="580" y="67" text-anchor="middle">workers de tarefa</text>
+      <text class="dg-text dg-text--on" x="580" y="176" text-anchor="middle">SNS + filas SQS</text>
+      <text class="dg-text dg-text--on" x="580" y="200" text-anchor="middle">uma fila por leitor</text>
+      <text class="dg-text" x="580" y="261" text-anchor="middle">vários leitores</text>
+    </g>
+
+    <text class="dg-text dg-text--soft" x="245" y="236" text-anchor="middle">tudo no mesmo</text>
+    <text class="dg-text dg-text--soft" x="245" y="256" text-anchor="middle">COMMIT</text>
+  </svg>
+</StepDiagram>
+
+O desenho deixa de fora um degrau que a parte 1 já tinha indicado e que é o mais barato de todos para o problema da abertura: **um Postgres só da fila**. A biblioteca, os conceitos e o painel continuam os mesmos; o que muda é que a fila deixa de dividir o banco com o relatório do outro time. Ele resolve o isolamento, não a necessidade de vários leitores, e cobra o mesmo pedágio de qualquer saída do banco principal: perde o `COMMIT` único. É o que a 37signals faz no HEY, com a fila num banco só dela.
+
+## O primeiro passo para fora do banco é o mais caro
+
+Comece pelo que quase todo debate de "Redis ou SQS" esquece. Enquanto a fila mora no banco do produto, a tarefa nasce no mesmo `COMMIT` que o pedido. No dia em que ela passa a morar em qualquer outro lugar (outro Postgres, um Redis, o SQS), são duas escritas em dois sistemas, e o artigo sobre [outbox e CDC](/blog/outbox-e-cdc/) mostra o que acontece entre elas: gravar o pedido e cair antes de enfileirar perde a tarefa; enfileirar antes e o `COMMIT` falhar fabrica uma tarefa para um pedido que não existe.
+
+A saída honesta é a outbox, com um relé que a lê e publica no destino (no caso do Postgres só da fila, o relé copia da outbox do banco principal para o banco da fila). Repare: **a escrita não sai do banco.** A outbox recebe um `INSERT` por tarefa e um `DELETE` quando o relé publica; sem reserva nem retentativa, gira menos que a fila, mas continua sendo uma tabela quente sujeita à mesma transação longa que motivou a troca. Não prometa ao time que o problema da parte 1 vai sumir.
+
+O atalho de enfileirar só depois do `COMMIT` (o Active Job faz isso desde o Rails 7.2, com `enqueue_after_transaction_commit`) elimina a tarefa fantasma, mas não a perdida: o processo pode cair entre o `COMMIT` e o envio. Para um e-mail de boas-vindas, pode bastar, com uma varredura que procura pedidos sem tarefa; para a nota fiscal, eu não aceitaria. Decida por tarefa, por escrito.
+
+Agora a parte boa, que é o motivo de eu chamar este de o degrau mais caro e não de o pior. **Depois que a outbox existe, os degraus seguintes ficam mais baratos de subir e de descer.** O código que grava o pedido conhece só a outbox; só o relé conhece o broker. Trocar Redis por SQS vira trocar o relé e os consumidores, com um período em que o relé publica nos dois. Ir para o Kafka pede mais (os consumidores mudam de modelo, como a seção do Kafka mostra), mas continua sem tocar no código do pedido. O primeiro passo compra a porta aberta para os outros.
+
+## Redis: um desvio para o lado
+
+O Redis costuma aparecer como o segundo degrau porque muitas vezes ele já está lá, como cache, e porque as bibliotecas de fila mais populares de algumas linguagens rodam sobre ele: BullMQ no Node, Sidekiq no Ruby, RQ e Celery no Python. É um caminho legítimo. Só não é, na forma em que quase todo mundo o usa, um degrau acima.
+
+**O que você ganha.** Latência de milissegundos para pegar uma tarefa, primitivas que o banco não tem prontas (prioridade, limite de taxa por cliente, tarefas atrasadas com muita rotatividade sem inchar tabela nenhuma) e, principalmente, a biblioteca que o seu ecossistema já usa, com painel, documentação e gente que conhece. A Woovi, uma fintech brasileira de Pix, descreveu em 2023 que [usava o Bull para os jobs](https://dev.to/woovi/the-right-decisions-can-simplify-and-make-it-easier-to-scale-1mg9) (uma biblioteca de filas de Node que roda sobre Redis), com retentativa e limite por fila, e eventos lidos do próprio banco em vez de um broker: um time que não começou pelo Kafka.
+
+**O que você perde.** O disco como lugar do acúmulo, e com ele a tranquilidade de deixar um consumidor parado. O [artigo sobre filas no Redis](/blog/redis-filas/) faz a conta e conta os incidentes, como o do GitLab em maio de 2026. Perde também o `COMMIT` único, como em qualquer passo para fora do banco, e, conforme a biblioteca, perde tarefas: o Sidekiq aberto perde o job se o processo morrer no meio, e a recuperação vem no Sidekiq Pro, que custa [US$ 99 por mês](https://sidekiq.org/wiki/Build-vs-Buy). Para um time Rails, essa linha costuma ser maior que a da instância.
+
+**Quanto custa.** Uma instância dedicada à fila, nunca a mesma do cache, com uma réplica para o failover (a promoção automática da réplica quando o primário cai). No ElastiCache com Valkey (o fork aberto do Redis que a AWS oferece), pelos arquivos oficiais de preço publicados em 10 de dezembro de 2026 ([us-east-1](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/us-east-1/index.csv) e [São Paulo](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/sa-east-1/index.csv)), um par de `cache.t4g.micro` (0,5 GiB) custa uns US$ 19 por mês em us-east-1 e uns US$ 35 em São Paulo; um par de `cache.t4g.medium` (3,09 GiB), uns US$ 76 e uns US$ 142. Em São Paulo, os nós custam perto do dobro. Fora da AWS, o [Upstash](https://upstash.com/pricing/redis) tem plano fixo a partir de US$ 10 por mês; no plano por uso (US$ 0,20 por 100 mil comandos), a [página de integração com o BullMQ](https://upstash.com/docs/redis/integrations/bullmq) avisa que o BullMQ acessa o Redis mesmo sem atividade na fila e recomenda o plano fixo. Worker ocioso também gasta.
+
+**Quem opera.** Mesmo gerenciado, sobra para o time: a política de memória (`noeviction`, em que o Redis recusa escritas quando enche, em vez de apagar chaves), o alerta de memória medido em horas de consumidor parado, o ensaio de failover e a conferência de que a biblioteca entrega pelo menos uma vez e não "no máximo uma". E um limite que o preço acima esconde: o ElastiCache não oferece AOF (o arquivo em que o Redis registra cada escrita no disco). Nesses nós, a durabilidade é a réplica, que é assíncrona, mais snapshots periódicos; um failover pode perder as últimas escritas.
+
+**O sinal.** Para entrar: o Redis já existe em produção, a tarefa pode ser refeita (o registro do que aconteceu mora no banco) e a melhor biblioteca do seu ecossistema roda sobre ele. Para sair: o pior acúmulo plausível não cabe na memória com folga, ou uma tarefa perdida passou a ter dono reclamando. No par de `t4g.medium`, com tarefas de 2 KB, a memória útil (descontados os 25% que o ElastiCache reserva) aguenta umas três horas de consumidor parado no pico de 100 por segundo, ou pouco mais de um dia no ritmo médio, sem contar a sobrecarga da biblioteca. Se o time leva mais que isso para corrigir um consumidor quebrado, a fila está no lugar errado.
+
+Por que desvio e não degrau? O Redis em memória com réplica resolve o isolamento trocando um risco conhecido (o banco inchado) por outro (a memória cheia e o failover que perde escritas), sem ganhar disco nem escala gerenciada (a quarentena existe nas bibliotecas, não no servidor). O recorte importa, porque há Redis que grava em disco. O Upstash diz [persistir toda escrita em memória e em armazenamento de bloco](https://upstash.com/docs/redis/features/durability). E desde junho de 2026 o ElastiCache tem um [modo durável](https://aws.amazon.com/about-aws/whats-new/2026/06/durability-amazon-elasticache) que grava num log de transações em mais de uma zona, mas com [condições](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Durability.Limitations.html): Valkey 9.0 ou mais novo, modo cluster ligado (o que obriga as bibliotecas de fila a usar *hash tags*, as chaves que caem no mesmo pedaço do cluster), réplica em outra zona e nada de nós T4g. O menor par elegível, dois `cache.m7g.large` com a escrita síncrona, sai por uns US$ 218 por mês em us-east-1 e uns US$ 310 em São Paulo, pelo mesmo arquivo de preços. O MemoryDB, o Redis durável mais antigo da AWS, é outra opção, cujo preço eu não conferi. Com eles, o Redis vira um degrau de verdade, mais caro que o SQS e com mais conceitos. E a descida existe: a 37signals [trocou o Resque, sobre Redis, por uma fila em banco relacional](https://dev.37signals.com/introducing-solid-queue/), citando os desafios de operar e escalar a pilha de jobs sobre Redis.
+
+## SQS: o degrau que a maioria dos times pequenos deveria subir
+
+**O que você ganha.** O acúmulo mora em disco, na conta da AWS, por 4 dias por padrão e até 14. A reserva com prazo da parte 1 vira o tempo de visibilidade, a quarentena vira uma fila de mensagens mortas (DLQ) com contagem de tentativas e redrive (o reenvio de volta à fila de origem) prontos, e a escala é problema de outra empresa. Consumidores em qualquer lugar leem sem acesso ao seu banco. E há recursos caros de construir bem, como as filas justas (*fair queues*), que impedem um cliente barulhento de atrasar os outros, por US$ 0,10 por milhão a mais.
+
+**O que você perde.** O `COMMIT` único (a outbox da seção anterior), a latência de milissegundos, as consultas (uma tarefa presa não se investiga com um `SELECT`; investiga-se pela DLQ e pelos atributos da mensagem) e qualquer releitura: o que foi consumido some, e o que não foi some em no máximo 14 dias. Recursos e cotas estão no [artigo sobre SQS, SNS e EventBridge](/blog/sqs-sns-e-eventbridge/).
+
+**Quanto custa.** Pelos arquivos oficiais de preço do SQS publicados em 10 de dezembro de 2026 ([us-east-1](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSQueueService/current/us-east-1/index.csv) e [São Paulo](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSQueueService/current/sa-east-1/index.csv)), a fila Standard custa US$ 0,40 por milhão de requisições, com o primeiro milhão do mês grátis, **e o preço é o mesmo nas duas regiões**. Aqui, estar no Brasil não encarece a fila. Cada tarefa custa três requisições (enviar, receber, apagar). Com um milhão de tarefas por dia, dá uns US$ 36 por mês sem lote e uns US$ 14 com lote de 10 no consumo, como a parte 1 calculou; se o relé também publica em lotes de 10, a conta cai para uns US$ 3. No Google Cloud, o equivalente para tarefas é o [Cloud Tasks](https://cloud.google.com/tasks/pricing), que cobra US$ 0,40 por milhão de operações depois do primeiro milhão, contando a criação e cada tentativa de entrega por push (o Cloud Tasks chama o seu endpoint HTTP, em vez de você buscar a tarefa): perto de US$ 24 no mesmo volume, sem retentativas.
+
+**Quem opera.** A AWS opera a fila. O time fica com o relé, o tempo de visibilidade acima do processamento mais lento, o alarme na DLQ e na idade da mensagem mais antiga, as permissões, um alerta de gasto e consumidores que aguentam repetição. Poucos conceitos novos, quase todos parentes dos da parte 1.
+
+**O sinal para o próximo degrau.** Não é volume, que no SQS muda só a fatura; é o modelo. O primeiro aviso é o segundo leitor do mesmo fato (o financeiro e o marketing da abertura), e ainda não é Kafka: é o SNS (o serviço de publicação e assinatura da AWS: uma mensagem entra e cada fila inscrita recebe uma cópia) na frente de uma fila SQS por leitor. O Kafka entra quando os leitores passam de um punhado e reler o passado vira rotina.
+
+## Kafka: quando o problema muda de natureza
+
+Aqui está o dado que mais contradiz a intuição: **o Kafka gerenciado de entrada não é caro.** O [Confluent Cloud](https://www.confluent.io/confluent-cloud/pricing/) no plano Basic, conferido em 11 de dezembro de 2026, não cobra o primeiro eCKU (a unidade de capacidade da Confluent), cobra US$ 0,05 por GB que entra e que sai e US$ 0,08 por GB-mês guardado. Um milhão de tarefas de 2 KB por dia, lidas por um grupo, com uma semana de retenção, ficam perto de US$ 7 por mês, se o primeiro eCKU der conta e se o armazenamento for cobrado sem contar as réplicas (a página não diz). O [Aiven](https://aiven.io/pricing/kafka) Developer custa US$ 35 por mês fixos, até 1 MB/s e três dias de retenção. A fatura deixou de ser a barreira.
+
+**O que você ganha.** Releitura (cada grupo guarda a sua posição, e voltar uma semana é movê-la, como a [parte 2 sobre Kafka](/blog/kafka-parte-2-retencao-compactacao-e-share-groups/) mostra), muitos leitores do mesmo fato pelo preço da leitura, ordem por chave com vazão alta e o ecossistema (captura de mudanças do banco, processamento de fluxo), muitas vezes o motivo real.
+
+**O que você perde.** A confirmação por mensagem. O Kafka confirma posição por partição; uma mensagem que falha segura as de trás na mesma partição, e retentativa com espera, quarentena e "pular esta e seguir" viram código do consumidor, como a [parte 1 sobre Kafka](/blog/kafka-parte-1-log-e-consumer-groups/) explica. Por isso, subir do SQS para o Kafka é trocar o relé **e reescrever os consumidores**. Perde também a simplicidade: partições, chaves, grupos, rebalanceamento, atraso (*lag*, a distância entre o que foi publicado e o que o grupo já leu), retenção. E a outbox continua lá.
+
+**Quanto custa, fora a entrada.** O Basic tem SLA de 99,5% (umas 3 horas e meia de indisponibilidade por mês); o Standard, com 99,9% ou mais, começa perto de US$ 385. Os dois só aceitam conexão pela internet pública: [rede privada](https://docs.confluent.io/cloud/current/networking/overview.html) é dos planos Enterprise e Dedicated. Na AWS, pelos arquivos oficiais do MSK publicados em 7 de dezembro de 2026 ([us-east-1](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonMSK/current/us-east-1/index.csv) e [São Paulo](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonMSK/current/sa-east-1/index.csv)), o MSK Serverless cobra US$ 0,75 por hora de cluster em us-east-1 e US$ 1,195 em São Paulo: uns US$ 550 e uns US$ 870 por mês só para existir. No MSK provisionado, três brokers `kafka.t3.small` saem por uns US$ 100 e uns US$ 160, mais o disco. A AWS [indica os T3](https://docs.aws.amazon.com/msk/latest/developerguide/broker-instance-sizes.html) para desenvolvimento, testes e cargas de baixa vazão com picos ocasionais, pede uma prova de conceito antes de usá-los em produção e recomenda M7g ou M5 para cargas de produção maiores. Nesta carga (uns 24 KB/s), o T3 é candidato legítimo; três `kafka.m7g.large` (uns US$ 447 e 712) são o preço do conselho conservador. Confluent e Aiven não publicam o preço de São Paulo.
+
+E há o risco de fornecedor no degrau barato. A Upstash vendia um Kafka *serverless* barato e [anunciou em setembro de 2024 o fim do produto](https://upstash.com/blog/workflow-kafka), com seis meses de suporte. Um plano de entrada é um produto que o fornecedor pode reprecificar ou tirar; com a outbox e a interface sua na frente, isso vira uma migração planejada, com prazo, e não de emergência.
+
+**Quem opera.** Mesmo gerenciado, alguém do time precisa ler o atraso de um grupo, escolher a chave de partição, entender um rebalanceamento e escrever a DLQ. Se ninguém sabe, o primeiro incidente ensina, de madrugada.
+
+**O sinal.** Um dos quatro ganhos acima ficou real; "processar algo depois" não é nenhum deles. Em número, os gatilhos que o [artigo sobre o broker](/blog/como-escolher-o-broker/) propõe: o quarto leitor do mesmo fato, ou o segundo reprocessamento no mesmo trimestre. E um de gente: alguém do time que aceita o alerta de atraso do grupo, com tempo reservado para isso.
+
+## Pular degraus
+
+A escada é uma ordem de preferência, não um caminho obrigatório. Três situações justificam pular.
+
+**O sistema já é serverless na AWS.** Se o código roda em Lambda, não há onde morar um worker de longa duração consultando o Postgres. A integração nativa da [Lambda com o SQS](https://docs.aws.amazon.com/lambda/latest/dg/with-sqs.html) faz o *polling* (a consulta periódica à fila), entrega em lotes, apaga as mensagens quando a função termina sem erro e [escala sozinha](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-scaling.html), começando com cinco invocações simultâneas e acrescentando até 300 por minuto. O worker vem de graça. Três notas: se uma mensagem do lote falha, o lote inteiro volta para a fila, a menos que a função devolva a lista das que falharam (a resposta parcial de lote), e sem isso nove mensagens boas rodam de novo por causa de uma ruim; as consultas do poller são cobradas como requisições do SQS (centavos com a fila parada); e, se o dado mora num Postgres, a outbox continua necessária.
+
+**A tarefa não nasce no banco.** Webhooks de um parceiro que chegam em rajadas, eventos de outro sistema, arquivos que caem num bucket. Não há `COMMIT` para compartilhar, então a vantagem principal da fila no Postgres não existe, e guardar a rajada no banco só soma escrita. Uma fila gerenciada absorve o pico, e o worker grava no banco no ritmo que o banco aguenta.
+
+**O Kafka já existe e tem dono.** Se um time de plataforma já opera Kafka, um tópico novo custa pouco; a pergunta vira se a tarefa precisa de confirmação por mensagem. O caminho inverso, adotar Kafka para um time de três pessoas porque um dia talvez precise, não se justifica.
+
+## Descer um degrau
+
+Descer é tão legítimo quanto subir, e os sinais são o espelho dos de subida: **o degrau de cima cobra plantão por uma capacidade que ninguém usa.**
+
+- Um tópico Kafka com um grupo só, que ninguém relê e cujo atraso nunca passa de segundos, é uma fila cara. O [artigo sobre o broker](/blog/como-escolher-o-broker/) chama isso de pagar um log para ter uma fila.
+- Uma fila no Redis em memória que já perdeu tarefas com dono está pedindo disco.
+- Uma fila SQS com outbox num sistema em que todas as tarefas nascem no banco, com o banco folgado, pode voltar para o Postgres e apagar o relé; se a transação longa que motivou a subida hoje tem `transaction_timeout`, o motivo pode ter ido embora.
+
+Descer devolve carga ao banco e tira o caminho de quem enfileirava de fora; faça a conta da parte 1 antes. A mecânica é a de qualquer migração: a interface sua na frente (`enqueue(queue, payload, { tx })`), os dois lados recebendo por um tempo, consumidores idempotentes e a fila antiga drenada até zero antes de ser desligada.
+
+Na pesquisa para este artigo não apareceu um relato público e verificável de time pequeno que tenha descido do Kafka para o SQS, nem um que tenha subido do Postgres para o SQS por um sinal medido. Os casos de descida verificados são de empresas maduras, como a 37signals. Trate o que está acima como raciocínio, não como estatística.
+
+## O híbrido: a tarefa mora onde nasce
+
+O desenho que eu acho mais subestimado para time pequeno não é nenhum degrau: é ficar em dois ao mesmo tempo, com uma regra simples para decidir onde cada tarefa mora.
+
+**Nasce com uma mudança no banco e tem um único executor?** Fica na fila do Postgres. O e-mail de confirmação, a nota fiscal, o aviso ao estoque da loja da abertura: nascem no `COMMIT` do pedido, e é ali que a garantia vale mais.
+
+**É um fato que vários sistemas querem saber?** Sai pela outbox para o SNS com uma fila SQS por leitor. "Pedido confirmado", que o financeiro e o marketing pediram, é isso.
+
+**Nasce fora do banco?** Entra direto numa fila gerenciada, e o worker grava no banco no próprio ritmo.
+
+Duas ressalvas. A primeira: o híbrido responde ao segundo leitor de um fato, não ao sinal de isolamento. Com `jobs` e `outbox` no mesmo banco, a transação longa do relatório continua segurando as duas. Se `transaction_timeout` e uma réplica para o relatório resolvem (e só se o time puder impô-los ao outro time), o híbrido basta; se não, as tarefas transacionais saem do banco principal, para o Postgres só da fila ou para uma fila gerenciada, com outbox. A segunda: rodar o relé como job na mesma fila do Postgres é o mais simples, mas, se a fila trava, o relé trava junto e os fatos atrasam também. Para fatos que não podem esperar, rode o relé como um laço próprio, fora da fila, com alerta na idade da linha mais antiga da outbox.
+
+E o híbrido tem dois lugares onde uma tarefa pode estar presa: só funciona com a idade da mensagem mais antiga das duas filas lado a lado no painel, como defende o artigo sobre [observar sistemas assíncronos](/blog/observar-sistemas-assincronos/), e com a regra escrita. Sem ela, cada pessoa enfileira onde lembra.
+
+## Quando usar e quando evitar
+
+**Postgres, no banco do produto ou num só da fila:** enquanto as tarefas nascerem no banco; o banco separado quando o problema for isolamento. Evite como lugar de fatos que muitos leem.
+
+**Redis em memória:** quando ele já existe e a tarefa é refazível, numa instância dedicada, com `noeviction`, réplica e snapshots, sabendo que a replicação é assíncrona. Evite como único registro de algo que aconteceu e com cobrança por comando e workers ociosos.
+
+**SQS ou Cloud Tasks:** quando a tarefa nasce fora do banco, o sistema é serverless ou o time não quer operar um segundo banco. Evite para reler o passado.
+
+**Kafka gerenciado:** quando um dos quatro motivos do log é real e alguém do time aceita o plantão do atraso. Evite para tarefas com um executor e como seguro contra um crescimento que ainda não chegou.
+
+## Como falha em produção
+
+**Subir sem outbox.** O modo de falha mais comum, e silencioso: o código chama `sendMessage` depois do `INSERT`, os testes passam, e a cada deploy ou erro de rede entre as duas escritas some uma tarefa ou nasce uma fantasma. Ninguém liga o sintoma (cliente sem nota fiscal, de vez em quando) à causa; só a reconciliação com o banco mostra.
+
+**A fatura que cresce por um motivo que ninguém olhou.** Workers ociosos num Redis cobrado por comando. Muitas filas com consumidores em espera curta (as consultas que voltam vazias também são cobradas, e sem a espera longa de 20 segundos elas se multiplicam). O envio do mesmo fato a cada leitor numa cópia própria, que começa com dois leitores e dois anos depois tem oito, sem ninguém refazer a conta. Alerta de gasto é a primeira configuração de qualquer degrau pago por uso.
+
+**O degrau barato que some ou muda.** O Kafka *serverless* da Upstash foi descontinuado; planos de entrada têm limites (três dias de retenção no Aiven Developer, SLA de 99,5% e só rede pública no Confluent Basic) que só aparecem quando você precisa deles. Leia os limites do plano antes de depender dele.
+
+**Migrar sem drenar.** A fila antiga é desligada com tarefas dentro.
+
+## Do tamanho do seu problema
+
+Os dois cenários hipotéticos da parte 1: a **loja pequena**, com 10 mil tarefas por dia, e o **sistema médio**, com 1 milhão por dia (12 por segundo em média, 100 no pico). Tarefas de 2 KB, um leitor por tarefa. Preços mensais em dólar, dos arquivos oficiais da AWS de 7 a 11 de dezembro de 2026 e das páginas dos fornecedores em 11 de dezembro, com meses de 730 horas. Ordens de grandeza, não orçamento.
+
+| Degrau | Loja pequena: us-east-1 / São Paulo | Sistema médio: us-east-1 / São Paulo | O que entra no plantão | Sinal para sair dele |
+|---|---|---|---|---|
+| Fila no Postgres do produto | Zero / zero | Zero, ou uns 150 / 120 se a fila exigir subir de `db.t4g.medium` para `db.m7g.large`, os dois com réplica em outra zona | Nada novo: os cinco números da parte 1 no painel | Isolamento; tarefa que nasce fora do banco; segundo leitor do mesmo fato |
+| Postgres só da fila (RDS com réplica em outra zona) | Uns 47 / 100 (`db.t4g.small`) | Uns 94 / 200 (`db.t4g.medium`) | Outbox e relé; um segundo banco para atualizar e vigiar | Vários leitores; o time não quer operar dois bancos |
+| Redis em memória (ElastiCache Valkey, primário e réplica) | Uns 19 / 35 (`t4g.micro`) | Uns 76 / 142 (`t4g.medium`) | Outbox e relé; memória em horas de acúmulo; réplica assíncrona e snapshots, sem AOF; failover; garantia da biblioteca (Sidekiq Pro: mais 99) | O acúmulo plausível não cabe na memória; tarefa perdida com dono |
+| Redis durável (ElastiCache, escrita síncrona) | Uns 218 / 310 (par de `m7g.large`) | O mesmo | O de cima, mais modo cluster e *hash tags* | Os mesmos do SQS, pagando mais |
+| SQS Standard | Perto de zero / perto de zero | Uns 14 com lote no consumo, 36 sem lote, 3 com lote também no envio; igual nas duas regiões | Outbox e relé; DLQ com alarme e dono; tempo de visibilidade; alerta de gasto | Muitos leitores do mesmo fato e releitura como rotina |
+| Cloud Tasks (Google Cloud) | Zero (dentro do milhão grátis) | Uns 24, sem retentativas | Outbox; endpoint HTTP que recebe a tarefa; limites de taxa da fila | O mesmo do SQS |
+| Kafka de entrada (Confluent Basic) | Perto de zero | Perto de 7, se o eCKU grátis der conta; São Paulo não publicado | Partições, chaves, grupos, atraso, DLQ no consumidor; SLA de 99,5%; só rede pública | SLA maior (Standard, perto de 385); rede privada só em Enterprise ou Dedicated |
+| Kafka de entrada (Aiven Developer) | 35 | 35 (até 1 MB/s, 3 dias de retenção) | O mesmo; SLA de 99% | Retenção ou vazão acima do plano (Professional, a partir de 180) |
+| MSK Serverless | Uns 555 / 885 | Uns 565 / 900 | Os conceitos do Kafka; a AWS opera os brokers | Vazão sustentada alta, quando brokers provisionados saem mais baratos |
+
+As contas que não são leitura direta. Postgres do produto: a diferença de hora entre as duas instâncias Multi-AZ (US$ 0,129 para 0,337 em us-east-1; 0,275 para 0,442 em São Paulo, arquivos do RDS de 11 de dezembro). Postgres só da fila: a instância Multi-AZ inteira, sem disco. Redis durável: dois `cache.m7g.large` com a taxa de escrita síncrona (US$ 0,1264 mais 0,0228 por hora em us-east-1; 0,18 mais 0,0324 em São Paulo). SQS: três requisições por tarefa, 90 milhões menos o milhão grátis; 36 milhões com lote no consumo; 9 milhões com lote também no envio. Cloud Tasks: criar e entregar, 60 milhões. Confluent: 120 GB trafegados e uns 14 GB guardados. MSK Serverless: horas de cluster, 6 partições, tráfego e uma semana guardada.
+
+Três leituras da tabela.
+
+**O dinheiro quase não decide.** Tirando o MSK Serverless, o Redis durável e o Sidekiq Pro, os degraus do sistema médio cabem entre uns 3 e uns 200 dólares por mês, e o Kafka de entrada fica na mesma faixa do SQS.
+
+**O plantão decide.** Ele cresce em degraus: nada novo no primeiro; um segundo banco no Postgres só da fila; outbox e um punhado de conceitos no SQS; outbox e o vocabulário inteiro do log no Kafka. O Redis em memória fica de lado: conceitos de memória e failover que não levam a lugar nenhum acima.
+
+**São Paulo pesa onde há máquina, não onde há requisição.** SQS e Cloud Tasks custam o mesmo. ElastiCache, RDS e MSK custam de 30% a 90% a mais (as `db.t4g` com réplica em outra zona, no RDS, passam do dobro). Para um time no Brasil com pouco dinheiro, é mais um motivo a favor do degrau cobrado por requisição.
+
+**A escolha que eu faria**, para um time de três pessoas na AWS: fila no Postgres enquanto o banco aguentar. Ao segundo leitor de um fato, o híbrido (Postgres para o transacional, outbox para SNS com SQS para os fatos). Ao primeiro sinal de isolamento que `transaction_timeout` e uma réplica não resolvem, tirar as tarefas do banco principal: um Postgres só da fila, se o time aceita operar um segundo banco, ou o SQS com outbox, se não. Kafka gerenciado só quando os gatilhos do log aparecerem e alguém do time aceitar o atraso como alerta seu. Redis em memória só se ele já estiver lá e a tarefa puder ser refeita.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho em que alguém propõe subir a fila de degrau, eu levaria quatro perguntas.
+
+**Qual sinal, medido, motivou a troca?** "Vai crescer" não é sinal. A idade da tarefa subindo durante o relatório é isolamento: resolva o relatório ou dê à fila um banco próprio. O segundo leitor de um fato é modelo: um tópico. Pedem degraus diferentes.
+
+**Onde mora a garantia do `COMMIT` depois da troca?** Peça para ver a outbox, ou a decisão escrita de aceitar a perda para aquela tarefa, com a varredura que a cobre. "Enfileiramos depois do commit" não é resposta para a tarefa que importa.
+
+**O que o degrau novo tira, e quem sente?** O `COMMIT` único, o disco, as consultas, a confirmação por mensagem: para cada perda, quem percebe primeiro e o que faz. Sem resposta, o degrau está sendo escolhido pelo que dá, não pelo que tira.
+
+**Quem acorda, com que alerta?** Um nome por fila, e o alerta escrito: idade da mensagem mais antiga, tamanho da DLQ, memória em horas no Redis, atraso por grupo no Kafka, gasto do mês. O degrau que ninguém opera não é barato; só ainda não mandou a conta.
+
+Para um time pequeno, na minha leitura, a resposta mais frequente a essas perguntas é menos escada do que se imagina: um degrau só acima do Postgres do produto (um banco só da fila ou uma fila gerenciada), e um tópico para o que muitos leem. O Kafka chega quando o problema muda de natureza, e nesse dia, com a outbox e a interface no lugar, chegar até ele é trocar o relé e reescrever os consumidores, um de cada vez, sem tocar no código que grava o pedido.
+
+## Para aprofundar
+
+- Nesta série e nas vizinhas: [fila no Postgres](/blog/fila-no-postgres/), [outbox e CDC](/blog/outbox-e-cdc/), [como escolher o broker](/blog/como-escolher-o-broker/), [filas no Redis](/blog/redis-filas/), [SQS, SNS e EventBridge](/blog/sqs-sns-e-eventbridge/), [Kafka, parte 1](/blog/kafka-parte-1-log-e-consumer-groups/) e [parte 2](/blog/kafka-parte-2-retencao-compactacao-e-share-groups/), [quando não usar eventos](/blog/quando-nao-usar-eventos/) (a descida mais radical) e [a bazuca e o carro básico](/blog/a-bazuca-e-o-carro-basico/).
+- [Introducing Solid Queue](https://dev.37signals.com/introducing-solid-queue/), 37signals (2023). Uma descida do Redis para o banco, numa empresa com operação madura.
+- [Postgres vs Kafka for Event Queues](https://dagster.io/blog/skip-kafka-use-postgres-message-queue), Dagster (2022). Um time que ficou no Postgres para um log de eventos, pagou uma instância maior e escreveu os limites que o fariam mudar.
+- [Using Lambda with Amazon SQS](https://docs.aws.amazon.com/lambda/latest/dg/with-sqs.html), AWS. O caso mais comum de pular direto para a fila gerenciada.
