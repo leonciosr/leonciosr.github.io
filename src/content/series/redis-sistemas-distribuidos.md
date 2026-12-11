@@ -40,6 +40,7 @@ items:
   - title: O que o Redis promete quando cai
     level: S+
     summary: RDB, AOF, replicação assíncrona, WAIT e a janela de perda.
+    slug: redis-quando-cai
   - title: Cluster na prática
     level: S+
     summary: Hash slots, hash tags, chaves quentes e o que se perde ao escalar.

@@ -1,0 +1,356 @@
+---
+title: 'O que o Redis promete quando cai'
+description: 'O OK do Redis não é recibo de durabilidade. RDB, AOF, replicação assíncrona, WAIT e failover medidos em segundos de perda, o que os serviços gerenciados prometem em 2026 e como decidir, tipo de dado por tipo de dado, quanto se pode perder.'
+date: 2026-12-11
+tags: ['Redis', 'Sistemas Distribuídos']
+series: redis-sistemas-distribuidos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um programa de pontos de fidelidade. O saldo de cada cliente mora no Redis, porque a tela de resgate precisa responder rápido e o `DECRBY` (o comando que subtrai um valor de um número guardado numa chave) é atômico. O código está certo: o resgate desconta os pontos com um comando só, confere se o saldo ficou negativo e devolve se ficou. Numa madrugada, a máquina do primário (a instância que aceita escritas) morre. O Sentinel, o processo que vigia o Redis e promove uma réplica quando o primário some, faz o trabalho dele. Em menos de um minuto o sistema está de pé, os gráficos voltam ao verde e ninguém é acordado.
+
+Na semana seguinte, o atendimento recebe uma reclamação estranha: um cliente resgatou um vale-compras e, no dia seguinte, os pontos estavam lá de novo. Ele resgatou outra vez. Ninguém tinha mexido no código. O resgate recebeu `OK` do primário, o primário morreu antes de mandar aquela escrita para a réplica, e a réplica promovida nunca soube que os pontos tinham sido gastos.
+
+Esse é o caso que este artigo quer deixar familiar. O Redis não perdeu dados por defeito; ele fez exatamente o que a documentação diz que faz. O problema estava numa frase que quase todo time carrega sem dizer em voz alta: "se o Redis respondeu `OK`, está gravado".
+
+A minha tese é esta: **o Redis não promete durabilidade. Ele promete uma janela de perda, e é você quem escolhe o tamanho dela, muitas vezes sem saber que escolheu.** O erro de desenho não é usar Redis para dado que importa. É não saber de quantos segundos é a janela, de que tipo de queda ela depende e o que o seu sistema faz com o que some dentro dela.
+
+Nos artigos anteriores da série a pergunta apareceu de passagem: nas [filas](/blog/redis-filas/), o `OK` que não é recibo; no [lock distribuído](/blog/redis-lock-distribuido/), o lock que some no failover; no [buffer de IDs](/blog/redis-buffer-de-ids/), o número que volta. Aqui ela é o assunto.
+
+## Duas janelas, não uma
+
+Quando alguém pergunta "o Redis é durável?", costuma estar fazendo duas perguntas misturadas, e as respostas são independentes.
+
+**A primeira é sobre o disco:** se o processo ou a máquina param, o que o Redis consegue reconstruir quando volta? Quem responde é a persistência: RDB, AOF, os dois ou nenhum.
+
+**A segunda é sobre a réplica:** se o primário some e outro nó assume, o que o novo primário sabe? Quem responde é a replicação, que no Redis é assíncrona, e o failover (a troca automática de primário), feito pelo Sentinel ou pelo Redis Cluster.
+
+Elas não se somam nem se substituem. Um Redis com AOF gravando em disco a cada escrita ainda perde escritas num failover, porque a réplica promovida não lê o disco do primário morto; ela tem só o que recebeu pela rede. E um Redis com três réplicas em dia ainda pode perder tudo num reinício, como você vai ver na armadilha do primário que volta vazio. Quem configura só uma das duas costuma achar que resolveu as duas.
+
+Uma conta acompanha o artigo inteiro, e vale fixar já:
+
+```text
+escritas perdidas ≈ taxa de escrita × tamanho da janela
+```
+
+Para ficar concreto, um número inventado: 500 escritas por segundo nas chaves que importam. Cada seção abaixo vai dizer quanto vale a janela, e a tabela de "Decidir por tipo de dado" junta tudo.
+
+## Primeira janela: o disco
+
+A [documentação de persistência](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/) lista quatro opções: RDB, AOF, os dois juntos e nenhuma. Antes de entrar em cada uma, um detalhe que muda a conversa: o `redis.conf` que vem com o Redis traz [`appendonly no`](https://raw.githubusercontent.com/redis/redis/unstable/redis.conf). Ou seja, quem instalou e não mexeu está rodando só com RDB.
+
+### RDB: uma foto de tempos em tempos
+
+O RDB é um arquivo com o conjunto de dados inteiro num instante. Para gravá-lo sem parar de atender, o Redis chama `fork()`: o sistema operacional cria um processo filho que enxerga a mesma memória do pai, e o filho escreve a foto no disco enquanto o pai continua atendendo.
+
+O truque que torna isso barato é a cópia na escrita (*copy-on-write*): pai e filho compartilham as páginas de memória até que o pai altere alguma; aí aquela página é copiada antes da alteração. Com pouca escrita, quase nada é copiado. Com muita escrita, quase tudo. A [página de administração](https://redis.io/docs/latest/operate/oss_and_stack/management/admin/) avisa que, numa aplicação com muitas escritas, o Redis pode usar até o dobro da memória normal enquanto grava o RDB ou reescreve o AOF. É por isso que o ElastiCache [reserva 25% da memória do nó](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/redis-memory-management.html) por padrão e pede que você não reduza esse valor; quando falta memória livre para o fork, ele troca para um salvamento sem fork, que gasta menos memória e acrescenta latência aos clientes. O custo do próprio `fork()` em tempo parado, de milissegundos a segundos dependendo do tamanho e do hardware, já foi medido no [artigo sobre o thread único](/blog/redis-um-thread-so/).
+
+E com que frequência sai a foto? A documentação diz que o normal é um snapshot a cada cinco minutos ou mais, e que, se o Redis parar sem um desligamento correto, você deve estar preparado para perder os últimos minutos de dados. Os pontos de gravação padrão do `redis.conf` tornam isso concreto: uma foto depois de uma hora se houve pelo menos 1 mudança, depois de 5 minutos se houve pelo menos 100, depois de 60 segundos se houve pelo menos 10 mil.
+
+Leia de novo a primeira regra. Num Redis com pouca escrita (menos de 100 mudanças em 5 minutos), a última foto pode ter quase uma hora. É o caso típico de um Redis de coordenação num sistema pequeno: poucas escritas, cada uma valiosa, e uma janela de perda de até uma hora que ninguém escolheu.
+
+Com 500 escritas por segundo, a regra dos 60 segundos dispara sempre, e o pior caso passa de um minuto: o tempo entre fotos mais o tempo de gravar a foto, já que o que chega durante a gravação não entra nela. São umas 30 mil escritas.
+
+Um detalhe de configuração que salva gente: com `stop-writes-on-bgsave-error yes` (o padrão), se a última gravação de RDB falhou, o Redis passa a recusar escritas. O comentário do `redis.conf` explica a intenção: tornar o problema visível do jeito difícil, porque senão ninguém percebe que o disco parou de receber dados. Quem desliga isso para "ganhar disponibilidade" troca um erro barulhento por uma perda silenciosa.
+
+### AOF: o registro de cada escrita
+
+O AOF (*append-only file*, arquivo em que o Redis acrescenta cada comando de escrita, no mesmo formato do protocolo) é a alternativa. No reinício, o Redis relê o arquivo e reconstrói o estado. O quanto ele protege depende de uma configuração só, a `appendfsync`, que decide quando chamar `fsync` (a chamada que obriga o sistema operacional a gravar de fato no disco o que ainda está na memória dele).
+
+| `appendfsync` | O que a documentação diz | Janela numa queda da máquina | Com 500 escritas/s |
+|---|---|---|---|
+| `always` | `fsync` antes de responder; "very very slow, very safe" | praticamente zero | praticamente zero |
+| `everysec` (padrão) | `fsync` a cada segundo; "you may lose 1 second of data" | ~1 s; até 2 s no pior caso | 500 a 1.000 |
+| `no` | o sistema operacional decide; no Linux, em geral a cada 30 s | ~30 s | ~15 mil |
+
+Três sutilezas mudam a leitura dessa tabela.
+
+**O segundo do `everysec` pode virar dois.** O `fsync` roda numa thread de fundo. Num [texto de 2012](https://antirez.com/post/redis-persistence-demystified.html) que o próprio `redis.conf` recomenda, Salvatore Sanfilippo (o antirez, criador do Redis) explica que, se o disco não acompanha e o `fsync` passa de um segundo, o Redis adia a escrita no arquivo por até mais um segundo para não travar o thread principal. Daí o pior caso de dois segundos. O campo `aof_delayed_fsync` do [`INFO persistence`](https://redis.io/docs/latest/commands/info/) conta quantas vezes isso aconteceu; se ele cresce, a sua janela real é maior que a da tabela.
+
+**Pode virar trinta, por uma opção que parece inofensiva.** A `no-appendfsync-on-rewrite yes` evita chamar `fsync` enquanto um processo filho (RDB ou reescrita do AOF) está fazendo muito disco, para cortar picos de latência. O próprio `redis.conf` avisa o preço: durante esse tempo a durabilidade é a de `appendfsync no`, com perda de até 30 segundos no pior caso. O padrão é `no`, o seguro. Vale conferir se alguém mudou num dia de latência ruim e esqueceu.
+
+**A janela depende de qual coisa caiu.** No mesmo texto, antirez separa dois casos. Se só o processo do Redis morre (um erro, um `kill -9`, o OOM killer do Linux matando o processo por falta de memória), o que já foi entregue ao kernel com `write` sobrevive, porque o sistema operacional continua de pé e grava depois. Mesmo em `everysec`, a perda nesse caso é quase nada. A janela de um a dois segundos é para quando a máquina inteira cai: falta de energia, pane do kernel, a VM que some. Na nuvem, "a máquina" inclui o disco: se o AOF mora num disco local que não sobrevive à troca de host, ou num volume efêmero de um pod que é reagendado em outro nó, não há janela de segundos; o arquivo inteiro foi embora junto. Persistência só protege se o disco sobrevive ao que matou o processo.
+
+E o `always`? Ele espera o `fsync` antes de responder a cada lote de comandos. A documentação diz que ele suporta *group commit*: escritas de vários clientes que chegam juntas dividem um único `fsync`. Ainda assim, a resposta de cada escrita passa a esperar o disco, e a latência de escrita deixa de ser a da memória e passa a ser a do `fsync` do seu volume. Em disco de rede, isso pode ser uma ordem de grandeza acima do que a aplicação estava acostumada (análise minha; meça no seu volume antes de decidir). Para quem escolheu o Redis pela latência, é uma troca de identidade.
+
+### O que mudou no Redis 7, e as duas juntas
+
+O AOF cresce para sempre se ninguém o compacta, então o Redis o reescreve de tempos em tempos, também com `fork()`. Até a versão 6, a reescrita guardava na memória tudo o que chegava durante o processo e escrevia em dobro no disco. Desde o 7.0, o AOF é **multipartes**: um arquivo-base (a foto, que por padrão sai no formato RDB, por causa do `aof-use-rdb-preamble yes`), arquivos incrementais com o que veio depois e um manifesto que diz quais arquivos compõem o estado. Na reescrita, o pai abre um incremental novo e o filho gera uma base nova; no fim, a troca do manifesto é atômica. Menos memória, menos escrita dobrada.
+
+Com RDB e AOF ligados juntos, o reinício usa o AOF, porque ele é o mais completo. A documentação recomenda os dois para quem quer "a degree of data safety comparable to what PostgreSQL can provide you". Leia com cuidado: comparável, com `everysec`, quer dizer um segundo de janela numa queda da máquina. O PostgreSQL, na configuração padrão, [só confirma o commit depois de gravar o log em disco](https://www.postgresql.org/docs/current/wal-async-commit.html). Os dois juntos aproximam o Redis de um banco; não o igualam ao padrão de um.
+
+### Sem persistência
+
+Desligar tudo é legítimo. Para cache puro, em que cada chave pode ser recalculada a partir do banco, a persistência só custa: fork, memória extra, disco. A documentação cita esse uso. O cache volta frio depois de um reinício, e o banco precisa aguentar a onda de recálculo, mas nada se perde de verdade.
+
+O perigo não está em desligar a persistência. Está em desligá-la e ligar a replicação com reinício automático, e isso merece uma seção própria mais adiante.
+
+## Segunda janela: a réplica
+
+A [documentação de replicação](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/) é direta: por padrão, a replicação é assíncrona. O primário executa a escrita, responde ao cliente e manda o comando para as réplicas pelo fluxo de replicação. As réplicas avisam de tempos em tempos até onde já processaram (o *offset*, uma posição em bytes nesse fluxo), e o primário não espera esse aviso para responder.
+
+O diagrama abaixo segue o resgate de pontos do começo. Use os botões para avançar.
+
+<StepDiagram
+  caption="Replicação assíncrona num failover: a escrita confirmada que a réplica nunca recebeu, e o que muda quando o cliente espera o WAIT."
+  steps={[
+    { title: 'OK antes da cópia', text: 'O cliente desconta 10 pontos. O primário aplica, responde OK e só então manda a escrita para a réplica, que ainda mostra o saldo antigo.' },
+    { title: 'O primário cai', text: 'A máquina do primário some com a escrita ainda a caminho. Ela existia só na memória dele.' },
+    { title: 'A réplica assume sem a escrita', text: 'O Sentinel promove a réplica. O saldo volta a 100. Para o cliente, o resgate aconteceu; para o novo primário, nunca existiu.' },
+    { title: 'Com WAIT, o OK do negócio espera a cópia', text: 'Mesma queda, outra ordem: o cliente só considera o resgate feito depois que WAIT 1 100 devolve 1. A réplica promovida já tinha o saldo 90. É uma tentativa de melhor esforço, não uma garantia.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 270" role="img" aria-label="Um cliente envia DECRBY ao primário, que responde OK e replica de forma assíncrona para a réplica. O primário cai antes de a escrita chegar; a réplica promovida mostra o saldo antigo. Com WAIT, o cliente só confirma depois que a réplica recebeu a escrita, e a réplica promovida mostra o saldo novo.">
+    <defs>
+      <marker id="dg-arrow-quando-cai" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="20" y="20" width="120" height="70" rx="6" />
+    <text class="dg-text" x="80" y="60" text-anchor="middle">Cliente</text>
+
+    <rect class="dg-box" x="330" y="20" width="200" height="70" rx="6" />
+    <text class="dg-text" x="430" y="48" text-anchor="middle">Primário</text>
+    <text class="dg-text dg-text--mono" x="430" y="74" text-anchor="middle">saldo = 90</text>
+
+    <path class="dg-line" d="M140 42 L328 42" marker-end="url(#dg-arrow-quando-cai)" />
+    <text class="dg-text dg-text--mono" x="234" y="34" text-anchor="middle">DECRBY saldo 10</text>
+
+    <g data-to="3">
+      <path class="dg-line dg-line--dashed" d="M330 72 L142 72" marker-end="url(#dg-arrow-quando-cai)" />
+      <text class="dg-text dg-text--mono" x="234" y="90" text-anchor="middle">OK</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M330 72 L142 72" marker-end="url(#dg-arrow-quando-cai)" />
+      <text class="dg-text dg-text--mono" x="234" y="90" text-anchor="middle">OK, depois WAIT 1 100 → 1</text>
+    </g>
+
+    <g data-from="2">
+      <text class="dg-text" x="540" y="60">fora do ar</text>
+    </g>
+
+    <rect class="dg-box" x="330" y="160" width="200" height="70" rx="6" />
+    <text class="dg-text" x="430" y="188" text-anchor="middle" data-to="2">Réplica</text>
+    <text class="dg-text" x="430" y="188" text-anchor="middle" data-from="3">Novo primário</text>
+    <text class="dg-text dg-text--mono" x="430" y="214" text-anchor="middle" data-to="3">saldo = 100</text>
+    <text class="dg-text dg-text--mono" x="430" y="214" text-anchor="middle" data-from="4">saldo = 90</text>
+
+    <g data-to="1">
+      <path class="dg-line dg-line--dashed" d="M430 90 L430 158" marker-end="url(#dg-arrow-quando-cai)" />
+      <text class="dg-text dg-text--soft" x="442" y="118">replicação assíncrona</text>
+      <text class="dg-text dg-text--soft" x="442" y="136">ainda a caminho…</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M430 90 L430 158" marker-end="url(#dg-arrow-quando-cai)" />
+      <text class="dg-text dg-text--soft" x="442" y="118">réplica confirmou</text>
+      <text class="dg-text dg-text--soft" x="442" y="136">antes do OK final</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M80 90 L80 195 L328 195" marker-end="url(#dg-arrow-quando-cai)" />
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text dg-text--mono" x="200" y="185" text-anchor="middle">GET saldo → 100</text>
+      <text class="dg-text dg-text--soft" x="430" y="256" text-anchor="middle">o resgate confirmado sumiu</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--mono" x="200" y="185" text-anchor="middle">GET saldo → 90</text>
+      <text class="dg-text dg-text--soft" x="430" y="256" text-anchor="middle">a réplica já tinha a escrita</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Com a réplica saudável, na mesma rede, o atraso costuma ser pequeno, e a janela de perda num failover é de poucas escritas. A [documentação do Cluster](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/) reconhece isso: numa queda total e repentina do primário, ele tenta responder ao cliente e mandar à réplica mais ou menos ao mesmo tempo, então a perda é difícil de observar. "However it is a real world failure mode". Difícil de observar quer dizer que não vai aparecer no teste.
+
+### Quão atrasada uma réplica pode estar e ainda virar primário
+
+A pergunta que muda o tamanho da janela é outra: qual réplica é promovida?
+
+O Sentinel escolhe entre as réplicas disponíveis pela prioridade configurada e, empatando, pela que processou mais do fluxo de replicação. Mas a [documentação do Sentinel](https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/) só descarta uma réplica como inadequada se ela está desconectada do primário há mais de dez vezes o `down-after-milliseconds`, mais o tempo em que o próprio primário está fora. O [`sentinel.conf` de exemplo](https://raw.githubusercontent.com/redis/redis/unstable/sentinel.conf) usa 30 segundos. Ou seja: uma réplica que perdeu o contato há quatro minutos ainda passa no filtro. Se for a única disponível, ela é promovida, e os quatro minutos de escritas que ela não viu viram passado. Com 500 escritas por segundo, são 120 mil.
+
+No Redis Cluster a regra é parecida. O `redis.conf` explica que a réplica não tenta assumir se ficou sem falar com o primário por mais de `cluster-node-timeout × cluster-replica-validity-factor + repl-ping-replica-period`. Com os padrões (15 segundos, fator 10, ping de 10 segundos), isso dá 160 segundos. O próprio comentário admite o dilema: fator grande deixa réplicas com dados velhos demais assumirem; fator pequeno pode impedir que qualquer réplica seja eleita.
+
+Réplica desconectada por minutos parece exótico, e não é. Em março de 2019, o GitLab registrou num [incidente público](https://gitlab.com/gitlab-com/gl-infra/production/-/issues/706) que o primário de um dos seus Redis estourou o limite do buffer de saída das réplicas (a memória que ele reserva para o que ainda não mandou a cada réplica); as duas réplicas perderam o link e precisaram de uma ressincronização completa que levou uns cinco minutos, e o problema se repetiu uma hora depois. A página do incidente não registra failover nem perda de dados. Na minha leitura, durante aqueles minutos a janela de perda de um eventual failover deixou de ser de milissegundos.
+
+Tudo isso é a mesma escolha vista de outro ângulo: o failover prefere ter um primário a ter os dados certos. Para cache, é a escolha correta. Para saldo de pontos, nem sempre.
+
+### WAIT e WAITAOF: comprar parte da janela
+
+O [artigo sobre filas](/blog/redis-filas/) deu a versão curta; aqui vai a completa. O [`WAIT`](https://redis.io/docs/latest/commands/wait/), disponível desde o Redis 3.0, bloqueia o cliente até que um número de réplicas confirme ter recebido todas as escritas anteriores **daquela conexão**, ou até o prazo vencer:
+
+```text
+DECRBY pontos:cliente:42 10
+WAIT 1 100        # espera 1 réplica por até 100 ms; devolve quantas confirmaram
+```
+
+Quatro detalhes decidem se o `WAIT` protege ou só tranquiliza.
+
+**Ele não desfaz nada.** Se o prazo vence, o `WAIT` devolve o número de réplicas que confirmaram (0, no exemplo) e a escrita continua aplicada no primário. A documentação manda o cliente conferir se o número devolvido é o que pediu. E quando não é? O resgate não está "falho"; está em estado desconhecido: aplicado no primário, talvez perdido num failover. A aplicação precisa decidir o que fazer com esse terceiro resultado, e é fácil escrever código que trata o retorno do `WAIT` como se só existissem sucesso e erro (análise minha).
+
+**Ele não torna o Redis fortemente consistente.** A documentação é explícita: "`WAIT` does not make Redis a strongly consistent store". Mesmo com a escrita em várias réplicas, a escolha da réplica no failover é uma tentativa de melhor esforço, e "it is possible to still lose a write synchronously replicated to multiple replicas". A [página de replicação](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/) diz o mesmo com outras palavras: o `WAIT` não transforma um conjunto de instâncias num sistema CP (que prefere ficar indisponível a responder com dado inconsistente), mas reduz muito a probabilidade de perder uma escrita, restringindo a perda a modos de falha difíceis de provocar.
+
+**Outros clientes leem antes.** Enquanto o seu cliente espera o `WAIT`, a escrita já está visível no primário para todo mundo. Um segundo processo pode ler o saldo 90, tomar uma decisão com ele e, se o failover desfizer a escrita, a decisão fica apoiada num valor que nunca existiu para o novo primário (análise minha). O `WAIT` protege quem espera por ele, não quem leu no meio.
+
+**Ele não bloqueia dentro de `MULTI` nem de script.** Dentro de `MULTI`, e desde o 7.0 também dentro de scripts, ele devolve na hora o número de réplicas que já confirmaram. Um `WAIT` colocado dentro do script de reserva não espera nada.
+
+O [`WAITAOF`](https://redis.io/docs/latest/commands/waitaof/), do Redis 7.2 em diante (e presente no Valkey, o fork do Redis mantido pela Linux Foundation desde 2024, que partiu do 7.2), vai um passo além: espera que as escritas da conexão tenham passado por `fsync` no AOF local e/ou de um número de réplicas. `WAITAOF 1 1 100` pede o disco do primário e o disco de uma réplica. Para pedir o disco local, ele exige AOF ligado no primário: com o padrão `appendonly no`, o comando recusa um `numlocal` diferente de zero. Ele junta as duas janelas num comando só, e a documentação repete o aviso: não torna o Redis fortemente consistente; a menos que você espere todos os membros do cluster gravarem em disco, dados ainda podem se perder num failover ou num reinício.
+
+O custo dos dois é o mesmo: latência em cada escrita que usa o comando, no mínimo uma ida e volta até a réplica, e, no `WAITAOF`, mais um `fsync`. É por isso que eles fazem sentido em poucas escritas escolhidas (o resgate, não o contador de visualizações), e não como padrão do sistema.
+
+### `min-replicas`: limitar o quanto o primário aceita sozinho
+
+A terceira ferramenta é do lado do servidor:
+
+```text
+min-replicas-to-write 1
+min-replicas-max-lag 10
+```
+
+Com isso, o primário recusa escritas se não tiver pelo menos uma réplica conectada com atraso de no máximo 10 segundos (o atraso é medido pelo último aviso da réplica, que chega a cada segundo). A documentação chama de mecanismo de segurança de melhor esforço: não garante que uma escrita específica foi replicada, mas restringe a janela de perda a um número de segundos. A frase seguinte resume a filosofia de toda esta seção: "In general bound data loss is better than unbound one". Perda limitada é melhor que perda sem limite.
+
+O preço é disponibilidade. Se as réplicas caem, o primário para de aceitar escritas. O padrão do `redis.conf` é a funcionalidade desligada (`min-replicas-to-write 0`), ou seja, por padrão o primário aceita escrever sozinho para sempre.
+
+## Failover: quem decide, e o que ele joga fora
+
+Até aqui o primário caiu de vez. O caso mais traiçoeiro é quando ele não cai: fica isolado por uma partição de rede, ainda aceitando escritas de quem está do mesmo lado.
+
+A documentação do Sentinel descreve exatamente isso. Uma partição isola o primário antigo; do outro lado, os Sentinels promovem uma réplica. Clientes que ficaram do lado do primário antigo continuam escrevendo nele. Quando a rede volta, o primário antigo é reconfigurado como réplica do novo e descarta o seu conjunto de dados. Tudo o que foi escrito nele durante a partição se perde. A conclusão do texto é a frase que eu gostaria de ver em todo documento de arquitetura que usa Redis com Sentinel: o sistema como um todo é "eventually consistent" (consistente só depois de um tempo, não a cada instante) com a regra de fusão "last failover wins", então "there is always a window for losing acknowledged writes". A própria documentação diz que isso não é uma limitação do Sentinel: só replicação síncrona com algoritmo de consenso, ou um sistema que saiba fundir versões diferentes do mesmo objeto, evitaria essa perda, e o Redis não faz nenhum dos dois.
+
+O `min-replicas-to-write 1` com `min-replicas-max-lag 10` é a mitigação que a própria página sugere: o primário isolado deixa de aceitar escritas depois de 10 segundos sem réplica. A janela do lado errado da partição passa de "enquanto durar a partição" para 10 segundos.
+
+No Redis Cluster, o mecanismo é embutido. A seção *Write safety* da especificação explica que um primário que não fala com a maioria dos primários por mais de `NODE_TIMEOUT` (o `cluster-node-timeout`, 15 segundos por padrão) passa a recusar escritas. Se a partição dura menos que isso, nada se perde; se dura mais, tudo o que o lado minoritário aceitou até ali pode ir embora. Com 500 escritas por segundo naquele primário, até 7.500. Depois do timeout, a documentação diz que o failover no lado majoritário costuma levar um ou dois segundos.
+
+Quanto isso pesa na prática? Em 2013, o [Jepsen](https://aphyr.com/posts/283-jepsen-redis) (o projeto de Kyle Kingsbury que testa bancos e sistemas distribuídos sob falhas) particionou cinco nós com Sentinel: de 2000 escritas, o Redis confirmou 1998, e só 872 sobreviveram. "1126 acknowledged writes lost!". O teste é de uma versão antiga, e o número não deve ser lido como atual. O mecanismo, porém, é o mesmo que a documentação de hoje descreve. Use-o como argumento, não como estatística.
+
+E o failover em si também falha. Em março de 2026, o GitHub contou que [um failover automático de um cluster Redis usado pelo Actions](https://github.blog/news-insights/company-news/addressing-githubs-recent-availability-issues-2/) funcionou como previsto, mas uma configuração latente deixou o cluster sem nenhum primário gravável, e a correção foi manual.
+
+## A armadilha do primário que volta vazio
+
+Esta é a falha que mais me impressiona, porque ela transforma redundância em amplificador de perda.
+
+A documentação de replicação a descreve em três passos. O nó A é primário, sem persistência; B e C replicam de A. A cai e um sistema de reinício automático o sobe de novo; como não há persistência, ele volta vazio. B e C, obedientes, sincronizam com A, "so they'll effectively destroy their copy of the data". Com Sentinel, o risco continua: o primário pode reiniciar tão rápido que o Sentinel nem detecta a falha. A recomendação é ligar persistência no primário e nas réplicas, ou, se não for possível, desligar o reinício automático.
+
+Agora pense em onde a maioria dos Redis autogerenciados roda hoje. No Kubernetes, reiniciar o contêiner que morreu é o comportamento padrão; ninguém precisa configurar nada para ter "reinício automático". Um Redis primário sem volume persistente, com réplicas, num cluster Kubernetes, é exatamente o cenário que a documentação manda evitar (análise minha).
+
+Isso não é hipótese de documentação. Em outubro de 2026, um operador de Redis para Kubernetes (o `redis-operator` da OT-Container-Kit) [corrigiu um defeito](https://github.com/OT-CONTAINER-KIT/redis-operator/pull/1935) em que ele adotava como primário um pod vazio e mandava os pods que ainda tinham os dados replicarem dele. A reprodução descrita no próprio pedido de mudança: três pods, o primário apagado sem volume, e as duas réplicas perdendo mil chaves em 30 segundos. A correção recusa a sincronização quando o primário tem zero chaves e os outros têm dados.
+
+O mesmo comportamento aparece num serviço gerenciado, documentado. Na [página de Multi-AZ do ElastiCache](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/AutoFailover.html), entre as limitações: quando o primário é reiniciado, ele volta sem dados; quando as réplicas veem o primário vazio, apagam a sua cópia, o que causa perda de dados. A mesma página diz que um reinício pedido pelo cliente no primário não dispara failover.
+
+Para quem leu o [artigo sobre atomicidade](/blog/redis-atomico-nao-e-transacional/): o incidente de cobrança da Twilio em 2013 termina num lugar parecido, por outro caminho. Uma perda de rede fez as réplicas pedirem ressincronização completa ao mesmo tempo e sobrecarregou o primário; o time o reiniciou, e uma configuração errada o fez subir sem os saldos. Não foi falta de persistência, mas o resultado foi o mesmo: um primário de pé, sem o estado. A lógica de cobrança estava correta; o estado de que ela dependia tinha sumido.
+
+## O que os serviços gerenciados prometem em 2026
+
+Serviço gerenciado não muda a física da replicação assíncrona. Ele muda quem opera, e às vezes oferece um mecanismo de durabilidade que o Redis de código aberto não tem. Vale ler a letra miúda de cada um.
+
+**ElastiCache (Valkey ou Redis OSS), sem durabilidade.** O Multi-AZ distribui réplicas em zonas de disponibilidade diferentes (prédios separados da mesma região) e promove a réplica com menor atraso quando o primário falha, com escrita de volta em segundos. A documentação diz, nas limitações, o que isso custa: a replicação é assíncrona e "a small amount of data might be lost due to replication lag". E acrescenta que, no Redis OSS, Multi-AZ e AOF são mutuamente exclusivos. Ou seja, a durabilidade do ElastiCache tradicional vem das réplicas, não do disco. Se o cluster inteiro falha, todos os nós voltam vazios, a menos que você restaure um snapshot.
+
+**ElastiCache para Valkey com durabilidade.** É a novidade do ano. Em [junho de 2026](https://aws.amazon.com/about-aws/whats-new/2026/06/durability-amazon-elasticache), a AWS lançou um log transacional Multi-AZ para o ElastiCache, com dois modos ([documentação](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Durability.Options.html)):
+
+- **Síncrono:** a escrita é gravada no log em pelo menos duas zonas antes da resposta. A latência de escrita sobe de microssegundos para alguns milissegundos, e nenhuma escrita confirmada se perde numa falha. A [página de consistência](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Durability.Consistency.html) diz que o primário é fortemente consistente, inclusive através de failovers; as réplicas continuam eventualmente consistentes.
+- **Assíncrono:** responde antes de gravar no log, com a latência normal, e aceita perder até os últimos 10 segundos de escritas confirmadas. Se a escrita mais antiga ainda não gravada passa de 10 segundos de idade, o primário recusa novas escritas (com o erro de cluster fora do ar) até o log alcançar. A AWS manda o cliente repetir essas escritas com recuo exponencial (esperas cada vez maiores entre tentativas); sem isso, o teto de 10 segundos vira indisponibilidade de escrita no pior momento.
+
+Repare no que o modo assíncrono faz: é o `min-replicas-max-lag` levado a sério, com a janela medida e imposta pelo serviço. Ele é maior que o segundo do `everysec`, mas protege contra o caso que o `everysec` não cobre, a perda do cluster inteiro. As [limitações](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Durability.Limitations.html) pesam para quem começa pequeno: só Valkey 9.0 ou mais novo, só com *cluster mode* habilitado (a forma de operar em que os dados são divididos em vários *shards*, fatias com primário e réplicas próprios), Multi-AZ com pelo menos uma réplica por shard, nós das famílias R e M com processador Graviton (o processador ARM da própria AWS) e as C de rede (C7gn, C8gn), com os pequenos `t4g` de fora, nada de Serverless, e até 100 MB por segundo de escrita por primário.
+
+**MemoryDB.** O serviço da AWS que nasceu com o log transacional Multi-AZ. A [FAQ](https://aws.amazon.com/memorydb/faqs/) diz que só o dado gravado no log fica visível e que não se perde dado em failover no primário; as réplicas são eventualmente consistentes, e a escrita leva alguns milissegundos. A mesma FAQ, hoje, faz uma pergunta curiosa a si mesma: o ElastiCache agora tem durabilidade, devo usar MemoryDB ou ElastiCache para cargas novas? A resposta da AWS: ElastiCache. Quando o próprio fornecedor aponta para a outra porta, vale considerar o MemoryDB como opção para quem já o usa, não como primeira escolha nova.
+
+**Redis Cloud.** A [documentação](https://redis.io/docs/latest/operate/rc/databases/configuration/data-persistence/) oferece AOF a cada segundo (nos planos Essentials pagos e no Pro) ou a cada escrita (só no Pro). Com replicação ligada, a persistência é feita nas réplicas; na minha leitura, "a cada escrita" não é replicação síncrona, e a janela de replicação continua lá.
+
+## Decidir por tipo de dado
+
+A pergunta útil nunca é "o Redis é durável?". É "para este dado, quantos segundos posso perder, e quem percebe?". Juntando as janelas com o mesmo exemplo inventado de 500 escritas por segundo:
+
+| Configuração | Janela (pior caso razoável) | Escritas perdidas (500/s) |
+|---|---|---|
+| Só RDB, padrões, pouca escrita | até ~1 hora | tudo desde a última foto |
+| Só RDB, padrões, escrita intensa | mais de 60 s | mais de 30 mil |
+| AOF `appendfsync no` | ~30 s (queda da máquina) | ~15 mil |
+| AOF `everysec` | 1 a 2 s (queda da máquina) | 500 a 1.000 |
+| Failover, réplica em dia | milissegundos (o caso comum) | algumas |
+| Failover, réplica desconectada há 4 min (Sentinel aceita) | minutos | ~120 mil |
+| Lado minoritário de uma partição no Cluster | até 15 s | até 7.500 (daquele primário) |
+| ElastiCache com durabilidade assíncrona | até 10 s | até 5 mil |
+| ElastiCache com durabilidade síncrona, MemoryDB | zero escrita confirmada | zero |
+
+Com essa tabela na mão, a decisão por tipo de dado fica bem menos ideológica.
+
+**Cache.** Perder é aceitável por definição, porque a verdade está em outro lugar. Sem persistência, ou com RDB espaçado só para voltar quente. O cuidado é outro: se o cache tem réplicas, não deixe o primário reiniciar vazio e apagá-las, ou o banco recebe a onda inteira de uma vez.
+
+**Contador e limite de taxa de proteção.** Perder alguns segundos devolve um pouco de cota a alguns clientes; ninguém percebe. Réplica com Multi-AZ, AOF `everysec` se for autogerenciado. O [artigo sobre rate limiting](/blog/redis-rate-limiting/) mostra que, quando o limite vira contrato de cobrança, a conta muda e a cobrança não deveria sair dali.
+
+**Fila e trabalho a fazer.** Depende de a mensagem poder ser refeita. O [artigo sobre filas](/blog/redis-filas/) trata disso: perda na produção, duplicata na confirmação, e o registro da intenção morando também em outro lugar quando ela não pode sumir.
+
+**Lock.** Para lock de eficiência, o failover que perde o lock causa trabalho em dobro de vez em quando, e isso é aceitável. Para lock de correção, nenhuma configuração de persistência salva: a proteção é o *fencing token* (um número crescente que o recurso confere e usa para recusar a escrita de um dono antigo), como mostra o [artigo sobre lock distribuído](/blog/redis-lock-distribuido/).
+
+**Dinheiro, saldo, IDs, qualquer coisa que não pode voltar atrás.** Aqui a escolha é binária. Ou a fonte da verdade fica fora do Redis (o banco, com o Redis como atalho na frente e reconciliação), ou o Redis precisa de durabilidade síncrona de verdade (ElastiCache com durabilidade síncrona, MemoryDB), e mesmo assim com uma restrição de unicidade no banco que consome o dado como última barreira. O programa de pontos do começo cabe aqui: o saldo podia até ser lido do Redis, mas o resgate precisava ser registrado num lugar que não esquece.
+
+Para o [buffer de IDs](/blog/redis-buffer-de-ids/), este artigo é a base da parte 2. A tabela acima diz quantos números podem voltar: cada `LPOP` confirmado dentro da janela de replicação é um ID que a réplica promovida ainda tem na lista e vai entregar de novo. Com a réplica em dia, são poucos; com a réplica desconectada que o Sentinel aceita, são minutos de consumo. Saber o tamanho dessa janela é o primeiro passo. Como se defender dela, sem desmontar o desenho, é o assunto da parte 2.
+
+## Como falha em produção
+
+As falhas que aparecem de verdade, com o sintoma que denuncia cada uma:
+
+- **Primário sem persistência que reinicia e apaga as réplicas.** Sintoma: todas as chaves somem ao mesmo tempo em todos os nós, logo depois de um reinício que "deu certo". No Kubernetes, um pod de Redis sem volume persistente é o candidato número um.
+- **Réplica atrasada promovida.** Sintoma: depois de um failover, valores voltam minutos no tempo, não segundos. Quase sempre houve um aviso antes: o link da réplica caído (`master_link_down_since_seconds` no `INFO replication`) ou ressincronizações completas no log.
+- **Primário isolado aceitando escritas.** Sintoma: depois que a rede volta, um grupo de clientes (os que estavam do lado errado da partição) perde tudo o que fez durante ela. Sem `min-replicas-to-write`, o intervalo não tem limite.
+- **Fork sem memória.** Sintoma: `rdb_last_bgsave_status` com erro e escritas recusadas; causa: cópia na escrita sem folga, ou `vm.overcommit_memory` diferente de 1, que a [página de administração](https://redis.io/docs/latest/operate/oss_and_stack/management/admin/) manda ajustar.
+- **Disco lento com AOF.** Sintoma: `aof_delayed_fsync` subindo e picos de latência. A janela real deixou de ser de um segundo. A tentação é ligar `no-appendfsync-on-rewrite yes` e esquecer, o que leva a janela a 30 segundos durante cada reescrita.
+- **`WAIT` tratado como sucesso.** Nenhum sintoma até o failover.
+- **Persistência num disco que não sobrevive.** Sintoma: o AOF estava ligado, o processo voltou, e o arquivo não estava lá. Volume efêmero, disco local de instância, o sistema de arquivos do próprio contêiner, ou um `emptyDir` no Kubernetes (que sobrevive ao reinício do contêiner, mas some quando o pod é recriado em outro nó).
+- **Teto de durabilidade estourado.** Sintoma: com a durabilidade assíncrona do ElastiCache, escritas recusadas em rajada quando o log atrasa mais de 10 segundos. Alertas: [`DurabilityLag` e `DurabilityBufferExceededErrorCount`](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Durability.Monitoring.html). Defesa: repetição com recuo exponencial no cliente. E confira a política de despejo: o grupo de parâmetros padrão usa `volatile-lru`, que, segundo a AWS, ainda despeja chaves com prazo de validade num cluster durável; para não perder nada por memória cheia, é preciso um grupo próprio com `noeviction`.
+- **Failover que não fecha.** Sintoma: sem primário gravável, como no caso do GitHub citado acima. Ensaiar falha é a única forma de descobrir antes; o ElastiCache tem uma API para isso, a [`TestFailover`](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/AutoFailover.html#auto-failover-test), limitada a 15 shards por período de 24 horas.
+
+Os alertas que cobrem a maior parte: atraso de replicação em bytes (a diferença entre o *offset* do primário e o de cada réplica, que o `INFO replication` mostra na linha de cada réplica) e em segundos; link de réplica caído; status do último RDB e da última escrita do AOF (`rdb_last_bgsave_status`, `aof_last_write_status`); idade da última foto, se você depende de RDB; e `aof_delayed_fsync`. Se nenhum desses está num painel, ninguém sabe de quantos segundos é a sua janela hoje.
+
+## Do tamanho do seu problema
+
+Os preços abaixo são da região US East (N. Virginia), sob demanda, com o mês de 730 horas. ElastiCache: [lista de preços oficial em JSON](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/us-east-1/index.json) publicada em 10 de dezembro de 2026, a mesma dos artigos irmãos, e a [página de preços](https://aws.amazon.com/elasticache/pricing/) para a regra da durabilidade. MemoryDB: [lista oficial em JSON](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonMemoryDB/current/us-east-1/index.json) publicada em 11 de setembro de 2026, vigente em dezembro. São ordens de grandeza; em outra região ou provedor, a conta muda.
+
+**O mais simples: o dado que não pode sumir fica no banco que você já tem.** O Redis guarda cache, contadores de proteção, o que pode ser refeito. O que move dinheiro ou não pode voltar atrás vai para o PostgreSQL ou equivalente, com o commit esperando o disco. Custo adicional: zero. Redis, se precisar de um: um `cache.t4g.small` com o motor Valkey a US$ 0,0256 por hora, uns US$ 19 por mês (com o motor Redis OSS, o mesmo nó é mais caro), sem réplica e sem persistência, para cache. É a resposta certa para a maioria dos sistemas, e a mais esquecida.
+
+**O meio-termo: Redis com réplica, Multi-AZ e janela conhecida.** Para filas refazíveis, limites de taxa, coordenação que tolera alguns segundos de volta no tempo. Um `cache.r7g.large` (13,07 GiB) com Valkey custa US$ 0,1752 por hora; primário e réplica, uns US$ 256 por mês. Autogerenciado, o equivalente é AOF `everysec` com volume persistente, `min-replicas-to-write 1` e os alertas da seção anterior. A janela: milissegundos num failover comum, minutos no pior caso, e tudo se o cluster inteiro cair.
+
+**A janela limitada: ElastiCache com durabilidade assíncrona.** Pelo mesmo preço de nó (a AWS não cobra a mais pelo modo assíncrono), a perda passa a ter teto de 10 segundos, inclusive se todos os nós falharem. Exige Valkey 9.0, *cluster mode* e Multi-AZ, então o mínimo prático é o mesmo par de `cache.r7g.large`, uns US$ 256 por mês. Na minha leitura, para quem já está no ElastiCache com Valkey 9.0 em *cluster mode*, é a melhor relação custo/benefício deste artigo: não custa nada a mais por nó e transforma "depende" num número. Ela protege a cauda (a perda do shard inteiro), não o caso médio, em que o failover comum já perde só milissegundos. E o preço é operacional, segundo a [própria AWS](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Durability.ChangingDurability.html): ativar num cluster existente exige criptografia em trânsito (TLS) e troca os nós, com uma troca de primário ou failover por shard; o cliente precisa reconectar e repetir com recuo as escritas recusadas; e a política de despejo padrão continua despejando chaves com prazo de validade.
+
+**A durabilidade de verdade: ElastiCache com durabilidade síncrona, ou MemoryDB.** Nenhuma escrita confirmada se perde, ao preço de alguns milissegundos por escrita. No ElastiCache, a escrita síncrona custa 18% sobre a hora do nó: o `cache.r7g.large` vai para uns US$ 0,207 por hora, cerca de US$ 302 por mês com primário e réplica. No MemoryDB, um `db.r7g.large` com Valkey sai por US$ 0,2163 por hora, uns US$ 316 por mês com primário e réplica, com os dados escritos gratuitos até 10 TB por mês no Valkey. Os dois ficam na mesma faixa; a diferença de verdade está nas restrições e no fato de a AWS recomendar o ElastiCache para cargas novas.
+
+Repare no tamanho do salto: de US$ 256 para uns US$ 302 por mês, nesse exemplo, para ir de "uma janela que depende do dia" a "nenhuma escrita confirmada perdida". O dinheiro raramente é o obstáculo. O obstáculo é a latência de milissegundos em cada escrita e a pergunta que ninguém fez antes: este dado precisa disso?
+
+Sinais para trocar de degrau:
+
+- **Do banco para o Redis com réplica:** o dado não precisa sobreviver a tudo, mas a latência ou a carga no banco viraram problema medido.
+- **Do Redis com réplica para a janela limitada:** alguém consegue escrever uma frase do tipo "se perdermos os últimos N segundos disto, o cliente X percebe", e N é menor que o pior caso da sua configuração atual.
+- **Da janela limitada para a síncrona:** a resposta à pergunta "e se esta escrita voltar atrás?" envolve dinheiro, documento fiscal ou identidade, e não existe outra fonte da verdade. Antes de subir, pergunte se não é mais simples mover esse dado para o banco.
+- **E o sinal para descer:** se nada no Redis precisa sobreviver a um reinício, persistência e durabilidade são custo sem benefício. Desligue, e proteja só as réplicas da armadilha do primário vazio.
+
+## Quando usar e quando evitar
+
+Use o Redis para dado que precisa sobreviver a quedas quando você sabe, em segundos, a janela de cada tipo de queda, e o que se perde dentro dela pode ser reconstruído, reconciliado ou tolerado. Evite quando ele seria a única cópia de dado que move dinheiro com a configuração padrão, quando o primário roda sem persistência num ambiente que reinicia processos sozinho, ou quando o argumento de segurança é "tem réplica" ou "usamos `WAIT`". Réplica assíncrona protege disponibilidade, e o `WAIT` reduz a chance de perda sem eliminá-la.
+
+## Como decidir (visão staff)
+
+Nas entrevistas de System Design que conduzo, vejo com frequência o desenho feito para uma instância só, sem a pergunta do que acontece quando ela some. Num desenho mais maduro, o erro tende a ser parecido e mais caro: a caixa tem réplica, e por isso é fácil achar que a pergunta já foi respondida.
+
+Numa revisão de desenho com Redis guardando algo além de cache, eu faria três perguntas.
+
+**"Qual é a janela, em segundos, para cada tipo de queda?"** Não aceito "o Redis tem réplica" nem "o AOF está ligado". Quero três números: queda do processo, queda da máquina, failover. Se a resposta do failover for "depende do atraso da réplica", a próxima pergunta é qual atraso o failover aceita, e a resposta padrão (minutos) tende a surpreender quem nunca olhou para isso.
+
+**"O que acontece com o que some?"** Para cada família de chaves, quem percebe a perda, e como. "Ninguém percebe, e tudo bem" é uma resposta válida para cache. "O cliente percebe, porque recebe o vale duas vezes" não é. Gosto de ver isso escrito como um contrato curto por tipo de dado: janela aceita, mecanismo que a garante, plano de reconciliação. Esse documento é o que impede o próximo time de colocar saldo de pontos no Redis que foi configurado para cache.
+
+**"Quando foi o último failover de verdade?"** Failover que nunca foi ensaiado é hipótese. O ensaio responde de uma vez se a janela é a que vocês acham, se os clientes reconectam, se o primário vazio apaga alguém e se existe primário gravável no fim. O caso do GitHub lembra que a automação também falha.
+
+E uma decisão de staff que vale para a empresa toda, não para um sistema: separar instâncias por finalidade e durabilidade. Um Redis de cache, configurado para perder; um Redis de coordenação, com réplica, `min-replicas` e janela conhecida; e, se houver dado que não pode voltar atrás, ou ele mora no banco, ou mora num serviço com durabilidade síncrona. Misturar os três na mesma instância força a configuração mais fraca para todos, porque ninguém vai ligar `appendfsync always` no Redis que também serve o cache.
+
+## Para aprofundar
+
+- [Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/), documentação Redis. RDB, AOF, multipartes e backups.
+- [Redis persistence demystified](https://antirez.com/post/redis-persistence-demystified.html), antirez, 2012. Antigo e ainda o melhor texto sobre o que cada modo de `fsync` protege, e de qual tipo de queda.
+- [Redis replication](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/), documentação Redis. Replicação assíncrona, `min-replicas` e o primário que volta vazio.
+- [`WAIT`](https://redis.io/docs/latest/commands/wait/) e [`WAITAOF`](https://redis.io/docs/latest/commands/waitaof/), documentação Redis. Leia as seções sobre consistência.
+- [High availability with Redis Sentinel](https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/), documentação Redis. Os exemplos de partição e a seleção de réplicas.
+- [Redis cluster specification](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/), documentação Redis. A seção *Write safety*.
+- [Jepsen: Redis](https://aphyr.com/posts/283-jepsen-redis), Kyle Kingsbury, 2013. O mecanismo da perda sob partição, medido.
+- [Durability in ElastiCache](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/durability.html), AWS, 2026. Modos síncrono e assíncrono, consistência e limitações.
+- [Minimizing downtime in ElastiCache with Multi-AZ](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/AutoFailover.html), AWS. O que o failover gerenciado promete, e as limitações no fim da página.
