@@ -33,6 +33,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 
 ### Changed
 - `ui/StepDiagram`: ao avançar ou voltar, o leitor de tela ouve o número e o texto do passo (antes só o contador era anunciado).
+- `ui/StepDiagram`: sem JavaScript, o desenho mostra só o estado final (grupos com `data-to` somem), em vez de sobrepor todos os passos.
 - Foto do autor (início, sobre e rodapé) trocada pela ilustração `src/assets/images/profile.png`, com texto alternativo descrevendo a ilustração.
 
 ### Removed
