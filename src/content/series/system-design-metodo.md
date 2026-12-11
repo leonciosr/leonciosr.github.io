@@ -38,6 +38,7 @@ items:
   - title: Os erros que reprovam
     level: S+
     summary: Os padrões que fazem um bom engenheiro sair com um "não".
+    slug: os-erros-que-reprovam
   - title: Entrevista na era da IA
     level: S+
     summary: Desenhar sistemas com LLM e entrevistar onde a IA é permitida ou proibida.
