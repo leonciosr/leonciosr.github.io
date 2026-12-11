@@ -1,0 +1,450 @@
+---
+title: 'Kafka, parte 2: retenção, compactação e share groups'
+description: 'O que o Kafka guarda, por quanto tempo e para quê: quando um dado some de verdade do log, como reprocessar sem repetir efeitos, quanto custa guardar um ano com e sem armazenamento em camadas, o tópico compactado como tabela (e o que isso não resolve na LGPD) e os share groups, a fila que o Kafka ganhou em 2026, com o preço que ela cobra.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'Arquitetura', 'Custo']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Voltemos ao varejista hipotético da [parte 1](/blog/kafka-parte-1-log-e-consumer-groups/), três semanas depois da Black Friday. O antifraude já tem partições suficientes, o rebalanceamento é cooperativo e o produtor usa `acks=all` com `min.insync.replicas=2`. O incidente virou aprendizado. Agora chegam três pedidos novos, na mesma semana, e nenhum deles é sobre vazão.
+
+O primeiro vem do time de dados. Uma regra do modelo de risco estava errada havia dez dias: pedidos legítimos de clientes novos receberam nota alta demais. É preciso recalcular a nota desses dez dias. O tópico `pedidos` tem a retenção padrão, sete dias. Três dias de pedidos não estão mais lá, e o resto, se o time simplesmente voltar o offset do grupo do antifraude, vai disparar de novo os e-mails de "pedido em análise" para milhares de clientes.
+
+O segundo vem do jurídico. Uma cliente pediu a eliminação dos seus dados, com base na LGPD (Lei Geral de Proteção de Dados). O time de cadastro tem um tópico compactado, `clientes`, que guarda o último estado de cada cliente pela chave. Ele publicou o *tombstone* (a mensagem com a chave da cliente e valor nulo, que pede a remoção) e fechou o chamado. Uma semana depois, numa auditoria, alguém lê o tópico desde o começo e encontra o nome, o CPF e o endereço dela. Além disso, o CPF continua em cada evento do tópico `pedidos`, e numa cópia local que o antifraude mantém.
+
+O terceiro vem do time de notificações. Eles leram que o Kafka 4.2 "virou fila" e querem trocar a fila do SQS que manda e-mails por um *share group* no cluster que já existe. Parece economia, mas a economia, no cenário de custo da série, é no máximo a conta do SQS: de US$ 31 a 310 por mês. E ninguém perguntou o que acontece com o e-mail que falha cinco vezes.
+
+Os três pedidos têm a mesma raiz. **Guardar é a vantagem do Kafka e também a conta. A retenção decide o que dá para reprocessar e por quanto tempo um dado que você queria apagado continua no disco; a compactação transforma o log numa tabela, que guarda a última versão de cada chave sem prometer quando a anterior some; e os share groups dão ao Kafka o que ele nunca teve, confirmação por mensagem, ao preço da ordem e de um produto que ainda está amadurecendo.** Este artigo trata dessas três decisões, na mesma série 4.x da parte 1.
+
+A mecânica de log, chave, retentativa, DLQ (a fila de quarentena das mensagens que falham), CDC (captura de mudanças do banco) e event sourcing está nos artigos anteriores da série; linko cada um quando o assunto encosta.
+
+## Retenção: quando o dado some de fato
+
+O Kafka apaga por prazo ou tamanho, nunca porque alguém leu. Mas a unidade de remoção não é a mensagem; é o segmento, o arquivo de até 1 GiB que a [parte 1](/blog/kafka-parte-1-log-e-consumer-groups/) descreveu. A [configuração de tópico](https://kafka.apache.org/42/configuration/topic-configs/) tem dois limites: `retention.ms` (7 dias por padrão) e `retention.bytes` (sem limite por padrão). A cada 5 minutos (`log.retention.check.interval.ms`), o broker procura segmentos que passaram de um dos dois, marca para remoção e, um minuto depois (`file.delete.delay.ms`), apaga o arquivo. Três detalhes mudam a conta.
+
+**O segmento ativo nunca é apagado**, por mais velhas que sejam as mensagens dentro dele. Ele só fecha quando chega a `segment.bytes` (1 GiB) ou quando passa `segment.ms` (7 dias).
+
+**O prazo conta a partir da mensagem mais nova do segmento, não da mais velha.** Um segmento fechado só sai quando o seu registro mais recente passou da retenção. Juntando os dois detalhes: num tópico de baixo volume, que não enche 1 GiB por partição em uma semana, a primeira mensagem de um segmento pode ficar até cerca de 14 dias no disco com retenção de 7 (sete com o segmento aberto, mais sete até o último registro dele vencer).
+
+Em setembro de 2026, a Red Hat publicou [um caso de cliente](https://developers.redhat.com/articles/2026/09/16/why-your-kafka-topic-ignores-retentionms-and-how-fix-it): um tópico com `retention.ms` de 12 horas ainda tinha, num dia 28, mensagens do dia 24. O segmento ativo estava aberto havia quatro dias, sem chegar a 1 GiB nem a 7 dias. A correção recomendada não é baixar a retenção; é baixar `segment.ms` para uma fração dela (no exemplo, 1 hora para 12 horas, com o aviso de que não é valor universal).
+
+**O relógio é o do produtor.** O tempo de cada mensagem, por padrão (`message.timestamp.type=CreateTime`), é o que o produtor escreveu nela, não o da chegada ao broker. Um produtor com relógio adiantado, ou que reaproveita a data do evento original ao republicar dados antigos, muda o "registro mais recente" do segmento. Vale olhar esse parâmetro em tópicos alimentados por sistemas que você não controla.
+
+**O limite de tamanho é por partição.** `retention.bytes` vale para cada partição, não para o tópico. Quem configura 100 GB num tópico de 24 partições, achando que limitou o tópico a 100 GB, autorizou 2,4 TB por réplica.
+
+A frase que eu levaria para uma revisão de desenho: **`retention.ms` é a promessa de quanto tempo o dado fica, no mínimo. Não é a promessa de quando ele some.** Para reprocessar, isso é uma boa notícia. Para a LGPD, como veremos na compactação, não é.
+
+Uma novidade pequena da [4.2](https://kafka.apache.org/42/getting-started/upgrade/): `cleanup.policy` vazio passou a ser aceito e significa retenção infinita, sem apagar nem compactar. O importante é que "para sempre" vire uma decisão escrita, não um padrão herdado.
+
+## Reprocessar: voltar o offset sem repetir o mundo
+
+A ferramenta é o `kafka-consumer-groups.sh` com `--reset-offsets`. A [documentação de operação](https://kafka.apache.org/42/operations/basic-kafka-operations/) resume: um grupo por vez, por tópico (`--topic`) ou todos (`--all-topics`), com os consumidores do grupo parados, e destinos como o começo, o fim, um instante (`--to-datetime`), uma duração atrás (`--by-duration`) ou um deslocamento (`--shift-by`). Sem `--execute`, o comando só mostra o que faria: é o ensaio, e é o primeiro passo de qualquer reprocessamento.
+
+```sh
+# Mostra (sem aplicar) para onde cada partição iria
+kafka-consumer-groups.sh --bootstrap-server "$BS" \
+  --group antifraude-recalculo --topic pedidos \
+  --reset-offsets --to-datetime 2026-11-27T00:00:00.000
+
+# Aplica, com os consumidores do grupo parados
+kafka-consumer-groups.sh --bootstrap-server "$BS" \
+  --group antifraude-recalculo --topic pedidos \
+  --reset-offsets --to-datetime 2026-11-27T00:00:00.000 --execute
+```
+
+Dois detalhes do comando fazem diferença no dia ruim. O primeiro: a documentação diz que offsets fora da faixa são ajustados ao limite disponível (o exemplo dela é de `--shift-by`). Com `--to-datetime` e um instante anterior ao que ainda existe, na minha leitura, o efeito é parecido: o comando não falha porque a retenção apagou os seus três primeiros dias; ele começa do que sobrou, em silêncio. Confira no ensaio, sem `--execute`, comparando o offset de início de cada partição com o instante de que você precisa. O segundo: o comando recusa trabalhar com o grupo ativo, e a tentação é derrubar a produção para reprocessar.
+
+Repare no nome do grupo do exemplo: `antifraude-recalculo`, não `antifraude`. A parte mais importante da seção é desenho, não comando. **Reprocessar não é a mesma coisa que reexecutar.** O antifraude faz duas coisas com cada pedido: calcula uma nota (um efeito interno, que pode ser refeito sem dano) e, conforme a nota, manda e-mail e segura o pedido (efeitos externos, que o cliente vê). Voltar o offset do grupo de produção refaz as duas. O desenho que eu recomendaria:
+
+- **Um grupo novo para o reprocessamento**, lendo o mesmo tópico, com o código configurado para recalcular e gravar o resultado num destino separado (uma tabela, um tópico `notas-recalculadas`), sem efeitos externos.
+- **Os efeitos externos protegidos por idempotência**, para o dia em que o grupo de produção precisar voltar mesmo, como o [artigo sobre idempotência](/blog/idempotencia-e-deduplicacao/) ensina: a chave do efeito é o identificador do evento, e o segundo e-mail é descartado.
+- **A conta da carga.** O reprocessamento lê segmentos frios e disputa o cache de páginas com os consumidores em tempo real, como a parte 1 mostrou. Dez dias de `pedidos` no cenário da série são uns 170 GB por réplica; limite a vazão do consumidor de recálculo (cotas do Kafka por cliente) e escolha a hora.
+
+E o primeiro pedido da introdução não tem solução no Kafka: os três dias que a retenção apagou só voltam se alguém os guardou em outro lugar. A pergunta que evitaria o problema é anterior: **qual é o maior intervalo que alguém vai precisar reler, contando o tempo até perceber o erro?** Se a resposta é "30 dias", a retenção é 30 dias, ou há uma cópia fora do Kafka. E aí entra o custo.
+
+## Armazenamento em camadas: guardar muito sem comprar broker
+
+A conta de guardar no disco do broker é a do [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/): GB por dia × dias × réplicas × preço do GB-mês. Ela cresce com o prazo e amarra disco a máquina: para guardar mais, você compra brokers que não precisam de mais CPU.
+
+O armazenamento em camadas (*tiered storage*, [KIP-405](https://cwiki.apache.org/confluence/display/KAFKA/KIP-405%3A+Kafka+Tiered+Storage)) separa as duas coisas. A Uber, que propôs o KIP, explicou a motivação no [relato de julho de 2024](https://www.uber.com/blog/kafka-tiered-storage/): o acoplamento entre armazenamento e processamento dentro do broker obrigava a adicionar nós só para guardar mais. O desenho tem duas camadas, cada uma com a sua retenção. A **local** é o disco do broker, como sempre. A **remota** é um armazenamento de objetos (S3, GCS, HDFS). Segmentos fechados são copiados para a remota pelo líder da partição, e o segmento local só pode ser apagado depois de copiado. A retenção local cai de dias para horas; a remota vai de dias a meses. O consumidor em dia lê do disco local, como antes; quem volta no tempo lê da remota, num conjunto separado de threads, sem bloquear as leituras locais. Na Uber, roda em produção há um ou dois anos.
+
+Os parâmetros, na [documentação da 4.2](https://kafka.apache.org/42/operations/tiered-storage/): `remote.log.storage.system.enable` no broker, `remote.storage.enable` no tópico, e `local.retention.ms` e `local.retention.bytes` para quanto fica no disco local (o total continua sendo `retention.ms`). A linha do tempo: acesso antecipado na 3.6, [pronto para produção na 3.9](https://kafka.apache.org/blog/2024/11/06/apache-kafka-3.9.0-release-announcement/), de novembro de 2024.
+
+Quatro ressalvas da documentação, que mudam decisões:
+
+- **O Apache Kafka não traz o conector para o armazenamento remoto.** A documentação diz que não há implementação pronta do `RemoteStorageManager`, a peça que fala com o S3. Autogerenciado, você escolhe e opera um plugin de terceiros. Nos serviços gerenciados, isso vem incluído.
+- **Tópicos compactados não são suportados.** Guarde essa: é justamente o tópico que se quer guardar "para sempre".
+- **Desligar é trabalhoso.** É preciso desligar tópico a tópico antes de desligar no broker.
+- **O padrão não encurta o disco.** `local.retention.ms` vem com -2, que quer dizer "use o mesmo prazo de `retention.ms`". As [diretrizes de tópico do MSK](https://docs.aws.amazon.com/msk/latest/developerguide/msk-guidelines-tiered-storage-topic-level-config.html) descrevem o efeito: o dado fica no disco local e na camada remota, uma cópia em cada (*one copy in each*), e os dois expiram juntos. Ligar a camada remota sem definir a retenção local é pagar as duas. A economia só começa quando você diz quanto fica no broker.
+
+No **Amazon MSK**, a camada remota existe [desde a versão 3.6.0](https://docs.aws.amazon.com/msk/latest/developerguide/msk-tiered-storage.html), só no modo provisionado, e com regras próprias: mínimo de 3 dias na camada barata, nada de tópico compactado, `cleanup.policy` que não pode mudar depois de criado o tópico, e um tópico em que a camada foi desligada não pode religá-la. A leitura remota tem latência maior nos primeiros bytes. O preço, na [tabela de dezembro de 2026](https://aws.amazon.com/msk/pricing/) para o Norte da Virgínia: US$ 0,06 por GB-mês guardado e US$ 0,0015 por GB lido de volta, contra US$ 0,10 por GB-mês do disco do broker.
+
+## Compactação: o log que vira tabela
+
+Até aqui, o tópico era histórico: cada mensagem é um fato, e o que interessa é a sequência. Há tópicos em que interessa outra coisa: **o estado atual de cada chave**. O cadastro de clientes, o preço de cada produto. Para esses, guardar todas as versões por sete dias é desperdício (a versão de ontem não serve), e apagar tudo depois de sete dias é perda (o cliente que não mudou nada em oito dias some).
+
+A compactação (`cleanup.policy=compact`) resolve isso trocando o critério de remoção. Em vez de "apague o que é velho", vale "apague o que foi substituído". A chave da mensagem deixa de ser só um critério de partição e passa a ser **identidade**: duas mensagens com a mesma chave são duas versões da mesma coisa, e a mais antiga pode sair. Um tópico compactado não aceita mensagem sem chave, pelo mesmo motivo: sem chave, não há o que substituir.
+
+### O que a compactação garante
+
+A [documentação de design](https://kafka.apache.org/42/design/design/) dá três garantias:
+
+- **Um consumidor que acompanha a ponta do log vê todas as mensagens.** A compactação só mexe no que ficou para trás.
+- **A ordem nunca muda e o offset de uma mensagem nunca muda.** Ficam buracos na sequência de offsets, e quem pedir um offset removido recebe a próxima mensagem que existe.
+- **Quem lê do começo vê o estado final de cada chave**, inclusive as remoções, desde que chegue à ponta do log dentro de `delete.retention.ms`.
+
+E o que ela não garante, que é onde moram os incidentes:
+
+- **Não garante uma versão por chave.** Garante que **pelo menos a última** sobrevive. Entre uma passada e outra do limpador (o *cleaner*, a thread que reescreve os segmentos), versões antigas convivem com as novas. Quem lê o tópico compactado precisa tratar cada mensagem como "o estado desta chave a partir daqui", aplicando em ordem, nunca como "a única versão que existe".
+- **Não garante quando.** O segmento ativo nunca é compactado, como na retenção. O limpador só trabalha num log em que a parte suja (ainda não compactada) passou de `min.cleanable.dirty.ratio`, 50% por padrão: o tópico pode ter perto de metade de versões velhas de forma permanente. E o broker vem com [uma thread de limpeza](https://kafka.apache.org/42/configuration/broker-configs/) (`log.cleaner.threads=1`) e 128 MiB de memória para o mapa de chaves, compartilhados por todos os tópicos compactados do broker.
+- **Não garante que o tombstone fique.** O tombstone também é removido, depois de `delete.retention.ms` (1 dia por padrão). Um consumidor que leva mais que isso para ler o tópico do começo pode nunca ver a remoção, e manter para sempre, na sua cópia local, uma chave que não existe mais.
+
+O diagrama mostra uma passada do limpador num log pequeno, com uma remoção.
+
+<StepDiagram
+  caption="Exemplo hipotético: oito mensagens com quatro chaves, um tombstone para B e dois segmentos. Os offsets nunca mudam; a compactação só abre buracos, e a última versão de cada chave sobrevive."
+  steps={[
+    { title: 'O log antes', text: 'Offsets 0 a 5 estão num segmento fechado; 6 e 7, no segmento ativo. A chave A tem três versões, C tem duas, e o offset 4 é um tombstone: a chave B com valor nulo, que pede a remoção de B.' },
+    { title: 'O limpador passa', text: 'Ele só mexe no segmento fechado. Remove A=1 e C=1, que têm versão mais nova, e B=1, que foi removida pelo tombstone. Mas A=2 fica: a versão mais nova de A (offset 6) está no segmento ativo, que o limpador não considera. Agora A aparece duas vezes, e um consumidor que lê do começo vê as duas.' },
+    { title: 'O segmento rola e o limpador volta', text: 'O segmento ativo fechou (por tamanho ou por segment.ms) e virou limpável. A=2 sai. O tombstone de B continua: ele fica por delete.retention.ms (1 dia por padrão) para que os consumidores que mantêm cópia o vejam e apaguem B também.' },
+    { title: 'Depois de delete.retention.ms', text: 'O tombstone sai. Sobram C=2, A=3 e D=1, nos offsets 5, 6 e 7. Quem pedir o offset 0 recebe a partir do 5. Um consumidor que levou mais de um dia para ler do começo e passou pelo offset 4 depois disso nunca soube que B foi removida.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 300" role="img" aria-label="Uma fila de oito posições, offsets 0 a 7. Antes: A=1, B=1, C=1, A=2, B nulo, C=2, A=3, D=1, com 0 a 5 num segmento fechado e 6 e 7 no segmento ativo. Depois da primeira passada do limpador, restam A=2, B nulo, C=2, A=3 e D=1. Depois que o segmento rola e o limpador volta, sai A=2. Depois de delete.retention.ms, sai o tombstone e restam C=2, A=3 e D=1 nos offsets 5, 6 e 7.">
+    <text class="dg-text dg-text--soft dg-text--mono" x="53" y="40" text-anchor="middle">0</text>
+    <text class="dg-text dg-text--soft dg-text--mono" x="125" y="40" text-anchor="middle">1</text>
+    <text class="dg-text dg-text--soft dg-text--mono" x="197" y="40" text-anchor="middle">2</text>
+    <text class="dg-text dg-text--soft dg-text--mono" x="269" y="40" text-anchor="middle">3</text>
+    <text class="dg-text dg-text--soft dg-text--mono" x="341" y="40" text-anchor="middle">4</text>
+    <text class="dg-text dg-text--soft dg-text--mono" x="413" y="40" text-anchor="middle">5</text>
+    <text class="dg-text dg-text--soft dg-text--mono" x="485" y="40" text-anchor="middle">6</text>
+    <text class="dg-text dg-text--soft dg-text--mono" x="557" y="40" text-anchor="middle">7</text>
+    <rect class="dg-box dg-box--ghost" x="20" y="52" width="66" height="44" rx="6" />
+    <rect class="dg-box dg-box--ghost" x="92" y="52" width="66" height="44" rx="6" />
+    <rect class="dg-box dg-box--ghost" x="164" y="52" width="66" height="44" rx="6" />
+    <rect class="dg-box dg-box--ghost" x="236" y="52" width="66" height="44" rx="6" />
+    <rect class="dg-box dg-box--ghost" x="308" y="52" width="66" height="44" rx="6" />
+    <rect class="dg-box dg-box--ghost" x="380" y="52" width="66" height="44" rx="6" />
+    <rect class="dg-box dg-box--ghost" x="452" y="52" width="66" height="44" rx="6" />
+    <rect class="dg-box dg-box--ghost" x="524" y="52" width="66" height="44" rx="6" />
+    <g data-to="1">
+      <rect class="dg-box" x="20" y="52" width="66" height="44" rx="6" />
+      <text class="dg-text dg-text--mono" x="53" y="79" text-anchor="middle">A=1</text>
+      <rect class="dg-box" x="92" y="52" width="66" height="44" rx="6" />
+      <text class="dg-text dg-text--mono" x="125" y="79" text-anchor="middle">B=1</text>
+      <rect class="dg-box" x="164" y="52" width="66" height="44" rx="6" />
+      <text class="dg-text dg-text--mono" x="197" y="79" text-anchor="middle">C=1</text>
+    </g>
+    <g data-to="2">
+      <rect class="dg-box" x="236" y="52" width="66" height="44" rx="6" />
+      <text class="dg-text dg-text--mono" x="269" y="79" text-anchor="middle">A=2</text>
+    </g>
+    <g data-to="3">
+      <rect class="dg-box" x="308" y="52" width="66" height="44" rx="6" />
+      <text class="dg-text dg-text--mono" x="341" y="79" text-anchor="middle">B=nulo</text>
+    </g>
+    <rect class="dg-box" x="380" y="52" width="66" height="44" rx="6" />
+    <text class="dg-text dg-text--mono" x="413" y="79" text-anchor="middle">C=2</text>
+    <rect class="dg-box" x="452" y="52" width="66" height="44" rx="6" />
+    <text class="dg-text dg-text--mono" x="485" y="79" text-anchor="middle">A=3</text>
+    <rect class="dg-box" x="524" y="52" width="66" height="44" rx="6" />
+    <text class="dg-text dg-text--mono" x="557" y="79" text-anchor="middle">D=1</text>
+    <g data-to="2">
+      <line class="dg-line" x1="20" y1="112" x2="446" y2="112" />
+      <text class="dg-text dg-text--soft" x="233" y="132" text-anchor="middle">segmento fechado</text>
+      <line class="dg-line dg-line--dashed" x1="452" y1="112" x2="590" y2="112" />
+      <text class="dg-text dg-text--soft" x="521" y="132" text-anchor="middle">segmento ativo</text>
+    </g>
+    <g data-from="3">
+      <line class="dg-line" x1="20" y1="112" x2="590" y2="112" />
+      <text class="dg-text dg-text--soft" x="305" y="132" text-anchor="middle">segmentos fechados (o ativo agora é outro)</text>
+    </g>
+    <g data-to="1">
+      <text class="dg-text" x="20" y="190">Oito mensagens, quatro chaves.</text>
+      <text class="dg-text dg-text--soft" x="20" y="214">O offset 4 é o tombstone: chave B, valor nulo.</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text" x="20" y="190">Primeira passada: saem A=1, B=1 e C=1.</text>
+      <text class="dg-text dg-text--soft" x="20" y="214">A=2 fica: a versão nova de A está no segmento ativo.</text>
+      <text class="dg-text dg-text--soft" x="20" y="238">Quem lê do começo vê A duas vezes.</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text" x="20" y="190">O segmento rolou: sai A=2.</text>
+      <text class="dg-text dg-text--soft" x="20" y="214">O tombstone fica por delete.retention.ms.</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text" x="20" y="190">Sai o tombstone. Sobra a última versão de cada chave.</text>
+      <text class="dg-text dg-text--soft" x="20" y="214">Os offsets 5, 6 e 7 continuam os mesmos.</text>
+      <text class="dg-text dg-text--soft" x="20" y="238">Quem pede o offset 0 recebe a partir do 5.</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### Os botões de tempo
+
+**`min.compaction.lag.ms`** (0 por padrão): por quanto tempo, no mínimo, uma mensagem fica intocada. Serve para quem precisa ver **todas** as versões, não só a última, dentro de uma janela: um consumidor que calcula a diferença entre o estado anterior e o novo, ou que audita mudanças. Com 0, uma versão intermediária pode sumir antes de um consumidor atrasado lê-la.
+
+**`max.compaction.lag.ms`** (sem limite por padrão): quanto tempo, no máximo, uma mensagem pode ficar inelegível para compactação. Ele força o fechamento do segmento ativo quando a mensagem mais velha dele passa do prazo. A motivação do [KIP-354](https://cwiki.apache.org/confluence/display/KAFKA/KIP-354%3A+Add+a+Maximum+Log+Compaction+Lag), que o criou, é explícita: apagar um registro pela compactação em tempo hábil virou requisito importante, e o exemplo é o GDPR (o regulamento europeu de proteção de dados), com dados pessoais que precisam sumir em alguns dias. Repare na palavra: o KIP garante que a mensagem fica **elegível** para compactação depois do prazo, não que a compactação terminou.
+
+**`delete.retention.ms`** (1 dia por padrão): por quanto tempo o tombstone fica depois que a compactação o alcança. É o prazo que você dá aos consumidores que mantêm cópia para perceberem a remoção. Se algum deles pode ficar parado por mais tempo que isso (uma réplica de leitura que reconstrói o estado do zero em 30 horas, por exemplo), o prazo precisa ser maior que o pior caso dele.
+
+E existe a combinação: `cleanup.policy=compact,delete` compacta **e** apaga pelo prazo. Serve para estado com validade, como a última posição de cada entregador nas últimas 24 horas: dentro do prazo, uma versão por chave; fora dele, nada.
+
+### O tópico compactado como tabela
+
+O próprio Kafka usa compactação para guardar estado, e é aí que ela mostra para que serve.
+
+- **Os offsets dos consumer groups.** O `__consumer_offsets` da parte 1 é um tópico compactado: a chave é grupo, tópico e partição; o valor, a posição. A [documentação do broker](https://kafka.apache.org/42/configuration/broker-configs/) avisa que a limpeza precisa estar ligada justamente por causa dele.
+- **O estado do Kafka Connect.** A [documentação do Connect](https://kafka.apache.org/42/kafka-connect/user-guide/) pede que os três tópicos internos (configuração dos conectores, offsets das fontes e status) sejam compactados. É onde o Debezium guarda até onde já leu do banco.
+- **As tabelas do Kafka Streams.** Uma `KTable` (a tabela do Kafka Streams, a visão "última versão por chave" de um fluxo) e os *state stores* (o estado local de cada tarefa, num RocksDB, um banco de chave e valor embutido na aplicação) são protegidos por um *changelog* compactado: se a instância morre, outra reconstrói o estado relendo o tópico. A compactação limita o que há para reler ao estado atual de cada chave, e não a todo o histórico.
+- **O CDC.** O [conector PostgreSQL do Debezium](https://debezium.io/documentation/reference/stable/connectors/postgresql.html) usa a chave primária da linha como chave da mensagem e, depois de cada evento de remoção, publica um tombstone com a mesma chave e valor nulo, exatamente para que a compactação possa limpar tudo daquela linha. Um tópico de CDC compactado é uma cópia da tabela que qualquer serviço pode carregar do zero, a [transferência de estado](/blog/tres-sabores-de-evento/) levada ao limite; o [artigo sobre outbox e CDC](/blog/outbox-e-cdc/) explica o custo de acoplar consumidores ao esquema interno do banco.
+
+Um caso público costuma aparecer quando se fala em guardar para sempre, e vale contar o que ele diz. Em 2017, Boerge Svingen descreveu [a arquitetura de publicação do The New York Times](https://www.confluent.io/blog/publishing-apache-kafka-new-york-times/): um tópico chamado Monolog guarda todo conteúdo publicado desde 1851, como fonte da verdade, com o requisito de reter todos os eventos para sempre. É um tópico de **uma partição**, para manter a ordem total, e o acervo inteiro tinha menos de 100 GB. O texto não fala em compactação: é retenção infinita de um log pequeno. O caso ensina que guardar para sempre é viável quando o volume é de jornal, não de clique. E a escolha de uma partição só é a troca honesta: ordem total, sem paralelismo de leitura, num volume que permite isso.
+
+### Um tópico compactado não é um banco
+
+A tentação, depois disso, é usar o Kafka como banco de dados. Há três limites.
+
+**Não dá para perguntar.** O Kafka não responde "qual é o endereço do cliente 42?". Para isso, alguém precisa ler o tópico inteiro e montar uma tabela própria (um RocksDB local, um Redis, um Postgres). Toda leitura por chave é feita numa cópia, e cada cópia é mais um lugar com o dado.
+
+**Começar custa ler tudo.** Um serviço novo, ou uma instância que perdeu o disco, lê o tópico do começo antes de responder. Com alguns GB, são minutos; com centenas de GB, o deploy passa a ter uma etapa de carga que precisa caber no tempo de inicialização e no orçamento de leitura do cluster.
+
+**Só a chave é índice.** Mudou o que identifica a entidade, ou alguém precisa buscar por outro campo? Isso vira outro tópico, ou outra cópia.
+
+Na minha leitura, o tópico compactado é excelente como **canal de distribuição de estado**: o dono do dado publica a última versão, e cada consumidor mantém a sua cópia, do jeito que precisa. Como **sistema de registro** (o lugar que responde de quem é a verdade), um banco continua melhor, e o tópico compactado é a forma de espalhar o que o banco decidiu.
+
+### LGPD: o tombstone apaga um tópico, não o sistema
+
+A [LGPD](https://www.planalto.gov.br/ccivil_03/_ato2015-2018/2018/lei/l13709.htm) dá ao titular o direito de pedir a eliminação de dados tratados com o seu consentimento (art. 18), e as exceções e os prazos são assunto do jurídico, não deste artigo. A parte técnica é saber **onde** o dado mora e **quando** ele some de cada lugar. No varejista hipotético:
+
+- **No tópico `clientes`, compactado.** O tombstone pede a remoção, mas o dado antigo só sai quando o segmento dele for limpo. Se o tópico tem pouco volume, o segmento ativo pode ficar aberto até 7 dias (`segment.ms`), e só então o limpador o considera, quando a parte suja passar de 50%. É o que a auditoria viu uma semana depois. Ben Stopford, num [texto da Confluent de 2017](https://www.confluent.io/blog/handling-gdpr-log-forget/) sobre GDPR, já dizia que a compactação não dá indicação clara de quando a mensagem será apagada. A correção dentro do Kafka é `max.compaction.lag.ms` com o prazo que o jurídico aceitar, mais um limpador com fôlego.
+- **No tópico `pedidos`, com retenção por tempo.** Ali não há tombstone possível: o CPF está dentro de cada evento, e a chave é o pedido, não a cliente. O dado sai quando a retenção apagar o segmento, com o atraso que vimos. Retenção de 7 dias é, na prática, "até uns 14" em tópico de pouco volume.
+- **Nas cópias.** A tabela local do antifraude, montada a partir de `clientes`, só apaga se o consumidor viu o tombstone dentro de `delete.retention.ms`. E os backups, os tópicos replicados para outra região, a camada remota (para tópicos não compactados) e o *data lake* (o repositório central de dados brutos para análise) que alguém alimentou com o mesmo fluxo seguem regras próprias.
+
+Para o caso difícil, o dos eventos imutáveis com dado pessoal dentro, o texto de Stopford descreve a saída que o [artigo sobre os três sabores](/blog/tres-sabores-de-evento/) detalha como *crypto-shredding*: criptografar com uma chave por titular e apagar a chave no pedido de eliminação. No Kafka, o evento fica no log, ilegível, e o preço é um serviço de chaves no caminho de toda produção e consumo. Antes disso, eu começaria pelo mais simples, que o mesmo artigo defende: **não pôr dado pessoal no evento que não precisa dele**.
+
+## Share groups: o Kafka virando fila
+
+A parte 1 terminou com o motivo de o Kafka não ser fila: o commit é uma marca d'água, não uma confirmação por mensagem; a mensagem lenta segura a partição; e o paralelismo é o número de partições. Os *share groups* ([KIP-932](https://cwiki.apache.org/confluence/display/KAFKA/KIP-932%3A+Queues+for+Kafka), "Queues for Kafka") atacam os três, no próprio broker.
+
+### Como funcionam
+
+Num share group, os consumidores não recebem partições. Todos podem ler de todas, e o número de consumidores pode passar do número de partições. Quem controla o que foi entregue a quem é o broker, registro a registro:
+
+- **Aquisição com trava.** Um registro entregue a um consumidor fica **adquirido** com uma trava de tempo, 30 segundos por padrão (`share.record.lock.duration.ms`). Enquanto a trava vale, ninguém mais o recebe.
+- **Confirmação por registro.** O consumidor responde, para cada registro, com `ACCEPT` (processado), `RELEASE` (devolva, outro pode tentar), `REJECT` (não processável, não entregue de novo) ou, desde a [4.2](https://kafka.apache.org/blog/2026/02/17/apache-kafka-4.2.0-release-announcement/), `RENEW` (preciso de mais tempo, estenda a trava). Se a trava expira sem resposta, o registro volta a ficar disponível.
+- **Contagem de entregas.** Cada aquisição conta uma entrega. No limite, 5 por padrão (`share.delivery.count.limit`, entre 2 e 10 no broker), o registro é **arquivado**: não será entregue de novo. O KIP avisa que a contagem é aproximada.
+- **Uma janela, não um offset.** Em vez de um offset por partição, o grupo tem um início de janela (o SPSO, *share-partition start offset*) e um fim (o SPEO). Entre os dois estão os registros "em voo", cada um no seu estado. O início só avança quando os registros da frente foram confirmados ou arquivados.
+
+A semântica, nas palavras do KIP, é de entrega pelo menos uma vez. E a ordem é a troca central: os registros de um mesmo lote vêm em ordem crescente de offset, mas **não há garantia de ordem entre lotes**, e uma reentrega chega depois de registros mais novos. A documentação do MSK é mais direta: share groups não preservam a ordem por partição. Se a ordem por chave importa, como na oferta do [artigo sobre ordenação](/blog/ordenacao-particoes-e-chave/), share group não serve.
+
+O diagrama compara os dois modelos numa partição com uma mensagem venenosa, a que sempre estoura o tempo.
+
+<StepDiagram
+  caption="Exemplo hipotético: uma partição com oito mensagens, e a mensagem 2 nunca termina dentro do prazo. No consumer group, ela segura a partição; no share group, ela ocupa uma trava, e o resto anda."
+  steps={[
+    { title: 'Oito mensagens, uma venenosa', text: 'No consumer group, a partição tem um dono só, C1. No share group, C1, C2 e C3 leem a mesma partição, cada um adquirindo registros com uma trava de 30 segundos.' },
+    { title: 'Dez segundos depois', text: 'No consumer group, C1 terminou 0 e 1 e está preso na 2; o offset confirmado não passa de 2, e 3 a 7 esperam. No share group, C2 pegou a 2; os outros adquiriram e confirmaram 0, 1 e 3 a 7. O início da janela fica em 2, mas o trabalho anda.' },
+    { title: 'A trava expira', text: 'No consumer group, C1 desiste e tenta a 2 de novo, ou é expulso do grupo por max.poll.interval.ms, e outro consumidor herda a mesma mensagem. No share group, a trava de 30 segundos expirou: a 2 volta a ficar disponível, com a contagem de entregas em 2, e outro consumidor a adquire.' },
+    { title: 'A quinta entrega', text: 'No consumer group, a partição continua parada até alguém escrever o código que tira a 2 do caminho. No share group, na quinta entrega a 2 é arquivada e o início da janela avança. Antes da 4.4, arquivada quer dizer pulada sem aviso (continua no log, mas o grupo não a entrega mais); na 4.4, ela pode ir para uma DLQ.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 300" role="img" aria-label="Duas linhas, consumer group em cima e share group embaixo, cada uma com as mensagens 0 a 7 de uma partição. A mensagem 2 é venenosa. No consumer group, 0 e 1 terminam e a 2 trava a partição: 3 a 7 ficam esperando até o fim. No share group, 0, 1 e 3 a 7 são confirmadas; a 2 é reentregue quando a trava expira e, na quinta entrega, sai da janela, arquivada ou enviada para a DLQ.">
+    <text class="dg-text" x="10" y="73">Consumer</text>
+    <text class="dg-text" x="10" y="91">group</text>
+    <text class="dg-text" x="10" y="203">Share</text>
+    <text class="dg-text" x="10" y="221">group</text>
+    <rect class="dg-box" x="150" y="56" width="48" height="36" rx="6" />
+    <rect class="dg-box" x="206" y="56" width="48" height="36" rx="6" />
+    <rect class="dg-box" x="262" y="56" width="48" height="36" rx="6" />
+    <rect class="dg-box" x="318" y="56" width="48" height="36" rx="6" />
+    <rect class="dg-box" x="374" y="56" width="48" height="36" rx="6" />
+    <rect class="dg-box" x="430" y="56" width="48" height="36" rx="6" />
+    <rect class="dg-box" x="486" y="56" width="48" height="36" rx="6" />
+    <rect class="dg-box" x="542" y="56" width="48" height="36" rx="6" />
+    <text class="dg-text dg-text--mono" x="174" y="79" text-anchor="middle">0</text>
+    <text class="dg-text dg-text--mono" x="230" y="79" text-anchor="middle">1</text>
+    <text class="dg-text dg-text--mono" x="286" y="79" text-anchor="middle">2</text>
+    <text class="dg-text dg-text--mono" x="342" y="79" text-anchor="middle">3</text>
+    <text class="dg-text dg-text--mono" x="398" y="79" text-anchor="middle">4</text>
+    <text class="dg-text dg-text--mono" x="454" y="79" text-anchor="middle">5</text>
+    <text class="dg-text dg-text--mono" x="510" y="79" text-anchor="middle">6</text>
+    <text class="dg-text dg-text--mono" x="566" y="79" text-anchor="middle">7</text>
+    <rect class="dg-box" x="150" y="186" width="48" height="36" rx="6" />
+    <rect class="dg-box" x="206" y="186" width="48" height="36" rx="6" />
+    <rect class="dg-box" x="262" y="186" width="48" height="36" rx="6" />
+    <rect class="dg-box" x="318" y="186" width="48" height="36" rx="6" />
+    <rect class="dg-box" x="374" y="186" width="48" height="36" rx="6" />
+    <rect class="dg-box" x="430" y="186" width="48" height="36" rx="6" />
+    <rect class="dg-box" x="486" y="186" width="48" height="36" rx="6" />
+    <rect class="dg-box" x="542" y="186" width="48" height="36" rx="6" />
+    <text class="dg-text dg-text--mono" x="174" y="209" text-anchor="middle">0</text>
+    <text class="dg-text dg-text--mono" x="230" y="209" text-anchor="middle">1</text>
+    <text class="dg-text dg-text--mono" x="286" y="209" text-anchor="middle">2</text>
+    <text class="dg-text dg-text--mono" x="342" y="209" text-anchor="middle">3</text>
+    <text class="dg-text dg-text--mono" x="398" y="209" text-anchor="middle">4</text>
+    <text class="dg-text dg-text--mono" x="454" y="209" text-anchor="middle">5</text>
+    <text class="dg-text dg-text--mono" x="510" y="209" text-anchor="middle">6</text>
+    <text class="dg-text dg-text--mono" x="566" y="209" text-anchor="middle">7</text>
+    <g data-to="1">
+      <text class="dg-text dg-text--soft" x="286" y="112" text-anchor="middle">veneno</text>
+      <text class="dg-text dg-text--soft" x="286" y="242" text-anchor="middle">veneno</text>
+      <text class="dg-text" x="150" y="140">C1 é o único leitor da partição.</text>
+      <text class="dg-text" x="150" y="270">C1, C2 e C3 leem a mesma partição.</text>
+    </g>
+    <g data-from="2">
+      <text class="dg-text dg-text--soft" x="174" y="112" text-anchor="middle">ok</text>
+      <text class="dg-text dg-text--soft" x="230" y="112" text-anchor="middle">ok</text>
+      <text class="dg-text dg-text--soft" x="342" y="112" text-anchor="middle">espera</text>
+      <text class="dg-text dg-text--soft" x="398" y="112" text-anchor="middle">espera</text>
+      <text class="dg-text dg-text--soft" x="454" y="112" text-anchor="middle">espera</text>
+      <text class="dg-text dg-text--soft" x="510" y="112" text-anchor="middle">espera</text>
+      <text class="dg-text dg-text--soft" x="566" y="112" text-anchor="middle">espera</text>
+      <text class="dg-text dg-text--soft" x="174" y="242" text-anchor="middle">ok</text>
+      <text class="dg-text dg-text--soft" x="230" y="242" text-anchor="middle">ok</text>
+      <text class="dg-text dg-text--soft" x="342" y="242" text-anchor="middle">ok</text>
+      <text class="dg-text dg-text--soft" x="398" y="242" text-anchor="middle">ok</text>
+      <text class="dg-text dg-text--soft" x="454" y="242" text-anchor="middle">ok</text>
+      <text class="dg-text dg-text--soft" x="510" y="242" text-anchor="middle">ok</text>
+      <text class="dg-text dg-text--soft" x="566" y="242" text-anchor="middle">ok</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text dg-text--soft" x="286" y="112" text-anchor="middle">lendo</text>
+      <text class="dg-text dg-text--soft" x="286" y="242" text-anchor="middle">C2</text>
+      <text class="dg-text" x="150" y="140">Offset confirmado parado em 2.</text>
+      <text class="dg-text" x="150" y="270">Só a 2 está presa; o resto anda.</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text dg-text--soft" x="286" y="112" text-anchor="middle">de novo</text>
+      <text class="dg-text dg-text--soft" x="286" y="242" text-anchor="middle">2ª vez</text>
+      <text class="dg-text" x="150" y="140">Sem confirmação por mensagem: a 2 volta.</text>
+      <text class="dg-text" x="150" y="270">A trava expirou: a 2 volta, entrega nº 2.</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--soft" x="286" y="112" text-anchor="middle">de novo</text>
+      <text class="dg-text dg-text--soft" x="286" y="242" text-anchor="middle">saiu</text>
+      <text class="dg-text" x="150" y="140">A partição para até alguém tirar a 2.</text>
+      <text class="dg-text" x="150" y="270">5ª entrega: arquivada, ou DLQ na 4.4.</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### Os limites que a documentação dá
+
+**Até 200 consumidores por grupo** (`group.share.max.size`, no máximo 1.000 no [broker](https://kafka.apache.org/42/configuration/broker-configs/)).
+
+**Até 2.000 registros travados por partição** (`share.partition.max.record.locks`). O KIP diz o que acontece no limite: a busca de registros daquela partição passa a não devolver nada até o número de registros adquiridos cair. Olena Babenko, da Aiven, fez a conta num [texto de julho de 2026](https://aiven.io/blog/apache-kafka-share-groups-are-not-true-queues): com os padrões, cada consumidor pede até 500 registros por `poll` (`max.poll.records`), então só uns quatro consumidores (2.000 dividido por 500) leem de forma eficiente sob carga. Como o limite do KIP é por partição, a conta vale para cada partição. As saídas: baixar `max.poll.records` ou subir o limite de travas. O problema da parte 1 volta por outra porta: a partição continua sendo uma unidade de capacidade, só que maior.
+
+**O grupo novo começa do fim.** O padrão de `share.auto.offset.reset` é `latest` ([configuração de grupo](https://kafka.apache.org/44/configuration/group-configs/)). Um share group novo ignora o que já está no tópico. Para migrar um consumer group que já existe, a [4.4](https://kafka.apache.org/blog/2026/10/22/apache-kafka-4.4.0-release-announcement/) trouxe (KIP-1323) a inicialização do share group a partir dos offsets confirmados de um consumer group, pela ferramenta `kafka-share-groups.sh`.
+
+**Sem voltar no tempo com o grupo rodando.** O KIP diz que os conceitos de posição e de `seek` do consumer group não se aplicam a share groups. O reset (`--to-earliest`, `--to-latest` ou `--to-datetime`) existe, mas só com o grupo vazio. Reprocessar continua sendo trabalho de consumer group.
+
+**A retenção continua valendo.** O [KIP-932](https://cwiki.apache.org/confluence/display/KAFKA/KIP-932%3A+Queues+for+Kafka) descreve o mecanismo: quando a retenção apaga o segmento em que está o início da janela, ele avança, e os registros em voo que ficaram para trás passam ao estado "arquivado". Ou seja, uma fila parada por mais tempo que a retenção perde mensagens não entregues, do mesmo jeito que o SQS perde ao fim dos seus até 14 dias.
+
+**Sem "exatamente uma vez".** A confirmação do share group ainda não entra numa transação do Kafka; o [KIP-1289](https://cwiki.apache.org/confluence/display/KAFKA/KIP-1289+Support+Transactional+Acknowledgments+for+Share+Groups) propõe isso, e ainda estava em discussão quando escrevi, sem versão prevista. Até lá, é pelo menos uma vez, e o consumidor precisa ser idempotente.
+
+### O estado em dezembro de 2026
+
+Acesso antecipado na 4.0 (março de 2025), *preview* na 4.1 (setembro de 2025) e, na 4.2, de fevereiro de 2026, "production-ready" (pronto para produção). As [notas de atualização da 4.2](https://kafka.apache.org/42/getting-started/upgrade/) registram que a 4.2.1 corrigiu um *deadlock* (travamento mútuo) crítico no caminho dos share groups: em Kafka aberto, a versão mínima que eu usaria é a 4.2.1. Na 4.1, a funcionalidade era ligada com a ferramenta de *features* (`share.version=1`); em cluster atualizado de versão anterior, confira se ela está ligada. O estado do grupo vive no tópico interno `__share_group_state`, com fator de replicação 3: cluster com menos de três brokers precisa baixar isso antes.
+
+A **DLQ** chegou na [4.4](https://kafka.apache.org/blog/2026/10/22/apache-kafka-4.4.0-release-announcement/), de outubro de 2026 (KIP-1191): registros rejeitados ou que passam do limite de entregas podem ir para um tópico de mensagens mortas, configurado por grupo (`errors.deadletterqueue.topic.name`), depois de subir `share.version` para 2. Antes disso, "arquivado" quer dizer "pulado": a mensagem continua no log até a retenção, mas o grupo não a entrega mais e nada avisa. O [artigo sobre falhas](/blog/falhas-retry-dlq-e-backpressure/) explica por que a quarentena precisa de dono.
+
+O **MSK** oferece share groups [nos brokers Standard com Kafka 4.2 ou superior](https://docs.aws.amazon.com/msk/latest/developerguide/msk-share-groups.html); os brokers Express ainda não têm o KIP-932. A [lista de versões do MSK](https://docs.aws.amazon.com/msk/latest/developerguide/supported-kafka-versions.html) chega a "4.2.x", sem dizer o patch; a 4.4 não está lá. Ou seja, **no MSK, hoje, não há DLQ de share group**, e não dá para afirmar que a correção da 4.2.1 está incluída sem perguntar à AWS. A documentação do MSK traz o número de custo mais útil que encontrei: share groups usam, em média, **1,5 vez a CPU de broker** de um consumer group, e até 2 vezes nas instâncias de `large` a `4xlarge`; com os padrões, pode haver lag em `4xlarge` ou maiores.
+
+E o ponto que mais limita na prática: **o cliente**. O cliente Java tem o `KafkaShareConsumer`. A librdkafka, a biblioteca em C sobre a qual se apoiam os clientes de Python, Go, .NET e outros da Confluent, lançou o consumidor de share group na [versão 2.15.0](https://github.com/confluentinc/librdkafka/releases/tag/v2.15.0), em junho de 2026, como *preview*, com o aviso de que não deve ser usado em produção. Se o seu serviço não é Java, em dezembro de 2026 a fila do Kafka ainda não é para você em produção.
+
+### Share group ou fila dedicada
+
+O time de notificações tem um cluster MSK Standard na 4.2 e uma fila do SQS que manda e-mails. Na minha leitura, o share group ganha quando três coisas são verdade ao mesmo tempo: **o Kafka já existe e já é operado**, **o trabalho é independente** (cada e-mail é um e-mail, sem ordem entre eles) e **o fluxo já nasce no Kafka**, de forma que a fila dedicada seria só uma cópia (um conector ou um serviço que lê do tópico e escreve no SQS, com a sua própria falha). Aí, o share group remove uma peça.
+
+A fila dedicada ganha em quase todo o resto. O SQS tem atraso por mensagem, DLQ com *redrive* nativo, retenção de até 14 dias por fila e cobrança por uso ([artigo sobre SQS](/blog/sqs-sns-e-eventbridge/)). O [RabbitMQ](/blog/rabbitmq-exchanges-quorum-e-streams/) tem roteamento por exchange, prioridade, limite de entregas nas quorum queues e retentativa com espera crescente. O share group, em dezembro de 2026, não tem atraso por mensagem, não tem prioridade e tem DLQ há dois meses, numa versão que o MSK ainda não oferece.
+
+A regra que eu levaria: **share group é uma razão para não adicionar um broker de fila a quem já opera Kafka. Nunca é uma razão para adotar Kafka.** E não é, sozinho, razão para desmontar uma fila que funciona. O time de notificações não está adicionando uma fila; já tem uma. A troca custa migração, CPU de broker (1,5 a 2 vezes) e o risco de um produto de meses, para economizar uma conta que, nesse volume, é pequena perto do custo de operar a migração. A pergunta que decide é **"o que dói hoje na fila atual?"**. Se a resposta é "nada", o share group espera.
+
+## Quando usar e quando evitar
+
+**Retenção longa** quando reprocessar é parte do produto: recalcular, popular um serviço novo, reconstruir uma visão. Evite quando ninguém relê; cada dia guardado custa disco e atrasa a eliminação de dados pessoais. Com prazo de meses, camada remota.
+
+**Compactação** para estado por chave que vários consumidores copiam: cadastros, catálogos, estado do Streams e do Connect, CDC. Evite para fatos (um pedido não "substitui" o anterior), para chaves que não identificam a entidade e como banco de consulta. Para prazo de eliminação, só com `max.compaction.lag.ms`.
+
+**Share groups** para trabalho independente, sem ordem, em quem já opera Kafka 4.2.1 ou superior com cliente Java, especialmente quando a vazão por mensagem é desigual e o número de partições virou o gargalo. Evite quando a ordem por chave importa, quando o cliente não é Java, quando você precisa de atraso por mensagem ou de prioridade, e quando a DLQ é requisito e o cluster está abaixo da 4.4 (no MSK, hoje, todos).
+
+## Como falha em produção
+
+**A retenção que não apaga.** Sintoma: disco maior que a conta da retenção, auditoria que encontra o que deveria ter sumido. Onde olhar: a idade do segmento ativo de cada partição e o `segment.ms` do tópico.
+
+**`retention.bytes` multiplicado.** Sintoma: alarme de disco num tópico que "tinha limite"; o limite era por partição. A documentação do MSK recomenda [alarme em 85% de uso de disco](https://docs.aws.amazon.com/msk/latest/developerguide/bestpractices.html).
+
+**O reprocessamento que repete efeitos.** Sintoma: reclamação de cliente horas depois de alguém voltar o offset do grupo de produção. Onde olhar: quem rodou `--reset-offsets --execute`, em qual grupo.
+
+**O reprocessamento que começa tarde, em silêncio.** Sintoma: o recálculo "terminou", mas os primeiros dias nunca foram lidos. Onde olhar: a saída do ensaio, sem `--execute`, contra o offset de início de cada partição.
+
+**O tombstone que ninguém viu.** Sintoma: chaves "zumbis", que existem na cópia de um consumidor e não existem mais na origem. Onde olhar: o tempo de reconstrução do consumidor contra `delete.retention.ms`.
+
+**A compactação que não acompanha.** Sintoma: tópicos compactados crescendo sem parar, recarga de estado cada vez mais lenta. Onde olhar: tamanho de cada tópico compactado contra o número de chaves vezes o tamanho médio, e a configuração do limpador.
+
+**O share group que perde trabalho.** Trava de 30 segundos para um processamento que às vezes leva 40: a trava expira, outro consumidor pega o mesmo registro, a contagem sobe, e no limite o registro é arquivado. Sem DLQ (antes da 4.4, ou sem o tópico configurado), ele some do fluxo sem erro. Sintoma: duplicatas primeiro, perdas depois. A Aiven sugere olhar `deliveryCount()` maior que 1 no cliente como sinal precoce; eu acrescentaria um alarme sobre a métrica de arquivados. Correção: o `RENEW` (4.2) para estender a trava de quem demora, ou `share.record.lock.duration.ms` acima do pior caso medido.
+
+**O share group que começa do fim.** Sintoma: o trabalho acumulado antes da criação do grupo nunca é feito, e o grupo parece "em dia". Onde olhar: `share.auto.offset.reset` do grupo.
+
+**A ordem que alguém supôs.** Sintoma: estados que voltam no tempo (status de pedido, saldo), de vez em quando, sem padrão. Onde olhar: quais grupos do tópico são share groups (`kafka-share-groups.sh --list`).
+
+**A CPU do broker.** Sintoma: CPU de broker passando de 60% depois de ligar share groups, latência de todo mundo subindo.
+
+## Do tamanho do seu problema
+
+O cenário de comparação da série, do [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/): 100 mensagens por segundo de 2 KB, cerca de 17,3 GB por dia e 518 GB por mês. Preços públicos de dezembro de 2026 para o Norte da Virgínia, no [MSK provisionado](https://aws.amazon.com/msk/pricing/); servem como ordem de grandeza, não como orçamento. A base é o cluster da parte 1: três brokers `kafka.m7g.large`, perto de US$ 450 por mês só em máquinas, que não mudam em nenhuma linha abaixo.
+
+| Retenção | Onde | Volume guardado | Armazenamento por mês |
+|---|---|---|---|
+| 7 dias | Disco do broker, 3 réplicas | ~363 GB | ~US$ 36 |
+| 30 dias | Disco do broker, 3 réplicas | ~1.555 GB | ~US$ 156 |
+| 30 dias | 1 dia local + camada remota | ~52 GB locais + ~518 GB remotos | ~US$ 5 + ~US$ 31 = ~US$ 36 |
+| 1 ano | Disco do broker, 3 réplicas | ~18.900 GB (6,3 TB por broker) | ~US$ 1.890 |
+| 1 ano | 1 dia local + camada remota | ~52 GB locais + ~6.300 GB remotos | ~US$ 5 + ~US$ 378 = ~US$ 383 |
+
+As contas: 17,28 GB × dias × 3 réplicas × US$ 0,10 no disco do broker; 17,28 GB × dias × US$ 0,06 na camada remota, que guarda uma cópia só, como dizem as [diretrizes de tópico do MSK](https://docs.aws.amazon.com/msk/latest/developerguide/msk-guidelines-tiered-storage-topic-level-config.html) e confirma o exemplo da página de preços (2 MB/s por 30 dias, 5.062,5 GB-mês). É isso, mais do que o preço por GB, que faz a diferença: três cópias a US$ 0,10 contra uma a US$ 0,06 é uma relação de cinco para um. **As linhas com camada remota pressupõem `local.retention.ms` de 1 dia**; com o padrão (-2), o dado fica no disco pelo prazo inteiro e você paga as duas camadas. São valores de regime: no primeiro ano, o volume guardado cresce até chegar lá. Ler o ano inteiro de volta uma vez, para um reprocessamento completo, custa uns US$ 9 (6.300 GB × US$ 0,0015). A camada barata tem mínimo de 3 dias no MSK, então "1 dia local" pressupõe pelo menos 3 de retenção total.
+
+O que a tabela diz: **com a camada remota, 30 dias custam o mesmo que 7 dias custavam sem ela**, e um ano custa um quinto. A camada remota não muda a decisão de ter Kafka (o cluster de US$ 450 continua a maior linha); muda a de quanto guardar depois de tê-lo.
+
+**Compactação ou banco.** Um tópico `clientes` hipotético com 2 milhões de clientes de 2 KB tem uns 4 GB de estado; com três réplicas e até metade de versões velhas esperando o limpador, algo como 24 GB, uns US$ 2 por mês de disco. O armazenamento não é a conta; os limites da seção sobre banco são. Se o estado já mora num Postgres e só dois serviços precisam dele, uma réplica de leitura ou uma API resolvem com menos peças. O sinal de troca para o tópico compactado: o terceiro ou quarto consumidor que precisa de uma cópia local, ou um consumidor que não pode depender da disponibilidade do dono.
+
+**Share group ou fila dedicada.** Sem Kafka, a resposta é a fila: o SQS no mesmo cenário sai por US$ 31 a 310 por mês, conforme o uso de lotes, como calculou o [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/), contra um piso de US$ 485 do cluster. A conta do SQS é também o teto da economia de quem o troca por um share group. Com Kafka já pago, o custo marginal do share group é CPU de broker: 1,5 a 2 vezes a de um consumer group para o mesmo consumo. Em volume baixo, cabe na folga de 60% de CPU que a AWS recomenda; em volume alto, pode custar um broker.
+
+**Os sinais de troca:**
+
+- **Da retenção curta para a longa:** um bug de regra descoberto depois da retenção, ou o pedido recorrente de "popular o serviço novo com o histórico".
+- **Do disco do broker para a camada remota:** a retenção passou de algumas semanas, ou o disco virou o motivo para comprar brokers.
+- **De retenção por tempo para compactação:** consumidores que leem o tópico inteiro só para montar o último estado de cada chave.
+- **Do share group de volta para uma fila dedicada:** você precisa de atraso por mensagem, prioridade, cliente fora do Java em produção, ou os ajustes de travas e CPU viraram rotina.
+- **E o sinal para descer:** ninguém relê o passado e não há estado por chave. O log está sendo pago como fila.
+
+## Como decidir (visão staff)
+
+As perguntas da parte 1 eram sobre não perder dados e não parar. As desta parte são sobre o que o Kafka guarda, com um número escrito ao lado de cada uma.
+
+**Qual é o maior intervalo que alguém vai precisar reler, e quem paga?** Conte o tempo até alguém perceber o erro: bugs de regra aparecem em semanas. Se o número é maior que a retenção, ou a retenção cresce (com a camada remota, se for longa), ou existe uma cópia fora do Kafka, escrita no desenho.
+
+**Este tópico é histórico ou estado?** Fatos em sequência pedem retenção por tempo. Estado por chave pede compactação, com uma chave que seja de fato a identidade da entidade. Misturar os dois no mesmo tópico (eventos de pedido usados como cadastro do cliente) é, na minha leitura, a origem mais comum dos problemas de LGPD num desenho com eventos.
+
+**Onde mora cada dado pessoal, e quando ele some de cada lugar?** Um mapa: tópicos, com a política e o atraso real de remoção (o segmento ativo conta); cópias locais dos consumidores; backups e réplicas. "Na próxima compactação" não é resposta. Ou o prazo é configurado (`max.compaction.lag.ms`, `segment.ms`), ou o dado pessoal sai do evento, ou é criptografado com chave por titular.
+
+**Reprocessar refaz quais efeitos?** Para cada consumidor, a lista do que é recalculável e do que é efeito externo. Sem caminho para recalcular sem reexecutar, o dia do bug vira o dia dos mil e-mails repetidos.
+
+**O trabalho precisa de ordem, e quem fica com a mensagem que nunca termina?** Sem ordem, share group é candidato, se a versão, o cliente e a CPU permitirem. Com ordem, consumer group, e a mensagem venenosa vai para o desenho de retentativa e DLQ. Em qualquer dos dois, a pergunta que nas entrevistas que conduzo quase ninguém faz sem ser provocado: como eu sei que esta operação está saudável? Num share group, a resposta precisa incluir o número de registros arquivados, porque ali uma perda não gera erro.
+
+Voltando aos três pedidos da introdução. O recálculo dos dez dias se resolve com um grupo separado, para os sete dias que existem, e com uma retenção de 30 dias (que, com a camada remota, custa o mesmo que os 7 de antes) para o próximo bug. A eliminação da cliente se resolve tirando o CPF dos eventos de pedido, configurando o prazo de compactação do tópico de clientes e mapeando as cópias. E o time de notificações fica com o SQS. No MSK, onde o exemplo está, a versão mais nova é a 4.2.x, sem DLQ de share group, e o SQS já faz o que a troca prometia. A pergunta volta quando houver um problema concreto com a fila atual, uma versão com DLQ no seu provedor e alguém olhando para os arquivados. Em nenhum dos três casos a resposta foi "o Kafka não serve". Foi "o Kafka guarda, e alguém precisa decidir o quê, por quanto tempo e para quem".
+
+## Para aprofundar
+
+- [Design: Log Compaction](https://kafka.apache.org/42/design/design/), Apache Kafka 4.2. As garantias da compactação, cabeça e cauda, tombstones e o limpador, na fonte.
+- [Topic configs](https://kafka.apache.org/42/configuration/topic-configs/) e [Tiered Storage](https://kafka.apache.org/42/operations/tiered-storage/), Apache Kafka 4.2. Os parâmetros de retenção, compactação e camada remota, com os padrões e as limitações.
+- [Why your Kafka topic ignores retention.ms](https://developers.redhat.com/articles/2026/09/16/why-your-kafka-topic-ignores-retentionms-and-how-fix-it), Red Hat, 2026. O segmento ativo que segura a retenção, com caso de cliente e laboratório.
+- [Kafka Tiered Storage at Uber](https://www.uber.com/blog/kafka-tiered-storage/), Uber, 2024. A motivação e o desenho do KIP-405 contados por quem o propôs.
+- [KIP-932: Queues for Kafka](https://cwiki.apache.org/confluence/display/KAFKA/KIP-932%3A+Queues+for+Kafka), Apache Kafka. Os share groups por dentro: estados, travas, contagem de entregas e as trocas de ordem.
+- [Share groups (queues) on Amazon MSK](https://docs.aws.amazon.com/msk/latest/developerguide/msk-share-groups.html), AWS. Quando usar, limitações e o custo em CPU, com números.
+- [Apache Kafka Share Groups are not true queues](https://aiven.io/blog/apache-kafka-share-groups-are-not-true-queues), Aiven, 2026. Uma leitura crítica dos padrões e dos limites práticos.
+- [Handling GDPR with Apache Kafka: How does a log forget?](https://www.confluent.io/blog/handling-gdpr-log-forget/), Ben Stopford, 2017. Tombstones, o segmento ativo e a criptografia com chave por titular.

@@ -54,6 +54,7 @@ items:
   - title: 'Kafka, parte 2: retenção, compactação e share groups'
     level: S+
     summary: Guardar para reprocessar, tópicos compactados e o Kafka virando fila.
+    slug: kafka-parte-2-retencao-compactacao-e-share-groups
   - title: 'Redis como fila: Lists, Pub/Sub, Streams e BullMQ'
     level: S
     summary: O que cada estrutura entrega, o que perde e quando ela basta.
