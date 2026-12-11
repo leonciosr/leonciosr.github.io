@@ -5,6 +5,8 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Diagramas e simuladores: `ui/StepDiagram` (diagrama em passos com Anterior/Próximo; sem JavaScript mostra tudo em lista), classes `.dg-*` para SVG em preto e branco e o simulador `sim/IdBufferSim` (buffer de IDs no Redis: retirada atômica vs. dois comandos, gatilho e tempo de recarga), com lógica testada em `src/lib/id-buffer.ts`. Vitrine em `/design-system/`.
+- Plano editorial: séries técnicas propostas (Mensageria e eventos, Entrega segura, APIs, System Design método e projetos clássicos, Redis) e mapas de referências em `docs/curadoria/`.
 - Posts: "Neste artigo" no início (seções do texto, quando há 3 ou mais) e link por seção nos títulos, para ler em partes e compartilhar trechos.
 - Página da série termina com outras séries ou, se não houver, com "Continue lendo" (posts fora da série), no lugar do link "Todas as séries".
 - Série "Engenharia Staff+ Hoje" criada como rascunho (roteiro de 16 artigos), com dossiês de curadoria. Rascunhos com casos reais do autor e revisão crítica: Do código ao problema, Pensar como produto (com "Quando não há PM"), Decidir sob incerteza, Escrever para decidir, Conversas difíceis (partes 1 e 2), Alinhamento de expectativas, Tornar o trabalho visível e Liderança técnica dentro do time.

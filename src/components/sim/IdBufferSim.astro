@@ -1,0 +1,413 @@
+---
+/**
+ * Simulador: buffer de IDs no Redis, consumido por vários pods e recarregado por
+ * um processo quando o nível chega ao gatilho. Mostra (1) por que a retirada
+ * precisa ser atômica e (2) por que o gatilho depende de vazão × tempo de recarga.
+ * Lógica pura e testada em src/lib/id-buffer.ts.
+ */
+import { DEFAULT_CONFIG, initialState, triggerLevel } from '../../lib/id-buffer';
+
+const config = DEFAULT_CONFIG;
+const state = initialState(config);
+const trigger = triggerLevel(config);
+---
+
+<id-buffer-sim class="sim">
+  <figure class="sim__figure">
+    <div class="sim__head">
+      <p class="sim__label t-meta">Redis · lista de IDs</p>
+      <p class="sim__level t-meta" data-level>
+        {state.buffer.length} de {config.capacity} · gatilho em {trigger}
+      </p>
+    </div>
+    <ol class="sim__buffer" data-buffer aria-label="IDs disponíveis no buffer">
+      {
+        Array.from({ length: config.capacity }, (_, i) => (
+          <li class:list={['sim__cell', { 'is-trigger': i === trigger - 1 }]}>{state.buffer[i]}</li>
+        ))
+      }
+    </ol>
+    <p class="sim__refill t-meta" data-refill>Recarga: aguardando o gatilho</p>
+
+    <ul class="sim__pods" data-pods aria-label="Pods consumidores">
+      {
+        Array.from({ length: config.pods }, (_, i) => (
+          <li class="sim__pod">
+            <span class="sim__pod-name">Pod {i + 1}</span>
+            <span class="sim__pod-id">—</span>
+          </li>
+        ))
+      }
+    </ul>
+
+    <dl class="sim__stats" data-stats>
+      <div><dt>Passo</dt><dd data-stat="step">0</dd></div>
+      <div><dt>IDs entregues</dt><dd data-stat="delivered">0</dd></div>
+      <div><dt>Duplicados</dt><dd data-stat="duplicates">0</dd></div>
+      <div><dt>Pedidos sem ID</dt><dd data-stat="misses">0</dd></div>
+      <div><dt>Recargas</dt><dd data-stat="refills">0</dd></div>
+      <div><dt>Menor nível</dt><dd data-stat="minLevel">{config.capacity}</dd></div>
+    </dl>
+
+    <form class="sim__controls" data-controls hidden>
+      <fieldset class="sim__mode">
+        <legend>Como o pod retira o ID</legend>
+        <label><input type="radio" name="mode" value="atomic" checked /> Um comando atômico (<code>LPOP</code>)</label>
+        <label><input type="radio" name="mode" value="split" /> Ler e depois remover (dois comandos)</label>
+      </fieldset>
+      <label class="sim__range">
+        <span>Pods: <output data-out="pods">{config.pods}</output></span>
+        <input type="range" name="pods" min="1" max="8" value={config.pods} />
+      </label>
+      <label class="sim__range">
+        <span>Gatilho de recarga: <output data-out="thresholdPct">{config.thresholdPct}</output>%</span>
+        <input type="range" name="thresholdPct" min="10" max="90" step="10" value={config.thresholdPct} />
+      </label>
+      <label class="sim__range">
+        <span>Tempo da recarga: <output data-out="refillSteps">{config.refillSteps}</output> passos</span>
+        <input type="range" name="refillSteps" min="1" max="8" value={config.refillSteps} />
+      </label>
+      <div class="sim__buttons">
+        <button type="button" class="sim__btn sim__btn--main" data-action="play">Iniciar</button>
+        <button type="button" class="sim__btn" data-action="step">Avançar um passo</button>
+        <button type="button" class="sim__btn" data-action="reset">Reiniciar</button>
+      </div>
+    </form>
+    <p class="sim__status sr-only" aria-live="polite" data-status></p>
+    <p class="sim__nojs">O simulador precisa de JavaScript. O texto ao redor explica o mesmo comportamento.</p>
+    <figcaption class="sim__caption">
+      Simplificação didática: cada passo é um instante; em cada passo, cada pod pede um ID com 60% de chance.
+    </figcaption>
+  </figure>
+</id-buffer-sim>
+
+<script>
+  import {
+    DEFAULT_CONFIG,
+    advance,
+    initialState,
+    triggerLevel,
+    type BufferConfig,
+    type BufferState,
+  } from '../../lib/id-buffer';
+
+  const TICK_MS = 700;
+
+  class IdBufferSim extends HTMLElement {
+    private config: BufferConfig = { ...DEFAULT_CONFIG };
+    private state: BufferState = initialState(this.config);
+    private timer: number | undefined;
+
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const form = this.querySelector<HTMLFormElement>('[data-controls]')!;
+      form.hidden = false;
+      form.addEventListener('submit', (event) => event.preventDefault());
+      form.addEventListener('input', () => this.readControls(form));
+      this.querySelector('[data-action="play"]')!.addEventListener('click', () => this.toggle());
+      this.querySelector('[data-action="step"]')!.addEventListener('click', () => {
+        this.stop();
+        this.tick();
+      });
+      this.querySelector('[data-action="reset"]')!.addEventListener('click', () => this.reset());
+      this.render();
+    }
+
+    disconnectedCallback() {
+      this.stop();
+    }
+
+    private readControls(form: HTMLFormElement) {
+      const data = new FormData(form);
+      const pods = Number(data.get('pods'));
+      const podsChanged = pods !== this.config.pods;
+      this.config = {
+        ...this.config,
+        atomic: data.get('mode') === 'atomic',
+        pods,
+        thresholdPct: Number(data.get('thresholdPct')),
+        refillSteps: Number(data.get('refillSteps')),
+      };
+      for (const key of ['pods', 'thresholdPct', 'refillSteps'] as const) {
+        this.querySelector(`[data-out="${key}"]`)!.textContent = String(this.config[key]);
+      }
+      if (podsChanged) this.state = { ...this.state, pods: Array.from({ length: pods }, () => ({ kind: 'idle' })) };
+      this.render();
+    }
+
+    private toggle() {
+      if (this.timer === undefined) {
+        this.timer = window.setInterval(() => this.tick(), TICK_MS);
+        this.setPlayLabel('Pausar');
+      } else {
+        this.stop();
+      }
+    }
+
+    private stop() {
+      if (this.timer === undefined) return;
+      window.clearInterval(this.timer);
+      this.timer = undefined;
+      this.setPlayLabel('Continuar');
+      this.announce();
+    }
+
+    private reset() {
+      this.stop();
+      this.state = initialState(this.config);
+      this.setPlayLabel('Iniciar');
+      this.render();
+    }
+
+    private tick() {
+      this.state = advance(this.state, this.config, Math.random);
+      this.render();
+    }
+
+    private setPlayLabel(text: string) {
+      this.querySelector('[data-action="play"]')!.textContent = text;
+    }
+
+    private announce() {
+      const s = this.state.stats;
+      this.querySelector('[data-status]')!.textContent =
+        `Pausado no passo ${this.state.step}: ${s.delivered} IDs entregues, ${s.duplicates} duplicados, ` +
+        `${s.misses} pedidos sem ID, ${s.refills} recargas.`;
+    }
+
+    private render() {
+      const { buffer, pods, stats, refillLeft, step } = this.state;
+      const { capacity } = this.config;
+      const trigger = triggerLevel(this.config);
+
+      const list = this.querySelector('[data-buffer]')!;
+      list.replaceChildren(
+        ...Array.from({ length: capacity }, (_, i) => {
+          const li = document.createElement('li');
+          li.className = 'sim__cell';
+          if (i === trigger - 1) li.classList.add('is-trigger');
+          if (buffer[i] === undefined) li.classList.add('is-empty');
+          li.textContent = buffer[i] === undefined ? '' : String(buffer[i]);
+          return li;
+        }),
+      );
+      this.querySelector('[data-level]')!.textContent =
+        `${buffer.length} de ${capacity} · gatilho em ${trigger}`;
+      this.querySelector('[data-refill]')!.textContent =
+        refillLeft === null ? 'Recarga: aguardando o gatilho' : `Recarga a caminho: chega em ${refillLeft} passo(s)`;
+
+      this.querySelector('[data-pods]')!.replaceChildren(
+        ...pods.map((pod, i) => {
+          const li = document.createElement('li');
+          li.className = 'sim__pod';
+          const name = document.createElement('span');
+          name.className = 'sim__pod-name';
+          name.textContent = `Pod ${i + 1}`;
+          const value = document.createElement('span');
+          value.className = 'sim__pod-id';
+          if (pod.kind === 'got') {
+            value.textContent = pod.duplicate ? `${pod.id} · duplicado` : String(pod.id);
+            if (pod.duplicate) li.classList.add('is-dup');
+          } else if (pod.kind === 'miss') {
+            value.textContent = 'sem ID';
+            li.classList.add('is-miss');
+          } else {
+            value.textContent = '—';
+          }
+          li.append(name, value);
+          return li;
+        }),
+      );
+
+      const values: Record<string, number> = { ...stats, step };
+      this.querySelectorAll<HTMLElement>('[data-stat]').forEach((dd) => {
+        dd.textContent = String(values[dd.dataset.stat!]);
+      });
+    }
+  }
+
+  if (!customElements.get('id-buffer-sim')) customElements.define('id-buffer-sim', IdBufferSim);
+</script>
+
+<style>
+  .sim {
+    display: block;
+    margin: var(--space-6) 0;
+  }
+  .sim__figure {
+    margin: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: var(--space-5);
+  }
+  .sim__head {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--space-4);
+    flex-wrap: wrap;
+  }
+  .sim__label,
+  .sim__level,
+  .sim__refill {
+    margin: 0;
+    color: var(--text-soft);
+  }
+  .sim__buffer {
+    list-style: none;
+    margin: var(--space-3) 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(10, 1fr);
+    gap: var(--space-1);
+  }
+  .sim__buffer :global(.sim__cell),
+  .sim__cell {
+    position: relative;
+    margin: 0;
+    display: grid;
+    place-items: center;
+    min-height: 2.25rem;
+    border: 1px solid var(--strong);
+    border-radius: var(--radius-sm);
+    background: var(--strong);
+    color: var(--on-strong);
+    font-family: var(--font-mono);
+    font-size: var(--fs-200);
+    transition:
+      background var(--dur-fast) var(--ease),
+      color var(--dur-fast) var(--ease);
+  }
+  .sim__buffer :global(.is-empty) {
+    background: transparent;
+    border-style: dashed;
+    border-color: var(--text-soft);
+  }
+  /* Marca o gatilho: linha grossa depois da célula do nível de recarga. */
+  .sim__buffer :global(.is-trigger)::after {
+    content: '';
+    position: absolute;
+    top: calc(-1 * var(--space-1));
+    bottom: calc(-1 * var(--space-1));
+    right: calc(-1 * var(--space-1) / 2 - 2px);
+    width: 3px;
+    background: var(--text);
+  }
+  .sim__pods {
+    list-style: none;
+    margin: var(--space-5) 0 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+    gap: var(--space-2);
+  }
+  .sim__pods :global(.sim__pod),
+  .sim__pod {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    padding: var(--space-2) var(--space-3);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    font-size: var(--fs-300);
+  }
+  .sim__pods :global(.sim__pod-name) {
+    color: var(--text-soft);
+    font-size: var(--fs-200);
+  }
+  .sim__pods :global(.sim__pod-id) {
+    font-family: var(--font-mono);
+  }
+  /* Estado por forma e rótulo, nunca só por tom. */
+  .sim__pods :global(.is-dup) {
+    border: 3px double var(--strong);
+    font-weight: var(--fw-bold);
+  }
+  .sim__pods :global(.is-miss) {
+    border: 2px dashed var(--strong);
+  }
+  .sim__stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(8rem, 1fr));
+    gap: var(--space-3);
+    margin: var(--space-5) 0 0;
+  }
+  .sim__stats dt {
+    color: var(--text-soft);
+    font-size: var(--fs-200);
+  }
+  .sim__stats dd {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--fs-600);
+  }
+  .sim__controls {
+    display: grid;
+    gap: var(--space-4);
+    margin-top: var(--space-5);
+    padding-top: var(--space-5);
+    border-top: 1px solid var(--border);
+    font-size: var(--fs-300);
+  }
+  .sim__controls[hidden] {
+    display: none;
+  }
+  .sim__mode {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: var(--space-2);
+  }
+  .sim__mode legend {
+    margin-bottom: var(--space-2);
+    font-weight: var(--fw-medium);
+  }
+  .sim__range {
+    display: grid;
+    gap: var(--space-1);
+    max-width: 22rem;
+  }
+  .sim__range input {
+    accent-color: var(--strong);
+  }
+  .sim__buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+  .sim__btn {
+    min-height: var(--control);
+    padding: 0 var(--space-4);
+    border: 1px solid var(--strong);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+  .sim__btn--main,
+  .sim__btn:hover {
+    background: var(--strong);
+    color: var(--on-strong);
+  }
+  .sim__nojs {
+    margin: var(--space-4) 0 0;
+    font-size: var(--fs-300);
+    color: var(--text-soft);
+  }
+  :global(.js) .sim__nojs {
+    display: none;
+  }
+  .sim__caption {
+    margin-top: var(--space-4);
+    color: var(--text-soft);
+    font-size: var(--fs-200);
+  }
+  @media (max-width: 576px) {
+    .sim__buffer {
+      grid-template-columns: repeat(5, 1fr);
+    }
+  }
+</style>
