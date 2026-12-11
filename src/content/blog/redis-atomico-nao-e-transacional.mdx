@@ -1,0 +1,386 @@
+---
+title: 'Atômico não é transacional'
+description: 'No Redis, "atômico" quer dizer que ninguém entra no meio, não que tudo se desfaz se algo falhar. MULTI/EXEC, WATCH, Lua e Functions na mesma reserva de estoque, o que dá errado em cada versão e onde a garantia de verdade precisa morar.'
+date: 2026-12-11
+tags: ['Redis', 'Sistemas Distribuídos', 'Concorrência']
+series: redis-sistemas-distribuidos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma loja que guarda no Redis o estoque disponível de cada produto para aguentar o pico da Black Friday. Quando um cliente vai para o pagamento, o serviço de checkout reserva as unidades: lê o estoque, confere se dá, baixa o número e anota a reserva do pedido. Alguém do time leu que o Redis tem transações e embrulhou as escritas num `MULTI`/`EXEC`. Os testes passam, a revisão de código aprova ("está atômico"), e na primeira hora do pico o produto mais disputado aparece com estoque `-37`. Trinta e sete clientes pagaram por uma televisão que não existe.
+
+O exemplo é hipotético, mas o mal-entendido por trás dele é dos mais comuns com Redis. A documentação oficial usa a palavra "atômico" para os comandos, para `MULTI`/`EXEC` e para scripts Lua, e quem vem de banco relacional ouve "transação" e completa o resto da frase sozinho: tudo ou nada, isolado, durável. O Redis promete só um pedaço disso.
+
+A tese deste artigo cabe numa linha: **no Redis, "atômico" quer dizer que ninguém entra no meio; não quer dizer que nada fica pela metade, nem que o resultado sobrevive a uma queda, nem que o cliente sabe se deu certo.** Cada ferramenta (`MULTI`/`EXEC`, `WATCH`, Lua, Functions) entrega o "ninguém entra no meio" de um jeito, com um custo diferente. Nenhuma entrega rollback (desfazer o que já foi feito). Escolher bem começa pela pergunta que quase ninguém faz em voz alta: o que acontece se der errado na metade?
+
+No [artigo anterior da série](/blog/redis-um-thread-so/) vimos de onde vem a atomicidade de cada comando: o thread principal executa um comando por vez. Aqui o assunto é estender essa garantia a vários comandos, e o que se perde no caminho.
+
+## O que "atômico" garante, e o que não garante
+
+A [documentação de transações](https://redis.io/docs/latest/develop/using-commands/transactions/) promete duas coisas para um bloco `MULTI`/`EXEC`. A primeira: os comandos do bloco rodam em sequência, e um pedido de outro cliente nunca é atendido no meio da execução. A segunda: se a conexão cai antes do `EXEC`, nada é executado; se o `EXEC` chega, todos os comandos são executados. A documentação de scripts diz o equivalente para Lua: enquanto o script roda, todas as atividades do servidor ficam bloqueadas, então os efeitos dele ou ainda não aconteceram ou já aconteceram inteiros, do ponto de vista de quem observa.
+
+Repare no que essas frases dizem e no que elas calam. Vale separar em quatro perguntas, porque cada uma tem uma resposta diferente:
+
+| Pergunta | Resposta no Redis |
+|---|---|
+| Outro cliente pode ver o estado pela metade? | Não. Nem em `MULTI`/`EXEC`, nem em script. |
+| Se um comando falhar no meio, os anteriores são desfeitos? | Não. Não existe rollback. |
+| Se o `EXEC` respondeu OK, o dado sobrevive a uma queda? | Depende da persistência e da replicação, que são assíncronas por padrão. |
+| Se a resposta não chegou ao cliente, ele sabe se executou? | Não. Repetir pode executar duas vezes. |
+
+A primeira linha é isolamento: ninguém intercala. As outras três são o que um banco relacional chama de atomicidade no sentido de "tudo ou nada", de durabilidade e, a última, nem banco nenhum resolve sozinho: é idempotência (repetir a operação sem efeito em dobro). O Redis entrega a primeira linha muito bem e quase de graça. As outras três são problema seu.
+
+## Três versões da mesma reserva
+
+Vamos fixar o problema. Cada produto tem duas chaves: um contador com as unidades disponíveis e um hash (um mapa de campo para valor) com as reservas por pedido. As chaves têm a parte `{sku-42}` entre chaves de propósito; o motivo aparece na seção sobre cluster.
+
+```text
+estoque:{sku-42}    →  "3"                    (string com um número)
+reservas:{sku-42}   →  { pedido-981: "1" }    (hash: pedido → quantidade)
+```
+
+Reservar `q` unidades para um pedido é: conferir se há `q` disponíveis, baixar o contador e anotar o pedido no hash. Três passos, duas chaves, uma regra de negócio (o estoque nunca fica negativo). É pequeno o bastante para caber na cabeça e grande o bastante para mostrar onde cada ferramenta quebra.
+
+### Versão 1: MULTI/EXEC ingênuo
+
+A primeira versão que quase todo mundo escreve lê o estoque, decide na aplicação e manda as escritas num bloco:
+
+```text
+GET estoque:{sku-42}                  → "1"     (a aplicação confere: 1 ≥ 1, pode reservar)
+MULTI
+DECRBY estoque:{sku-42} 1             → QUEUED
+HSET reservas:{sku-42} pedido-A 1     → QUEUED
+EXEC                                  → 1) 0   2) 1
+```
+
+Funciona com um cliente. Agora ponha dois clientes disputando a última unidade. Os dois fazem o `GET` antes de qualquer um mandar o `MULTI`, os dois leem `1`, os dois decidem que podem reservar, e os dois blocos executam. O primeiro deixa o estoque em `0`, o segundo em `-1`. Cada bloco rodou inteiro, sem ninguém no meio, exatamente como prometido. O defeito está fora dele: a leitura que embasou a decisão aconteceu antes do `MULTI`, e dentro de um `MULTI` não dá para ler. Todo comando enfileirado responde `QUEUED`; o valor só aparece no resultado do `EXEC`, quando já não serve para decidir nada.
+
+Esse é o primeiro mal-entendido: **`MULTI`/`EXEC` não é uma transação interativa**. Num banco relacional, você abre a transação, lê, decide e escreve, e o banco cuida para que a leitura continue valendo até o commit. No Redis, o bloco é uma lista de escritas cegas executada de uma vez. Como diz um [texto do próprio Redis sobre rollbacks](https://redis.io/blog/you-dont-need-transaction-rollbacks-in-redis/), de 2020, transações no Redis são de uma tacada só, uma sequência de comandos executada de uma vez, ao contrário das transações conversadas do mundo SQL.
+
+O segundo mal-entendido aparece quando algo falha na execução. Suponha que outro serviço, por engano, gravou uma string em `reservas:{sku-42}`:
+
+```text
+MULTI
+DECRBY estoque:{sku-42} 1             → QUEUED
+HSET reservas:{sku-42} pedido-C 1     → QUEUED
+EXEC
+1) (integer) 4
+2) (error) WRONGTYPE Operation against a key holding the wrong kind of value
+```
+
+O estoque baixou e a reserva não existe. A documentação é explícita: erros depois do `EXEC` não têm tratamento especial, e todos os outros comandos são executados mesmo que algum falhe. E justifica a escolha numa frase: o Redis não suporta rollback porque isso teria impacto significativo na simplicidade e no desempenho. Se a sua biblioteca transforma o segundo item da resposta em exceção, o código vai tratar como "a reserva falhou" e talvez até devolver o erro ao cliente, enquanto a unidade some do estoque para sempre.
+
+Há um tipo de erro que aborta o bloco inteiro: o que o servidor detecta **antes** do `EXEC`. Comando com número errado de argumentos, nome de comando inexistente ou falta de memória com `maxmemory` configurado fazem o comando ser recusado na hora de enfileirar, e desde o Redis 2.6.5 o servidor recusa o `EXEC` inteiro por causa disso. A regra prática: **erro de forma aborta tudo; erro de conteúdo (tipo errado, valor que não é número) executa o resto.** Testes de unidade costumam pegar o primeiro tipo. O segundo só aparece com dado sujo em produção.
+
+Uma variação honesta da versão 1 dispensa a leitura prévia e usa compensação: `DECRBY` devolve o valor novo; se ficou negativo, a aplicação manda um `INCRBY` para devolver. Para um contador isolado, funciona e é rápido. Mas por um instante outros clientes veem o estoque negativo (e um painel ou outro serviço pode agir sobre isso), e se o processo morrer entre o `DECRBY` e o `INCRBY`, a unidade vaza. É um padrão aceitável para cota de uso, não para algo que vira dinheiro.
+
+### Versão 2: WATCH, o controle otimista
+
+O Redis tem uma resposta para "ler e decidir antes de escrever": o `WATCH`. Ele transforma o `EXEC` em condicional. Você vigia as chaves, lê, decide e manda o bloco; se qualquer chave vigiada mudou entre o `WATCH` e o `EXEC`, o bloco inteiro é descartado sem executar nada, e o `EXEC` devolve nulo. Isso se chama controle otimista de concorrência, ou *check-and-set* (conferir e gravar): em vez de travar a chave, você aposta que ninguém vai mexer e confere no fim. Se perdeu a aposta, repete.
+
+Siga o diagrama para ver duas sessões disputando a última unidade.
+
+<StepDiagram
+  caption="Duas sessões vigiam a mesma chave com WATCH. A primeira a executar vence; o EXEC da segunda volta nulo sem executar nada, e ela repete a leitura."
+  steps={[
+    { title: 'A vigia e lê', text: 'A sessão A manda WATCH nas duas chaves e lê o estoque: 1. A partir daqui, qualquer mudança nessas chaves, por qualquer cliente, por expiração ou por despejo de memória, marca o WATCH de A como sujo.' },
+    { title: 'B vigia e lê', text: 'A sessão B faz o mesmo e também lê 1. As duas acreditam que podem reservar. Até aqui, é a mesma corrida da versão ingênua.' },
+    { title: 'A executa primeiro', text: 'A manda MULTI, DECRBY, HSET e EXEC. Nenhuma chave vigiada por A mudou, então o bloco executa: estoque 0, reserva anotada. Essa escrita muda uma chave que B está vigiando.' },
+    { title: 'O EXEC de B volta nulo', text: 'B manda o seu bloco. O Redis vê que uma chave vigiada mudou e descarta tudo: nenhum comando executa, e o EXEC responde nulo. Não há nada para desfazer, porque nada foi feito.' },
+    { title: 'B repete e desiste com razão', text: 'B recomeça: WATCH, lê o estoque, agora 0. Não dá para reservar; B manda UNWATCH e responde "sem estoque". O resultado final é o correto: uma unidade, uma reserva.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 280" role="img" aria-label="Linha do tempo com três faixas: sessão A no alto, o Redis no meio e sessão B embaixo. A e B vigiam e leem o estoque igual a 1. A executa o bloco primeiro e o estoque vira 0. O EXEC de B volta nulo sem executar nada. B repete, lê 0 e recusa a reserva.">
+    <defs>
+      <marker id="dg-arrow-watch" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text dg-text--soft" x="620" y="18" text-anchor="end">tempo →</text>
+    <text class="dg-text dg-text--soft" x="20" y="60">sessão A</text>
+    <text class="dg-text dg-text--soft" x="20" y="140">Redis</text>
+    <text class="dg-text dg-text--soft" x="20" y="220">sessão B</text>
+
+    <g data-from="1">
+      <rect class="dg-box" x="88" y="30" width="104" height="48" rx="4" />
+      <text class="dg-text dg-text--mono" x="140" y="50" text-anchor="middle">WATCH + GET</text>
+      <text class="dg-text dg-text--mono" x="140" y="68" text-anchor="middle">lê 1</text>
+      <rect class="dg-box" x="88" y="116" width="104" height="36" rx="4" />
+      <text class="dg-text dg-text--mono" x="140" y="139" text-anchor="middle">estoque = 1</text>
+      <path class="dg-line dg-line--dashed" d="M140 78 L140 114" marker-end="url(#dg-arrow-watch)" />
+    </g>
+
+    <g data-from="2">
+      <rect class="dg-box" x="196" y="194" width="104" height="48" rx="4" />
+      <text class="dg-text dg-text--mono" x="248" y="214" text-anchor="middle">WATCH + GET</text>
+      <text class="dg-text dg-text--mono" x="248" y="232" text-anchor="middle">lê 1</text>
+      <path class="dg-line dg-line--dashed" d="M240 194 L180 154" marker-end="url(#dg-arrow-watch)" />
+    </g>
+
+    <g data-from="3">
+      <rect class="dg-box dg-box--solid" x="304" y="30" width="104" height="48" rx="4" />
+      <text class="dg-text dg-text--mono dg-text--on" x="356" y="50" text-anchor="middle">MULTI … EXEC</text>
+      <text class="dg-text dg-text--mono dg-text--on" x="356" y="68" text-anchor="middle">OK</text>
+      <rect class="dg-box dg-box--solid" x="304" y="116" width="104" height="36" rx="4" />
+      <text class="dg-text dg-text--mono dg-text--on" x="356" y="139" text-anchor="middle">estoque = 0</text>
+      <path class="dg-line dg-line--thick" d="M356 78 L356 114" marker-end="url(#dg-arrow-watch)" />
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text dg-text--soft" x="20" y="270">a chave que B vigia mudou: o WATCH de B fica sujo</text>
+    </g>
+
+    <g data-from="4">
+      <rect class="dg-box dg-box--ghost" x="412" y="194" width="104" height="48" rx="4" />
+      <text class="dg-text dg-text--mono" x="464" y="214" text-anchor="middle">MULTI … EXEC</text>
+      <text class="dg-text dg-text--mono" x="464" y="232" text-anchor="middle">→ nulo</text>
+    </g>
+    <g data-from="4" data-to="4">
+      <text class="dg-text dg-text--soft" x="20" y="270">EXEC devolve nulo: nenhum comando do bloco foi executado</text>
+    </g>
+
+    <g data-from="5">
+      <rect class="dg-box" x="520" y="194" width="104" height="48" rx="4" />
+      <text class="dg-text dg-text--mono" x="572" y="214" text-anchor="middle">repete: lê 0</text>
+      <text class="dg-text dg-text--mono" x="572" y="232" text-anchor="middle">sem estoque</text>
+      <path class="dg-line dg-line--dashed" d="M560 194 L412 154" marker-end="url(#dg-arrow-watch)" />
+      <text class="dg-text dg-text--soft" x="20" y="270">uma unidade, uma reserva: o resultado certo, ao custo de uma volta a mais</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Em código, com o redis-py (a biblioteca Python mais usada), a reserva fica assim. Repare no limite de tentativas e na espera aleatória entre elas, que o exemplo da documentação não tem:
+
+```python
+def reservar(r, sku, pedido, qtd, tentativas=5):
+    estoque, reservas = f"estoque:{{{sku}}}", f"reservas:{{{sku}}}"
+    with r.pipeline() as p:
+        for _ in range(tentativas):
+            try:
+                p.watch(estoque, reservas)
+                if p.type(reservas) not in (b"hash", b"none"):
+                    p.unwatch()
+                    return "erro-tipo"   # protegido pelo WATCH até o EXEC
+                if p.hexists(reservas, pedido):
+                    p.unwatch()
+                    return "ja-reservado"
+                disponivel = int(p.get(estoque) or 0)
+                if disponivel < qtd:
+                    p.unwatch()
+                    return "sem-estoque"
+                p.multi()
+                p.decrby(estoque, qtd)
+                p.hset(reservas, pedido, qtd)
+                p.execute()          # levanta WatchError se alguma chave mudou
+                return "reservado"
+            except redis.WatchError:
+                time.sleep(random.uniform(0, 0.01))
+        return "desistiu"
+```
+
+A corrida sumiu. O que ficou:
+
+**Sem rollback, ainda.** O `WATCH` protege contra mudança concorrente, não contra erro de execução. Se `reservas:{sku-42}` tiver o tipo errado e ninguém conferir, o `HSET` falha dentro do bloco e o `DECRBY` já foi. Por isso a versão acima confere o tipo com `TYPE` logo depois do `WATCH`: como a chave está vigiada, se alguém a trocar entre a conferência e o `EXEC`, o bloco é descartado. Isso fecha o caso do tipo errado, mas não fecha todo erro de execução possível (falta de memória, por exemplo), e a defesa mais barata continua sendo não deixar ninguém mais escrever nessas chaves (com ACL, as listas de permissão por usuário do Redis).
+
+**Disputa vira tempestade de repetições.** O otimismo funciona quando colisões são raras. A documentação diz isso com todas as letras: em muitos casos, clientes diferentes mexem em chaves diferentes, e repetir é raro. O produto mais disputado da Black Friday é o oposto. A Upstash, que vende Redis como serviço, [mediu os dois caminhos](https://upstash.com/kb/redis-watch-vs-lua) com 100 clientes incrementando o mesmo contador a cerca de 1 ms do servidor. Ler e gravar sem proteção perdeu 984 de 1.000 atualizações, sem erro nenhum. Com `WATCH`, nada se perdeu, mas cada atualização custou em média 364 comandos, 253 desistiram depois de 100 tentativas, e o p99 (o tempo abaixo do qual ficam 99% das atualizações) passou de 4 segundos. O mesmo trabalho num script Lua teve p99 de uns 5,5 ms. Com o cliente a 116 ms do servidor, o p99 do `WATCH` com 25 clientes passou de 35 segundos. São números de um fornecedor, num teste feito para mostrar o ponto (e o do `WATCH` foi medido sem a espera aleatória que o código acima usa, então o seu p99 real pode ser menor), mas o mecanismo é aritmética: cada volta de rede é uma janela em que outro cliente pode sujar a chave, e quanto mais clientes e mais longe, mais voltas perdidas.
+
+**O WATCH mora na conexão.** Ele vale para a conexão que o mandou, até o `EXEC`, o `UNWATCH` ou o fim da conexão. Em bibliotecas que compartilham uma conexão entre muitas requisições, isso é perigoso: o `WATCH` de uma requisição passaria a valer para os comandos de outra. O [StackExchange.Redis](https://github.com/StackExchange/StackExchange.Redis/blob/main/docs/Transactions.md), cliente popular do .NET, explica que por isso não deixa o chamador mandar `WATCH`/`MULTI`/`EXEC` soltos e oferece "condições" que montam a sequência por dentro. Antes de usar `WATCH`, descubra como a sua biblioteca lida com conexões.
+
+**Mudanças que você não fez também abortam.** A documentação lembra que a expiração e o despejo de chaves (*eviction*, quando o Redis apaga chaves para caber no limite de memória) contam como modificação. Antes da versão 6.0.9, uma chave que expirava não abortava a transação; hoje aborta. Se a chave vigiada tem prazo de validade curto, espere abortos que não vêm de concorrência nenhuma.
+
+Uma observação de passagem sobre o redis-py: nele, `pipeline()` é uma transação por padrão, embrulhada em `MULTI`/`EXEC`; para um *pipeline* puro (vários comandos numa ida só, sem atomicidade) é preciso `transaction=False`. A [documentação do cliente](https://redis.io/docs/latest/develop/clients/redis-py/transpipe/) diz isso, e um [texto do Redis](https://redis.io/blog/bullet-proofing-lua-scripts-in-redispy/) de 2020 admite que a escolha confunde. Em outras bibliotecas, em geral, pipeline não é transação. Quem lê código em duas linguagens erra aqui com facilidade.
+
+### Versão 3: um script Lua
+
+A terceira versão leva a decisão para dentro do servidor. O script recebe as chaves e os argumentos, lê, decide e escreve, e o Redis o executa de uma vez, bloqueando todo o resto enquanto ele roda. Não há janela entre ler e escrever, então não há o que vigiar nem o que repetir.
+
+```lua
+-- KEYS[1] = estoque:{sku-42}    KEYS[2] = reservas:{sku-42}
+-- ARGV[1] = id do pedido         ARGV[2] = quantidade
+local qtd = tonumber(ARGV[2])
+if not qtd or qtd <= 0 or qtd ~= math.floor(qtd) then
+  return redis.error_reply('ERR quantidade invalida')
+end
+
+-- 1) validar tudo antes da primeira escrita
+local tipo = redis.call('TYPE', KEYS[2])['ok']
+if tipo ~= 'hash' and tipo ~= 'none' then
+  return redis.error_reply('ERR reservas com tipo inesperado')
+end
+local disponivel = tonumber(redis.call('GET', KEYS[1]) or '0')
+if not disponivel then
+  return redis.error_reply('ERR estoque nao numerico')
+end
+if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 1 then
+  return 0       -- pedido já reservado: repetir não reserva de novo
+end
+if disponivel < qtd then
+  return -1      -- sem estoque
+end
+
+-- 2) só então escrever
+redis.call('DECRBY', KEYS[1], qtd)
+redis.call('HSET', KEYS[2], ARGV[1], qtd)
+return 1
+```
+
+A aplicação carrega o script uma vez com `SCRIPT LOAD`, recebe o SHA1 (uma impressão digital de 40 caracteres do código) e chama `EVALSHA <sha1> 2 estoque:{sku-42} reservas:{sku-42} pedido-A 1`. Duas idas viram uma, a corrida desaparece e o código de controle fica num lugar só.
+
+Três decisões nesse script não são estética.
+
+**Validar tudo antes de escrever.** Um script também não tem rollback. Se um `redis.call` falha, o erro volta ao cliente e o script para ali, e o que ele já escreveu fica escrito. A documentação não diz isso numa frase literal; é uma dedução do que ela diz. A [página de programabilidade](https://redis.io/docs/latest/develop/programmability/) explica que o Redis se recusa a matar um script que já escreveu, porque interrompê-lo poderia deixar o banco com mudanças pela metade; e a página de scripts conta que, sob pouca memória, o Redis deixa o script ir até o fim para preservar a atomicidade. Os dois comportamentos só fazem sentido porque não existe mecanismo para voltar atrás. Por isso o desenho seguro tem duas metades: primeiro todas as leituras e checagens, que podem falhar à vontade, depois as escritas, que não deveriam ter como falhar. É o mesmo raciocínio que o texto do Redis sobre rollbacks faz: nem num banco o rollback pega todo erro de programação (alguém pode ter apagado a chave ou gravado outro dado válido no lugar), e a responsabilidade de escrever a transação certa continua sendo sua.
+
+**Idempotência dentro do script.** O `HEXISTS` no começo não é enfeite. Se o checkout chama o script, o script executa, e a resposta se perde num timeout de rede, a aplicação não sabe se reservou. Ela vai repetir. Sem a checagem, a repetição reserva duas unidades para o mesmo pedido. Atomicidade não dá "exatamente uma vez" do ponto de vista do cliente; só a operação idempotente dá.
+
+**Todas as chaves pelos argumentos.** O script só toca as chaves que recebeu em `KEYS`. A [documentação de scripts](https://redis.io/docs/latest/develop/programmability/eval-intro/) é enfática: nunca acessar chaves com nome montado dentro do script ou lido de outra estrutura. Num Redis só, montar o nome por dentro até funciona. Num cluster, é o que separa um script que roda de um que falha ou, pior, toca a chave no lugar errado.
+
+## O que pode dar errado com scripts
+
+A versão 3 é a que eu recomendaria para a reserva. Ela também tem seus modos de falha, e eles são menos óbvios que os da versão 1.
+
+**O script lento é de todos.** Durante o script, o servidor não atende mais ninguém, e um script que percorre "todas as reservas do produto" para limpar as vencidas é um `KEYS` com outro nome. O [artigo sobre o thread único](/blog/redis-um-thread-so/) detalha o que acontece depois do limite de 5 segundos (`BUSY` para todos, `SHUTDOWN NOSAVE` como saída). O ponto novo aqui é a ligação com a regra anterior: `SCRIPT KILL` só funciona enquanto o script não escreveu nada, então um script que valida tudo antes da primeira escrita também é um script que você ainda consegue matar enquanto ele está preso nas leituras. Um registro antigo (provavelmente de 2016) da infraestrutura do GitLab [anota uma rajada desses erros `BUSY`](https://gitlab.com/gitlab-com/gl-infra/infrastructure/issues/834) e levanta a suspeita de um script Lua usado pelo Sidekiq, a biblioteca de filas; o registro não chega a confirmar a causa, mas a mensagem de erro é exatamente a que você vai ver.
+
+**O cache de scripts some.** O `EVALSHA` só funciona se o servidor tiver o script na memória, e esse cache é volátil por definição: some num reinício, num failover (quando uma réplica assume como primária) ou com `SCRIPT FLUSH`. A resposta é o erro `NOSCRIPT`, e a aplicação precisa carregar de novo e repetir. A maioria das bibliotecas faz isso sozinha, mas não dentro de um `MULTI` ou de um pipeline, onde a resposta só chega no fim e já não dá para reagir. O texto do Redis sobre redis-py mostra a corrida: a biblioteca confere se o script existe, carrega se não existe e abre a transação, e entre um passo e outro outro cliente pode esvaziar o cache. A recomendação para o que é crítico ali dentro é mandar o `EVAL` com o código completo.
+
+**Scripts montados em tempo de execução enchem a memória.** Gerar o texto do script com valores embutidos (em vez de passá-los como argumentos) cria um script novo a cada chamada, e cada um fica no cache. A documentação chama isso de antipadrão. Desde o Redis 7.4, o servidor [descarta os scripts criados por `EVAL` que há mais tempo não são usados](https://github.com/redis/redis/pull/13108) quando passam de 500 (os carregados com `SCRIPT LOAD` ficam fora desse descarte), e conta isso em `evicted_scripts` no `INFO`. Se esse número sobe, alguém está montando script em tempo de execução, e os `EVALSHA` de scripts que só foram enviados por `EVAL` vão começar a receber `NOSCRIPT`, inclusive os de quem não tem culpa.
+
+**Não determinismo, um problema que mudou de lugar.** Até o Redis 5, o primário mandava para as réplicas o próprio script, que rodava de novo em cada uma. Um script que usasse a hora do servidor ou um comando de resultado aleatório podia produzir escritas diferentes na réplica, e o Redis bloqueava escritas depois de comandos assim. A replicação por efeitos (mandar só os comandos de escrita que o script gerou) chegou no 3.2, virou padrão no 5.0 e, desde o 7.0, é o único modo. Hoje o primário embrulha as escritas do script num `MULTI`/`EXEC` e manda isso para as réplicas e para o AOF (o arquivo de registro de escritas). Na prática: usar `TIME` dentro do script deixou de ser perigoso, e texto antigo que proíbe isso está desatualizado. O que continua valendo é a consequência menos óbvia. A documentação diz que os comandos de escrita que o script executou são embrulhados num `MULTI`/`EXEC` e enviados às réplicas e ao AOF, e não descreve nenhuma etapa de desfazer. A leitura natural (que eu confirmaria num teste antes de apostar nela) é que, se o script falhar depois de escrever, as escritas que ficaram também chegam à réplica: ela herda o estado pela metade, fielmente.
+
+**Pouca memória.** Com `maxmemory` atingido, a primeira escrita do script que aloca memória o faz abortar. Mas, se a primeira escrita não aloca (um `DEL`, por exemplo), o Redis deixa o script ir até o fim para não quebrar a atomicidade, e ele pode passar do limite. Mais um motivo para scripts curtos.
+
+### Quando promover o script a Function
+
+As [Redis Functions](https://redis.io/docs/latest/develop/programmability/functions-intro/), do Redis 7.0 em diante (e presentes no Valkey, o fork mantido pela Linux Foundation desde 2024, que partiu da versão 7.2), resolvem o problema do cache volátil. Uma Function é o mesmo Lua, com a mesma atomicidade e o mesmo bloqueio, mas com nome, organizada em bibliotecas, gravada no AOF e replicada como dado. A aplicação chama pelo nome e não precisa carregar nada:
+
+```lua
+#!lua name=estoque
+local function reservar(keys, args)
+  -- o mesmo corpo do script, usando keys[1], keys[2], args[1], args[2]
+end
+redis.register_function('reservar', reservar)
+```
+
+```text
+FCALL reservar 2 estoque:{sku-42} reservas:{sku-42} pedido-A 1
+```
+
+A troca é de quem é dono do código. Script via `EVAL` é parte da aplicação: muda junto com o deploy dela. Function é parte do servidor: alguém precisa carregá-la, versioná-la e, num cluster, carregá-la em todos os primários, porque o cluster não faz isso sozinho. Eu promoveria a Function quando a lógica é usada por mais de um serviço, quando o `NOSCRIPT` dentro de transação começou a doer, ou quando o time quer ver nomes legíveis no `MONITOR` (o comando que mostra, ao vivo, tudo o que o servidor recebe) em vez de SHA1. Para um script usado por um serviço só, o `EVAL` com a biblioteca cuidando do `NOSCRIPT` é mais simples de operar.
+
+### E quando um comando só basta
+
+Antes de qualquer uma das três versões, vale perguntar se o problema cabe num comando. Para uma chave só, muitas vezes cabe. Desde o Redis 8.4, o [`SET` aceita `IFEQ`](https://redis.io/docs/latest/commands/set/): grava só se o valor atual for igual ao que você leu, numa chamada, sem `WATCH`. A documentação de transações chama isso de muito mais simples e mais rápido. O Valkey tem o mesmo `IFEQ` [desde a 8.1](https://valkey.io/commands/set/). Para um objeto guardado como string com um número de versão dentro, é o controle otimista inteiro num comando. Para o nosso caso, com duas chaves, não resolve; mas vale lembrar que, se o estoque fosse uma chave só, `DECRBY` com compensação ou um `SET ... IFEQ` sairiam mais baratos que qualquer script.
+
+## Cluster: atomicidade só dentro de um slot
+
+Tudo acima vale para um Redis só. No Redis Cluster, as chaves são divididas em 16.384 *slots* (fatias), e cada primário cuida de algumas. Cada primário tem o seu thread, então a atomicidade continua existindo, mas só dentro de um primário. A [especificação do cluster](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/) só aceita operações com várias chaves quando todas caem no mesmo slot. `MULTI`/`EXEC` e scripts que tocam chaves de slots diferentes são recusados com o erro `CROSSSLOT`.
+
+É por isso que as chaves do exemplo têm `{sku-42}`. Se o nome da chave contém um trecho entre chaves, o cluster calcula o slot só com esse trecho; isso se chama *hash tag*. `estoque:{sku-42}` e `reservas:{sku-42}` vão para o mesmo slot, e o script funciona. Bibliotecas que dependem de scripts com várias chaves pedem isso explicitamente: a documentação do Bull, biblioteca de filas para Node.js, [manda usar um prefixo entre chaves](https://docs.bullmq.io/bull/patterns/redis-cluster) no cluster porque as operações internas dela tocam várias chaves de forma atômica.
+
+Até aqui, fácil. Agora troque o exemplo: transferir pontos de fidelidade do usuário 1 para o usuário 2. As chaves naturais são `pontos:user-1` e `pontos:user-2`, e elas vão para slots diferentes. A hash tag que juntaria as duas teria de ser a mesma para todos os usuários, algo como `pontos:{todos}:user-1`, e aí todos os saldos caem num slot só, num primário só: você pagou por um cluster e voltou a ter um thread. Não existe hash tag que junte "quaisquer dois usuários" sem juntar todos.
+
+Essa é a conclusão que mais vale levar desta seção: **no cluster, a fronteira da atomicidade é a hash tag, e ela é uma decisão de modelagem, não de código**. Operações que sempre envolvem a mesma entidade (o estoque e as reservas de um produto, a sessão e o carrinho de um usuário) encaixam bem. Operações que envolvem duas entidades arbitrárias (transferência entre contas, troca entre jogadores) não encaixam, e precisam de outro desenho: o banco, ou um fluxo em etapas com compensação e registro idempotente de cada etapa. Há ainda um detalhe operacional: durante o rebalanceamento de um slot entre primários, operações com várias chaves podem receber `TRYAGAIN` por um tempo, enquanto as de uma chave seguem funcionando. Se o seu caminho crítico depende de scripts com várias chaves, ele tem uma indisponibilidade parcial que o de uma chave não tem.
+
+Nas entrevistas de System Design que conduzo, um padrão frequente, inclusive em candidatos sênior e staff, é desenhar para uma instância só. Aqui isso tem uma forma bem concreta: um script de transferência passa em todos os testes num Redis local e quebra no primeiro deploy contra o cluster.
+
+## EXEC respondeu OK. E agora?
+
+A última linha da tabela do começo é a que custa mais caro quando esquecida. "Executou inteiro e ninguém viu pela metade" não diz nada sobre o que sobrevive a uma queda.
+
+A [documentação de persistência](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/) é direta. Com AOF ligado e a política padrão (`appendfsync everysec`, que força a gravação em disco uma vez por segundo), você pode perder um segundo de escritas num desastre. Só com snapshots RDB (fotografias do conjunto de dados gravadas de tempos em tempos), o normal é aceitar perder os últimos minutos. Sobre a transação em si, a documentação de transações explica que o Redis escreve o bloco no AOF numa única chamada de escrita, mas que uma queda abrupta pode deixar só parte dele registrada; nesse caso, o servidor detecta na volta, e a ferramenta `redis-check-aof` remove a transação parcial. Ou seja, até a recuperação depois da queda é "tudo ou nada" para o arquivo, não para o seu negócio: a reserva que o cliente viu confirmada pode simplesmente não existir depois do reinício.
+
+E há a replicação, que é assíncrona. O primário responde OK ao cliente e só depois manda as escritas para as réplicas. Se ele cai nesse intervalo e uma réplica é promovida, a reserva confirmada some. O artigo da série sobre durabilidade vai tratar disso em detalhe; para este, basta a consequência: **um `EXEC` bem-sucedido é uma promessa sobre isolamento, não sobre permanência.**
+
+O caso público que melhor ensina isso é antigo e não envolve transação mal escrita. Em julho de 2013, a Twilio [publicou o postmortem](https://www.twilio.com/en-us/blog/company/communications/billing-incident-post-mortem-breakdown-analysis-and-root-cause-html) de um incidente de cobrança. O sistema de billing guardava os saldos em andamento das contas num cluster Redis (um primário com réplicas, não o Redis Cluster da seção anterior). Uma perda de rede desconectou todas as réplicas, que pediram sincronização completa ao mesmo tempo e sobrecarregaram o primário. O time reiniciou o primário; um erro de configuração o fez subir sem os dados de saldo e, ainda por cima, como réplica de si mesmo, só leitura. Com os saldos zerados e sem conseguir gravar, o sistema de recarga automática cobrava o cartão dos clientes e não conseguia registrar o pagamento, então cobrava de novo. Foi 1,4% dos clientes, segundo a própria Twilio.
+
+O que eu tiro desse caso para este artigo: a lógica de cobrança provavelmente estava correta, comando a comando. O que falhou foi tratar o estado no Redis como verdade para uma decisão que movia dinheiro. Entre as correções que a Twilio listou estão justamente as que este artigo defende: se o saldo está ausente ou não pode ser gravado, o sistema não cobra nem suspende ninguém; e os saldos passam a ser validados em tempo real contra o registro em dobro que já existia num banco relacional.
+
+## Redis e um banco ACID, lado a lado
+
+ACID é a sigla das quatro garantias clássicas de transação em banco: atomicidade (tudo ou nada), consistência (as regras declaradas continuam valendo), isolamento (transações simultâneas não se atrapalham) e durabilidade (confirmado é permanente). A comparação honesta não é "Redis perde em tudo". É mais interessante que isso.
+
+| Garantia | Redis (`MULTI`/`EXEC` ou script) | PostgreSQL (transação) |
+|---|---|---|
+| Tudo ou nada | Não. Erro de execução não desfaz o que veio antes. | Sim. Qualquer erro leva ao `ROLLBACK`. |
+| Regras declaradas | Nenhuma no servidor. Só o que o seu código conferir. | `CHECK`, `UNIQUE`, chave estrangeira. |
+| Isolamento | Total durante a execução, porque nada roda em paralelo. Mas não se lê dentro do `MULTI`; para decidir, `WATCH` ou script. | Configurável. O padrão é *Read Committed* (cada comando enxerga só o que já foi confirmado); `SERIALIZABLE` existe e aborta transações em conflito. |
+| Durabilidade | Depende do AOF e do `fsync`; replicação assíncrona. | O commit espera o registro em disco no WAL (o log de escrita antecipada), por padrão. |
+
+Duas coisas nessa tabela merecem cuidado.
+
+A primeira: o isolamento do Redis é, na execução, mais forte que o padrão do PostgreSQL. O texto do Redis sobre rollbacks chega a dizer que transações no Redis têm isolamento serializável de verdade, já que nada roda em paralelo. É verdade para o que está dentro do bloco. O preço é que o bloco não conversa: a decisão precisa ir junto (script) ou ser conferida no fim (`WATCH`).
+
+A segunda: o banco também não salva quem lê, decide na aplicação e escreve. No [nível padrão do PostgreSQL](https://www.postgresql.org/docs/current/transaction-iso.html), duas transações que fazem `SELECT` do estoque, conferem na aplicação e depois `UPDATE` com o valor calculado têm a mesma corrida da versão 1. A forma segura no banco é a mesma ideia do script: levar a condição para dentro da escrita.
+
+```sql
+UPDATE estoque SET disponivel = disponivel - 1
+WHERE sku = 'sku-42' AND disponivel >= 1;
+-- 1 linha afetada: reservou. 0 linhas: sem estoque.
+```
+
+Esse é o ponto que une os dois mundos: **a forma mais robusta de controle de concorrência, em qualquer armazenamento, é uma operação condicional só**. O `UPDATE ... WHERE`, o `SET ... IFEQ`, o `DECRBY` que devolve o valor e o script que lê e escreve de uma vez são a mesma ideia com sintaxes diferentes. O que o banco acrescenta é o que acontece em volta: o rollback se algo falhar, as restrições que pegam o erro de programação, a durabilidade do commit.
+
+## Do tamanho do seu problema
+
+Os preços abaixo são do ElastiCache da AWS na região US East (N. Virginia), sob demanda, da [lista de preços oficial em JSON](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/us-east-1/index.json) publicada em 10 de dezembro de 2026 (a [página de preços](https://aws.amazon.com/elasticache/pricing/) mostra só exemplos), com mês de 730 horas. O mesmo nó custa uns 20% menos com o motor Valkey do que com o Redis OSS. Trate como ordem de grandeza; em outra região ou provedor, a conta muda.
+
+**O mais simples: uma operação condicional no que você já tem.** Se o estoque mora no banco relacional e o volume cabe nele, o `UPDATE ... WHERE disponivel >= q` resolve, com rollback e durabilidade, e custo adicional zero. Se o estado já está no Redis e cabe numa chave, um comando: `DECRBY` com compensação para cotas, `SET ... IFEQ` (Redis 8.4, Valkey 8.1) para troca condicional de valor. Nenhuma peça nova, nenhum script para manter.
+
+**O meio-termo: um script curto, ou uma Function, no Redis que você já opera.** Quando a regra envolve duas ou três chaves da mesma entidade e o pico não cabe no banco. Custo de infraestrutura: zero, se o Redis já existe. Custo real: revisão de código de Lua (que pouca gente no time lê bem), testes com dados de tipo errado, métricas de duração do script e, para Functions, um processo de deploy no servidor. Se precisar de um Redis só para isso, a mesma lista dá US$ 0,1752 por hora para um `cache.r7g.large` (13,07 GiB, 2 vCPUs) com o motor Valkey, uns US$ 128 por mês, ou uns US$ 256 com uma réplica para failover. Para começar, um `cache.t4g.small` com Valkey sai por US$ 0,0256 por hora, uns US$ 19 por mês, sem réplica; serve para baixo volume, não para o pico da Black Friday.
+
+**A escala: o Redis como porteiro, o banco como juiz.** No pico, o script no Redis absorve a disputa e recusa rápido quem não tem estoque. Quem passou segue para uma confirmação no banco, com a operação condicional e uma restrição de unicidade por pedido, e um processo de reconciliação compara os dois e devolve ao Redis as reservas que não viraram pedido. Em cluster, com hash tag por produto. O custo aqui é quase todo de desenho e de gente: dois lugares com estado, uma reconciliação para escrever e monitorar, e a decisão explícita do que fazer quando os dois discordam (a resposta certa é: vale o banco). Em infraestrutura, três primários e três réplicas de `cache.r7g.large` são seis nós, uns US$ 767 por mês em Valkey (6 × 0,1752 × 730), além do banco que você já tem.
+
+Sinais de troca:
+
+- Do comando único para o script: a regra passou a envolver mais de uma chave, ou a compensação deixa um estado intermediário visível que alguém usa para decidir.
+- Do `WATCH` para o script: a taxa de `EXEC` nulo sobe com o tráfego, ou o p99 da operação cresce com o número de clientes. O `WATCH` não falha; ele fica lento.
+- Do script sozinho para porteiro e juiz: a pergunta "e se o Redis perder essa escrita?" tem como resposta "alguém paga por algo que não existe" ou "alguém é cobrado em dobro".
+- E o sinal para descer: se o banco aguenta o pico com a operação condicional, o Redis na frente é complexidade sem problema.
+
+## Quando usar e quando evitar
+
+Use `MULTI`/`EXEC` sem `WATCH` quando:
+
+- As escritas são cegas e você quer que ninguém veja o meio: gravar um valor e o prazo de validade dele, atualizar um contador e o índice que aponta para ele.
+- Um erro de execução no meio é tolerável ou impossível, porque só o seu serviço escreve nessas chaves.
+
+Use `WATCH` quando:
+
+- A decisão depende de lógica que não dá para levar para o Lua (uma regra que consulta outro serviço, por exemplo) e a disputa pela chave é baixa.
+- A sua biblioteca garante que o `WATCH` fica numa conexão dedicada.
+
+Use script ou Function quando:
+
+- A regra é ler, decidir e escrever em poucas chaves da mesma entidade, sob disputa alta.
+- O script é curto, de custo previsível, valida tudo antes de escrever e é idempotente.
+
+Evite os três quando:
+
+- O erro no meio precisa ser desfeito. Nenhuma ferramenta do Redis desfaz.
+- A operação envolve duas entidades arbitrárias num cluster.
+- Perder uma escrita confirmada custa dinheiro ou confiança e não existe outro registro para conferir. O Redis pode ser o caminho rápido, mas a garantia precisa de um juiz durável.
+- O script cresceu a ponto de percorrer coleções. Aí ele deixou de ser coordenação e virou processamento, e vai parar o servidor para todo mundo.
+
+## Como decidir (visão staff)
+
+A pergunta que eu faria numa revisão de desenho não é "isso é atômico?", porque a resposta quase sempre é sim e não ensina nada. É: **"o que acontece se falhar na metade, e o que acontece se a resposta não chegar?"**. A primeira parte expõe a ausência de rollback: se a resposta é "o estoque baixa e a reserva não existe", o desenho precisa validar antes de escrever ou ter um caminho de reparo. A segunda expõe a idempotência: se repetir a chamada reserva duas vezes, o timeout de rede vai fazer isso por você numa sexta-feira à noite.
+
+A segunda pergunta é sobre a fonte de verdade: "se este Redis voltar vazio amanhã, o que se perde e quem percebe?". Se a resposta é "nada, o banco tem tudo e a reconciliação refaz", o Redis está no papel certo. Se é "não sabemos", o caso Twilio é a leitura recomendada para a reunião.
+
+A terceira é sobre a fronteira de atomicidade no cluster, e é uma decisão de modelagem que fica cara de mudar depois: "quais operações precisam ser atômicas, e todas elas cabem numa hash tag por entidade?". Se alguma envolve duas entidades quaisquer, ela não pertence ao Redis Cluster como operação atômica, e é melhor descobrir isso no desenho do que no `CROSSSLOT` do primeiro deploy.
+
+A quarta é sobre como saber se está saudável. Nas entrevistas que conduzo, muitos candidatos, mesmo experientes, não se perguntam isso; com transações no Redis, a resposta cabe em poucas métricas que quase ninguém coleta: taxa de `EXEC` nulo e número de tentativas por operação (o termômetro da disputa no `WATCH`), duração dos scripts no `SLOWLOG` (o registro de comandos lentos do Redis), contagem de `NOSCRIPT` e de `evicted_scripts`, e, no caso do porteiro e juiz, a divergência encontrada pela reconciliação. Uma reconciliação que sempre encontra zero é um ótimo sinal. Uma que ninguém olha é só um processo rodando.
+
+Por fim, uma ordem de preferência que eu defenderia em qualquer time, por ser a que dá menos chance de errar: um comando condicional; se não couber, um script curto que valida antes de escrever e é idempotente; se a lógica não puder ir para o servidor e a disputa for baixa, `WATCH` com limite de tentativas; `MULTI`/`EXEC` puro só para agrupar escritas cegas. E, acima de todos eles, quando o erro no meio precisa ser desfeito, o banco. "Atômico" é uma garantia excelente, desde que ninguém a confunda com as outras três.
+
+## Para aprofundar
+
+- [Transactions](https://redis.io/docs/latest/develop/using-commands/transactions/), documentação Redis. Erros antes e depois do `EXEC`, a ausência de rollback, `WATCH` e o novo `SET ... IFEQ`.
+- [Scripting with Lua](https://redis.io/docs/latest/develop/programmability/eval-intro/) e [Redis functions](https://redis.io/docs/latest/develop/programmability/functions-intro/), documentação Redis. Cache volátil, replicação por efeitos, chaves declaradas, flags e memória.
+- [Redis programmability](https://redis.io/docs/latest/develop/programmability/), documentação Redis. Tempo máximo de execução, `BUSY`, `SCRIPT KILL` e `SHUTDOWN NOSAVE`.
+- [You Don't Need Transaction Rollbacks in Redis](https://redis.io/blog/you-dont-need-transaction-rollbacks-in-redis/), Redis, 2020. O argumento do fornecedor contra o rollback; vale ler concordando com metade.
+- [Bullet-Proofing Lua Scripts in RedisPy](https://redis.io/blog/bullet-proofing-lua-scripts-in-redispy/), Redis, 2020. A corrida entre `SCRIPT LOAD` e `MULTI`/`EXEC`.
+- [Why Lua Scripts Beat WATCH When Many Clients Update One Redis Key](https://upstash.com/kb/redis-watch-vs-lua), Upstash. As medições de disputa com `WATCH`.
+- [Redis cluster specification](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/), documentação Redis. Hash tags e operações com várias chaves.
+- [Billing Incident Post-Mortem](https://www.twilio.com/en-us/blog/company/communications/billing-incident-post-mortem-breakdown-analysis-and-root-cause-html), Twilio, 2013. O que acontece quando o Redis é a verdade de uma decisão que move dinheiro.
+- [Por que um thread só é a vantagem](/blog/redis-um-thread-so/) e [Lock distribuído com Redis](/blog/redis-lock-distribuido/), nesta série.

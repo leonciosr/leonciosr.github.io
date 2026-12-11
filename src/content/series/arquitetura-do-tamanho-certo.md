@@ -6,6 +6,7 @@ items:
   - title: A bazuca e o carro básico
     level: S
     summary: Por que empresa grande e quem empreende escolhem ferramentas diferentes para o mesmo problema.
+    slug: a-bazuca-e-o-carro-basico
   - title: 'Subir na nuvem pela primeira vez: o mínimo de que você precisa'
     level: S
     summary: Onde hospedar, quais serviços são de fato necessários e o que pode esperar.

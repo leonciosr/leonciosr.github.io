@@ -10,6 +10,7 @@ items:
   - title: Do enunciado aos requisitos
     level: S
     summary: Funcionais, não funcionais com número e dono, e o escopo que cabe em 45 minutos.
+    slug: do-enunciado-aos-requisitos
   - title: Estimativa de guardanapo
     level: S
     summary: Contas que decidem o desenho e a tabela de números de nuvem de 2026.
@@ -21,6 +22,7 @@ items:
   - title: O primeiro desenho que funciona de ponta a ponta
     level: S
     summary: API, dados e fluxo antes de qualquer otimização.
+    slug: primeiro-desenho-de-ponta-a-ponta
   - title: Aprofundar sem esperar ser levado
     level: S+
     summary: Achar o gargalo, propor alternativas e escolher com argumento.

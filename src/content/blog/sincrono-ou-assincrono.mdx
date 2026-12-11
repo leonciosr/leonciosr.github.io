@@ -1,0 +1,327 @@
+---
+title: 'Síncrono ou assíncrono: o que muda de verdade'
+description: 'Pôr uma fila entre dois serviços não remove a dependência: muda quem espera, quem precisa estar de pé ao mesmo tempo e quando você descobre a falha. A conta da disponibilidade, o pico que vira backlog, os híbridos com 202 e webhook, e o degrau mais simples que resolve.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'Arquitetura']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um checkout de loja virtual. O serviço de Pedidos recebe o "finalizar compra" e, antes de responder ao cliente, chama em sequência o Pagamento, o Estoque, o cálculo de frete, o serviço que manda o e-mail de confirmação e o programa de pontos. Tudo por HTTP, tudo esperando a resposta do anterior. Funciona bem por meses. Numa sexta-feira de promoção, o provedor de e-mail fica lento. Nada quebrou de verdade, ele só passou a responder em oito segundos em vez de duzentos milissegundos. Em poucos minutos o checkout inteiro está fora: as requisições de Pedidos ficam presas esperando o e-mail, as conexões acabam, novos clientes recebem erro. A loja perdeu vendas porque um e-mail, que o cliente leria dali a uma hora, demorou.
+
+Na reunião seguinte alguém diz a frase previsível: "precisamos de arquitetura orientada a eventos, vamos colocar um Kafka". E aí a conversa vira escolha de ferramenta antes de virar entendimento do problema.
+
+A tese deste artigo é simples: **pôr uma fila no meio não remove a dependência entre dois serviços. Ela muda quem espera, quem precisa estar de pé ao mesmo tempo e quando você fica sabendo que algo deu errado.** Às vezes essa troca é ótima. Às vezes você só empurrou o problema para um lugar onde ele demora mais para aparecer. A decisão boa é por interação, não por sistema, e começa por uma pergunta que nada tem de técnica: quem precisa da resposta agora?
+
+## O infográfico que todo mundo já viu
+
+Se você usa o LinkedIn, já viu alguma versão dele: duas colunas, "REST" de um lado e "Event-Driven" do outro. Na coluna do REST aparecem palavras como síncrono, acoplado, bloqueante, escala mal. Na dos eventos, assíncrono, desacoplado, resiliente, escalável. A mensagem implícita é que uma coluna é o passado e a outra é a arquitetura madura.
+
+O problema é que o quadro mistura três perguntas diferentes como se fossem uma só.
+
+**Protocolo.** REST é um estilo de API, normalmente sobre HTTP, e HTTP é pedido e resposta. Mas pedido e resposta não obriga ninguém a fazer o trabalho inteiro antes de responder. O status [202 Accepted](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.3) está na especificação do HTTP justamente para isso: a requisição foi aceita para processamento, que ainda não terminou. A própria RFC diz que "The 202 response is intentionally noncommittal" (o 202 é propositalmente evasivo: não promete o resultado). Webhooks, um dos jeitos mais usados para um sistema avisar outro de forma assíncrona na internet, também são HTTP.
+
+**Estilo de interação.** Síncrono e assíncrono falam de quem espera quem. E dá para ter fila com interação síncrona: o serviço publica um pedido numa fila e fica parado esperando a mensagem de resposta em outra. Tem um broker (o servidor intermediário que guarda e entrega mensagens) no meio, tem "eventos" no diagrama, e o chamador continua bloqueado, continua precisando que o outro lado esteja vivo, só que agora com uma peça a mais para falhar.
+
+**Semântica.** Evento é o registro de algo que aconteceu; comando é um pedido para que algo aconteça. Gregor Hohpe, coautor de *Enterprise Integration Patterns*, escreveu em 2024 um texto com o título que resume o ponto: [Event-driven = Loosely coupled? Not so fast!](https://www.enterpriseintegrationpatterns.com/ramblings/eventdriven_coupling.html). O argumento central (EDAs, na sigla em inglês, são arquiteturas orientadas a eventos): "Most of the decoupling properties of EDAs derive from the use of Publish-Subscribe Channels, not event semantics". Ou seja, o desacoplamento vem do canal publicar-assinar (*publish-subscribe*: quem publica não sabe quem recebe) e da troca assíncrona de mensagens, não do fato de você chamar a mensagem de evento. E mesmo esse canal desacopla só algumas coisas: o tempo (um lado pode estar fora enquanto o outro trabalha), o endereço (o consumidor pode mudar de lugar) e a lista de quem recebe. O formato e o significado dos dados continuam amarrando os dois lados. Se o produtor muda o campo `valor` de reais para centavos, todo consumidor quebra, com ou sem Kafka.
+
+Então a coluna da direita do infográfico promete algo que a fila não entrega sozinha, e a da esquerda acusa o HTTP de um defeito que é do desenho, não do protocolo. A pergunta útil não é "REST ou eventos". É, para cada interação: quem precisa esperar, e o que acontece se o outro lado não estiver lá?
+
+## O que muda de verdade: quem precisa estar de pé ao mesmo tempo
+
+### Acoplamento no tempo
+
+Numa chamada síncrona, os dois serviços precisam estar funcionando no mesmo instante. Se o chamado está fora, lento ou sobrecarregado, o chamador sente na hora: espera, erra ou as duas coisas. Esse é o acoplamento temporal, e ele é o principal motivo para pôr uma fila no meio.
+
+Com uma fila, o produtor só precisa que a fila esteja de pé no momento em que publica. O consumidor pode estar fora, reiniciando ou atrasado; a mensagem espera. Só que alguém ainda precisa estar de pé. Você trocou "o serviço de e-mail precisa responder agora" por "a fila precisa aceitar a mensagem agora". Se a fila for mais confiável que o serviço de e-mail (e uma fila gerenciada costuma ser), a troca vale. Se a fila for um servidor que só uma pessoa do time sabe operar, talvez não.
+
+### A conta da disponibilidade
+
+Quando um pedido só termina se cinco serviços responderem, a disponibilidade do pedido é, no máximo, o produto das disponibilidades. Com cinco dependências de 99,9% cada, falhando de forma independente, a conta é 0,999⁵ ≈ 0,995: o checkout fica disponível no máximo 99,5% do tempo. Num mês de 30 dias, 99,9% permite uns 43 minutos fora do ar; 99,5% permite umas 3,6 horas. Cinco serviços "bons" somados dão um serviço ruim.
+
+(A hipótese de falhas independentes é generosa. Na prática, dependências costumam cair juntas, porque compartilham rede, banco ou a mesma sexta-feira de promoção. A conta é um teto, não uma previsão.)
+
+Esse raciocínio não é só de livro. A Zalando contou em 2022 como [tirou um barramento de mensagens do caminho síncrono](https://engineering.zalando.com/posts/2022/02/transactional-outbox-with-aws-lambda-and-dynamodb.html) do Order Store, um serviço do time de pagamentos. A cada atualização, o serviço gravava no DynamoDB e publicava um evento no Nakadi, o barramento interno, tudo antes de responder ao cliente. Os autores fazem a conta no próprio texto: assumindo 99,9% para cada uma das duas dependências, o máximo possível era `99.9% * 99.9% = 99.8%`. A solução foi deixar só o banco no caminho síncrono e publicar o evento depois, a partir do fluxo de alterações do próprio DynamoDB. É o padrão Outbox, tema de um artigo mais adiante nesta série.
+
+O detalhe que importa: a Zalando não trocou o síncrono pelo assíncrono em tudo. Ela tirou do caminho do cliente a dependência de que o cliente não precisava.
+
+### A latência também compõe
+
+Com chamadas em sequência, as latências se somam, e a cauda (os casos mais lentos, medidos por percentis como o p99, o valor abaixo do qual ficam 99% das medições) de cada dependência vira cauda do conjunto. Pior: o serviço mais lento define o ritmo de todos. No checkout do começo, o e-mail lento prendia uma conexão ou uma thread de Pedidos por oito segundos em cada requisição. Com um número fixo de threads, a capacidade de Pedidos caiu na mesma proporção, e é assim que uma dependência secundária derruba o fluxo principal.
+
+Um timeout curto limita o estrago: Pedidos desiste do e-mail depressa e segue (é o que o degrau 1, mais adiante, propõe). Tirar o e-mail do caminho síncrono vai além e resolve a cascata de forma mais robusta: o tempo de resposta do checkout deixa de depender do e-mail, até do pedaço que o timeout ainda deixava passar.
+
+### Absorver picos, e pagar por isso depois
+
+O outro grande motivo para uma fila é o pico. Se chegam mais pedidos do que o consumidor processa, a chamada síncrona só tem duas saídas: recusar ou fazer esperar. A fila oferece uma terceira: aceitar agora e processar no ritmo que dá.
+
+Hohpe tem uma analogia de 2004 que continua a melhor: o [Starbucks não usa commit em duas fases](https://www.enterpriseintegrationpatterns.com/ramblings/18_starbucks.html) (commit em duas fases é o protocolo em que todos os participantes precisam confirmar antes de qualquer um efetivar a operação). O caixa anota o pedido no copo e o põe na fila; o barista prepara no ritmo dele. O caixa nunca espera o café ficar pronto para atender o próximo, e quando a fila cresce a loja põe mais um barista. O nome no copo é o que liga a bebida ao cliente quando elas saem fora de ordem. A loja otimiza vazão (quantos pedidos atende por hora), e aceita que de vez em quando um pedido sai errado e precisa ser refeito ou compensado.
+
+Agora a parte que o infográfico não mostra. Um exemplo com números inventados: durante 10 minutos de promoção chegam 2.000 pedidos por segundo para um consumidor que processa 500 por segundo. A fila acumula 1.500 por segundo, ou 900 mil mensagens ao fim do pico. Quando a entrada volta a 200 por segundo, o consumidor drena 300 por segundo de saldo: são 3.000 segundos, 50 minutos, para zerar. E a última mensagem que entrou no fim do pico esperou 30 minutos para ser processada, porque tinha 900 mil na frente andando a 500 por segundo.
+
+Um pico de 10 minutos virou 50 minutos até a fila voltar ao normal, e quem entrou no fim do pico esperou 30. Se a mensagem era "mande o e-mail de confirmação", tudo bem. Se era "libere o acesso ao curso que o cliente acabou de comprar", você tem 30 minutos de clientes abrindo chamado. A [Builders' Library da AWS](https://builder.aws.com/content/3EuRcgkTP1MI0c7zM8W6HL3WIqA/avoiding-insurmountable-queue-backlogs) resume numa frase: "The hidden risk with asynchronous systems is dealing with large backlogs" (o risco escondido dos sistemas assíncronos é lidar com grandes acúmulos de mensagens). O mesmo texto observa que o sistema síncrono descarta trabalho durante a queda, mas volta ao normal mais rápido; o assíncrono guarda tudo, e por isso pode levar muito tempo para se recuperar depois da queda.
+
+## O mesmo fluxo quando um serviço cai
+
+O diagrama abaixo põe lado a lado o mesmo checkout nas duas versões: em cima, Pedidos chama o serviço de e-mail e espera; embaixo, Pedidos grava o pedido, publica uma mensagem na fila e responde, e um consumidor (*worker*, o processo que tira mensagens da fila e faz o trabalho) manda o e-mail depois. Siga os passos com os botões.
+
+<StepDiagram
+  caption="O mesmo checkout, síncrono (em cima) e com fila (embaixo), quando o serviço de e-mail cai e depois volta."
+  steps={[
+    { title: 'Dia normal', text: 'Em cima, o cliente só recebe a confirmação depois que o e-mail é enviado. Embaixo, Pedidos grava, publica a mensagem e responde; o e-mail sai logo depois. Para o cliente, as duas versões parecem iguais.' },
+    { title: 'O serviço de e-mail cai', text: 'Em cima, Pedidos fica esperando até o timeout e o checkout falha, embora o pedido em si estivesse certo. Embaixo, o checkout continua respondendo e as mensagens começam a se acumular na fila.' },
+    { title: 'Alguém tenta de novo', text: 'Em cima, o cliente clica outra vez em finalizar: se a operação não tolerar repetição (não for idempotente), nasce um segundo pedido. Embaixo, a fila cresce e a idade da mensagem mais antiga sobe; se ninguém mede essa idade, ninguém sabe que há clientes sem e-mail.' },
+    { title: 'O e-mail volta', text: 'Em cima, tudo volta a funcionar na hora, mas os checkouts que falharam não voltam. Embaixo, a fila drena: os e-mails chegam atrasados, e alguns em dobro, porque a fila entrega pelo menos uma vez (se o consumidor cai antes de confirmar, a mensagem volta).' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 300" role="img" aria-label="Duas versões do mesmo checkout. Na síncrona, Pedidos chama o serviço de e-mail e espera; quando o e-mail cai, o checkout falha. Na assíncrona, Pedidos publica numa fila e responde; quando o worker de e-mail cai, as mensagens se acumulam e são entregues com atraso quando ele volta.">
+    <defs>
+      <marker id="dg-arrow-sync-async" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    {/* Base: o que não muda entre os passos. */}
+    <text class="dg-text dg-text--soft" x="10" y="20">Síncrono</text>
+    <rect class="dg-box" x="10" y="32" width="100" height="44" rx="6" />
+    <text class="dg-text" x="60" y="59" text-anchor="middle">Cliente</text>
+    <path class="dg-line" d="M110 54 L196 54" marker-end="url(#dg-arrow-sync-async)" />
+    <rect class="dg-box" x="200" y="32" width="110" height="44" rx="6" />
+    <text class="dg-text" x="255" y="59" text-anchor="middle">Pedidos</text>
+    <text class="dg-text dg-text--soft" x="403" y="46" text-anchor="middle">espera a resposta</text>
+
+    <path class="dg-line dg-line--dashed" d="M10 136 L630 136" />
+
+    <text class="dg-text dg-text--soft" x="10" y="164">Assíncrono</text>
+    <rect class="dg-box" x="10" y="176" width="100" height="44" rx="6" />
+    <text class="dg-text" x="60" y="203" text-anchor="middle">Cliente</text>
+    <path class="dg-line" d="M110 198 L196 198" marker-end="url(#dg-arrow-sync-async)" />
+    <rect class="dg-box" x="200" y="176" width="110" height="44" rx="6" />
+    <text class="dg-text" x="255" y="203" text-anchor="middle">Pedidos</text>
+    <path class="dg-line" d="M310 198 L334 198" marker-end="url(#dg-arrow-sync-async)" />
+    <text class="dg-text dg-text--soft" x="397" y="170" text-anchor="middle">fila</text>
+    {Array.from({ length: 6 }, (_, i) => (
+      <rect class="dg-box dg-box--ghost" x={338 + i * 20} y="184" width="18" height="28" rx="3" />
+    ))}
+    <text class="dg-text dg-text--soft dg-text--mono" x="10" y="292">o que muda é quem espera o e-mail: o cliente (em cima) ou a fila (embaixo)</text>
+
+    {/* Passo 1: dia normal. */}
+    <g data-from="1" data-to="1">
+      <path class="dg-line" d="M310 54 L496 54" marker-end="url(#dg-arrow-sync-async)" />
+      <rect class="dg-box" x="500" y="32" width="130" height="44" rx="6" />
+      <text class="dg-text" x="565" y="59" text-anchor="middle">E-mail</text>
+      <rect class="dg-box" x="10" y="90" width="620" height="30" rx="4" />
+      <text class="dg-text" x="22" y="110">resposta só depois do e-mail</text>
+      <rect class="dg-box dg-box--solid" x="338" y="184" width="18" height="28" rx="3" />
+      <path class="dg-line" d="M458 198 L496 198" marker-end="url(#dg-arrow-sync-async)" />
+      <rect class="dg-box" x="500" y="176" width="130" height="44" rx="6" />
+      <text class="dg-text" x="565" y="203" text-anchor="middle">Worker de e-mail</text>
+      <rect class="dg-box" x="10" y="234" width="620" height="30" rx="4" />
+      <text class="dg-text" x="22" y="254">Pedidos responde sem esperar o e-mail</text>
+    </g>
+
+    {/* Passo 2: o e-mail cai. */}
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--dashed" d="M310 54 L496 54" marker-end="url(#dg-arrow-sync-async)" />
+      <rect class="dg-box dg-box--ghost" x="500" y="32" width="130" height="44" rx="6" />
+      <text class="dg-text dg-text--soft" x="565" y="59" text-anchor="middle">E-mail (fora)</text>
+      <rect class="dg-box" x="10" y="90" width="620" height="30" rx="4" />
+      <text class="dg-text" x="22" y="110">Pedidos espera até o timeout e o checkout falha</text>
+      {[0, 1, 2].map((i) => (
+        <rect class="dg-box dg-box--solid" x={338 + i * 20} y="184" width="18" height="28" rx="3" />
+      ))}
+      <path class="dg-line dg-line--dashed" d="M458 198 L496 198" marker-end="url(#dg-arrow-sync-async)" />
+      <rect class="dg-box dg-box--ghost" x="500" y="176" width="130" height="44" rx="6" />
+      <text class="dg-text dg-text--soft" x="565" y="203" text-anchor="middle">Worker (fora)</text>
+      <rect class="dg-box" x="10" y="234" width="620" height="30" rx="4" />
+      <text class="dg-text" x="22" y="254">o checkout segue respondendo; a fila cresce</text>
+    </g>
+
+    {/* Passo 3: alguém tenta de novo. */}
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--dashed" d="M310 54 L496 54" marker-end="url(#dg-arrow-sync-async)" />
+      <rect class="dg-box dg-box--ghost" x="500" y="32" width="130" height="44" rx="6" />
+      <text class="dg-text dg-text--soft" x="565" y="59" text-anchor="middle">E-mail (fora)</text>
+      <rect class="dg-box" x="10" y="90" width="620" height="30" rx="4" />
+      <text class="dg-text" x="22" y="110">o cliente clica de novo: pode nascer um segundo pedido</text>
+      {[0, 1, 2, 3, 4, 5].map((i) => (
+        <rect class="dg-box dg-box--solid" x={338 + i * 20} y="184" width="18" height="28" rx="3" />
+      ))}
+      <path class="dg-line dg-line--dashed" d="M458 198 L496 198" marker-end="url(#dg-arrow-sync-async)" />
+      <rect class="dg-box dg-box--ghost" x="500" y="176" width="130" height="44" rx="6" />
+      <text class="dg-text dg-text--soft" x="565" y="203" text-anchor="middle">Worker (fora)</text>
+      <rect class="dg-box" x="10" y="234" width="620" height="30" rx="4" />
+      <text class="dg-text" x="22" y="254">a fila enche e a mensagem mais antiga envelhece</text>
+    </g>
+
+    {/* Passo 4: o e-mail volta. Fica por último e sem data-to: sem JavaScript, é o estado que aparece por cima. */}
+    <g data-from="4">
+      <path class="dg-line" d="M310 54 L496 54" marker-end="url(#dg-arrow-sync-async)" />
+      <rect class="dg-box" x="500" y="32" width="130" height="44" rx="6" />
+      <text class="dg-text" x="565" y="59" text-anchor="middle">E-mail</text>
+      <rect class="dg-box" x="10" y="90" width="620" height="30" rx="4" />
+      <text class="dg-text" x="22" y="110">volta na hora, mas os checkouts que falharam não voltam</text>
+      {[0, 1].map((i) => (
+        <rect class="dg-box dg-box--solid" x={338 + i * 20} y="184" width="18" height="28" rx="3" />
+      ))}
+      {[2, 3, 4, 5].map((i) => (
+        <rect class="dg-box" x={338 + i * 20} y="184" width="18" height="28" rx="3" />
+      ))}
+      <path class="dg-line dg-line--thick" d="M458 198 L496 198" marker-end="url(#dg-arrow-sync-async)" />
+      <rect class="dg-box" x="500" y="176" width="130" height="44" rx="6" />
+      <text class="dg-text" x="565" y="203" text-anchor="middle">Worker de e-mail</text>
+      <rect class="dg-box" x="10" y="234" width="620" height="30" rx="4" />
+      <text class="dg-text" x="22" y="254">a fila drena: e-mails atrasados, alguns em dobro</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O diagrama conta a história inteira em quatro passos. A versão com fila protege o checkout, que é o que paga as contas. Em troca, cria um estado que não existia: o "pedido confirmado, e-mail pendente". Alguém precisa saber que esse estado existe, quanto tempo ele pode durar e o que fazer quando ele dura demais.
+
+## Quem espera quem: o usuário que precisa de resposta agora
+
+A pergunta que decide cada interação é: **o próximo passo de quem pediu depende do resultado?**
+
+No checkout, o cliente precisa saber agora se o pagamento foi aprovado. Ele vai decidir o que fazer em seguida (tentar outro cartão, desistir, esperar) a partir dessa resposta. Pôr a autorização do pagamento numa fila e responder "recebemos seu pedido" seria empurrar a espera para o cliente, que ficaria olhando uma tela de "processando" sem poder fazer nada. Já o e-mail de confirmação, a pontuação do programa de fidelidade, a atualização do painel de vendas e o recálculo de recomendações não mudam nada no próximo passo do cliente. São candidatos naturais a sair do caminho síncrono.
+
+Essa separação parece óbvia escrita assim. Na minha leitura, o risco comum é fazer a divisão por tecnologia ("este serviço é REST, aquele consome Kafka"), e não pela necessidade de quem espera.
+
+Dois esclarecimentos evitam confusões frequentes.
+
+**Código assíncrono não é arquitetura assíncrona.** Um `await` numa chamada HTTP, ou um cliente não bloqueante, libera a thread enquanto a resposta não chega, e isso é ótimo para aproveitar recursos. Mas a requisição continua dependendo de o outro serviço responder agora. A [documentação de padrões da Microsoft](https://learn.microsoft.com/en-us/azure/architecture/patterns/async-request-reply) diz que uma chamada síncrona feita de forma não bloqueante apenas dá a aparência de processamento assíncrono, e a recomenda para operações de entrada e saída. O acoplamento no tempo continua lá (essa conclusão é minha, não da página).
+
+**Fila com resposta esperada ainda é síncrona.** Se o serviço publica um comando e fica esperando a resposta numa fila de retorno para só então responder ao cliente, nada mudou no acoplamento temporal. O que mudou foi que agora há um broker, um identificador de correlação (para casar a resposta com o pedido) e um timeout a mais para configurar. Às vezes isso se justifica (por exemplo, para distribuir carga entre consumidores), mas não chame de desacoplamento.
+
+E um terceiro, mais sutil, que o Oskar Dudycz chama de [evento passivo-agressivo](https://event-driven.io/en/passive_aggressive_events/): o produtor publica um "evento" como `PedidoPrecisaSerFaturado`, mas na verdade espera que um consumidor específico faça uma coisa específica. É um comando disfarçado. A dependência existe, só que deixou de aparecer no código: ninguém vê, lendo o serviço de Pedidos, que o faturamento depende daquele consumidor. Quando ele para, o fluxo para em silêncio.
+
+## Os híbridos: aceitar agora, terminar depois
+
+Entre "espera tudo" e "dispara e esquece" existe o meio-termo que resolve a maioria dos casos reais: o sistema aceita o pedido de forma síncrona, valida o que dá para validar na hora e faz o resto depois, dando ao cliente um jeito de saber o resultado.
+
+O desenho mais conhecido é o que a Microsoft documenta como [Asynchronous Request-Reply](https://learn.microsoft.com/en-us/azure/architecture/patterns/async-request-reply):
+
+1. O cliente faz o `POST`. A API valida a requisição de imediato e, se ela for inválida, responde `400` na hora. Esse ponto é importante: tudo que pode ser recusado deve ser recusado antes de aceitar, porque depois do 202 não há mais a quem dizer não.
+2. Se a requisição é válida, a API grava o trabalho (numa fila ou numa tabela) e responde `202 Accepted`, com um cabeçalho `Location` apontando para um endereço de status e, opcionalmente, um `Retry-After` sugerindo quanto esperar antes de consultar.
+3. O cliente consulta o endereço de status (o *polling*: perguntar de tempos em tempos). Enquanto o trabalho roda, recebe `200` com o estado atual (pendente, executando). Quando termina, recebe o resultado ou um `303 See Other` apontando para o recurso criado.
+
+Duas recomendações da mesma página valem para qualquer variação. A primeira é aceitar uma chave de idempotência (um identificador que o cliente gera e repete nas novas tentativas): se a resposta 202 se perdeu na rede, o cliente vai reenviar, e sem a chave o servidor enfileira o trabalho duas vezes. A segunda é dar ao estado um prazo de retenção, porque o endereço de status e o resultado ocupam espaço.
+
+O *polling* é o jeito mais simples de o cliente descobrir o resultado, e funciona até atrás de firewall. As alternativas trocam simplicidade por rapidez: o servidor avisa o cliente por um *webhook* (uma chamada HTTP que o servidor faz para um endereço que o cliente registrou), por SSE (*Server-Sent Events*, um canal em que o servidor empurra mensagens para o navegador por uma conexão HTTP aberta) ou por WebSocket (uma conexão de mão dupla que fica aberta).
+
+A Stripe é o exemplo público mais didático desse híbrido, porque o mesmo produto tem os dois mundos. No [ciclo de vida de um pagamento](https://docs.stripe.com/payments/paymentintents/lifecycle), um cartão costuma ser resolvido na própria chamada (salvo autenticação extra, como o 3D Secure, a verificação em que o banco pede confirmação ao cliente); já formas de pagamento assíncronas, como débitos bancários, ficam no estado `processing` e podem levar alguns dias para confirmar. O resultado final chega por [webhook](https://docs.stripe.com/webhooks), e a documentação de webhooks é uma aula sobre o custo do assíncrono, escrita por quem opera isso em escala:
+
+- Em produção, a Stripe tenta entregar cada evento por até três dias, com intervalos que crescem exponencialmente. Seu endpoint vai receber retentativas.
+- Ela não garante a ordem dos eventos: a fatura paga pode chegar antes da assinatura criada.
+- Um mesmo evento pode chegar mais de uma vez; a orientação é registrar os IDs de eventos já processados e ignorar os repetidos.
+- Seu endpoint deve responder `2xx` rapidamente, antes de qualquer lógica complexa que possa estourar o tempo.
+
+O último item é o mais interessante: o receptor do webhook é ele mesmo uma fronteira síncrona, e a Stripe recomenda que ele aceite rápido e processe depois. Assíncrono costuma ser uma cadeia de pequenos trechos síncronos com esperas guardadas entre eles.
+
+## O que você paga ao pôr uma fila no meio
+
+A fila resolve o acoplamento no tempo e cobra em outras moedas. Vale listar cada uma, porque elas raramente aparecem no slide que justifica a mudança.
+
+**Consistência eventual.** Depois do "ok" do produtor, o resto do sistema ainda não sabe do fato. Por segundos, minutos ou (num backlog) horas, partes diferentes contam histórias diferentes: o pedido existe, mas o painel do vendedor não mostra; o pagamento foi aprovado, mas a área do cliente ainda diz "aguardando". Se a tela não foi desenhada para esse intervalo, ela mente para o usuário. Esse tema tem um artigo próprio nesta série.
+
+**Duplicatas.** Quase toda fila entrega pelo menos uma vez: se o consumidor processa e cai antes de confirmar, a mensagem volta. O consumidor precisa ser idempotente, ou seja, processar a mesma mensagem duas vezes precisa dar o mesmo resultado que processar uma. No caso da Loggi, contado pelo engenheiro Ernesto Matos [no blog da Confluent](https://www.confluent.io/blog/building-an-event-driven-archtecture-that-cuts-costs-and-operational-burden/) em 2023, a regra virou obrigação de plataforma: todo serviço consumidor precisa ter endpoints idempotentes.
+
+**Ordem.** No mesmo texto, a Loggi diz com todas as letras: "We do not have any guarantees on the order of event deliveries". Retentativas automáticas tornam a entrega em ordem muito difícil. Numa chamada síncrona, a ordem é dada pelo próprio fluxo do código; com fila, ela vira uma propriedade que você precisa pedir, pagar e testar.
+
+**Depuração.** Numa chamada síncrona, o erro volta para quem chamou, com rastreamento de pilha e um log na mesma requisição. Com fila, o erro acontece em outro processo, minutos depois, e ninguém está esperando para recebê-lo. Seguir uma operação de ponta a ponta exige um identificador de correlação que atravesse a fila e ferramentas de rastreamento distribuído (*tracing*) configuradas para isso. Mensagens que falham sempre precisam de um destino, normalmente uma fila de mensagens mortas (DLQ, *dead letter queue*), e de alguém que olhe para ela.
+
+**Mais uma peça para operar.** O broker passa a ser infraestrutura crítica, com capacidade, alertas, atualização de versão e plantão. A Loggi conta, no mesmo texto, que o Event Broker, o serviço central de eventos que construíram, é um ponto único de falha (o autor ressalva que nunca tiveram incidente grave com ele) e que acabaram criando uma forte dependência de vários grupos de engenharia em relação ao time que o mantém. E a conclusão prática deles, de uma empresa que construiu uma plataforma de eventos inteira, é esta: "So, if something can be done in a synchronous request, we do it" (se algo pode ser feito numa requisição síncrona, eles fazem assim).
+
+**O contrato continua.** Como Hohpe lembra, formato e significado não se desacoplam. Agora, porém, o consumidor nem aparece na lista de quem chama o produtor, e uma mudança de esquema pode quebrar alguém que você não sabia que existia.
+
+## Como falha em produção
+
+Os dois estilos falham, e falham de jeitos diferentes. Conhecer as duas listas é o que permite escolher com honestidade.
+
+**O síncrono falha em cascata e na hora.** O padrão do checkout do começo: uma dependência lenta prende recursos do chamador, que fica lento, que prende recursos de quem chama ele. O agravante clássico é a retentativa em todas as camadas. Marc Brooker, da AWS, mostra na [Builders' Library](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter) uma pilha de cinco camadas em que cada uma faz até três tentativas: a carga no banco do fundo chega a 243 vezes (3⁵), o que torna improvável que ele se recupere. As recomendações dele são as que todo sistema síncrono precisa ter antes de pensar em fila: timeout calibrado a partir dos percentis reais de latência do serviço chamado (ele usa o p99.9 como exemplo), retentativa em um só ponto da pilha, espera crescente e com um sorteio entre as tentativas (*backoff* com *jitter*, para que os clientes não voltem todos juntos) e retentativa de operações com efeito colateral só se elas forem idempotentes.
+
+**O assíncrono falha devagar e em silêncio.** O Slack publicou em 2017 [como a fila de jobs deles travou](https://slack.engineering/scaling-slacks-job-queue/). Jobs, ali, são as tarefas lentas demais para rodar durante uma requisição web: postar mensagens, notificações, prévias de links, cobrança. A fila rodava sobre Redis. Uma disputa de recursos no banco deixou a execução dos jobs lenta, a fila cresceu até o Redis ficar sem memória e, sem memória, não dava mais para enfileirar. Pior: tirar da fila também precisava de memória livre, então mesmo depois que o banco voltou ao normal a fila continuou travada e exigiu intervenção manual. A solução deles foi incremental, e não "trocar tudo": colocaram Kafka na frente do Redis como armazenamento durável, de modo que um acúmulo cresce em disco em vez de esgotar memória. A escala, para dar contexto: mais de 1,4 bilhão de jobs nos dias mais cheios, com picos de 33 mil por segundo.
+
+O episódio reúne os modos de falha típicos do assíncrono. O acúmulo que não cabe. O consumidor parado sem que ninguém perceba, porque o produtor continua feliz recebendo "ok". A mensagem envenenada (uma mensagem que sempre falha) que volta para a fila sem parar e trava quem está atrás. E a recuperação que demora muito mais que a queda, como na conta do pico lá em cima. Por isso a métrica principal de uma fila não é o tamanho, é a **idade da mensagem mais antiga**: ela responde direto à pergunta "há quanto tempo um cliente está esperando por algo que eu prometi?".
+
+## Quando usar e quando evitar
+
+Ponha uma fila no meio quando:
+
+- Quem pediu não precisa do resultado para o próximo passo, e o trabalho pode acontecer segundos ou minutos depois sem prejuízo (e-mail, notificação, relatório, indexação, integração com sistema externo).
+- O destino é menos confiável ou mais lento que você, e você não quer herdar as quedas dele (um fornecedor externo, um sistema legado).
+- A demanda chega em picos muito acima da média, e processar no ritmo do consumidor é aceitável.
+- Vários sistemas precisam reagir ao mesmo fato e você não quer que o produtor conheça cada um deles. Aqui o ganho é o canal publicar-assinar, como lembra Hohpe.
+
+Prefira a chamada síncrona quando:
+
+- O usuário espera a resposta para decidir o que fazer (autorização de pagamento, verificação de disponibilidade, login).
+- A operação precisa ser recusada na hora se for inválida, e a validação depende do outro serviço.
+- O fluxo é curto, as dependências são poucas e confiáveis, e o volume cabe com folga. Timeout, retentativa bem feita e idempotência resolvem.
+- O time não tem como operar e observar mais uma peça. Uma fila sem alerta de idade e sem dono da DLQ é pior que uma chamada síncrona que falha alto.
+
+## Do tamanho do seu problema
+
+Em empresas grandes, com fluxo transacional intenso, ferramentas como o Kafka se justificam: o volume e o orçamento pedem, e há gente dedicada a operar. Quando fui empreender, senti o outro lado: mesmo sabendo bastante, a dificuldade era decidir o básico, o que de fato era necessário. O sistema de uma padaria não precisa da infraestrutura de um banco digital. Para assincronia, a escada tem quatro degraus, e a maioria dos sistemas para no primeiro ou no segundo.
+
+**Degrau 1: síncrono bem feito.** Timeout calibrado, retentativa em um só lugar com backoff e jitter, chave de idempotência nas operações que criam coisas, e degradação planejada: se o e-mail falhar, o pedido é confirmado mesmo assim e o envio fica marcado como pendente para outra tentativa. Custo de infraestrutura adicional: zero. Resolve a cascata do checkout do começo na maioria dos casos, desde que o timeout do e-mail seja curto e a falha dele não derrube o pedido.
+
+**Degrau 2: job em background no banco que você já tem.** Uma tabela de tarefas pendentes (`jobs`) e um processo que as consome. No PostgreSQL, a cláusula `FOR UPDATE SKIP LOCKED` permite que vários consumidores peguem linhas diferentes sem esperar uns pelos outros; a [documentação](https://www.postgresql.org/docs/current/sql-select.html) avisa que ela dá uma visão inconsistente dos dados, imprópria para uso geral, mas útil justamente para vários consumidores de uma tabela que funciona como fila.
+
+```sql
+-- o worker reserva até 10 tarefas que ninguém mais pegou
+BEGIN;
+SELECT id, kind, payload
+  FROM jobs
+ WHERE status = 'pending'
+ ORDER BY created_at
+ LIMIT 10
+ FOR UPDATE SKIP LOCKED;
+-- processa as tarefas e marca como feitas, ainda na mesma transação
+UPDATE jobs SET status = 'done' WHERE id = ANY($1);
+COMMIT;
+```
+
+A transação não é detalhe: o lock dura até o `COMMIT`. Sem ela, cada comando confirma sozinho, o lock termina junto com o `SELECT` e dois workers pegariam as mesmas linhas. Para tarefas demoradas, a variação comum é reservar numa transação curta (um `UPDATE ... SET status = 'running'` sobre o `SELECT ... FOR UPDATE SKIP LOCKED`), processar fora dela e marcar o fim em outra, com um prazo para devolver tarefas de workers que morreram no meio.
+
+A grande vantagem não é o preço, é a transação: o pedido e a tarefa "enviar e-mail" são gravados no mesmo `COMMIT`. Ou os dois existem, ou nenhum. Com um broker separado, gravar no banco e publicar na fila são duas operações que podem falhar independentemente (o problema que o padrão Outbox resolve, e que tem artigo próprio nesta série). Não é uma ideia marginal: o [Solid Queue](https://github.com/rails/solid_queue), que guarda os jobs em MySQL, PostgreSQL ou SQLite e usa `FOR UPDATE SKIP LOCKED`, vem configurado por padrão nas aplicações novas do Rails 8. O custo é carga no banco principal: consultas de polling o tempo todo e, no PostgreSQL, linhas atualizadas e apagadas sem parar, que geram trabalho para o [vacuum](https://www.postgresql.org/docs/current/routine-vacuuming.html) (a limpeza de versões antigas de linhas).
+
+**Degrau 3: fila gerenciada.** Uma fila como o Amazon SQS tira a carga do banco e a operação do seu colo. Na [tabela de preços](https://aws.amazon.com/sqs/pricing/) (conferida no arquivo oficial de preços da AWS publicado em 10 de dezembro de 2026), o primeiro milhão de requisições por mês é gratuito e a fila Standard custa US$ 0,40 por milhão de requisições na primeira faixa, o mesmo valor em us-east-1 e em São Paulo; cada 64 KB de mensagem conta como uma requisição. A fila FIFO, que garante ordem, custa US$ 0,50 por milhão. Uma conta de ordem de grandeza, com fila Standard e sem lote: 1 milhão de jobs por dia são uns 30 milhões por mês; cada job pede três requisições (enviar, receber, apagar), ou uns 90 milhões; tirando o milhão gratuito, algo perto de US$ 36 por mês. Lotes de até 10 mensagens por requisição reduzem bastante essa conta; recebimentos vazios e transferência aumentam. O preço não é o problema; o custo real é o que vem junto com qualquer broker: duplicatas, ordem, DLQ e observabilidade.
+
+**Degrau 4: log distribuído, como o Kafka.** Faz sentido quando muitos consumidores independentes leem o mesmo fluxo, quando você precisa reprocessar o histórico, ou quando o volume é de outra ordem. A conta muda de patamar: no Amazon MSK, o Kafka gerenciado da AWS, um broker `kafka.m7g.large` custa US$ 0,204 por hora na [tabela de dezembro de 2026](https://aws.amazon.com/msk/pricing/) (us-east-1); três brokers, o mínimo usual para replicar, dão perto de US$ 450 por mês só em máquinas, antes de disco e tráfego. E o maior custo nem é esse: é ter gente que entenda partições, consumer groups e rebalanceamento às três da manhã.
+
+Sinais de que é hora de subir um degrau:
+
+- Uma dependência que o usuário não precisa esperar aparece como causa de incidente no caminho principal (degrau 1 para 2).
+- As consultas de polling da tabela de tarefas aparecem entre as mais caras do banco, ou o atraso dos jobs cresce sob carga normal (2 para 3).
+- Mais de dois ou três times querem reagir ao mesmo fato, ou alguém precisa reprocessar eventos de semanas atrás (3 para 4).
+
+E o sinal para descer: se ninguém consegue dizer qual é a idade da mensagem mais antiga da fila agora, a fila está escondendo problemas em vez de absorvê-los.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho, eu faria quatro perguntas para cada seta que liga dois serviços, e não para o sistema inteiro.
+
+**Quem precisa da resposta, e para quando?** Se a resposta muda o próximo passo do usuário, a seta é síncrona, e o trabalho é deixá-la curta e confiável. Se não muda, ela é candidata a sair do caminho. Muitas setas que estão síncronas só estão porque foi o primeiro jeito que funcionou.
+
+**O que acontece se o outro lado ficar fora por dez minutos? E por uma hora?** Para a seta síncrona, a resposta mostra o raio de impacto da queda. Para a assíncrona, mostra o tamanho do acúmulo, o tempo para drenar e quem vai notar o atraso. Se ninguém sabe responder, o desenho ainda não está pronto.
+
+**Pode executar duas vezes?** Toda retentativa síncrona e toda entrega assíncrona pressupõem que sim. Se a resposta for "não", a idempotência é requisito, não melhoria, nos dois estilos.
+
+**Quem descobre que falhou depois do "ok"?** Esta é a pergunta que separa uma fila saudável de um buraco negro. Precisa ter um alerta sobre a idade da mensagem, uma DLQ com dono e um jeito de o usuário saber que algo prometido não aconteceu.
+
+Nas entrevistas técnicas que conduzo, duas faltas aparecem com frequência, mesmo em candidatos sêniores e staff: a solução mais simples não é considerada, e muitos não se perguntam como saber se a operação está saudável. Com assincronia, as duas faltas pesam ainda mais. A fila desenhada sem a pergunta "como eu sei que ela está andando?" é exatamente a que vai travar sem ninguém perceber.
+
+Por último, uma observação sobre organização: a escolha de uma plataforma de eventos é uma decisão de times, não só de arquitetura. Ela pode criar um time do qual muitos outros passam a depender, como a Loggi descreveu com franqueza. Vale a pena quando muitos times precisam reagir aos mesmos fatos. Antes disso, um job no banco e uma chamada síncrona bem feita costumam levar mais longe do que parece.
+
+## Para aprofundar
+
+- [Event-driven = Loosely coupled? Not so fast!](https://www.enterpriseintegrationpatterns.com/ramblings/eventdriven_coupling.html), Gregor Hohpe, 2024. Curto e preciso sobre o que o evento desacopla e o que não.
+- [Starbucks Does Not Use Two-Phase Commit](https://www.enterpriseintegrationpatterns.com/ramblings/18_starbucks.html), Gregor Hohpe, 2004. A melhor analogia para assincronia, correlação e tratamento de erro.
+- [Utilizing Amazon DynamoDB and AWS Lambda for Asynchronous Event Publication](https://engineering.zalando.com/posts/2022/02/transactional-outbox-with-aws-lambda-and-dynamodb.html), Zalando, 2022. A conta de disponibilidade feita num caso real.
+- [Scaling Slack's Job Queue](https://slack.engineering/scaling-slacks-job-queue/), Slack, 2017. Uma fila que travou e a migração incremental que resolveu.
+- [Avoiding insurmountable queue backlogs](https://builder.aws.com/content/3EuRcgkTP1MI0c7zM8W6HL3WIqA/avoiding-insurmountable-queue-backlogs) e [Timeouts, retries and backoff with jitter](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter), AWS Builders' Library, 2019. Os dois lados da falha: o acúmulo e a tempestade de retentativas.
+- [Designing Loggi's event-driven architecture](https://www.confluent.io/blog/building-an-event-driven-archtecture-that-cuts-costs-and-operational-burden/), Ernesto Matos, 2023. Caso brasileiro com lições honestas (publicado no blog de um fornecedor de Kafka).
+- [Asynchronous Request-Reply pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/async-request-reply), Microsoft. O 202, o endereço de status e as alternativas, com cuidado nos detalhes de HTTP.
+- [Webhooks](https://docs.stripe.com/webhooks), Stripe. Retentativas, ordem, duplicatas e resposta rápida, do ponto de vista de quem recebe.

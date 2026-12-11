@@ -6,12 +6,14 @@ items:
   - title: 'Síncrono ou assíncrono: o que muda de verdade'
     level: S
     summary: Acoplamento no tempo, quem espera quem e o que você paga ao pôr uma fila no meio.
+    slug: sincrono-ou-assincrono
   - title: Fila, tópico e log
     level: S
     summary: Três modelos que parecem iguais no diagrama e se comportam muito diferente em produção.
   - title: 'Comando, evento e documento: nomes, intenção e dono'
     level: S
     summary: Por que evento é fato no passado, comando é pedido e quem é dono de cada um.
+    slug: comando-evento-e-documento
   - title: 'Os três sabores de evento'
     level: S+
     summary: Notificação, transferência de estado e event sourcing, e o acoplamento escondido em cada um.

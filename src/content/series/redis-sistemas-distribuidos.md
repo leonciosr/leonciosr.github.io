@@ -10,6 +10,7 @@ items:
   - title: Atômico não é transacional
     level: S+
     summary: MULTI/EXEC, WATCH, Lua, Functions e o que acontece sem rollback.
+    slug: redis-atomico-nao-e-transacional
   - title: Estruturas como primitivas de coordenação
     level: S
     summary: INCR, SPOP, sorted sets, HyperLogLog e bitmaps resolvendo problemas de sistema.

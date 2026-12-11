@@ -1,0 +1,452 @@
+---
+title: 'O primeiro desenho que funciona de ponta a ponta'
+description: 'API, modelo de dados guiado pelos padrões de acesso e o fluxo de cada operação pelas caixas, conferido com números, antes de qualquer otimização. O exemplo é o agendamento de consultas de uma rede de clínicas, da API ao lembrete.'
+date: 2026-12-11
+tags: ['System Design', 'Entrevistas', 'APIs']
+series: system-design-metodo
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Em [Do enunciado aos requisitos](/blog/do-enunciado-aos-requisitos/), uma frase vaga ("desenhe um sistema de agendamento de consultas para uma rede de clínicas") virou uma lista curta de requisitos, cada um com número, dono e prioridade, e a regra que não pode quebrar ficou escrita: dois pacientes nunca ficam com horários sobrepostos do mesmo médico, mesmo quando o aplicativo e a recepção tentam ao mesmo tempo. Aquele artigo deixou a restrição do banco em esboço. Este pega a mesma lista e faz o desenho inteiro, da API ao lembrete.
+
+É o pedaço que mais gente pula. Nas entrevistas técnicas que conduzo, vejo pessoas experientes irem direto para o código, ou para a solução que já conhecem, sem ter entendido o fluxo do problema, e quase nunca voltarem para conferir se o que construíram resolve o que foi pedido. Na rodada de System Design, o mesmo atalho aparece como um quadro cheio de caixas.
+
+A tese deste artigo:
+
+**O primeiro desenho é uma promessa que se confere. Cada requisito funcional vira uma chamada de API, cada chamada vira um caminho pelas caixas, e cada caixa existe porque algum caminho passa por ela. Otimizar vem depois que o caminho existe e foi conferido com números.**
+
+O aprofundamento nos gargalos fica para o próximo artigo da série, "Aprofundar sem esperar ser levado". Uma convenção para o texto inteiro: o que tem link vem da fonte citada; o que não tem é leitura minha.
+
+## A armadilha das caixas com nome de tecnologia
+
+Imagine (a cena é inventada) que, com os requisitos no canto do quadro, o candidato desenha um API Gateway, três microsserviços, um Kafka no meio, um Cassandra embaixo e um Redis do lado. O entrevistador pergunta: "A recepção e um paciente escolhem o mesmo horário no mesmo segundo. O que acontece, caixa por caixa?". O desenho não responde. Ninguém decidiu qual chamada o aplicativo faz, o que vai gravado em qual tabela, nem onde mora a regra do horário com dono único.
+
+Desenhar "Kafka" antes de saber o que passa por ali tem três custos.
+
+O primeiro é que a caixa com marca parece uma decisão e não é. "Kafka" responde a uma pergunta que ninguém fez ainda: o que precisa ser assíncrono, com que garantia de ordem, com que volume? Sem o fluxo, não dá para saber se a resposta certa era uma fila, um log, uma tabela no banco ou nada.
+
+O segundo é o convite à pergunta difícil no lugar errado. O [guia do interviewing.io](https://interviewing.io/guides/system-design-interview/part-three) recomenda dizer o nome genérico do componente, não a marca, a menos que você tenha usado de verdade aquela ferramenta: se você nunca usou Redis, diga "vamos pôr um cache aqui", porque a próxima pergunta do entrevistador vai ser a comparação com a alternativa. O mesmo guia observa que candidatos às vezes acrescentam cache "just because", e que isso costuma ser erro.
+
+O terceiro custo é o mais grave: as caixas escondem o problema real. A parte difícil de uma agenda de clínicas não é volume; o artigo de requisitos já mostrou que uns 9 agendamentos por segundo não decidem nada. É garantir que dois pacientes não fiquem com o mesmo horário quando várias cópias do serviço e duas portas de entrada atendem ao mesmo tempo, e que um lembrete nunca suma. Nenhuma das caixas da cena resolve isso. Uma restrição de banco de uma linha resolve.
+
+A ordem que proponho é a que a Hello Interview descreve no [Delivery Framework](https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery): entidades, API, fluxo e só então o desenho de alto nível, cujo objetivo principal é "design an architecture that satisfies the API you've designed". O guia sugere até percorrer os endpoints um a um, montando o desenho em sequência, e avisa que é "incredibly common" o candidato empilhar complexidade cedo demais. Quando aparecer a vontade de pôr um cache ou uma fila, a recomendação é anotar o ponto e seguir; a complexidade entra depois, para atender aos requisitos não funcionais. Concordo com a ordem. Acrescento duas coisas que os guias tratam pouco: os dados nascem dos padrões de acesso, não do diagrama de entidades, e o desenho só termina quando você anda por ele com os números na mão.
+
+## O ponto de partida
+
+Os requisitos e as contas estão no [artigo de requisitos](/blog/do-enunciado-aos-requisitos/); aqui entra só o resumo do que o desenho precisa atender. Pacientes (pelo aplicativo) e recepção (por telefone) buscam horários livres por especialidade, unidade (a clínica) e data, reservam, cancelam e remarcam. Cada médico define a duração por tipo de consulta, então os horários não têm tamanho fixo. O lembrete pede confirmação de presença, e a recepção é avisada de quem não respondeu. São 2.000 clínicas, 20 mil médicos e 400 mil consultas por dia, em 12 horas de funcionamento por 26 dias no mês. Disponibilidade de 99,9% no horário de funcionamento, uns 19 minutos por mês. Nenhuma reserva confirmada pode se perder. Busca com p99 abaixo de 500 ms, reserva abaixo de 1 s. E o lembrete, que ganhou prioridade máxima porque um em cada cinco pacientes falta, sai 24 horas antes, pode atrasar até uma hora e nunca pode sumir: são de 10 a 12 milhões por mês.
+
+O desenho precisa de mais algumas contas, e elas são deste artigo. As reservas: 400 mil em 43.200 segundos dão uns 9 por segundo na média; com pico de 5 vezes a média na segunda de manhã, uns 50. As buscas: suponho umas 20 por reserva (hipótese a medir), o que dá 185 por segundo na média e, no pico, 185 × 5 ≈ 925, que arredondo para 1.000. O armazenamento: a 1 KB por consulta, 400 MB por dia de funcionamento, uns 125 GB por ano (312 dias), antes dos índices. Cada conta aparece de novo onde decide alguma coisa.
+
+## Primeiro a API
+
+A API é o contrato entre o sistema e quem o usa. Ela vem antes das caixas porque diz o que as caixas precisam fazer, e porque é a parte que fica cara de mudar: o desenho interno você troca num fim de semana; um aplicativo antigo, instalado em celulares que não atualizam, continua chamando o contrato velho por meses.
+
+Um requisito funcional, uma ou duas chamadas:
+
+```http
+GET  /availability?specialty_id=7&clinic_id=12&date=2027-03-12&appointment_type_id=3
+POST /appointments                          (cabeçalho Idempotency-Key)
+POST /appointments/{id}/reschedule          (cabeçalho Idempotency-Key)
+POST /appointments/{id}/cancel
+POST /appointments/{id}/attendance
+GET  /me/appointments?cursor=...&limit=20
+GET  /clinics/{id}/appointments?date=2027-03-12
+```
+
+Um cuidado de LGPD antes de seguir. O artigo de requisitos tratou a especialidade como dado de saúde e a deixou fora dos logs. A URL de um `GET` vai, por padrão, para os logs de acesso do balanceador e de qualquer proxy no caminho, ao lado do token do paciente; `specialty=psiquiatria` ali diria que tipo de consulta a pessoa procura. Por isso a busca usa um identificador opaco (`specialty_id=7`, que só a tabela de especialidades traduz) e o log de acesso dessa rota não grava a query string, o pedaço da URL depois do `?`. As duas coisas juntas, porque o identificador sozinho é fácil de decifrar por quem tem o catálogo.
+
+Cinco decisões cabem nessas linhas, e cada uma tem um porquê.
+
+**Recursos com nome de coisa, verbos do HTTP com o significado do HTTP.** `GET` só lê e pode ser repetido à vontade; `POST` cria ou dispara uma ação. A Hello Interview resume como "Resources should be plural nouns" e recomenda REST como padrão, salvo motivo específico. Não há nada de sofisticado aqui, e é de propósito: um contrato previsível é mais barato para todo mundo que o consome.
+
+**A identidade vem da autenticação, não do corpo.** Quando o paciente reserva, o `POST /appointments` não recebe `patient_id`: o servidor tira o paciente do token (a credencial que o aplicativo recebe no login e envia em cada chamada, assinada pelo servidor para não poder ser forjada). O [Delivery Framework](https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery) é explícito: nunca confie em identificadores sensíveis no corpo da requisição quando eles deveriam vir da autenticação. A recepção é o caso que mostra por que a regra importa: ela reserva em nome de pacientes, então o corpo traz `patient_id`, e o servidor confere pelo token que quem chama é funcionário daquela clínica. A mesma chamada, duas portas, e a autorização decidida no servidor.
+
+**A disponibilidade é uma pergunta, não uma lista de recursos.** Não existe um recurso "horário livre" guardado em algum lugar (veremos na seção de dados por quê). A resposta é calculada: expediente de cada médico da especialidade naquela unidade, menos bloqueios, menos consultas reservadas, fatiado pela duração do tipo de consulta. Por isso o tipo vai na busca: uma primeira consulta mais longa tem menos encaixes que um retorno no mesmo dia. E `date` é a data local da clínica, não um instante em UTC; o fuso volta na seção de dados.
+
+**Paginação por cursor, não por número de página.** O histórico de um paciente antigo cresce sem limite. Com `?page=40`, o banco precisa percorrer e descartar tudo o que vem antes: a [documentação do Postgres](https://www.postgresql.org/docs/current/queries-limit.html) avisa que as linhas puladas por um `OFFSET` "still have to be computed inside the server", e que um `OFFSET` grande pode ser ineficiente. Pior que o custo é a correção: se uma consulta nova entra entre a página 1 e a 2, tudo escorrega uma posição e o paciente vê um item repetido ou perde outro. O cursor é a posição do último item visto, em geral o par (início do horário, `id`) codificado num texto opaco; a próxima página pede "os 20 depois deste". O custo de pedir a página seguinte não cresce com a profundidade, e inserções não fazem itens pularem. O preço: não dá para saltar direto para a página 40, o que, num histórico de consultas, ninguém faz.
+
+**Idempotência na escrita.** Esta é a decisão que mais separa um desenho de quadro de um desenho de produção, e merece uma seção.
+
+### Idempotência: a resposta que se perde
+
+Idempotência é a propriedade de uma operação que pode ser repetida sem efeito extra. Pelo HTTP, `GET`, `PUT` e `DELETE` são idempotentes por definição; `POST` não é. Brandur Leach, no [texto da Stripe sobre o assunto](https://stripe.com/blog/idempotency) (2017), lista as três formas como uma chamada pela rede falha: a conexão cai antes de chegar ao servidor; o servidor falha no meio do trabalho, deixando a operação "in limbo"; ou a operação dá certo e a conexão cai antes de a resposta voltar. Do lado do cliente, as três parecem iguais: um erro de rede. Se o aplicativo tenta de novo, no terceiro caso o paciente fica com duas consultas.
+
+Num aplicativo móvel, no 4G de um ônibus, isso não é caso raro. A solução padrão é a chave de idempotência: o aplicativo gera um identificador aleatório para cada intenção de reservar (um UUID, o identificador aleatório de 128 bits que qualquer linguagem gera sem consultar ninguém) e o envia no cabeçalho `Idempotency-Key`. Se a mesma chave chegar de novo, o servidor devolve a resposta guardada da primeira vez em vez de executar outra vez.
+
+A [documentação da Stripe](https://docs.stripe.com/api/idempotent_requests) descreve as regras que vale copiar: a resposta da primeira execução fica guardada (código e corpo) e é devolvida nas repetições; as chaves expiram depois de pelo menos 24 horas; e, se a mesma chave chegar com parâmetros diferentes, a requisição é recusada, para pegar o erro de quem reaproveita chave sem querer. Há um rascunho na IETF, o órgão que padroniza os protocolos da internet, para padronizar esse cabeçalho, o [draft-ietf-httpapi-idempotency-key-header](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/), na versão 09 de novembro de 2026 e ainda não publicado como RFC. Ele sugere responder 409 quando a repetição chega enquanto a original ainda está em processamento e 422 quando a chave é reaproveitada com outro conteúdo.
+
+No exemplo, a chave mora numa tabela do mesmo banco:
+
+```sql
+CREATE TABLE idempotency_keys (
+  caller_id       bigint      NOT NULL,   -- paciente ou funcionário, vindo do token
+  key             text        NOT NULL,
+  request_hash    text        NOT NULL,
+  response_status int         NOT NULL,
+  response_body   jsonb       NOT NULL,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (caller_id, key)
+);
+```
+
+Cada coluna responde a um caso. O `request_hash` é o resumo do conteúdo da requisição (o *payload*, o corpo que o app envia): se a mesma chave chega com outro conteúdo, os resumos não batem e a API responde 422, como no rascunho da IETF. A unicidade por autor e chave resolve a corrida da própria chave: se duas cópias do mesmo pedido chegam juntas, o segundo `INSERT` espera a transação do primeiro e, quando ela confirma, falha por unicidade; a API então lê a resposta guardada e a devolve. Se a espera passar de um limite curto (um `lock_timeout` de um ou dois segundos), a API desiste e responde 409, "em andamento", e o app tenta de novo depois. A chave entra na mesma transação da consulta, então, quando o horário está ocupado e a restrição recusa a reserva, a transação desfaz tudo, inclusive a chave, e o paciente pode tentar outro horário. Sobram dois 409 possíveis, "horário ocupado" e "o mesmo pedido ainda está em andamento", e o aplicativo os distingue pelo tipo de erro no corpo da resposta (`slot_unavailable` e `request_in_progress`, por exemplo), não pelo código HTTP. As chaves com mais de 24 horas são apagadas por uma tarefa de limpeza.
+
+Remarcar precisa de chave, porque cria uma consulta nova: o servidor cancela a antiga e grava a nova na mesma transação (a restrição só enxerga a nova, já que a antiga deixou de estar reservada), move o lembrete para o novo horário e guarda a resposta com a chave, como na reserva. Se o novo horário estiver ocupado, a transação desfaz tudo e a consulta antiga continua de pé, que é o que o paciente espera.
+
+Cancelar e confirmar presença não precisam de chave. `POST /appointments/{id}/cancel` já é idempotente pela natureza da operação: cancelar o que já está cancelado não muda nada, e o servidor responde que está cancelado. `POST /appointments/{id}/attendance` grava o instante em que o paciente confirmou presença; a segunda confirmação não muda nada. Precisa de chave quem cria coisa nova a cada execução.
+
+## Depois os dados, pelos padrões de acesso
+
+O reflexo comum é desenhar o diagrama de entidades (paciente, clínica, médico, tipo de consulta, consulta, com as setas de um para muitos) e chamar isso de modelo de dados. O diagrama diz o que existe. Não diz como guardar, porque não sabe quais perguntas o sistema vai fazer, nem com que frequência.
+
+A documentação do DynamoDB, o banco chave-valor da AWS, diz isso com todas as letras para o mundo NoSQL: não comece o esquema "until you know the questions it will need to answer", e o primeiro passo é identificar os padrões de consulta ([AWS, NoSQL design](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-general-nosql-design.html)). A mesma página afirma que, no relacional, dá para normalizar primeiro e pensar nas consultas depois. Na minha leitura, isso vale para as tabelas, não para o desenho. Num Postgres, os padrões de acesso decidem os índices, as restrições, o que se desnormaliza e, às vezes, a forma de representar o dado. No exemplo, decidem as quatro coisas.
+
+Os padrões de acesso, com a frequência no pico:
+
+| # | Pergunta | Frequência no pico |
+|---|---|---|
+| A1 | Quais consultas reservadas os médicos da especialidade têm na unidade, no dia? (para calcular os horários livres) | 1.000/s |
+| A2 | Gravar uma consulta, recusando se o horário se sobrepõe a outra do mesmo médico | 50/s |
+| A3 | Consultas do paciente, da mais recente para trás, paginadas | dezenas/s |
+| A4 | Lista do dia de uma clínica, para a recepção | dezenas/s |
+| A5 | Lembretes vencidos e ainda não enviados | uns 17/s no pico, se 15% das consultas são na abertura da clínica (abaixo) |
+| A6 | Consultas de amanhã com lembrete enviado e sem confirmação de presença, por clínica | a cada poucos minutos |
+
+### A decisão que muda tudo: horários prontos ou intervalos
+
+Há duas formas de representar a agenda, e a escolha decide o resto.
+
+**Horários prontos.** Uma tabela com uma linha por horário possível (médico, 9h00, livre; 9h20, livre...). Reservar vira `UPDATE ... SET taken = true WHERE taken = false`, que é simples e naturalmente seguro contra duas reservas. É a escolha certa quando os horários são uniformes, como vagas de vacinação de 15 minutos.
+
+**Intervalos.** Cada consulta guarda o seu intervalo de tempo (`[09:00, 09:40)`), e os horários livres são calculados. É a escolha certa quando a duração varia, porque uma primeira consulta de 40 minutos ocupa dois "horários prontos" de 20, que precisariam ser tomados juntos, numa transação, sem deixar buraco. E o médico que muda o expediente obriga a regenerar milhares de linhas.
+
+A pergunta sobre duração, feita no artigo de requisitos, já decidiu: cada médico define a duração por tipo de consulta, então fico com intervalos. A desvantagem é que "não pode haver dois no mesmo horário" deixa de ser uma comparação de igualdade e vira "não pode haver sobreposição". E aqui está a melhor notícia do artigo: o Postgres resolve isso dentro do banco, com uma restrição de exclusão.
+
+### A regra de negócio no lugar certo
+
+A [documentação dos tipos de intervalo do Postgres](https://www.postgresql.org/docs/current/rangetypes.html) mostra exatamente este caso, com reserva de salas de reunião. Uma restrição `EXCLUDE` funciona como um `UNIQUE` generalizado: em vez de proibir duas linhas iguais, proíbe duas linhas para as quais todos os operadores listados dão verdadeiro. Como o índice que a sustenta é do tipo GiST (o tipo de índice que sabe comparar intervalos), a parte "mesmo médico", que é uma igualdade comum entre números, precisa da extensão `btree_gist`, que ensina o GiST a comparar tipos simples. Trocando sala por médico:
+
+Antes da consulta em si, as três tabelas sem as quais a busca não tem o que calcular:
+
+```sql
+CREATE TABLE doctors (
+  id           bigint PRIMARY KEY,
+  clinic_id    bigint NOT NULL,
+  specialty_id bigint NOT NULL
+);
+CREATE INDEX ON doctors (clinic_id, specialty_id);                       -- A1
+
+CREATE TABLE working_hours (            -- expediente, em hora local da clínica
+  doctor_id  bigint   NOT NULL REFERENCES doctors (id),
+  weekday    smallint NOT NULL,         -- 1 = segunda
+  start_time time     NOT NULL,
+  end_time   time     NOT NULL
+);
+
+CREATE TABLE blocks (                   -- férias, congresso, horário bloqueado
+  doctor_id bigint    NOT NULL REFERENCES doctors (id),
+  period    tstzrange NOT NULL
+);
+```
+
+A busca A1 junta as quatro: os médicos da especialidade na clínica, o expediente deles no dia da semana, os bloqueios e as consultas reservadas daquele dia. O `tstzrange` é o tipo do Postgres para um intervalo entre dois instantes com fuso; aparece de novo abaixo.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+CREATE TABLE appointments (
+  id                  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  clinic_id           bigint      NOT NULL,
+  doctor_id           bigint      NOT NULL,
+  patient_id          bigint      NOT NULL,
+  appointment_type_id bigint      NOT NULL,
+  slot                tstzrange   NOT NULL,
+  status              text        NOT NULL DEFAULT 'confirmed',
+  attendance_confirmed_at timestamptz,   -- o paciente confirmou presença
+  created_at          timestamptz NOT NULL DEFAULT now(),
+  EXCLUDE USING gist (doctor_id WITH =, slot WITH &&)
+    WHERE (status = 'confirmed')
+);
+
+CREATE INDEX ON appointments (patient_id, lower(slot) DESC, id DESC);   -- A3
+CREATE INDEX ON appointments (clinic_id, lower(slot));                  -- A4
+```
+
+Leia a restrição em português: não podem existir duas linhas com status `'confirmed'` (a reserva está de pé) com o mesmo médico e intervalos que se sobrepõem (`&&`). Repare que `'confirmed'` quer dizer reserva ativa, não presença confirmada; por isso a confirmação de presença mora numa coluna própria, `attendance_confirmed_at`, e não num status novo, que tiraria a linha da restrição. O `WHERE` faz consultas canceladas deixarem de bloquear o horário. Se o aplicativo e a recepção tentam o mesmo encaixe ao mesmo tempo, um grava e o outro recebe o erro `23P01` (`exclusion_violation`, violação de restrição de exclusão), que a API traduz em 409, "horário ocupado", com os horários vizinhos livres no corpo. O índice que a restrição cria também atende a pergunta A1, a mais frequente: as consultas de um conjunto de médicos num intervalo de tempo.
+
+Por que isso importa tanto? Porque a alternativa intuitiva está errada. A versão clássica é a do código: consultar se o horário está livre e, se estiver, inserir. Com uma instância, numa máquina de desenvolvimento, funciona sempre. Com duas instâncias em produção e duas portas de entrada, duas requisições chegam juntas, as duas consultam, as duas veem o horário livre, as duas inserem. É uma condição de corrida, a falha que só aparece quando duas coisas acontecem ao mesmo tempo, e ela não aparece em teste manual. Quem desenha pensando numa máquina só não enxerga esse caminho. A regra que precisa valer com qualquer número de instâncias mora no único lugar que todas compartilham: o banco.
+
+Repare nas outras duas escolhas guiadas pelo acesso. O `clinic_id` está repetido na consulta, embora desse para chegar a ele pelo médico; é uma desnormalização pequena (guardar um dado repetido de propósito, para poupar uma junção na leitura) que transforma a lista do dia da recepção numa leitura de índice. E o índice do paciente termina em `id`, que é o desempate do cursor da paginação: duas consultas no mesmo instante não podem fazer o cursor pular nenhuma.
+
+### Fuso horário: o detalhe que o diagrama não mostra
+
+O instante da consulta vai guardado em `timestamptz` (um instante absoluto). O expediente do médico, não, e é por isso que `working_hours` usa `time`, sem fuso: "seg a sex, das 8h às 18h" é hora local da clínica, que guarda o seu fuso pelo nome (`America/Sao_Paulo`, `America/Manaus`), e não por um deslocamento fixo como "-03:00". Uma rede nacional atravessa mais de um fuso, e as regras de fuso de um país mudam por decisão de governo; a base de fusos do sistema acompanha essas mudanças, o número fixo não. É o tipo de detalhe que não aparece em nenhum diagrama de caixas e que, errado, marca pacientes uma hora antes.
+
+### Os lembretes
+
+O lembrete é uma linha numa tabela própria, gravada na mesma transação que a consulta:
+
+```sql
+CREATE TABLE reminders (
+  appointment_id bigint      PRIMARY KEY REFERENCES appointments (id),
+  due_at         timestamptz NOT NULL,
+  sent_at        timestamptz
+);
+CREATE INDEX ON reminders (due_at) WHERE sent_at IS NULL;               -- A5
+```
+
+Na mesma transação é a palavra que importa. Se a consulta fosse gravada no banco e o lembrete publicado numa fila externa como duas operações separadas, uma poderia dar certo e a outra não: a consulta existiria sem lembrete. Essa armadilha se chama escrita dupla, e o artigo sobre [o que a entrevista avalia](/blog/o-que-a-entrevista-de-system-design-avalia/) mostra a saída clássica (a tabela de saída, o outbox). Aqui nem precisa: o lembrete é só uma linha com data de vencimento, e o banco que já existe serve de fila durável, o que o artigo de requisitos pediu. Durável porque a linha está gravada em disco e replicada de forma síncrona, como a própria consulta: uma queda não a leva embora. Uma consulta marcada com menos de 24 horas de antecedência nasce com o `due_at` no passado, e o lembrete sai na próxima volta do laço, somando-se ao pico.
+
+A confirmação de presença fecha o ciclo sem peça nova. O lembrete traz um link para `POST /appointments/{id}/attendance`. A recepção fica sabendo de quem não respondeu por uma consulta, não por um evento (a pergunta A6): consultas de amanhã com lembrete enviado há mais de algumas horas e `attendance_confirmed_at` vazio. A lista do dia ganha essa marca, e a recepção liga para quem não confirmou ou libera o horário.
+
+O texto do lembrete segue a decisão de LGPD do artigo de requisitos: "Consulta amanhã às 9h na unidade Centro", sem a especialidade, que passaria por um terceiro e ficaria na tela bloqueada do celular. A tabela não guarda o texto; o processo que envia o monta na hora, a partir de um modelo revisado.
+
+## O fluxo: uma requisição pelas caixas
+
+Com API e dados decididos, as caixas aparecem quase sozinhas: um balanceador de carga (o componente que distribui as requisições entre as cópias do serviço), duas instâncias da API sem estado em zonas diferentes, um Postgres primário com uma réplica em espera em outra zona, um laço de lembretes rodando dentro das instâncias e o provedor de mensagens. Nenhuma caixa entrou por estar na moda; cada uma está no caminho de alguma chamada. Siga a reserva de um horário.
+
+<StepDiagram
+  caption="A reserva de uma consulta pelas caixas do primeiro desenho, do pedido ao lembrete. A réplica em espera recebe cada commit de forma síncrona."
+  steps={[
+    { title: 'O pedido sai com uma chave', text: 'O app do paciente gera uma chave de idempotência para esta intenção de reservar e envia POST /appointments com ela no cabeçalho. O paciente vem do token, não do corpo.' },
+    { title: 'Qualquer instância serve', text: 'O balanceador escolhe uma das duas cópias da API. Nenhuma guarda estado entre requisições, então qualquer uma atende, e qualquer uma pode morrer sem levar nada junto.' },
+    { title: 'Uma transação, três linhas', text: 'Na mesma transação, a API grava a chave de idempotência, a consulta e o lembrete. Ou as três ficam, ou nenhuma fica. O commit só volta depois de gravado também na réplica. Resposta: 201.' },
+    { title: 'A recepção tenta o mesmo horário', text: 'No mesmo instante, a recepção pede o mesmo encaixe pelo telefone, e o pedido cai na outra instância. A restrição de exclusão recusa a segunda linha com o erro 23P01 e a API responde 409, horário ocupado. Nenhum código de aplicação precisou coordenar as instâncias.' },
+    { title: 'A resposta se perde e o app repete', text: 'O 201 do passo 3 não chegou ao celular. O app repete o pedido com a mesma chave; a API encontra a chave gravada e devolve a resposta guardada. Uma consulta, não duas.' },
+    { title: 'Chega a hora do lembrete', text: 'O laço de lembretes de uma instância pega um lote pequeno de lembretes vencidos com FOR UPDATE SKIP LOCKED, envia ao provedor e marca como enviados. O laço da outra instância pega outro lote, sem disputa e sem duplicar.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 340" role="img" aria-label="Fluxo da reserva de consulta: o app do paciente envia o pedido com chave de idempotência ao balanceador, que o entrega a uma de duas instâncias da API; a API grava chave, consulta e lembrete numa transação no Postgres, replicada de forma síncrona para a réplica em espera; a recepção tenta o mesmo horário pela outra instância e recebe 409; uma repetição com a mesma chave recebe a resposta guardada; o laço de lembretes retira lembretes vencidos do banco e os envia ao provedor de mensagens">
+    <defs>
+      <marker id="dg-arrow-agenda" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="10" y="128" width="84" height="44" rx="6" />
+    <text class="dg-text" x="52" y="147" text-anchor="middle">App do</text>
+    <text class="dg-text" x="52" y="164" text-anchor="middle">paciente</text>
+
+    <rect class="dg-box" x="124" y="128" width="96" height="44" rx="6" />
+    <text class="dg-text" x="172" y="155" text-anchor="middle">Balanceador</text>
+
+    <rect class="dg-box" x="256" y="60" width="96" height="40" rx="6" />
+    <text class="dg-text" x="304" y="85" text-anchor="middle">API 1</text>
+    <rect class="dg-box" x="256" y="130" width="96" height="40" rx="6" />
+    <text class="dg-text" x="304" y="155" text-anchor="middle">API 2</text>
+    <text class="dg-text dg-text--soft" x="304" y="44" text-anchor="middle">sem estado</text>
+
+    <rect class="dg-box" x="392" y="40" width="160" height="220" rx="8" />
+    <text class="dg-text" x="472" y="64" text-anchor="middle">Postgres</text>
+    <rect class="dg-box dg-box--ghost" x="404" y="80" width="136" height="44" rx="4" />
+    <text class="dg-text dg-text--mono" x="472" y="107" text-anchor="middle">idempotency_keys</text>
+    <rect class="dg-box dg-box--ghost" x="404" y="136" width="136" height="44" rx="4" />
+    <text class="dg-text dg-text--mono" x="472" y="163" text-anchor="middle">appointments</text>
+    <rect class="dg-box dg-box--ghost" x="404" y="192" width="136" height="44" rx="4" />
+    <text class="dg-text dg-text--mono" x="472" y="219" text-anchor="middle">reminders</text>
+    <path class="dg-line dg-line--dashed" d="M472 260 L472 290" marker-end="url(#dg-arrow-agenda)" />
+    <rect class="dg-box dg-box--ghost" x="404" y="292" width="136" height="36" rx="4" />
+    <text class="dg-text dg-text--soft" x="472" y="315" text-anchor="middle">réplica em espera</text>
+
+    <rect class="dg-box" x="574" y="190" width="104" height="44" rx="6" />
+    <text class="dg-text" x="626" y="209" text-anchor="middle">Lembretes</text>
+    <text class="dg-text dg-text--soft" x="626" y="226" text-anchor="middle">em cada API</text>
+
+    <rect class="dg-box" x="574" y="60" width="104" height="44" rx="6" />
+    <text class="dg-text" x="626" y="79" text-anchor="middle">Provedor de</text>
+    <text class="dg-text" x="626" y="96" text-anchor="middle">mensagens</text>
+
+    <g data-from="1">
+      <path class="dg-line" d="M94 150 L122 150" marker-end="url(#dg-arrow-agenda)" />
+      <text class="dg-text dg-text--soft" x="10" y="200">POST + chave</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line" d="M220 150 L254 150" marker-end="url(#dg-arrow-agenda)" />
+      <rect class="dg-box dg-box--solid" x="256" y="130" width="96" height="40" rx="6" />
+      <text class="dg-text dg-text--on" x="304" y="155" text-anchor="middle">API 2</text>
+    </g>
+
+    <g data-from="3" data-to="4">
+      <rect class="dg-box dg-box--solid" x="404" y="136" width="136" height="44" rx="4" />
+      <text class="dg-text dg-text--on dg-text--mono" x="472" y="163" text-anchor="middle">+ consulta</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--thick" d="M352 150 L402 150" marker-end="url(#dg-arrow-agenda)" />
+      <rect class="dg-box dg-box--solid" x="404" y="80" width="136" height="44" rx="4" />
+      <text class="dg-text dg-text--on dg-text--mono" x="472" y="107" text-anchor="middle">+ chave</text>
+      <rect class="dg-box dg-box--solid" x="404" y="192" width="136" height="44" rx="4" />
+      <text class="dg-text dg-text--on dg-text--mono" x="472" y="219" text-anchor="middle">+ lembrete</text>
+      <text class="dg-text dg-text--soft" x="472" y="26" text-anchor="middle">uma transação · 201</text>
+    </g>
+
+    <g data-from="4" data-to="4">
+      <rect class="dg-box" x="10" y="240" width="84" height="36" rx="6" />
+      <text class="dg-text" x="52" y="263" text-anchor="middle">Recepção</text>
+      <path class="dg-line dg-line--dashed" d="M94 252 L160 174" marker-end="url(#dg-arrow-agenda)" />
+      <path class="dg-line dg-line--dashed" d="M220 140 L254 84" marker-end="url(#dg-arrow-agenda)" />
+      <rect class="dg-box dg-box--solid" x="256" y="60" width="96" height="40" rx="6" />
+      <text class="dg-text dg-text--on" x="304" y="85" text-anchor="middle">API 1</text>
+      <path class="dg-line dg-line--dashed" d="M352 84 L402 156" marker-end="url(#dg-arrow-agenda)" />
+      <text class="dg-text dg-text--soft" x="304" y="122" text-anchor="middle">23P01 → 409</text>
+    </g>
+
+    <g data-from="5" data-to="5">
+      <path class="dg-line dg-line--dashed" d="M94 140 L122 140" marker-end="url(#dg-arrow-agenda)" />
+      <text class="dg-text dg-text--soft" x="10" y="110">mesma chave de novo</text>
+      <path class="dg-line dg-line--dashed" d="M352 146 L402 106" marker-end="url(#dg-arrow-agenda)" />
+      <rect class="dg-box dg-box--solid" x="404" y="80" width="136" height="44" rx="4" />
+      <text class="dg-text dg-text--on dg-text--mono" x="472" y="107" text-anchor="middle">chave já existe</text>
+      <text class="dg-text dg-text--soft" x="472" y="26" text-anchor="middle">devolve o 201 guardado</text>
+    </g>
+
+    <g data-from="6">
+      <path class="dg-line dg-line--thick" d="M540 214 L572 212" marker-end="url(#dg-arrow-agenda)" />
+      <path class="dg-line" d="M626 190 L626 106" marker-end="url(#dg-arrow-agenda)" />
+      <text class="dg-text dg-text--soft" x="626" y="256" text-anchor="middle">SKIP LOCKED</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Dois detalhes do passo 6. A cláusula `FOR UPDATE SKIP LOCKED` trava as linhas que o laço pegou e faz o outro laço pular as travadas em vez de esperar. A [documentação do `SELECT`](https://www.postgresql.org/docs/current/sql-select.html) avisa que pular linhas travadas dá uma visão inconsistente dos dados, imprópria para uso geral, mas útil para evitar disputa entre vários consumidores de uma tabela usada como fila. É exatamente o caso:
+
+```sql
+SELECT r.appointment_id
+FROM reminders r
+JOIN appointments a ON a.id = r.appointment_id
+WHERE r.sent_at IS NULL
+  AND r.due_at <= now()
+  AND a.status = 'confirmed'
+ORDER BY r.due_at
+LIMIT 10
+FOR UPDATE OF r SKIP LOCKED;
+```
+
+Essa simplicidade tem preço. O `SKIP LOCKED` só reserva as linhas enquanto a transação está aberta. Se o laço envia o lote ao provedor dentro dela, a transação fica aberta esperando a rede, e com ela uma conexão do pool (o conjunto limitado de conexões abertas e reaproveitadas entre a aplicação e o banco), o mesmo pool que atende as reservas. Com 200 ms por envio, um laço que envia em série faz 5 envios por segundo; pela Lei de Little (concorrência = taxa × tempo), 17 por segundo pedem uns 4 envios em andamento ao mesmo tempo. Três cuidados mantêm isso sob controle no primeiro desenho: lotes pequenos (dez, não cem), timeout curto na chamada ao provedor e alguns envios em paralelo dentro do laço. Se o provedor for lento ou instável, a alternativa é reservar com prazo: uma transação curta marca as linhas com `locked_until = now() + interval '2 minutes'` e confirma; o envio acontece fora de qualquer transação; outra transação curta grava `sent_at`. Se a instância morrer no meio, o prazo vence e o outro laço pega a linha. Custa uma coluna e uma escrita a mais, e devolve a conexão ao pool durante a parte lenta.
+
+O segundo detalhe é o que acontece entre enviar e marcar como enviado. Se a instância cai depois de o provedor aceitar a mensagem e antes de gravar `sent_at`, o lembrete volta a ficar pendente e sai de novo. Não dá para fechar essa janela só do nosso lado, porque o envio é um efeito fora do banco. Dá para estreitá-la (marcar em lotes pequenos, usar uma chave de idempotência no provedor, se ele aceitar) e dá para escolher o lado do erro: o requisito diz que o lembrete nunca pode sumir, e um lembrete duplicado é só incômodo. Fico com "pelo menos uma vez".
+
+## Pensar em produção desde o primeiro desenho
+
+Repare no que o fluxo já pressupõe: duas instâncias da API em zonas diferentes, um laço de lembretes em cada uma, um balanceador, uma réplica. Não é luxo; é o mínimo para 99,9% de disponibilidade com implantações no meio do dia. E várias instâncias mudam o desenho de três formas que quem desenha para a própria máquina não vê.
+
+**Estado fora do processo.** O [The Twelve-Factor App](https://12factor.net/processes), um conjunto de práticas para aplicações em nuvem publicado pela equipe do Heroku, resume a regra: os processos são "stateless and share-nothing", sessões presas a uma instância ("sticky sessions") nunca devem ser usadas, e a memória do processo serve só como cache breve, nunca como algo que estará lá na próxima requisição. No exemplo: a sessão do usuário é um token assinado (que qualquer instância valida sozinha, conferindo a assinatura) ou fica no banco; o contador de limite de requisições, se existir, fica num armazenamento compartilhado, ou cada instância conta só os seus; nada que importe fica na memória.
+
+**Tarefa agendada tem de funcionar com N cópias.** A tentação clássica é um `setInterval` ou um agendador que, a cada minuto, procura lembretes vencidos e os envia, sem nenhuma exclusão entre as cópias. Com duas instâncias, são dois agendadores pegando as mesmas linhas, e cada lembrete sai duas vezes; no dia em que a API escalar para quatro, sai quatro. O problema não é onde o agendador roda, é a falta de exclusão. O `SKIP LOCKED` resolve isso por construção: tanto faz se o laço roda em uma, duas ou dez cópias, cada linha vai para uma só. Pela mesma razão, a migração do banco roda uma vez, como passo da implantação, e não na inicialização de cada instância.
+
+**Saber se está saudável.** É a pergunta que mais vejo faltar nas entrevistas que conduzo: como você vai saber que isso está funcionando? O livro de SRE do Google propõe, no capítulo [Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/), os quatro sinais de ouro, as quatro métricas a medir se você só puder medir quatro: latência, tráfego, erros e saturação (o quanto o serviço está "cheio"). O mesmo capítulo pede separar a latência das requisições que deram certo da latência das que falharam, porque um erro lento é ainda pior que um erro rápido. Traduzido para a agenda, a observabilidade mínima do primeiro desenho é esta:
+
+| O que medir | Por que | Alerta (exemplo) |
+|---|---|---|
+| p99 da busca de horários | É o requisito de 500 ms | p99 acima de 500 ms por 10 minutos |
+| p99 da reserva | É o requisito de 1 s | p99 acima de 1 s por 10 minutos |
+| Taxa de erros 5xx por rota | Disponibilidade de 99,9% | Consumo do orçamento de erros (a indisponibilidade que o 99,9% permite, uns 19 minutos por mês) mais rápido que o previsto |
+| Taxa de 409 por conflito | Sinal de negócio: agendas disputadas ou bug de horários | Mudança brusca contra a mesma hora da semana anterior |
+| Conexões do pool em uso | Saturação do banco | Acima de 80% do pool |
+| Idade do lembrete pendente mais antigo | O requisito de "até uma hora de atraso" | Acima de 30 minutos |
+
+A última linha é a que mais ensina. "Quantos lembretes foram enviados" não diz se o sistema está saudável: o número pode estar normal com um laço travado e o outro dando conta por enquanto. A idade do item mais antigo na fila mede direto o requisito. Se ela passa de 30 minutos, alguém fica sabendo com meia hora de folga, antes que o paciente deixe de ser lembrado. E os logs seguem a mesma regra do texto do lembrete: sem especialidade, com o identificador da consulta e a chave de idempotência para seguir um pedido de ponta a ponta.
+
+Uma armadilha de saúde para fechar. O Kubernetes separa duas verificações: a de [vida](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/) (liveness), que reinicia o contêiner quando falha, e a de prontidão (readiness), que só tira a instância do tráfego. A documentação avisa que uma verificação de vida mal feita pode causar falhas em cascata. No exemplo: se a verificação de vida da API consultar o banco, um banco lento por dois minutos faz o Kubernetes reiniciar todas as instâncias saudáveis ao mesmo tempo, e o problema de dois minutos vira uma queda completa. A documentação sugere que a verificação de vida passe quando o próprio aplicativo está saudável e que a de prontidão confira também as dependências. Mesmo essa tem um limite: com um banco único, se a de prontidão consulta o banco, um banco lento tira todas as instâncias do tráfego ao mesmo tempo, e o balanceador passa a recusar tudo, inclusive o que não precisava do banco. Vale decidir de propósito o que cada verificação pergunta, em vez de copiar a configuração de outro serviço.
+
+## Conferir: andar pelo fluxo com números
+
+Aqui o desenho vira promessa conferida. Volte a cada requisito e percorra o caminho com os números.
+
+**Nunca dois pacientes no mesmo horário.** O caminho do conflito (passo 4) termina numa restrição do banco, que vale para qualquer número de instâncias e para as duas portas. As repetições por rede (passo 5) terminam na chave de idempotência. Falta um caminho, e ele só aparece andando pelo fluxo até o dia ruim: o failover, a troca do banco primário pela réplica quando ele cai. A [replicação do Postgres](https://www.postgresql.org/docs/current/warm-standby.html) é assíncrona por padrão, e a documentação avisa que, se o primário cair, transações já confirmadas podem não ter chegado à réplica. Na agenda, isso quer dizer um paciente que recebeu 201, um failover que apaga a consulta dele e outra pessoa que reserva o mesmo horário na réplica promovida: dois pacientes no mesmo encaixe, exatamente o que o requisito proíbe, e uma reserva confirmada perdida, o que o RPO zero do artigo de requisitos também proíbe (RPO, *recovery point objective*, é quanto dado se aceita perder; zero quer dizer nenhuma reserva confirmada). Por isso a réplica da reserva é síncrona (`synchronous_standby_names` preenchido, com `synchronous_commit = on`, que é o padrão): cada commit espera a réplica gravá-lo em disco. Custa cerca de 1 ms entre zonas por escrita, barato a 50 reservas por segundo. O preço do outro lado: se a réplica cair, as escritas esperam até alguém, ou a automação do serviço gerenciado, retirar a exigência. Com isso, atendido, e sem código de coordenação na aplicação.
+
+**p99 da busca abaixo de 500 ms.** O caminho é balanceador, API, uma consulta indexada ao banco e a conta em memória. Pela [tabela de 2026](/blog/estimativa-de-guardanapo/), cada salto de rede na mesma zona custa uns 0,25 ms no p99 e 1 ms se cruzar zonas. A busca lê as consultas do dia de uns dez médicos da especialidade naquela unidade, umas duzentas linhas (400 mil consultas por dia entre 20 mil médicos dão uns 20 por médico), do índice. E o conjunto quente cabe em memória: as consultas dos próximos 30 dias corridos são uns 26 dias de funcionamento × 400 mil = 10,4 milhões de linhas, uns 10 GB a 1 KB cada, uns 20 GB com os índices, contra os 32 GB de memória de cada nó de banco da lista de máquinas mais abaixo. Mesmo somando saltos com folga e uma consulta de alguns milissegundos, ficamos duas ordens de grandeza abaixo dos 500 ms. Atendido sem cache. Pela Lei de Little, mil buscas por segundo a uns 5 ms cada mantêm umas 5 conexões ocupadas; se o banco degradar para 200 ms, viram 200, e é por isso que cada chamada ao banco tem timeout e o pool tem limite.
+
+**Disponibilidade de 99,9% no horário de funcionamento.** São uns 19 minutos por mês. Duas instâncias em zonas diferentes toleram a perda de uma e implantações graduais. O ponto único é o banco primário: com a réplica síncrona e um failover de poucos minutos, cabe no orçamento, mesmo com uma pessoa de plantão confirmando a troca, mas sem folga para dois incidentes no mês. E a réplica síncrona cobra a conta nos dois sentidos: se ela cair, as escritas param até alguém retirar a exigência, e esse tempo também conta nos 19 minutos. É o motivo de os quatro noves (menos de 2 minutos), no artigo de requisitos, pedirem failover automático e testado e um terceiro nó de banco; não prometo isso no primeiro desenho.
+
+**Lembrete 24 horas antes, até uma hora de atraso, nunca perdido.** Aqui as contas mostram algo que o diagrama não mostra. Os lembretes não se espalham pelo dia: vencem 24 horas antes de cada consulta, e as consultas se concentram na abertura das clínicas. Suponha (é hipótese de pico, não dado; espalhado por igual seria 8%) que 15% das consultas do dia comecem entre 8h e 9h: são 60 mil lembretes vencendo nessa hora, uns 17 por segundo. Os dois laços dão conta se cada um enviar dois ou três em paralelo e o provedor aceitar essa taxa; se ele aceitar menos, a fila cresce, e a métrica da idade do mais antigo mostra isso com meia hora de folga. Perder, não perde: o lembrete nasce na mesma transação da consulta e só sai da fila depois de enviado. Atendido, com perguntas pendentes para o provedor: qual é o limite de envio por segundo? Há limite diário de destinatários únicos para a nossa conta, e qual seria ele com centenas de milhares de pacientes diferentes por dia?
+
+**Os outros requisitos, em uma volta curta cada.** A reserva com p99 abaixo de 1 s é uma transação com três inserções e um commit que espera a réplica em outra zona, uns poucos milissegundos: bem dentro. A confirmação de presença é uma escrita numa coluna e uma consulta para a lista do dia: atendida sem peça nova. A lista do dia legível com o sistema fora, que o artigo de requisitos pediu, não sai deste desenho de servidor: é uma cópia que o aplicativo da recepção baixa toda manhã e guarda no próprio computador, com acesso por perfil e registro de quem abriu, porque traz nomes e horários de pacientes. E a eliminação a pedido do titular apaga a consulta e o lembrete, e precisa de um plano para os backups, que este primeiro desenho anota e não resolve.
+
+**O lembrete de uma consulta cancelada.** Andar pelo fluxo de cancelamento revela um caso que nenhum requisito listou: o paciente cancela às 8h00min01 e o laço de lembretes já pegou aquela linha às 8h00min00. A consulta filtra canceladas, mas a janela de um segundo existe. O custo é um lembrete indevido, raro; aceito, e anoto.
+
+Essa volta tem um valor que não aparece no quadro: foi nela que surgiram a réplica assíncrona que quebraria o invariante, o limite do provedor e o cancelamento concorrente. Desenho que não foi percorrido esconde esse tipo de pergunta até a produção fazê-la.
+
+## Só então otimizar
+
+Durante o desenho, várias ideias de otimização apareceram. A regra é anotá-las com o sinal que as justificaria e seguir:
+
+- **Réplica de leitura para a busca.** O artigo de requisitos já liberou a busca para mostrar um horário velho por alguns segundos, porque a reserva decide. Entra quando o p99 da busca passar de 500 ms no pico de segunda; com o conjunto quente em memória, duvido que precise cedo.
+- **Cache da busca.** Depois da réplica, e só com validade curta: cada resultado velho vira um 409 a mais para o paciente.
+- **Fila dedicada para lembretes.** Só se a tabela-fila virar gargalo do banco, o que, a 17 por segundo, está longe.
+- **Particionar `appointments` por tempo.** Quando o volume histórico pesar em manutenção, backup e na rotina de eliminação da LGPD, não antes; uns 125 GB por ano de dados cabem numa máquina por alguns anos, crescendo o disco. Os índices (a exclusão em GiST e os dois btree) podem dobrar isso: os 500 GB de cada nó chegam a 80% em uns 3 anos só com os dados, em metade disso se os índices dobrarem o tamanho.
+
+O caso que merece aprofundamento é outro, e é justamente o que um diagrama de caixas nunca revela: **o especialista que abre a agenda do mês**. O artigo de requisitos fez a conta: 200 horários, 5 mil pessoas tentando no mesmo minuto, 25 tentativas por horário. Agora a conta do desenho. 5 mil tentativas em um minuto são uns 83 por segundo; se cada pessoa tentar três vezes, uns 250. Isso passa dos 50 por segundo do pico, e não há contradição: o pico de 50 é uma média de toda a rede na segunda de manhã, e a abertura de agenda é uma rajada local, concentrada num médico só, durante um minuto. O banco aguenta, pela minha conta (falta o teste de carga para virar medição): todas as tentativas disputam as linhas de um mesmo `doctor_id`, se enfileiram uma atrás da outra e pagam o commit síncrono, de 1 a 2 ms cada. Cada encaixe tem um vencedor e 24 pessoas recebem 409. A experiência do paciente, não: ele escolheu, tocou em reservar e ouviu "ocupado" três vezes seguidas, enquanto a recepção, no telefone, disputa com ele. Isso é problema de produto tanto quanto de sistema (reserva provisória por alguns minutos? fila de espera? abertura em lotes?) e é o tipo de ponto que um sênior leva para o aprofundamento sem esperar ser levado.
+
+## Quando usar e quando evitar esse rigor
+
+A ordem API, dados, fluxo, conferência vale para qualquer desenho que outras pessoas vão operar ou consumir: entrevista, design doc, a primeira versão de um produto. É mais importante quanto mais caro for mudar depois, e o contrato da API e a forma do dado estão entre as coisas mais caras de mudar.
+
+Evite tratá-la como cerimônia em três situações. Num protótipo para descobrir se alguém quer o produto, o contrato vai mudar de qualquer jeito e a pressa vale mais. Quando o problema é dominado por um único componente difícil (um mecanismo de busca, um motor de recomendação), o desenho de ponta a ponta é breve e o tempo vai para dentro do componente. E quando já existe uma plataforma interna que decide metade das caixas, o desenho começa por ela, não por uma folha em branco.
+
+Na entrevista, tudo isso cabe em uns 15 minutos e quase sem código. O [guia do interviewing.io](https://interviewing.io/guides/system-design-interview/part-three) lembra que, quanto mais código você escreve na rodada de design, mais parece abaixo do nível sênior. A restrição de exclusão vira uma frase no quadro ("o banco recusa intervalos sobrepostos do mesmo médico"); a chave de idempotência, outra. O SQL deste artigo é para o leitor entender o mecanismo, não para ir ao quadro.
+
+## Como falha em produção
+
+Cada falha abaixo vem do primeiro desenho feito sem a disciplina deste artigo:
+
+- **Consultar e depois inserir.** A corrida entre instâncias e entre as duas portas produz consultas sobrepostas justamente na abertura de agenda concorrida, quando ninguém consegue reproduzir. A regra vai para o banco.
+- **Repetição sem idempotência.** O aplicativo repete o `POST` depois de um erro de rede e o paciente fica com duas consultas, uma das quais vira falta. O mesmo vale para o botão tocado duas vezes.
+- **Paginação por deslocamento.** Itens repetidos ou sumidos quando a lista muda entre páginas, e páginas profundas cada vez mais lentas.
+- **Agendador em cada instância, sem exclusão entre elas.** Lembretes duplicados no dia em que a API passa de uma para duas instâncias. Funcionou meses com uma só.
+- **Transação aberta durante a chamada externa.** O provedor engasga, cada lote segura uma conexão esperando a rede, o pool de conexões esgota e a reserva de consultas cai junto com os lembretes.
+- **Réplica assíncrona no failover.** Consultas confirmadas com 201 somem na troca, e o horário delas volta a ficar livre para outro paciente.
+- **Escrita dupla entre banco e fila.** Consultas sem lembrete, em silêncio, sempre que a fila falha depois do commit.
+- **Fuso como deslocamento fixo.** Horários errados para clínicas em outro fuso, ou depois de uma mudança de regra.
+- **Verificação de vida que depende do banco.** Um banco lento reinicia todas as instâncias saudáveis juntas.
+
+## Do tamanho do seu problema
+
+Com a tabela de referência do [napkin-math](https://github.com/sirupsen/napkin-math) (preços sob demanda consultados em dezembro de 2026: US$ 30 por vCPU, US$ 2,50 por GB de memória e US$ 0,15 por GB de SSD, por mês), as máquinas da primeira versão custam:
+
+| Item | Conta | US$/mês |
+|---|---|---|
+| 2 nós de banco (primário e réplica síncrona), 4 vCPUs, 32 GB e 500 GB cada | 2 × (120 + 80 + 75) | 550 |
+| 2 instâncias de aplicação de 2 vCPUs | 2 × 60 | 120 |
+| **Total** | | **≈ 670** |
+
+Ficam de fora backup, balanceador, saída de rede e a memória das instâncias de aplicação (uns US$ 20 a mais com 4 GB cada). Este desenho não acrescenta nenhuma máquina a essa lista. A chave de idempotência e a fila de lembretes são tabelas do mesmo banco, e o laço de lembretes roda dentro das instâncias que já existem, o que só é seguro por causa do `SKIP LOCKED`. É esse o ganho de ter desenhado pelo fluxo: cada peça nova precisou de um caminho para existir, e nenhum caminho pediu um serviço novo.
+
+A linha que manda na conta não é de máquina. São de 10 a 12 milhões de lembretes por mês, a cerca de US$ 0,007 por mensagem utilitária de WhatsApp (uns R$ 0,04), segundo as fontes de terceiros citadas no artigo de requisitos; a referência é a [tabela da Meta](https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing) vigente. Dá US$ 70 mil a 84 mil por mês, perto de cem vezes todas as máquinas juntas. Essa conversa é de produto e está lá.
+
+**A versão mínima, para 20 clínicas** (1% do exemplo): o mesmo desenho, menor. Pela mesma tabela, bancos de 2 × (2 vCPUs a US$ 60 + 8 GB a US$ 20 + 20 GB de SSD a US$ 3) = US$ 166, mais duas instâncias de 2 × (1 vCPU a US$ 30 + 2 GB a US$ 5) = US$ 70: uns US$ 235 por mês. Para um consultório só, nada disso: um produto de agenda pronto resolve, e construir seria o equivalente a pôr um gateway robusto na frente do sistema de uma padaria.
+
+**A versão de escala** entra peça por peça, cada uma com seu sinal:
+
+- **p99 da busca acima de 500 ms no pico:** réplica de leitura para a busca; depois, cache com validade curta.
+- **Idade do lembrete mais antigo passando de 30 minutos com o provedor folgado:** mais envios em paralelo e reserva com prazo (`locked_until`); se o banco sentir a tabela-fila, uma fila dedicada.
+- **Taxa de 409 concentrada em poucos médicos:** a abertura de agenda do especialista virou dor; é hora da conversa de produto sobre reserva provisória, fila de espera ou abertura em lotes.
+- **Disco acima de 80%:** crescer o disco; mais adiante, partições por mês, que também simplificam a eliminação de dados antigos.
+- **Operação das clínicas pedindo menos de 19 minutos de indisponibilidade por mês:** failover automático e testado, e um terceiro nó de banco.
+
+## Como decidir (visão staff)
+
+O que muda de nível no desenho, e não nos requisitos, cabe em duas frases. O sênior chega a este quadro sozinho: API com idempotência e cursor, dados pelos padrões de acesso, a regra no banco, várias instâncias como premissa, e anda pelo fluxo até achar a réplica assíncrona e o limite do provedor. O staff faz isso e trata o contrato e o modelo de horário como compromissos de anos, pergunta quem mais vai depender da agenda (a integração com o prontuário, o time de dados que mede comparecimento) e deixa os sinais de troca escritos junto com o desenho.
+
+**Exija o caminho antes da caixa.** Em revisão de design, peça para cada componente a frase "esta caixa está no caminho da chamada X, por causa do número Y". O que fica sem frase sai do desenho ou vira item da lista de otimizações, com o sinal que a justificaria.
+
+**Ponha as regras que precisam valer sempre no lugar que todas as instâncias compartilham.** Unicidade, não sobreposição, saldo que não fica negativo: o banco tem restrições para isso, e elas valem com uma ou cem instâncias, com uma ou duas portas de entrada. Código de aplicação que coordena instâncias é a última opção, não a primeira. E confira que a regra sobrevive ao failover, não só ao dia normal.
+
+**Revise o contrato com mais rigor que o desenho interno.** O desenho interno se troca; o contrato publicado tem consumidores que você não controla. Idempotência, paginação, identidade vinda da autenticação e códigos de erro distinguíveis custam pouco no primeiro dia e muito depois.
+
+**Termine o desenho com a tabela de saúde.** Cada requisito não funcional ganha uma métrica e um alerta. Se não dá para escrever o alerta, o requisito ainda não é um número.
+
+## Para aprofundar
+
+- [Hello Interview: Delivery Framework](https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery) (a ordem entidades, API, fluxo e desenho de alto nível)
+- [interviewing.io: A Senior Engineer's Guide to the System Design Interview, parte 3](https://interviewing.io/guides/system-design-interview/part-three) (nomes genéricos em vez de marcas, cache "just because")
+- [Brandur Leach: Designing robust and predictable APIs with idempotency](https://stripe.com/blog/idempotency) (Stripe, 2017) e a [documentação de requisições idempotentes da Stripe](https://docs.stripe.com/api/idempotent_requests)
+- [IETF: The Idempotency-Key HTTP Header Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) (rascunho, versão 09)
+- [PostgreSQL: Range Types, restrições sobre intervalos](https://www.postgresql.org/docs/current/rangetypes.html), [SELECT, cláusula de travamento](https://www.postgresql.org/docs/current/sql-select.html) e [replicação síncrona](https://www.postgresql.org/docs/current/warm-standby.html)
+- [AWS: NoSQL design for DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-general-nosql-design.html) (começar pelas perguntas que o dado precisa responder)
+- [The Twelve-Factor App: Processes](https://12factor.net/processes)
+- [Google SRE Book: Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/) (os quatro sinais de ouro)
+- [Kubernetes: Liveness, Readiness, and Startup Probes](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/)

@@ -1,0 +1,29 @@
+# Dossiê: O primeiro desenho que funciona de ponta a ponta
+
+Complementa `00-referencias.md` com as fontes de API, dados e operação usadas no artigo. O exemplo é o mesmo do artigo `do-enunciado-aos-requisitos` (rede de clínicas; números canônicos: 400 mil consultas/dia, 12 h × 26 dias, 99,9% ≈ 19 min/mês, 10 a 12 milhões de lembretes/mês). Este artigo é o dono dos números de desenho: pico 5× (≈ 50 reservas/s), 20 buscas por reserva (≈ 1.000/s no pico), 125 GB/ano a 1 KB por consulta em 312 dias, conjunto quente de 10,4 milhões de linhas (≈ 10 GB, ≈ 20 GB com índices), máquinas de ≈ US$ 670/mês (2 nós de 4 vCPUs, 32 GB, 500 GB; 2 instâncias de 2 vCPUs, sem a memória delas). Mensagem a cerca de US$ 0,007 (uns R$ 0,04), fontes de terceiros do artigo de requisitos. O custo das mensagens fica com aquele artigo; a tarifa de 0,68 ¢ da página da Meta é ilustrativa e de outro mercado e não é usada. Pesquisa em dezembro de 2026. Selos conforme `../README.md` (leitura por ferramenta que devolve texto resumido; conferir citações literais na página antes de publicar).
+
+| Tema | Fonte | O que diz | Selo |
+|---|---|---|---|
+| Ordem do método | [Hello Interview, Delivery Framework](https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery) | Entidades, API, fluxo, alto nível; "design an architecture that satisfies the API you've designed"; percorrer endpoints um a um; anotar otimizações e seguir; identidade vem da autenticação, não do corpo. | Lido |
+| Marcas e cache sem motivo | [interviewing.io, guia parte 3](https://interviewing.io/guides/system-design-interview/part-three) | Dizer o nome genérico, não a marca; cache "just because" costuma ser erro; menos código parece mais sênior. | Lido |
+| Idempotência, falhas de rede | [Brandur Leach, Stripe, 22 fev. 2017](https://stripe.com/blog/idempotency) | Três falhas: antes de chegar, no meio ("in limbo"), resposta perdida; backoff exponencial com jitter. | Lido |
+| Idempotência, regras | [Stripe, Idempotent requests](https://docs.stripe.com/api/idempotent_requests) | Guarda código e corpo da primeira execução; chaves removidas após pelo menos 24 h (API v1); recusa parâmetros diferentes; sugere UUID v4. | Lido |
+| Cabeçalho padronizado | [draft-ietf-httpapi-idempotency-key-header](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) | Versão 09, 21 nov. 2026, ainda rascunho; 409 para repetição concorrente, 422 para chave com outro conteúdo. | Abstract (página do datatracker e seções 2.6-2.7) |
+| Paginação | [PostgreSQL, LIMIT e OFFSET](https://www.postgresql.org/docs/current/queries-limit.html) | Linhas puladas por OFFSET ainda são computadas; OFFSET grande pode ser ineficiente. | Lido |
+| Não sobreposição | [PostgreSQL, Range Types 8.17.10](https://www.postgresql.org/docs/current/rangetypes.html) | `EXCLUDE USING GIST (room WITH =, during WITH &&)` com `btree_gist`. | Lido |
+| Tabela como fila | [PostgreSQL, SELECT](https://www.postgresql.org/docs/current/sql-select.html) | `SKIP LOCKED` dá visão inconsistente, imprópria para uso geral, útil para vários consumidores de tabela-fila. | Lido |
+| Padrões de acesso | [AWS, NoSQL design for DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-general-nosql-design.html) | Não desenhar o esquema antes de saber as perguntas; no relacional, normaliza-se sem pensar nos acessos. | Lido |
+| Processos sem estado | [The Twelve-Factor App, Processes](https://12factor.net/processes) | "stateless and share-nothing"; sticky sessions nunca; memória só como cache breve. | Lido |
+| Sinais de ouro | [Google SRE Book, Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/) | Latência, tráfego, erros, saturação; separar latência de erro; erro lento é pior. | Lido |
+| Verificações de saúde | [Kubernetes, probes](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/) | Liveness reinicia, readiness tira do tráfego; liveness mal feita causa falha em cascata. | Lido (até 100 mil caracteres) |
+| Réplica síncrona | [PostgreSQL, Log-Shipping Standby Servers](https://www.postgresql.org/docs/current/warm-standby.html) | Replicação assíncrona por padrão; no failover, transações confirmadas podem se perder. Síncrona: `synchronous_standby_names` não vazio e `synchronous_commit = on` (padrão); cada commit espera a gravação no WAL da réplica. | Lido |
+| Erro de exclusão | PostgreSQL, Appendix A (códigos de erro) | `23P01` = `exclusion_violation`. | Lido (conferido na revisão de 2026-12-11) |
+| Custos de referência | [napkin-math](https://github.com/sirupsen/napkin-math) | US$ 30/vCPU, US$ 2,50/GB de memória, US$ 0,15/GB de SSD por mês, sob demanda; sem data explícita. | Lido |
+
+## Análise crítica
+
+- Os guias de entrevista acertam a ordem (API antes das caixas), mas tratam o modelo de dados como lista de entidades. A lição que falta é que os padrões de acesso decidem índices, restrições e até a representação (horários prontos ou intervalos).
+- A regra de negócio que precisa valer com várias instâncias (não sobreposição) quase nunca aparece nos cursos como restrição de banco; aparece como "lock distribuído". **Análise própria:** a restrição de exclusão do Postgres é a resposta mais simples e mais correta para agenda.
+- Idempotência tem fonte primária boa (Stripe) e padronização em andamento (IETF, ainda rascunho): não chamar de padrão.
+- `SKIP LOCKED` só reserva enquanto a transação está aberta: enviar ao provedor dentro dela prende conexões do pool. **Análise própria:** a 17 lembretes/s no pico e 200 ms por envio, uns 4 envios em andamento (Little); lotes pequenos e timeout curto no primeiro desenho; reserva com prazo (`locked_until`) quando o provedor for lento.
+- Réplica em espera assíncrona contradiz o requisito "nunca dois no mesmo horário" no failover. **Análise própria:** réplica síncrona para a marcação.
