@@ -1,0 +1,357 @@
+---
+title: 'Publicar sem perder: dual write, Outbox e CDC'
+description: 'Gravar no banco e publicar no broker são duas escritas sem commit em comum, e cada correção óbvia troca um erro por outro. Como a outbox junta as duas num commit só, o que muda entre o relé por polling e o CDC com Debezium, e o que é preciso vigiar para o relé não virar o próximo incidente.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'Arquitetura']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma plataforma de cursos online. Quando o pagamento de uma matrícula é aprovado, o serviço de Matrículas marca a matrícula como confirmada no PostgreSQL e publica `EnrollmentConfirmed` (matrícula confirmada) no broker, o servidor de mensageria. Três serviços consomem: Acesso libera o curso na área do aluno, Faturamento emite a nota fiscal e Comunicação manda o e-mail de boas-vindas. O exemplo é hipotético, montado com peças comuns. O código do produtor tem duas linhas que importam:
+
+```python
+db.commit()                                   # a matrícula está confirmada
+broker.publish("enrollments", event)          # agora o mundo fica sabendo
+```
+
+Num deploy de rotina, os pods antigos (as cópias do serviço em execução no Kubernetes) recebem o sinal de encerramento e alguns morrem antes de terminar as requisições em andamento. Para algumas dezenas de alunos, a primeira linha rodou e a segunda não. A matrícula existe, o pagamento foi aprovado, e nenhum evento saiu: Acesso nunca liberou o curso. Não há erro no log do consumidor, porque ele nunca recebeu nada. O problema aparece uma semana depois, pelo atendimento.
+
+O time faz a correção que parece óbvia: publicar dentro da transação, antes do commit. "Se a publicação falhar, a transação é desfeita, e nunca teremos matrícula sem evento." Dois problemas novos aparecem no mês seguinte. O consumidor de Acesso recebe o evento, consulta a API de Matrículas e encontra a matrícula ainda pendente, porque o commit não aconteceu; trata como erro, e parte das mensagens termina na fila de mensagens mortas. E, num pico, alguns commits falham por tempo limite depois de o evento já ter saído: Faturamento emite nota fiscal para matrículas que não existem.
+
+O time passou de um erro para dois, e nenhum deles é bug de código. **O problema não é publicar; é publicar exatamente o que o banco confirmou, na ordem em que confirmou. A outbox resolve isso transformando dois sistemas num só commit, e troca perda e fantasma por duplicata, que o consumidor idempotente já sabe tratar. O preço é operar o relé, a peça que tira os eventos do banco e os entrega ao broker: ela vira um componente de produção, com métrica, alarme e dono.** Este artigo é o lado do produtor. O lado do consumidor, que torna a duplicata inofensiva, está no [artigo sobre idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/).
+
+## Duas escritas, nenhum commit em comum
+
+O nome do problema é *dual write* (escrita dupla): uma operação de negócio que precisa mudar dois sistemas que não compartilham transação. O banco tem o seu `COMMIT`; o broker tem a sua confirmação de recebimento. Não existe instrução que confirme os dois juntos. Há quatro janelas em que eles discordam, e vale nomear cada uma, porque cada correção apressada fecha uma e abre outra.
+
+**Grava e não publica.** O processo morre entre o commit e a publicação: deploy, falta de memória, nó do Kubernetes que some, rede que cai no momento errado. O dado existe; o evento, não. É a janela da abertura, e é a mais perigosa porque é silenciosa: quem deveria reclamar nunca soube que havia algo a receber.
+
+**Publica e não grava.** O evento sai e a transação é desfeita depois: conflito de serialização, violação de restrição, tempo limite no commit, queda do banco. O evento descreve um fato que nunca aconteceu. É o evento fantasma: o consumidor age corretamente sobre uma mentira, e desfazer o que ele fez (uma nota fiscal, um e-mail) costuma ser caro ou impossível.
+
+**Publica antes do commit e o consumidor chega antes.** Mesmo quando o commit dá certo, ele pode demorar mais que o broker. Um consumidor rápido recebe o evento, consulta o banco ou a API do produtor e não encontra o que o evento anuncia, porque a transação ainda não está visível. Brandur Leach descreveu exatamente isso em [Transactionally Staged Job Drains in Postgres](https://brandur.org/job-drain) (2017), com jobs enfileirados dentro da transação: o worker começa antes do commit e não acha os dados; se a transação for desfeita, o job "will *never* succeed" (nunca vai dar certo), por mais que seja tentado de novo.
+
+**Duas transações, duas publicações, ordem trocada.** Esta é a que quase ninguém lembra. O aluno confirma a matrícula e, minutos depois, pede o cancelamento. As duas requisições caem em pods diferentes. A transação de confirmação faz commit primeiro; a de cancelamento espera o lock da linha e faz commit depois. Mas o pod da confirmação sofre uma pausa longa de coleta de lixo entre o commit e a publicação, e o pod do cancelamento publica primeiro. No broker, a matrícula foi cancelada e depois confirmada. Pode até cair na mesma partição, com a chave certa, como o [artigo sobre ordenação, partições e chave](/blog/ordenacao-particoes-e-chave/) recomenda: a partição preserva a ordem em que as mensagens chegaram, e elas chegaram na ordem errada. Aquele artigo já dizia que a ordem nasce no produtor. Aqui está o produtor estragando a ordem antes de ela nascer.
+
+<StepDiagram
+  caption="O dual write e a outbox: onde cada desenho erra quando um processo cai."
+  steps={[
+    { title: 'Duas escritas', text: 'O serviço confirma a matrícula no banco e, em seguida, publica o evento no broker. São duas operações em dois sistemas, sem nada que as amarre. Funciona enquanto nada cai entre elas.' },
+    { title: 'Queda no meio', text: 'O processo morre depois do COMMIT e antes da publicação (um deploy, falta de memória, uma rede que some). A matrícula existe; o evento, não. Ninguém percebe até o aluno reclamar.' },
+    { title: 'Publicar antes', text: 'Inverter a ordem troca o erro: o evento sai, o COMMIT falha e desfaz a matrícula. Os consumidores agem sobre um fato que nunca aconteceu.' },
+    { title: 'Outbox', text: 'A matrícula e a linha do evento entram no mesmo COMMIT. Um relé lê a tabela outbox e publica. Se o COMMIT falha, não há evento; se passa, o evento vai sair, cedo ou tarde.' },
+    { title: 'O preço', text: 'Se o relé publica e cai antes de registrar que publicou, ele publica de novo quando volta. A outbox troca perda e fantasma por duplicata, com o mesmo id, que o consumidor idempotente já sabe descartar.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 270" role="img" aria-label="Três caixas: o serviço de Matrículas à esquerda, o banco no centro e o broker à direita. No dual write, o serviço faz COMMIT no banco e publica no broker por uma seta separada; uma queda entre as duas escritas perde o evento, e publicar antes de um COMMIT que falha cria um evento fantasma. Com a outbox, o serviço faz um único COMMIT que grava a matrícula e a linha do evento na tabela outbox; um relé lê a outbox e publica no broker. Se o relé cai depois de publicar e antes de marcar a linha como publicada, o mesmo evento sai de novo, com o mesmo id, e o consumidor idempotente o descarta.">
+    <defs>
+      <marker id="dg-arrow-outbox" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="20" y="40" width="120" height="50" rx="6" />
+    <text class="dg-text" x="80" y="70" text-anchor="middle">Matrículas</text>
+    <rect class="dg-box" x="250" y="20" width="140" height="130" rx="6" />
+    <text class="dg-text" x="320" y="42" text-anchor="middle">Banco</text>
+    <rect class="dg-box" x="500" y="40" width="120" height="50" rx="6" />
+    <text class="dg-text" x="560" y="70" text-anchor="middle">Broker</text>
+
+    <g data-to="3">
+      <path class="dg-line" d="M140 65 L247 65" marker-end="url(#dg-arrow-outbox)" />
+      <path class="dg-line" d="M80 90 L80 185 L560 185 L560 93" marker-end="url(#dg-arrow-outbox)" />
+    </g>
+    <g data-to="2">
+      <text class="dg-text dg-text--soft" x="194" y="54" text-anchor="middle">1 · COMMIT</text>
+      <text class="dg-text dg-text--soft" x="320" y="176" text-anchor="middle">2 · publicar</text>
+    </g>
+    <g data-to="1">
+      <text class="dg-text" x="20" y="232">Duas escritas, em dois sistemas, sem commit comum.</text>
+      <text class="dg-text dg-text--soft" x="20" y="254">Funciona enquanto nada cai entre elas.</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--thick" d="M192 177 L208 193 M208 177 L192 193" />
+      <text class="dg-text" x="20" y="232">O processo cai entre as duas escritas.</text>
+      <text class="dg-text dg-text--soft" x="20" y="254">Perdido: matrícula confirmada, nenhum evento.</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text dg-text--soft" x="180" y="54" text-anchor="middle">2 · COMMIT</text>
+      <text class="dg-text dg-text--soft" x="320" y="176" text-anchor="middle">1 · publicar</text>
+      <path class="dg-line dg-line--thick" d="M222 57 L238 73 M238 57 L222 73" />
+      <text class="dg-text" x="20" y="232">Publica antes; o COMMIT falha e desfaz tudo.</text>
+      <text class="dg-text dg-text--soft" x="20" y="254">Fantasma: evento de uma matrícula que não existe.</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line" d="M140 65 L247 65" marker-end="url(#dg-arrow-outbox)" />
+      <text class="dg-text dg-text--soft" x="194" y="54" text-anchor="middle">um COMMIT</text>
+      <rect class="dg-box" x="265" y="56" width="110" height="30" rx="4" />
+      <text class="dg-text" x="320" y="76" text-anchor="middle">matrícula</text>
+      <rect class="dg-box" x="265" y="96" width="110" height="30" rx="4" />
+      <text class="dg-text dg-text--mono" x="320" y="115" text-anchor="middle">outbox</text>
+      <rect class="dg-box" x="420" y="170" width="110" height="44" rx="6" />
+      <text class="dg-text" x="475" y="197" text-anchor="middle">Relé</text>
+      <path class="dg-line" d="M376 111 L475 111 L475 167" marker-end="url(#dg-arrow-outbox)" />
+      <text class="dg-text dg-text--soft" x="425" y="103" text-anchor="middle">lê</text>
+      <path class="dg-line" d="M530 192 L585 192 L585 93" marker-end="url(#dg-arrow-outbox)" />
+      <text class="dg-text dg-text--soft" x="578" y="140" text-anchor="end">publica</text>
+    </g>
+    <g data-from="4" data-to="4">
+      <text class="dg-text" x="20" y="232">Matrícula e evento no mesmo COMMIT; o relé publica depois.</text>
+      <text class="dg-text dg-text--soft" x="20" y="254">Sem perda e sem fantasma: o evento só existe se o dado existe.</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line dg-line--dashed" d="M420 200 L330 200 L330 153" marker-end="url(#dg-arrow-outbox)" />
+      <path class="dg-line dg-line--thick" d="M367 192 L383 208 M383 192 L367 208" />
+      <text class="dg-text dg-text--soft" x="375" y="222" text-anchor="middle">marca</text>
+      <text class="dg-text" x="20" y="232">O relé publica e cai antes de marcar: publica de novo.</text>
+      <text class="dg-text dg-text--soft" x="20" y="254">Duplicata com o mesmo id; o consumidor idempotente descarta.</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### Por que as correções óbvias não resolvem
+
+Toda equipe que encontra o dual write tenta mais ou menos as mesmas saídas, e alguém vai propor uma delas na sua próxima revisão de desenho.
+
+**"Publicar depois do commit, com retry."** O retry resolve o broker lento ou fora do ar por alguns segundos. Não resolve o processo que morre, porque o retry mora na memória do processo que morreu. Um encerramento gracioso (esperar as requisições em andamento terminarem antes de desligar) estreita a janela de deploy, mas não cobre falta de memória, nó perdido nem um `kill -9` (o encerramento forçado, sem aviso). Nas entrevistas de System Design que conduzo, vejo com frequência candidatos, inclusive sêniores, desenhando para a própria máquina, onde nada cai no meio. O dual write é o exemplo perfeito: em teste local, funciona sempre.
+
+**"Publicar dentro da transação."** Fecha a primeira janela e abre a segunda e a terceira. E a transação fica aberta enquanto o broker responde, segurando locks e conexões justamente quando o broker está lento, o mesmo erro que o artigo sobre idempotência descreve no consumidor.
+
+**"Usar commit em duas fases."** O commit em duas fases (2PC, em que um coordenador pergunta a todos os participantes se podem confirmar e só então manda todos confirmarem) é a resposta de livro. Chris Richardson, na [descrição do padrão Transactional Outbox](https://microservices.io/patterns/data/transactional-outbox.html), descarta essa saída porque o banco, o broker ou os dois podem não suportá-la, e porque amarrar o serviço aos dois numa transação distribuída é muitas vezes indesejável. O PostgreSQL até sabe ser participante (`PREPARE TRANSACTION`); o que falta é o outro lado: nenhum dos brokers desta série (Kafka, SQS, RabbitMQ) oferece participar de uma transação distribuída com o seu banco.
+
+**"O Kafka tem transação."** Tem, e ela vale dentro do Kafka: o seu banco não participa dela, como o [artigo sobre semânticas de entrega](/blog/semanticas-de-entrega/) mostra em detalhe. Para o dual write, é o lado errado do problema.
+
+**"Uma reconciliação noturna conserta o que escapar."** Funciona, mas exige saber o que deveria ter saído: um registro de cada evento, gravado na mesma transação do dado. Esse registro tem nome.
+
+## A outbox: dois sistemas, um commit
+
+A ideia cabe numa frase: em vez de publicar no broker, o serviço grava o evento numa tabela do próprio banco, a *outbox* (caixa de saída), **na mesma transação** que muda o dado. Um processo separado, o relé, lê essa tabela e publica no broker. A transação do banco, que já existe e já é confiável, passa a decidir as duas coisas: ou a matrícula e o evento existem, ou nenhum dos dois.
+
+```sql
+CREATE TABLE outbox (
+  seq            bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  event_id       uuid        NOT NULL UNIQUE,   -- identidade do fato; vai no envelope
+  aggregate_type text        NOT NULL,          -- 'enrollment': decide o tópico
+  aggregate_id   text        NOT NULL,          -- '5521': vira a chave da mensagem
+  event_type     text        NOT NULL,          -- 'EnrollmentConfirmed'
+  payload        jsonb       NOT NULL,
+  created_at     timestamptz NOT NULL DEFAULT clock_timestamp(),
+  published_at   timestamptz
+);
+```
+
+E a operação de negócio vira:
+
+```sql
+BEGIN;
+
+UPDATE enrollments
+   SET status = 'confirmed', version = version + 1
+ WHERE id = 5521
+RETURNING version;                                -- 3
+
+INSERT INTO outbox (event_id, aggregate_type, aggregate_id, event_type, payload)
+VALUES ('0193b7e2-5f3a-7c1e-9d4b-6a2f8e1c0b57', 'enrollment', '5521', 'EnrollmentConfirmed',
+        '{"enrollment_id": 5521, "course_id": 88, "status": "confirmed", "version": 3}');
+
+COMMIT;
+```
+
+Três detalhes desse trecho valem mais que a tabela.
+
+**O ID do evento nasce dentro da transação.** O `event_id` é gerado uma vez, junto com o fato, e viaja em todas as publicações daquele evento, inclusive as repetidas. É a identidade do fato, não da tentativa, que é exatamente o que o artigo sobre idempotência pede como chave de deduplicação. Um UUID versão 7 (o formato da [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562.html), que começa pelo instante em milissegundos) serve bem e mantém as inserções no fim do índice.
+
+**O conteúdo é decidido no commit, não na publicação.** O `payload` é montado com o estado que a transação acabou de gravar, incluindo a `version` do agregado (o objeto de negócio dono do evento, aqui a matrícula). Um relé que, na hora de publicar, relê a matrícula para montar o evento publica o estado de agora, não o do fato; se a matrícula foi cancelada nesse meio-tempo, o evento "confirmada" sai com o status "cancelada". Os [três sabores de evento](/blog/tres-sabores-de-evento/) mudam o tamanho do `payload`, não essa regra.
+
+**A ordem por agregado vem do lock, não do relógio.** O `UPDATE` em `enrollments` trava a linha da matrícula até o commit. A transação de cancelamento, que também precisa atualizar a linha, espera. Quando ela finalmente faz o seu `INSERT` na outbox, a transação da confirmação já fez commit, e o `seq` do cancelamento sai maior. Para isso, a escrita no agregado vem antes do `INSERT` na outbox, na mesma transação. E repare no `clock_timestamp()`: no PostgreSQL, `now()` é o instante em que a transação começou, e a que esperou o lock teria um `created_at` menor que o do evento anterior. A coluna serve para medir idade; a ordem vem do `seq` e da `version`.
+
+### O que a outbox não resolve: o relé publica pelo menos uma vez
+
+O relé lê uma linha, publica, espera a confirmação do broker e marca a linha como publicada. Se ele cair entre a confirmação do broker e a marcação, a linha continua pendente, e na volta ele publica de novo. É o intervalo entre agir e registrar de toda esta série, agora no produtor. Richardson escreve isso como consequência do padrão: o relé pode publicar uma mensagem mais de uma vez, então o consumidor precisa ser idempotente.
+
+Esse é o negócio que a outbox oferece, e na minha leitura é o melhor negócio disponível: **ela troca perda e fantasma, que são invisíveis e irreparáveis, por duplicata, que é visível, tem o mesmo `event_id` e já precisava ser tratada de qualquer jeito**, porque nenhum broker que você vai usar entrega exatamente uma vez para o seu consumidor.
+
+## O relé por polling: a tabela como fila
+
+A forma mais simples de relé é um processo que consulta a outbox em intervalos e publica o que estiver pendente. Richardson chama de [polling publisher](https://microservices.io/patterns/data/polling-publisher.html) e lista a vantagem (funciona com qualquer banco SQL) e a desvantagem principal: "Tricky to publish events in order" (difícil publicar os eventos em ordem). A segunda merece uma seção inteira.
+
+Um relé honesto, em PostgreSQL:
+
+```sql
+-- índice só das linhas pendentes: pequeno, mesmo com milhões de publicadas
+CREATE INDEX outbox_pending ON outbox (seq) WHERE published_at IS NULL;
+
+BEGIN;
+SELECT seq, event_id, aggregate_type, aggregate_id, event_type, payload
+  FROM outbox
+ WHERE published_at IS NULL
+ ORDER BY seq
+ LIMIT 100
+   FOR UPDATE SKIP LOCKED;
+
+-- publica o lote em ordem e espera as confirmações do broker juntas, no fim do lote
+
+UPDATE outbox SET published_at = clock_timestamp() WHERE seq = ANY(:published);
+COMMIT;
+```
+
+O índice parcial (`WHERE published_at IS NULL`) só contém as linhas pendentes, poucas num relé saudável, e mantém a consulta barata. O `FOR UPDATE SKIP LOCKED` trava as linhas lidas e faz outro relé pular as travadas em vez de esperar. A [documentação do `SELECT`](https://www.postgresql.org/docs/current/sql-select.html) avisa que pular linhas travadas dá uma visão inconsistente dos dados e não serve para uso geral, mas serve "with multiple consumers accessing a queue-like table" (com vários consumidores numa tabela que funciona como fila). É exatamente o caso, com uma ressalva sobre ordem que vem logo abaixo.
+
+Repare que este relé segura a transação aberta enquanto publica. Isso tem custo: com o broker lento, as linhas ficam travadas e o `VACUUM` (a limpeza de versões antigas de linhas) não remove o que essa transação ainda enxerga. A diferença para o produtor é que é uma transação de um processo só, com tempo limite que você controla, e não a de cada requisição de usuário. Se incomodar, a alternativa é a reserva com prazo que o artigo sobre idempotência descreve para os envios pendentes: uma transação curta marca o lote com `locked_until`, o commit libera a linha, e a publicação acontece fora de qualquer transação.
+
+### Apagar ou marcar
+
+Depois de publicar, o relé pode apagar a linha ou marcar `published_at`. Apagar mantém a tabela pequena e perde o histórico. Marcar tem um custo extra: como `published_at` aparece no predicado do índice parcial, o `UPDATE` em geral não pode ser do tipo HOT (a atualização que o PostgreSQL faz sem tocar os índices, que exige que nenhuma coluna usada por índice mude; confira em `pg_stat_user_tables.n_tup_hot_upd`), e cada evento deixa uma linha morta e uma entrada de índice a mais. Em troca, marcar guarda uma trilha valiosa: "este evento saiu às 14h03" responde a metade das perguntas de um incidente, e permite republicar um intervalo de eventos para um consumidor novo ou que perdeu dados. Eu marcaria e apagaria depois de alguns dias, descartando partições por data em vez de `DELETE` em massa, pelo motivo que o artigo sobre idempotência detalha (inchaço e `VACUUM` na tabela mais quente do serviço). A chave primária e a unicidade do `event_id` passam a incluir `created_at`, sem a armadilha daquele artigo, porque um evento nunca muda de dia.
+
+### Latência: o intervalo e o aviso
+
+Polling a cada segundo põe até um segundo de atraso em cada evento e uma consulta por segundo no banco; reduzir o intervalo troca atraso por carga. No PostgreSQL, o relé pode dormir esperando um `NOTIFY outbox` que o produtor emite na mesma transação: a [documentação do `NOTIFY`](https://www.postgresql.org/docs/current/sql-notify.html) garante que o aviso só é entregue se a transação fizer commit. É só um despertador (o polling lento continua para os avisos perdidos), e a mesma página avisa que, se a fila de avisos encher, as transações que chamam `NOTIFY` falham no commit. Meça antes de adotar em volume alto.
+
+### A primeira armadilha de ordem: o "maior número já publicado"
+
+Uma variação de relé muito comum guarda o maior `seq` já publicado e consulta `WHERE seq > :ultimo`. Parece mais eficiente que marcar linha por linha. Ela perde eventos.
+
+O número de uma sequência é tirado durante a transação, e a transação pode fazer commit muito depois. A transação A pega o `seq` 42 e demora; a transação B pega o 43 e faz commit na hora. O relé lê, vê o 43 (o 42 ainda não está visível), publica e anota "último = 43". A transação A faz commit. O 42 nunca mais será lido. É parente do que o [artigo sobre o buffer de IDs no Redis](/blog/redis-buffer-de-ids/) aponta nas sequências do PostgreSQL (os números não saem em ordem global entre sessões); aqui nem é preciso cache de sequência, basta a transação que pegou o 42 confirmar depois da que pegou o 43. Com `published_at IS NULL`, o 42 é só publicado um pouco depois do 43, o que é aceitável entre agregados diferentes. Com o "maior já publicado", ele some. Brandur, no texto de 2017, evita isso de outro jeito: um único processo drena a tabela, em transação `REPEATABLE READ`, e apaga só as linhas que leu.
+
+### A segunda armadilha de ordem: vários relés
+
+Um relé só é ponto único de falha, e a reação natural é rodar três. Com `SKIP LOCKED`, o relé A trava o lote das linhas 1 a 100, que inclui a confirmação da matrícula 5521; o relé B pula as travadas e pega 101 a 200, que inclui o cancelamento da mesma matrícula. Se B publicar antes de A, a ordem por agregado que o lock da matrícula construiu com tanto cuidado foi jogada fora no último metro. Richardson põe esse requisito na própria definição do padrão: a ordem tem de valer mesmo com várias instâncias atualizando o mesmo agregado.
+
+Três saídas, da mais simples à mais elaborada:
+
+- **Um relé ativo, os outros de reserva.** Cada relé tenta pegar um lock exclusivo (no PostgreSQL, um *advisory lock*, um lock com número escolhido pela aplicação); só quem conseguiu publica. O jeito mais simples é chamar `pg_try_advisory_xact_lock` no início da transação do lote: o lock dura exatamente o lote, é solto no commit e funciona atrás de um pooler de conexões em modo de transação (como o PgBouncer), em que a sessão do servidor não é a do seu relé. A versão de sessão, `pg_try_advisory_lock`, não se dá bem com esse pooler, e um relé travado, que não morreu, a segura para todo mundo. Mesmo por transação, um líder travado no meio do lote segura o lote até um tempo limite (`idle_in_transaction_session_timeout`) derrubá-lo. Um relé só aguenta mais do que parece. Num exemplo hipotético, se ele envia as 100 mensagens do lote em sequência e espera as confirmações juntas no fim, e o lote leva 50 ms, dá perto de 2.000 eventos por segundo; esperando a confirmação de cada mensagem antes de enviar a próxima, 5 ms por ida e volta derrubam isso para 200. O gargalo costuma ser essa espera, não o banco. Enviar várias mensagens antes de receber as confirmações só é seguro se o cliente não reordena nas retentativas: no Kafka, a [configuração do produtor](https://kafka.apache.org/42/configuration/producer-configs/) diz que, com `enable.idempotence` (ligado por padrão), a ordem é preservada.
+- **Relés por faixa de agregado.** O produtor grava na outbox um `bucket` calculado a partir do `aggregate_id` (por exemplo, um hash módulo 8), e cada relé é dono de um conjunto de buckets, com um lock por bucket. A ordem por agregado se mantém porque um agregado só passa por um relé. É particionamento, com todos os problemas de rebalanceamento que o artigo sobre partições descreve.
+- **Aceitar a troca e proteger no consumidor.** Se o evento carrega a `version` do agregado, o consumidor descarta o que for mais velho do que já viu, com o `INSERT ... ON CONFLICT ... WHERE version <` que o artigo sobre idempotência mostra. Funciona para eventos que carregam estado; para eventos que carregam mudança, não, e aí uma das duas saídas anteriores é obrigatória.
+
+Na minha leitura, a versão no evento deveria existir sempre, mesmo com um relé só: é a defesa que sobrevive a todas as outras falhas de ordem do caminho. Mas ela é a última linha, não a única.
+
+## O relé que lê o log: CDC
+
+O banco já registra, para a própria segurança, toda mudança confirmada: o *WAL* (*write-ahead log*, o log de escrita antecipada) no PostgreSQL, o *binlog* no MySQL, o *oplog* no MongoDB. CDC (*change data capture*, captura de dados alterados) é ler esse log e transformar cada mudança em mensagem. Aplicado à outbox, o relé deixa de consultar a tabela e passa a ler o log: cada `INSERT` na outbox vira um evento no broker.
+
+No PostgreSQL, o mecanismo se chama decodificação lógica, e ele traz de fábrica duas propriedades que o polling precisa construir. A [documentação dos plugins de saída](https://www.postgresql.org/docs/17/logicaldecoding-output-plugin.html) diz que transações concorrentes "are decoded in commit order" (são decodificadas na ordem de commit) e que transações desfeitas "never get decoded" (nunca são decodificadas). Ordem de commit, sem fantasmas, sem a armadilha do 42 e sem polling: é por isso que o CDC atrai.
+
+### Debezium e o Outbox Event Router
+
+O [Debezium](https://debezium.io/) é o projeto aberto que virou o padrão de fato para isso, com conectores para PostgreSQL, MySQL, MongoDB e outros, normalmente rodando dentro do Kafka Connect (o framework do Kafka para mover dados entre o Kafka e outros sistemas). Para outbox, ele tem uma transformação pronta, o [Outbox Event Router](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html). Pela documentação da versão 3.7, ela espera uma tabela com colunas `id`, `aggregatetype`, `aggregateid`, `type` e `payload`; manda cada evento para um tópico derivado de `aggregatetype` (o padrão é `outbox.event.<tipo>`); usa `aggregateid` como chave da mensagem, o que a documentação chama de "important for maintaining correct order in Kafka partitions" (importante para manter a ordem correta nas partições do Kafka); e coloca o `id` num cabeçalho, para o consumidor deduplicar.
+
+E ela ignora operações de `DELETE` na outbox. Isso permite um truque que Gunnar Morling descreveu no [texto de 2019 que apresentou o padrão no Debezium](https://debezium.io/blog/2019/02/19/reliable-microservices-data-exchange-with-the-outbox-pattern/): o produtor insere a linha e a apaga na mesma transação. A inserção fica no WAL, o Debezium a publica, e a tabela fica sempre vazia. Sem inchaço, sem rotina de limpeza, sem índice de pendentes. O que se perde é a trilha consultável de manter as linhas; o histórico passa a morar só no tópico.
+
+A semântica continua sendo pelo menos uma vez. A [documentação de decodificação lógica](https://www.postgresql.org/docs/current/logicaldecoding-explanation.html) diz que a posição do slot só é gravada no checkpoint, então, depois de uma queda, mudanças recentes podem ser mandadas de novo. O [FAQ do Debezium](https://debezium.io/documentation/faq/) é direto: quando algo dá errado, "it is always possible for consuming applications to see events at least once" (sempre é possível que os consumidores vejam eventos pelo menos uma vez). O `event_id` gerado na transação continua sendo a sua defesa.
+
+### O slot de replicação: a peça que enche o disco
+
+Para ler o WAL de forma contínua, o leitor cria um slot de replicação: um marcador no servidor que registra até onde ele já confirmou. O banco não apaga WAL que o slot ainda não confirmou, mesmo sem nenhuma conexão usando-o. É isso que garante que nada se perde se o Debezium ficar fora do ar por uma hora, e que enche o disco se ele ficar fora por uma semana. O parâmetro que limita o estrago é o `max_slot_wal_keep_size`, disponível desde o PostgreSQL 13. O padrão, segundo a [documentação de replicação](https://www.postgresql.org/docs/current/runtime-config-replication.html), é `-1`: os slots podem reter WAL sem limite. Com um valor definido, o slot que ficar para trás além desse tamanho perde o WAL de que precisava, e a visão [`pg_replication_slots`](https://www.postgresql.org/docs/current/view-pg-replication-slots.html) passa a mostrar `wal_status = 'lost'`, que a documentação define como "no longer usable" (não pode mais ser usado).
+
+Repare na escolha que esse parâmetro esconde. Sem limite, um conector parado enche o disco e derruba o banco, e com ele o serviço inteiro. Com limite, o banco sobrevive e o slot morre: os eventos daquele intervalo nunca serão lidos do log, e você precisa recriar o slot e reconstruir o que faltou por outro caminho. Se a outbox foi apagada na mesma transação, não há outro caminho dentro do banco. Não existe valor certo; existe decidir qual das duas falhas você prefere, e ter alarme muito antes de chegar em qualquer uma. A mesma visão dá a coluna `safe_wal_size`, quantos bytes ainda podem ser escritos antes de o slot correr risco de se perder, mas ela é nula enquanto `max_slot_wal_keep_size` for `-1` (o padrão) e para slots já perdidos. O alarme que funciona em qualquer configuração é o WAL retido por slot:
+
+```sql
+SELECT slot_name, active, wal_status,
+       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retido,
+       safe_wal_size
+  FROM pg_replication_slots;
+```
+
+Eu alarmaria o `retido`, comparado com o disco livre, e o `safe_wal_size` só quando houver limite definido.
+
+O caso mais traiçoeiro não é o conector parado; é o conector saudável num banco quieto. A [documentação do conector PostgreSQL do Debezium](https://debezium.io/documentation/reference/stable/connectors/postgresql.html) explica: se o banco capturado recebe poucas mudanças nas tabelas acompanhadas enquanto o servidor tem muito tráfego em outros lugares, o Debezium não tem o que confirmar, o slot não anda, e o WAL acumula. O remédio documentado são eventos periódicos de batimento (*heartbeat*), com `heartbeat.interval.ms` e, para forçar uma escrita no banco capturado, `heartbeat.action.query`.
+
+A Zalando, que roda Debezium embarcado em centenas de streams sobre centenas de bancos PostgreSQL desde 2018, contou em dezembro de 2025, num [texto sobre suas contribuições ao Debezium](https://engineering.zalando.com/posts/2025/12/contributing-to-debezium.html), que o crescimento do WAL em bancos de pouca atividade foi o seu "single biggest operational issue" (o maior problema operacional) em escala, mesmo com heartbeats configurados. A correção veio de um ajuste no driver JDBC (a biblioteca de conexão do Java) que deixa o slot avançar pelas mensagens de manutenção da conexão, e virou opção do Debezium 3.4 (`lsn.flush.mode`; o modo que usa o driver, `connector_and_driver`, ainda aparece como prévia técnica na documentação). A SeatGeek, num [relato de fevereiro de 2025](https://chairnerd.seatgeek.com/transactional-outbox-pattern), cita o mesmo inchaço de WAL e o mesmo remédio de heartbeats, gravados numa tabela dedicada que também serve para monitorar a conexão. Duas empresas, dois relatos de 2025, o mesmo primeiro problema. É disco, não CPU.
+
+### Failover: para onde vai a posição
+
+O que acontece com o slot quando o primário cai e uma réplica assume? Até o PostgreSQL 16, os slots lógicos não eram copiados para as réplicas. A documentação do Debezium, para as versões sem slot sincronizado, resume a consequência sem rodeio: se o servidor primário falha, "the connector stops" (o conector para). Recriar o slot no novo primário começa a leitura do ponto atual do log; o que foi confirmado no primário antigo e ainda não tinha sido lido se perde no meio do caminho, a menos que alguém reconstrua.
+
+O PostgreSQL 17 trouxe slots lógicos sincronizados com a réplica, e a [seção de sincronização de slots](https://www.postgresql.org/docs/current/logicaldecoding-explanation.html) lista o que é obrigatório: o slot criado com a opção `failover` (em `pg_create_logical_replication_slot`, ou `slot.failover` no Debezium); na réplica, `sync_replication_slots` ligado, um slot físico entre primário e réplica (`primary_slot_name`), `hot_standby_feedback` ligado e um `dbname` válido no `primary_conninfo`. A documentação ainda recomenda fortemente pôr esse slot físico em `synchronized_standby_slots` no primário, para o leitor lógico não receber nada que a réplica ainda não recebeu. Falte um item e o slot simplesmente não sincroniza. Depois de configurar, confira na réplica, em `pg_replication_slots`, a coluna `synced`, e teste um failover de verdade, de novo a cada atualização do banco.
+
+No PostgreSQL gerenciado, a lista muda de nome. A [documentação do RDS for PostgreSQL](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Appendix.PostgreSQL.CommonDBATasks.pglogical.slot.synchronization.html) descreve a sincronização a partir da versão 17, por grupos de parâmetros: `rds.logical_replication`, `hot_standby_feedback` e `rds.logical_slot_sync_dbname` na réplica, `synchronized_standby_slots` no primário e `sync_replication_slots`. Em versões anteriores, não assuma que o slot sobrevive. No Aurora, não verifiquei: confirme na documentação da sua versão.
+
+E quem é a fonte da verdade sobre a posição, o slot ou o offset que o conector guarda? A Zalando descreve conectores que se recusavam a reiniciar com o erro "Saved offset is before replication slot's confirmed lsn" (o offset salvo está antes da posição confirmada do slot), mesmo sem perda de dado, e contribuiu a opção `offset.mismatch.strategy` para escolher quem ganha. Confiar no slot depende de a sua infraestrutura garantir que ele sobrevive a failovers; a dela garantia, a sua precisa ser conferida.
+
+### Sem tabela: a mensagem direto no log
+
+O PostgreSQL tem uma função que escreve uma mensagem arbitrária direto no WAL, [`pg_logical_emit_message`](https://www.postgresql.org/docs/current/functions-admin.html). Com o parâmetro `transactional` verdadeiro, a mensagem faz parte da transação corrente: só aparece para o leitor do log se a transação fizer commit. Isso é uma outbox sem tabela. O Debezium transforma essas mensagens em eventos (segundo a documentação do conector, só com o plugin `pgoutput` e PostgreSQL 14 ou mais novo), e a SeatGeek fez exatamente isso: os eventos são escritos no WAL com essa função, sem tabela de outbox, para fugir do gargalo de tabela, da disputa de locks e da limpeza; uma transformação própria substitui o Outbox Event Router, que pressupõe a tabela.
+
+É elegante, com um custo (análise minha): o evento só existe no WAL. Se o slot for perdido, por `max_slot_wal_keep_size` ou por um failover mal resolvido, não há tabela para consultar o que faltou nem para republicar. O que permite reconstruir a partir do banco é manter as linhas. No polling, isso é marcar `published_at` e apagar depois. No CDC, é só inserir e não apagar na mesma transação, limpando por partição mais tarde; marcar `published_at` ali não serve, porque o Outbox Event Router trata `UPDATE` na outbox como operação inválida (por padrão, só registra um aviso). Apagar na mesma transação e escrever direto no WAL são mais leves e deixam o log como única fonte.
+
+## Outras saídas, e o que cada uma cobre
+
+**Ouvir a si mesmo** (*listen to yourself*). O serviço publica só o evento e responde ao cliente; um consumidor dentro do próprio serviço lê o evento e atualiza o banco. Wade Waldron, num [curso da Confluent](https://developer.confluent.io/courses/microservices/the-listen-to-yourself-pattern/), lista os custos: o banco fica para trás até o consumidor processar, quem lê logo depois de escrever não encontra o que escreveu, e uma validação que falha depois que o cliente já foi embora não tem a quem avisar. Não serve para uma matrícula que o aluno vai abrir no segundo seguinte.
+
+**Event sourcing.** Se o estado do serviço é o próprio log de eventos, não há duas escritas; é uma decisão muito maior que publicar eventos, e o [artigo sobre os três sabores de evento](/blog/tres-sabores-de-evento/) explica por que esse log não deve virar contrato público sem tradução.
+
+**O log do banco gerenciado.** No DynamoDB, o [DynamoDB Streams](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Streams.html) já é uma outbox: cada registro aparece exatamente uma vez no stream, as mudanças de um mesmo item saem na ordem em que aconteceram, e o stream guarda 24 horas. Uma escrita que não muda o item não gera registro. Um consumidor (tipicamente uma Lambda) publica no broker, com as duplicatas de qualquer relé; o [artigo sobre síncrono e assíncrono](/blog/sincrono-ou-assincrono/) conta o caso da Zalando. As 24 horas são um `max_slot_wal_keep_size` fixo: consumidor parado por mais de um dia perde eventos. No MongoDB, os [change streams](https://www.mongodb.com/docs/manual/changeStreams/) fazem o papel do log: entregam mudanças já confirmadas pela maioria, retomam de um *resume token*, e só conseguem retomar enquanto o oplog ainda tiver a operação.
+
+**Debezium Server, em vez de Kafka Connect.** Se o seu broker não é Kafka, o [Debezium Server](https://debezium.io/documentation/reference/stable/operations/debezium-server.html) roda os mesmos conectores como uma aplicação independente e publica em Kinesis, Google Pub/Sub, Pulsar, Redis Streams, NATS JetStream, RabbitMQ Stream e outros. O SQS não aparece na lista de destinos que li. A SeatGeek escolheu o Kafka Connect em vez do Debezium Server por um motivo bem prosaico: faltava ao segundo o suporte a JSON com esquema de que eles precisavam.
+
+**Frameworks.** NServiceBus, MassTransit, Eventuate Tram (citado por Richardson) e outros trazem outbox pronta; muda quem escreve o relé, não as perguntas deste artigo.
+
+**CDC das tabelas de negócio, sem outbox.** Ler direto as mudanças de `enrollments` dispensa a tabela extra e acopla todos os consumidores ao seu esquema interno. O Shopify, que roda uns 150 conectores Debezium sobre mais de 100 fatias (*shards*) de MySQL, a cerca de 65 mil registros por segundo em média na Black Friday e Cyber Monday de 2020, descreve no [relato de 2021](https://shopify.engineering/capturing-every-change-shopify-sharded-monolith) mudanças de esquema incompatíveis como "extremely disruptive" (extremamente disruptivas) para os consumidores (veja o [artigo sobre comando, evento e documento](/blog/comando-evento-e-documento/)). Com a outbox, o CDC continua lendo o log, mas o que sai é um evento de domínio, desenhado para fora.
+
+## Quando usar e quando evitar
+
+**Use a outbox** sempre que um evento precisa refletir uma mudança no seu banco e perder o evento ou inventá-lo custa algo que alguém vai contar: acesso não liberado, nota fiscal indevida, estoque divergente, saldo errado. A Loggi, no [relato sobre a sua arquitetura de eventos](https://www.confluent.io/blog/building-an-event-driven-archtecture-that-cuts-costs-and-operational-burden/) (2023), adotou a outbox transacional exatamente para salvar dados relacionais e publicar o evento de forma atômica, com entrega pelo menos uma vez e consumidores idempotentes.
+
+**Comece pelo polling** e vá para o CDC pelos sinais de troca de "Do tamanho do seu problema", mais abaixo.
+
+**Evite a outbox** quando o consumidor mora no mesmo banco: uma tabela de tarefas no próprio PostgreSQL, gravada na mesma transação, resolve sem broker nenhum, como o [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/) mostra. Evite também quando perder um evento é aceitável e barato: uma invalidação de cache com prazo de validade curto, uma métrica de uso. E evite fingir que tem outbox: o evento gravado numa tabela fora da transação do dado, ou montado relendo o agregado na hora de publicar, tem o custo do padrão e nenhuma das garantias.
+
+## Como falha em produção
+
+O slot que enche o disco, o failover, o payload relido e os relés que trocam a ordem já foram tratados acima. Faltam estes.
+
+**O relé parado sem alarme.** O relé cai, ou trava num evento que o broker recusa (grande demais, tópico inexistente), e a outbox cresce em silêncio. A métrica que pega isso é a idade do evento pendente mais antigo (`now() - min(created_at) WHERE published_at IS NULL`), não a quantidade de pendentes: dez pendentes há três horas é incidente; dez mil pendentes há dois segundos, num pico, é normal. No CDC, o equivalente é o WAL retido pelo slot, em bytes (e o `safe_wal_size`, se houver limite).
+
+**O evento venenoso que trava a fila inteira.** Com ordem por `seq` e um relé só, um evento que nunca publica bloqueia todos os que vêm depois. A saída é a do lado do consumidor, no [artigo sobre falhas, retry e DLQ](/blog/falhas-retry-dlq-e-backpressure/): contar tentativas por linha, tirar da frente depois de um limite (uma coluna de status "falhou", com alarme) e decidir, por tipo de evento, se o resto do mesmo agregado espera ou passa.
+
+**O slot esquecido.** Um conector de teste, um ambiente desativado, um consumidor que alguém criou e esqueceu. O slot continua lá, retendo WAL. A partir do PostgreSQL 18, há `idle_replication_slot_timeout` para invalidar slots ociosos (desligado por padrão; o slot invalidado fica com `invalidation_reason = 'idle_timeout'` e, como o `lost`, não volta). Um inventário de slots com dono, e um procedimento escrito para apagar um slot abandonado antes de o disco acabar, são mais baratos.
+
+**A mudança de esquema que quebra o conector.** A decodificação lógica do PostgreSQL não carrega comandos de alteração de esquema: a documentação do Debezium diz que o conector não consegue reportá-los aos consumidores. Com a outbox, o risco fica em duas coisas que você controla: a estrutura da tabela outbox (mude com o conector em mente) e o esquema do `payload`, que é contrato.
+
+**O relé reinstalado que republica tudo.** Uma outbox que guarda as linhas publicadas e um relé novo, ou um snapshot inicial do conector (a leitura completa da tabela que ele faz ao começar), que lê tudo desde o começo. Os consumidores que não são idempotentes refazem semanas de efeitos. Um relé novo começa do ponto combinado.
+
+## Do tamanho do seu problema
+
+Um cenário hipotético para ter números: o serviço de Matrículas gera 1 milhão de eventos por dia, uns 12 por segundo em média, com picos de 10 vezes isso no começo de semestre. Eventos de 1 KB. Preços da região us-east-1, da [tabela pública do MSK](https://aws.amazon.com/msk/pricing/) conferida em dezembro de 2026 e da [lista de preços do RDS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.json) publicada em 10 de dezembro de 2026, os mesmos usados nos artigos anteriores desta série. Ordem de grandeza, não orçamento.
+
+**Antes de tudo: você precisa de broker?** Se quem reage ao evento são workers do mesmo serviço, sobre o mesmo banco, uma tabela de tarefas gravada na mesma transação já é a outbox e a fila ao mesmo tempo. Custo adicional: zero.
+
+**O mais simples: outbox com relé por polling, na mesma base.** Uma tabela, um índice parcial e um relé ativo com outro de reserva, nas instâncias que você já tem. Por evento, um `INSERT` e um `UPDATE` a mais: a 12 por segundo, invisível; a 120 no pico, pouco para um PostgreSQL comum, mas meça no seu. Guardar sete dias de eventos publicados ocupa uns 7 GB (1 milhão por dia × 1 KB × 7 dias), uns 15 GB com índices e sobrecarga: de US$ 1 a US$ 2 por mês a US$ 0,115 por GB-mês (disco gp3 do RDS for PostgreSQL em uma zona só; em Multi-AZ, US$ 0,23, o dobro). Centavos diante do resto. O custo real é pequeno e concreto: escrever o relé direito (ordem, lock de líder, evento venenoso), uma rotina de partições e dois alarmes, idade do pendente mais antigo e relé sem líder.
+
+**O degrau do meio: o Debezium Server** (descrito acima) num contêiner, quando o broker não é Kafka. Custo de máquina pequeno; custo de operação igual ao do CDC abaixo, porque o slot é o mesmo.
+
+**A opção de escala: Debezium no Kafka Connect.** No MSK Connect, a [mesma página de preços](https://aws.amazon.com/msk/pricing/) cobra US$ 0,11 por MCU-hora (a unidade de capacidade, com 1 vCPU e 4 GB de memória), por segundo. Um conector com 1 MCU o mês inteiro custa uns US$ 80 (730 horas × US$ 0,11); com 2 MCU, uns US$ 160. Se o Kafka ainda não existe, some o cluster: três brokers `kafka.m7g.large` a US$ 0,204 por hora dão perto de US$ 450 por mês só em máquinas, a mesma conta dos artigos anteriores. Algo entre US$ 530 e US$ 610 por mês antes de disco e transferência, para um fluxo que o polling resolveria por menos de um dólar. O custo maior não está na fatura: está em quem entende slots, heartbeat e failover às três da manhã. O relato da SeatGeek é franco sobre isso na seção de lições: desenvolvimento e manutenção dão trabalho de verdade, e a operação depende muito de observabilidade.
+
+**Os sinais de troca:**
+
+- **Do polling para o CDC:** a consulta do relé aparece entre as mais frequentes do primário; o atraso do polling passou do que os consumidores toleram; vários serviços estão escrevendo cada um o seu relé; ou o Kafka Connect já existe e tem quem o opere.
+- **De um relé para vários:** o relé ativo não dá conta do pico mesmo confirmando por lote.
+- **E o sinal para descer:** um conector Debezium operado por um time que não sabe responder quanto WAL o slot está retendo agora. Para 12 eventos por segundo, o polling bem feito é mais seguro que o CDC mal vigiado.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de um serviço que publica eventos, eu faria cinco perguntas, nesta ordem.
+
+**Aponte no código as duas escritas.** Onde o dado é confirmado e onde o evento sai. Se são duas chamadas a dois sistemas, pergunte qual das quatro janelas o time aceitou de propósito. Quase sempre, nenhuma: ninguém escolheu.
+
+**O evento é montado com o estado do commit?** O `payload` e o `event_id` nascem dentro da transação, com a `version` do agregado. Se o evento é montado depois, relendo o banco, a outbox está pela metade.
+
+**Quem garante a ordem por agregado, do commit até a partição?** O lock do agregado antes do `INSERT` na outbox, um relé por agregado (líder único ou buckets), a chave da mensagem igual ao `aggregate_id`, e a versão no evento como última defesa.
+
+**Os consumidores aguentam o mesmo evento duas vezes?** Se algum ainda não é idempotente, ele é o trabalho mais urgente, antes de qualquer relé.
+
+**Como saber que o relé está saudável, e quem é avisado?** Idade do pendente mais antigo, WAL retido pelo slot em bytes, `safe_wal_size` (quando há limite), relé sem líder, eventos com falha. E um dono: o relé não é do time de plataforma nem do time do produto por omissão; é de alguém, por escrito.
+
+Nas entrevistas que conduzo, um padrão se repete: o candidato chega direto à peça mais pesada (CDC, Debezium, Kafka) sem buscar antes a solução mais simples e sem voltar ao fim para conferir se o problema foi resolvido. Aqui, as duas coisas cabem numa verificação: derrube o processo entre as duas escritas, derrube o relé entre publicar e marcar, e veja o que chega ao consumidor. A outbox não elimina o problema de dois sistemas; ela o move para um lugar onde dá para ver, medir e consertar, desde que alguém esteja olhando.
+
+## Para aprofundar
+
+- [Pattern: Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html) e [Pattern: Polling publisher](https://microservices.io/patterns/data/polling-publisher.html), Chris Richardson. A definição canônica, com as consequências (duplicatas e ordem entre instâncias) escritas no próprio padrão.
+- [Transactionally Staged Job Drains in Postgres](https://brandur.org/job-drain), Brandur Leach, 2017. As janelas antes e depois do commit explicadas com jobs, e um relé de um processo só, em poucas linhas de código.
+- [Reliable Microservices Data Exchange With the Outbox Pattern](https://debezium.io/blog/2019/02/19/reliable-microservices-data-exchange-with-the-outbox-pattern/), Gunnar Morling, 2019. A outbox com CDC, o truque de inserir e apagar na mesma transação e a chave por agregado.
+- [Outbox Event Router](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html), Debezium. As colunas, o roteamento e a chave, na documentação de referência.
+- [Contributing to Debezium: Fixing Logical Replication at Scale](https://engineering.zalando.com/posts/2025/12/contributing-to-debezium.html), Conor Gallagher (Zalando), 2025. O WAL que cresce em bancos quietos e a briga entre offset e slot, contados por quem opera centenas de streams.
+- [The Transactional Outbox Pattern](https://chairnerd.seatgeek.com/transactional-outbox-pattern), Sab Natarajan e Bosco Han (SeatGeek), 2025. Outbox sem tabela, com `pg_logical_emit_message`, e as lições de operação.
+- [Logical Decoding Concepts](https://www.postgresql.org/docs/current/logicaldecoding-explanation.html) e [pg_replication_slots](https://www.postgresql.org/docs/current/view-pg-replication-slots.html), PostgreSQL. O que um slot retém, quando ele repete mudanças e como saber se está perto de se perder.
+- [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/), nesta série. O outro lado deste artigo: o consumidor que torna a duplicata da outbox inofensiva.

@@ -38,6 +38,7 @@ items:
   - title: 'Publicar sem perder: dual write, Outbox e CDC'
     level: Staff
     summary: Gravar no banco e publicar na fila sem perder nem inventar eventos.
+    slug: outbox-e-cdc
   - title: SQS, SNS e EventBridge
     level: S+
     summary: Os blocos da AWS, seus limites e as combinações que aparecem em produção.
