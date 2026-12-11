@@ -33,6 +33,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - `AGENTS.md` e `CLAUDE.md` com o contexto do projeto para agentes de IA.
 
 ### Changed
+- Texto dos posts justificado, estilo livro, com hifenização em pt-BR (links e código não são hifenizados); no celular fica alinhado à esquerda, porque a coluna estreita abriria buracos entre as palavras.
 - Roteiro da série Mensageria: sai o item "Redis como fila", já coberto por "Filas no Redis" na série Redis.
 - `ui/StepDiagram`: elemento só com `data-to` passa a valer do passo 1 até o passo indicado (antes nunca sumia).
 - `ui/StepDiagram`: ao avançar ou voltar, o leitor de tela ouve o número e o texto do passo (antes só o contador era anunciado).
