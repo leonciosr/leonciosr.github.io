@@ -54,6 +54,7 @@ items:
   - title: Redis, Valkey ou outro em 2026
     level: Staff
     summary: Licenças, forks e serviços gerenciados na hora de escolher.
+    slug: redis-valkey-ou-outro-em-2026
 ---
 
 O Redis costuma entrar no sistema como cache e ficar como peça de coordenação: contadores, filas, locks, limites de taxa, reservas. Esta série mostra por que ele é tão bom nisso, onde estão as arestas e como decidir quando ele basta e quando não.
