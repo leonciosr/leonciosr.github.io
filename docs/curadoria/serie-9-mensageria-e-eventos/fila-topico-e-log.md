@@ -1,0 +1,42 @@
+# Dossiê: Fila, tópico e log
+
+Artigo: `src/content/blog/fila-topico-e-log.mdx` (série 9, nível S). Complementa `00-referencias.md`. Pesquisa em 11 de dezembro de 2026; números de produto e preços valem para essa data.
+
+Selos conforme `docs/curadoria/README.md`. Leitura feita por ferramenta que extrai o texto e responde perguntas; trechos citados entre aspas no artigo foram conferidos no texto extraído.
+
+## Fontes
+
+| Tema | Fonte | O que diz | Selo |
+|---|---|---|---|
+| Fila: visibilidade | [SQS visibility timeout](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html), AWS | Receber não apaga; padrão 30 s; `ChangeMessageVisibility`; máximo de 12 h desde o primeiro recebimento, e estender não zera; pelo menos uma vez, sem garantia contra entrega dupla nem dentro do prazo. | Lido |
+| Fila: ack | [AMQP 0-9-1 Model Explained](https://www.rabbitmq.com/tutorials/amqp-concepts), RabbitMQ | Com ack explícito, o broker só remove a mensagem ao receber a confirmação. Fanout copia para todas as filas ligadas. Mensagem sem rota é descartada ou devolvida, conforme o publicador. | Lido |
+| Fila no Redis | [LMOVE](https://redis.io/docs/latest/commands/lmove/), Redis | Fila com `RPOP`/`BRPOP` não é confiável (perde se o consumidor cair após receber); padrão de lista "em processamento" com `LMOVE`/`BLMOVE` + `LREM` + vigia. | Lido |
+| Fila no banco | [SELECT, cláusula de travamento](https://www.postgresql.org/docs/current/sql-select.html), PostgreSQL | `SKIP LOCKED` dá visão inconsistente, inadequada para uso geral, útil para vários consumidores de uma tabela usada como fila. | Lido |
+| Fila em memória que travou | [Scaling Slack's Job Queue](https://slack.engineering/scaling-slacks-job-queue/), Slack, 2017 | Banco lento → acúmulo → Redis no limite de memória → nem enfileira nem desenfileira; Kafka na frente; 1,4 bi jobs/dia, pico 33 mil/s. | Lido |
+| Pub/sub | [Publish-Subscribe Channel](https://www.enterpriseintegrationpatterns.com/patterns/messaging/PublishSubscribeChannel.html), Hohpe e Woolf | Uma cópia para cada receptor. | Lido |
+| Assinante durável | [Durable Subscriber](https://www.enterpriseintegrationpatterns.com/patterns/messaging/DurableSubscription.html), Hohpe e Woolf | O sistema guarda o publicado enquanto o assinante está desconectado. | Lido |
+| Redis Pub/Sub | [Redis Pub/Sub](https://redis.io/docs/latest/develop/pubsub/), Redis | No máximo uma vez; mensagem não tratada (erro, desconexão) se perde para sempre. | Lido |
+| SNS: novas tentativas | [SNS message delivery retries](https://docs.aws.amazon.com/sns/latest/dg/sns-message-delivery-retries.html), AWS | Esgotada a política, descarta, a menos que haja DLQ; HTTP/S com teto de 3.600 s no total. | Lido |
+| SNS: arquivo e replay | [Message archiving for FIFO topic owners](https://docs.aws.amazon.com/sns/latest/dg/message-archiving-and-replay-topic-owner.html), AWS | Só tópicos FIFO A2A; 1 a 365 dias; `BeginningArchiveTime`. | Lido |
+| Google Pub/Sub | [Subscription overview](https://docs.cloud.google.com/pubsub/docs/subscription-overview) e [subscription message retention](https://docs.cloud.google.com/pubsub/docs/subscription-message-retention), Google Cloud | Só mensagens publicadas após a criação da assinatura; não confirmadas por 7 dias (10 min a 31 dias); confirmadas descartadas por padrão; com retenção no tópico, vale o maior prazo. | Lido |
+| Log | [The Log](https://web.archive.org/web/20201230153448/https://engineering.linkedin.com/distributed-systems/log-what-every-software-engineer-should-know-about-real-time-datas-unifying) (cópia do Internet Archive; a URL original dá 404), Jay Kreps, 16 dez. 2013 | "Perhaps the simplest possible storage abstraction": sequência só de acréscimo, totalmente ordenada por tempo. | Lido (arquivo), conferido na revisão; parafraseado com o "talvez" |
+| Log no Kafka | [Kafka 4.2 Design](https://kafka.apache.org/42/design/design/) | Posição = um inteiro por partição; rebobinar "violates the common contract of a queue…"; partição lida por exatamente um consumidor de cada grupo. | Lido (seção de posição do consumidor) |
+| Kafka: retenção | [Introdução](https://kafka.apache.org/42/getting-started/introduction/) e [broker configs](https://kafka.apache.org/42/configuration/broker-configs/), Apache Kafka 4.2 | Eventos não são apagados após o consumo; `log.retention.hours` = 168. | Lido |
+| Kafka: offset perdido | [Consumer configs](https://kafka.apache.org/42/configuration/consumer-configs/), Apache Kafka 4.2 | `auto.offset.reset` vale quando não há offset ou ele não existe mais; padrão `latest`. | Lido |
+| Share groups | [Anúncio do Kafka 4.2.0](https://kafka.apache.org/blog/2026/02/17/apache-kafka-4.2.0-release-announcement/), fev. 2026 | "Kafka Queues (Share Groups) is now production-ready." | Lido |
+| Share groups: 4.2.1 | [Notas de atualização da 4.2](https://kafka.apache.org/42/getting-started/upgrade/), Apache Kafka | 4.2.1 "Includes a fix for a critical deadlock in the KIP-932 Share Group path (KAFKA-20505)"; com menos de 3 brokers é preciso baixar a replicação do tópico de estado dos share groups. | Lido |
+| Offsets do grupo | Broker configs 4.2 (`offsets.retention.minutes`) | Padrão 10.080 min (7 dias): offsets de grupo sem membros são descartados. | Lido na revisão |
+| Kafka como fila | [Consumer Proxy](https://www.uber.com/blog/kafka-async-queuing-with-consumer-proxy/), Uber, 2021 | ~1.000 partições para 1.000 eventos/s com chamadas de 1 s; bloqueio na cabeça da partição; proxy com ack fora de ordem e DLQ. | Lido |
+| RabbitMQ Streams | [Streams](https://www.rabbitmq.com/docs/streams), RabbitMQ | Log só de acréscimo relido até expirar; offset inicial escolhido pelo consumidor; retenção por idade/tamanho, senão cresce até o disco acabar. | Lido |
+| Redis Streams | [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/), Redis | Dentro do grupo, cada mensagem a um consumidor diferente; vários grupos por stream; corte por `MAXLEN`/`MINID`, sem opção por prazo. | Lido (seção de persistência não localizada no texto extraído) |
+| Kinesis: retenção | [Change the data retention period](https://docs.aws.amazon.com/streams/latest/dev/kinesis-extended-retention.html), AWS | 24 h padrão, até 365 dias, cobrança extra acima de 24 h. | Lido |
+| Kinesis: leitura | [Enhanced fan-out](https://docs.aws.amazon.com/streams/latest/dev/enhanced-consumers.html), AWS | Compartilhado: 2 MB/s por shard somando todos; enhanced fan-out: 2 MB/s por consumidor por shard. | Lido |
+| Kinesis: filas | [Consume records with a queue](https://docs.aws.amazon.com/streams/latest/dev/queues-overview.html), AWS | Só sob demanda; sem lease de shard; pelo menos uma vez; ordem não garantida; registros ficam no stream, estado de entrega por fila. | Lido. Data de lançamento (17 nov. 2026) só em fonte secundária: **Não lido** o anúncio oficial |
+| Preços AWS | Arquivos de oferta da API de preços da AWS (us-east-1, publicados em 7 a 10 dez. 2026) e páginas de preço de [SQS](https://aws.amazon.com/sqs/pricing/), [SNS](https://aws.amazon.com/sns/pricing/), [Kinesis](https://aws.amazon.com/kinesis/data-streams/pricing/) e [MSK](https://aws.amazon.com/msk/pricing/) | SQS Standard US$ 0,40/milhão (FIFO 0,50); 64 KB por requisição; SNS publicação 0,50/milhão, entrega a SQS sem custo; Kinesis sob demanda 0,08/GB gravado, 0,04/h de stream, 0,04/GB lido; MSK `kafka.m7g.large` 0,204/h, disco 0,10/GB-mês. | Lido |
+
+## Análise crítica
+
+- **O rótulo do produto não diz o modelo.** Kafka tem fila (share groups), RabbitMQ e Redis têm log (Streams), SNS ganhou replay e Kinesis ganhou filas. **Análise própria:** o artigo ensina pelas duas perguntas (quem recebe, o que sobra depois de lida) e trata os produtos como implementações.
+- **Tópico durável é, na prática, uma fila por assinante.** SNS+SQS, exchange+filas e assinaturas do Pub/Sub seguem o mesmo desenho. **Análise própria:** a diferença de custo entre tópico com filas (cópia por assinante) e log (uma cópia, N leituras) só pesa em volume alto ou com muitos assinantes; no cenário de 100 msg/s, tudo é barato e o que decide é operação.
+- **As falhas silenciosas são as piores:** `auto.offset.reset=latest` pulando dados após retenção curta, SNS descartando sem DLQ, exchange sem fila ligada. Todas documentadas pelos próprios fornecedores.
+- **Kreps:** a URL original saiu do ar; o artigo aponta a cópia do Internet Archive.

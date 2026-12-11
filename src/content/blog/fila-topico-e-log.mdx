@@ -1,0 +1,346 @@
+---
+title: 'Fila, tópico e log'
+description: 'Três modelos que viram a mesma seta no diagrama e se comportam de forma oposta em produção: quem recebe cada mensagem, o que acontece com ela depois de lida e quanto custa guardá-la. Com SQS, SNS, RabbitMQ, Kafka, Redis, Google Pub/Sub e Kinesis no lugar certo.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'System Design']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma transportadora de porte médio. O serviço de rastreamento publica uma mensagem a cada pacote que sai para entrega, e um *worker* (um processo que fica consumindo trabalho em segundo plano) manda um SMS ao destinatário avisando que o pacote chega hoje. No diagrama de arquitetura, uma caixa, uma seta, outra caixa. Funciona há um ano.
+
+Aí chegam três pedidos de mudança, um por trimestre, todos hipotéticos e todos comuns.
+
+O time de dados quer as mesmas saídas para entrega num painel de operação. Alguém sobe um segundo consumidor apontando para a mesma fila. Na semana seguinte, o painel mostra metade das entregas do dia, e o suporte recebe reclamação de destinatários que não receberam o SMS: cada mensagem foi para um dos dois consumidores, nunca para os dois.
+
+O time troca a fila por um canal de publicação e assinatura, em que todo assinante recebe tudo. O painel volta ao normal até o dia em que o serviço de dados fica dez minutos fora do ar durante um deploy. As saídas desses dez minutos nunca chegam ao painel e ninguém sabe dizer quais foram.
+
+Por fim, aparece um erro no cálculo do repasse aos entregadores, que também lia essas mensagens. A correção é simples; o problema é que seria preciso reprocessar as saídas das últimas duas semanas, e elas não existem em lugar nenhum fora do banco do serviço de rastreamento.
+
+Nos três casos o diagrama estava certo, e foi isso que enganou o time: a seta desenhada era a mesma, mas o contrato por trás dela era outro. **Fila, tópico e log não são marcas nem produtos. São respostas diferentes a duas perguntas que a seta esconde: quantos leitores independentes cada mensagem tem, e se ela continua existindo depois de lida.** Quem responde às duas antes de escolher o produto evita os três incidentes acima. Quem escolhe o produto primeiro descobre as respostas em produção.
+
+## As duas perguntas que a seta esconde
+
+A primeira pergunta é **quem mais recebe esta mensagem**. Existem duas respostas possíveis, e elas são opostas. Ou a mensagem é trabalho a ser feito e deve ir para um único executor (se dois consumidores mandarem o mesmo SMS, é defeito), ou ela é um fato que interessa a várias partes e cada uma deve receber o seu exemplar (se o painel recebe metade das entregas, é defeito).
+
+A segunda pergunta é **o que acontece com a mensagem depois que alguém a lê**. Ela pode ser apagada, pode simplesmente nunca ter sido guardada, ou pode continuar lá, disponível para quem quiser ler de novo, até um prazo de retenção.
+
+Dessas duas respostas sai uma terceira característica, menos visível e decisiva na operação: **quem guarda o "onde eu parei"**. Numa fila, o servidor de mensageria (o *broker*) acompanha cada mensagem: entregue, em processamento, confirmada. Num log, o servidor só guarda as mensagens em ordem, e cada leitor guarda um número, a posição de leitura (o *offset*). Essa diferença parece detalhe de implementação; ela decide quanto custa ter um consumidor novo, o que dá para reprocessar e como você mede atraso.
+
+Com isso, os três modelos ficam assim:
+
+| Modelo | Quem recebe | Depois de lida | Quem guarda a posição |
+|---|---|---|---|
+| Fila | Um consumidor por mensagem | Apagada quando confirmada | O broker, mensagem a mensagem |
+| Tópico (canal pub/sub) | Todos os assinantes presentes, cada um com sua cópia | Esquecida (ou guardada numa fila por assinante) | O broker, por assinante, quando há fila por trás |
+| Log | Todos os leitores, cada um no seu ritmo | Continua lá até a retenção | O leitor, com um offset |
+
+## Fila: cada mensagem tem um dono
+
+Uma fila entrega cada mensagem a um consumidor. Vários consumidores ligados à mesma fila disputam as mensagens (o padrão tem até nome, *competing consumers*, consumidores concorrentes), e é assim que se ganha paralelismo: para processar mais rápido, sobe mais uma instância do worker.
+
+O detalhe que separa uma fila de verdade de uma lista compartilhada é o que acontece entre receber e terminar. No [Amazon SQS](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html), receber não apaga: a mensagem fica invisível para os outros consumidores durante o tempo de visibilidade (*visibility timeout*), 30 segundos por padrão. Se o consumidor apaga a mensagem com `DeleteMessage` dentro desse prazo, ela some. Se ele morre, trava ou demora demais, a mensagem reaparece e outro consumidor a pega. Dá para estender o prazo durante o processamento com `ChangeMessageVisibility`, até o limite de 12 horas contadas desde o primeiro recebimento. O RabbitMQ segue a mesma ideia com outro nome: com confirmação explícita, [o broker só remove a mensagem da fila quando recebe o *ack*](https://www.rabbitmq.com/tutorials/amqp-concepts) (a confirmação) do consumidor.
+
+Esse mecanismo compra uma garantia e cobra outra. A garantia: consumidor que cai não perde mensagem. A cobrança: a mesma mensagem pode ser processada duas vezes, porque o consumidor pode ter feito o trabalho e caído antes de confirmar. A própria documentação do SQS avisa que, pelo modelo de entrega *at-least-once* (pelo menos uma vez), não há garantia de que a mensagem não seja entregue mais de uma vez nem mesmo dentro do tempo de visibilidade. Fila confiável e consumidor idempotente (que pode receber a mesma mensagem duas vezes sem efeito duplicado) andam juntos; o assunto tem artigo próprio nesta série.
+
+Repare também no que a fila não oferece por desenho. Com vários consumidores, a ordem de processamento se perde (a menos que a fila ordene por grupo de mensagens, como a FIFO do SQS, ao custo de não paralelizar dentro do grupo): o 43 pode terminar antes do 42 porque caiu num consumidor mais rápido. E, uma vez confirmada, a mensagem não existe mais. Ninguém relê uma fila.
+
+A forma mais crua de fila mostra bem o que o ack resolve. Uma lista no Redis, com `LPUSH` de um lado e `BRPOP` do outro, é uma fila sem confirmação: o elemento sai da lista no momento em que é lido. A [documentação do `LMOVE`](https://redis.io/docs/latest/commands/lmove/) diz isso com todas as letras: essa fila não é confiável, porque a mensagem se perde se o consumidor cair logo depois de recebê-la. A solução que ela propõe é reconstruir o ack à mão: mover a mensagem para uma lista "em processamento", removê-la de lá ao terminar e ter um processo vigiando itens que ficam tempo demais nela. Ou seja, o tempo de visibilidade do SQS, escrito por você.
+
+E existe a fila que você provavelmente já tem: uma tabela no banco. No PostgreSQL, `SELECT ... FOR UPDATE SKIP LOCKED` faz cada consumidor pular as linhas que outro já travou; a [documentação](https://www.postgresql.org/docs/current/sql-select.html) diz que pular linhas travadas dá uma visão inconsistente dos dados, inadequada para uso geral, mas útil para evitar disputa de trava entre vários consumidores de uma tabela usada como fila. Para volumes modestos, é uma fila transacional (o trabalho entra na mesma transação que o dado que o gerou) sem nenhuma peça nova.
+
+Um caso público mostra onde a fila em memória cobra a conta. O Slack contou em 2017 [como a fila de jobs, construída sobre Redis, travou](https://slack.engineering/scaling-slacks-job-queue/): uma contenção de recursos na camada de banco atrasou a execução dos jobs, o acúmulo levou o Redis ao limite de memória configurado e, sem memória, não dava para enfileirar nem para desenfileirar, porque retirar também precisava de memória livre. A fila ficou presa mesmo depois de o banco se recuperar. A correção não foi trocar o Redis, foi pôr um Kafka na frente dele, como armazenamento durável do acúmulo, com um serviço repassando os jobs ao Redis no ritmo que ele aguenta. O sistema chegou a mais de 1,4 bilhão de jobs nos dias de pico, com picos de 33 mil por segundo. A lição que levo daí: numa fila, o acúmulo é o cenário de falha mais provável, então a pergunta certa é onde ele vai morar quando acontecer.
+
+## Tópico: cada assinante recebe sua cópia
+
+Num canal de publicação e assinatura (*publish-subscribe*, ou *pub/sub*), o produtor publica num tópico sem saber quem está ouvindo, e o canal [entrega uma cópia a cada assinante](https://www.enterpriseintegrationpatterns.com/patterns/messaging/PublishSubscribeChannel.html), na definição clássica de Hohpe e Woolf. É o modelo natural para fatos: "pacote saiu para entrega" interessa ao SMS, ao painel, ao repasse dos entregadores e ao atendimento, e cada um deles precisa de todas as mensagens.
+
+A pergunta que separa os tópicos entre si é: **cópia para quem estava ouvindo quando?** Na forma mais pura, a resposta é "para quem estava conectado no instante da publicação". O [Pub/Sub do Redis](https://redis.io/docs/latest/develop/pubsub/) é assim e diz isso claramente: entrega no máximo uma vez (*at-most-once*); se o assinante não consegue tratar a mensagem, por erro ou por queda de rede, ela está perdida para sempre. Serve para o que é efêmero, como avisar telas abertas de que algo mudou. Para as saídas para entrega do exemplo, é o segundo incidente da introdução.
+
+O remédio também tem nome no catálogo de padrões: [assinante durável](https://www.enterpriseintegrationpatterns.com/patterns/messaging/DurableSubscription.html) (*durable subscriber*), em que o sistema de mensageria guarda o que foi publicado enquanto o assinante estava desconectado. Na prática, quase sempre isso é implementado do mesmo jeito: **um tópico na frente e uma fila por assinante atrás**.
+
+- Na AWS, um tópico do SNS com uma fila do SQS assinando para cada consumidor. O SNS sozinho tenta entregar e desiste: esgotada a política de novas tentativas, [descarta a mensagem](https://docs.aws.amazon.com/sns/latest/dg/sns-message-delivery-retries.html), a menos que haja uma fila de mensagens mortas (*dead-letter queue*, ou DLQ) ligada à assinatura. A política depende do tipo de destino: para filas SQS e funções Lambda ela é longa (100.015 tentativas ao longo de 23 dias); para destinos HTTP/S, que aceitam política própria, o tempo total não passa de 3.600 segundos. As novas tentativas cobrem erros do lado do destino, como indisponibilidade; no par SNS+SQS, perder mensagem por esgotar tentativas é raro, e o risco mais comum é configuração errada da assinatura.
+- No RabbitMQ, uma *exchange* (o ponto de entrada do broker, que decide para quais filas a mensagem vai) do tipo *fanout* [copia cada mensagem para todas as filas ligadas a ela](https://www.rabbitmq.com/tutorials/amqp-concepts). Mensagem que não encontra fila nenhuma é descartada ou devolvida ao produtor, conforme o que ele pediu ao publicar.
+- No Google Cloud Pub/Sub, a separação já vem no produto: o tópico recebe, e cada assinatura (*subscription*) é a fila daquele consumidor. Os consumidores de uma mesma assinatura dividem as mensagens entre si, como numa fila; assinaturas diferentes recebem cada uma a sua cópia. Mensagens não confirmadas [ficam 7 dias por padrão](https://docs.cloud.google.com/pubsub/docs/subscription-message-retention), configuráveis de 10 minutos a 31 dias, e as confirmadas são descartadas na hora, por padrão.
+
+Esse arranjo resolve o assinante que cai, e é o desenho de fan-out (espalhar uma mensagem para vários destinos) mais comum em produção, por bons motivos. Mas ele deixa dois buracos que só aparecem com o tempo.
+
+O primeiro é o **assinante novo**. A fila dele nasce vazia. No Google Pub/Sub, por exemplo, [só as mensagens publicadas depois da criação da assinatura](https://docs.cloud.google.com/pubsub/docs/subscription-overview) ficam disponíveis para ela. O serviço de repasse que chega no mês sete não tem como ver as entregas dos meses um a seis pelo tópico; alguém vai ter de exportar do banco e montar uma carga à parte.
+
+O segundo é o **custo proporcional aos assinantes**. Cada fila guarda a sua cópia e cobra suas próprias operações. Com dois assinantes, é o dobro de armazenamento e de requisições de leitura; com dez, dez vezes. Em volumes baixos isso não importa; em volumes altos, é uma das razões pelas quais o log existe.
+
+Os produtos também estão borrando essa fronteira. Os tópicos FIFO do SNS entre aplicações (A2A) ganharam [arquivamento e replay](https://docs.aws.amazon.com/sns/latest/dg/message-archiving-and-replay-topic-owner.html): o tópico guarda uma cópia de tudo por 1 a 365 dias e permite que uma assinatura peça para receber de novo a partir de um momento. O Google Pub/Sub tem retenção no próprio tópico, que permite a uma assinatura voltar no tempo. É o tópico pegando emprestada a principal propriedade do log.
+
+## Log: a mensagem fica, quem anda é o leitor
+
+O log, no sentido que Jay Kreps popularizou em [The Log](https://web.archive.org/web/20201230153448/https://engineering.linkedin.com/distributed-systems/log-what-every-software-engineer-should-know-about-real-time-datas-unifying) (2013), texto que explica a motivação do Kafka, é, segundo ele, talvez a abstração de armazenamento mais simples possível: uma sequência de registros em que só se acrescenta no fim, totalmente ordenada por tempo. Ler não muda nada no log. Quem muda é o leitor.
+
+A [documentação de design do Kafka](https://kafka.apache.org/42/design/design/) explica a diferença melhor do que qualquer analogia. A maioria dos sistemas de mensageria guarda no broker quais mensagens já foram consumidas, para poder apagá-las logo e manter os dados pequenos. Antes, um aviso de vocabulário. No Kafka, cada log de um assunto se chama tópico, mas é um log, não o canal de pub/sub da seção anterior: ninguém recebe uma cópia, todos leem o mesmo registro guardado. E esse log é dividido em partições, cada uma um log independente, que podem ficar em servidores diferentes; é assim que ele cresce além de uma máquina, e é por isso que a ordem só é garantida dentro de cada partição. A posição de um consumidor em cada partição é só um número inteiro, o offset da próxima mensagem a ler. E esse número pode andar para trás: o consumidor pode voltar a um offset antigo e reler os dados, o que, nas palavras da própria documentação, "violates the common contract of a queue, but turns out to be an essential feature for many consumers" (viola o contrato comum de uma fila, mas se revela essencial para muitos consumidores).
+
+Daí saem as três propriedades que fazem alguém escolher um log:
+
+**Leitores independentes de graça.** Um consumidor novo não precisa de fila nova nem de cópia nova; ele começa a ler o mesmo log, do início ou do ponto que quiser. No Kafka, cada aplicação forma um grupo de consumidores (*consumer group*) e guarda seus próprios offsets; dez aplicações leem o mesmo dado armazenado uma vez.
+
+**Replay.** Corrigiu um bug? Volte o offset e reprocesse. Subiu um serviço novo? Leia o histórico inteiro que ainda estiver retido. É o terceiro incidente da introdução resolvido por construção.
+
+**Ordem.** Dentro de uma partição, todo leitor vê as mensagens na mesma ordem em que foram gravadas.
+
+O preço é o lado espelhado de cada uma.
+
+A retenção vira decisão sua. O Kafka [não apaga um evento por ele ter sido consumido](https://kafka.apache.org/42/getting-started/introduction/); apaga por prazo ou tamanho, e o prazo padrão do broker (`log.retention.hours`) é de [168 horas](https://kafka.apache.org/42/configuration/broker-configs/), sete dias. O Kinesis Data Streams guarda [24 horas por padrão e até 365 dias](https://docs.aws.amazon.com/streams/latest/dev/kinesis-extended-retention.html), com cobrança extra acima de 24 horas. Retenção é ao mesmo tempo a sua janela de replay e a sua conta de disco.
+
+A ordem custa paralelismo. Dentro de um grupo de consumidores do Kafka, cada partição é lida por exatamente um consumidor de cada vez. Mais consumidores do que partições significa consumidores parados. A Uber descreveu em 2021 [o que isso faz quando se usa Kafka como fila de trabalho](https://www.uber.com/blog/kafka-async-queuing-with-consumer-proxy/): para processar mil eventos por segundo com chamadas que levam um segundo cada, seriam necessárias cerca de mil partições; e uma mensagem lenta ou venenosa (a que sempre falha) segura tudo o que vem atrás dela na mesma partição. A resposta deles foi um proxy que lê do Kafka e entrega mensagem a mensagem aos serviços, com confirmação fora de ordem e DLQ: uma fila construída em cima do log.
+
+A posição vira responsabilidade do consumidor. Ele precisa gravar o offset no momento certo (antes ou depois de processar muda a garantia de entrega, assunto de outro artigo desta série), e precisa existir alguém medindo a distância entre o fim do log e o offset de cada grupo, o atraso (*consumer lag*). Num log, mensagem não lida não fica "na fila" chamando atenção; ela só fica para trás.
+
+### O log também virou fila
+
+A Uber resolveu à mão um problema que o próprio Kafka passou a resolver. Os *share groups* (KIP-932, "Queues for Kafka") permitem que vários consumidores leiam a mesma partição, com confirmação por mensagem, trava com prazo e limite de entregas: semântica de fila sobre o log. O anúncio do Kafka 4.2, em fevereiro de 2026, declara que [Kafka Queues (Share Groups) "is now production-ready"](https://kafka.apache.org/blog/2026/02/17/apache-kafka-4.2.0-release-announcement/). As [notas da 4.2.1](https://kafka.apache.org/42/getting-started/upgrade/) trazem a correção de um deadlock crítico no caminho dos share groups (KAFKA-20505), então, na minha leitura, a versão mínima aceitável é a 4.2.1. A troca é a esperada: mais consumidores que partições, em troca da ordem, que deixa de ser garantida, principalmente nas reentregas.
+
+A AWS fez o mesmo movimento no Kinesis: [filas sobre um stream](https://docs.aws.amazon.com/streams/latest/dev/queues-overview.html) (só no modo sob demanda), em que cada instância consumidora recebe o próximo registro visível, sem dividir shards (as partições do Kinesis) entre instâncias. Os registros continuam no stream, cada fila tem o seu próprio estado de entrega, a entrega é pelo menos uma vez e a ordem de escrita não é garantida. A documentação recomenda a fila para processamento em que cada registro se resolve sozinho e a leitura direta do stream quando o processamento depende dos registros anteriores. É exatamente a distinção deste artigo, escrita pelo fornecedor.
+
+E o caminho inverso também existe. O RabbitMQ, conhecido como broker de filas, tem [streams](https://www.rabbitmq.com/docs/streams), que a documentação define como um log só de acréscimo que pode ser lido repetidamente até as mensagens expirarem. O consumidor escolhe de onde começar (do primeiro, do último, de um offset ou de um instante), e a retenção é por idade ou tamanho; sem limite configurado, o stream cresce até o disco acabar. No Redis, [Streams](https://redis.io/docs/latest/develop/data-types/streams/) são um log com grupos de consumidores: dentro de um grupo, cada mensagem vai para um consumidor diferente e fica pendente até o `XACK`; um mesmo stream pode ter vários grupos, cada um vendo todas as mensagens. Como o stream vive em memória (a persistência em disco do Redis é cópia, não espaço extra), o tamanho do histórico custa RAM. A retenção é por quantidade (`MAXLEN`) ou por ID mínimo (`MINID`); como o ID padrão começa com o relógio em milissegundos, dá para simular um prazo calculando o `MINID`, mas o corte é uma chamada sua, não uma política do servidor.
+
+A consequência prática: "Kafka é log, RabbitMQ é fila" envelheceu. O rótulo do produto diz qual modelo ele faz melhor e há mais tempo, não qual ele faz. A pergunta continua sendo o modelo de consumo que o seu caso pede.
+
+## A mesma mensagem nos três modelos
+
+O diagrama abaixo mostra duas mensagens (42 e 43, depois a 44) atravessando os três modelos, com dois consumidores em cada um. Na fila, A e B são duas instâncias do mesmo worker; no tópico e no log, podem ser dois serviços diferentes. Passe pelos quatro passos olhando uma linha de cada vez.
+
+<StepDiagram
+  caption="A mesma sequência de mensagens numa fila, num tópico sem fila durável e num log, com dois consumidores em cada modelo. No log, os traços A e B marcam o offset de cada consumidor."
+  steps={[
+    { title: 'O produtor publica', text: 'As mensagens 42 e 43 entram nos três modelos. No diagrama de arquitetura, as três linhas seriam a mesma seta.' },
+    { title: 'Entrega normal', text: 'Na fila, cada mensagem vai para um consumidor só: A fica com a 42 e B com a 43. No tópico, A e B recebem cada um a sua cópia. No log, as mensagens ficam onde estão e cada consumidor avança o próprio offset.' },
+    { title: 'B cai no meio do caminho', text: 'Na fila, B não confirmou a 43; vencido o tempo de visibilidade, ela reaparece e A a processa. No tópico sem fila durável, a 44, publicada enquanto B estava fora, nunca chega a ele. No log, B volta e continua do seu offset, lendo a 44.' },
+    { title: 'Uma semana depois, um bug', text: 'É preciso reprocessar. Na fila, o que foi confirmado foi apagado; no tópico, o que foi entregue foi esquecido. No log, A volta o offset e lê de novo, desde que a retenção ainda guarde os dados.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 660 380" role="img" aria-label="Três linhas comparam fila, tópico e log com dois consumidores, A e B. Na fila, a mensagem 42 vai para A e a 43 para B; quando B cai, a 43 volta à fila e vai para A; depois de confirmadas, as mensagens são apagadas. No tópico, A e B recebem cópias da 42 e da 43; a 44, publicada com B fora do ar, chega só a A e nada fica guardado. No log, as mensagens 40 a 44 ficam gravadas; cada consumidor tem seu offset; B volta e lê a 44 do ponto onde parou; uma semana depois, A volta o offset até a 42 e reprocessa.">
+    <defs>
+      <marker id="dg-arrow-ftl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    {[10, 135, 260].map((oy) => (
+      <g>
+        <rect class="dg-box" x="490" y={oy + 10} width="150" height="30" rx="6" />
+        <text class="dg-text" x="565" y={oy + 30} text-anchor="middle">Consumidor A</text>
+        <rect class="dg-box" x="490" y={oy + 55} width="150" height="30" rx="6" />
+        <text class="dg-text" x="565" y={oy + 75} text-anchor="middle">Consumidor B</text>
+      </g>
+    ))}
+
+    <text class="dg-text" x="10" y="45">Fila</text>
+    <text class="dg-text dg-text--soft" x="10" y="63">cada mensagem,</text>
+    <text class="dg-text dg-text--soft" x="10" y="79">um dono</text>
+    <rect class="dg-box" x="130" y="25" width="250" height="44" rx="6" />
+    <g data-from="1" data-to="1">
+      <rect class="dg-box dg-box--solid" x="140" y="32" width="44" height="30" rx="4" />
+      <text class="dg-text dg-text--on" x="162" y="52" text-anchor="middle">42</text>
+      <rect class="dg-box dg-box--solid" x="192" y="32" width="44" height="30" rx="4" />
+      <text class="dg-text dg-text--on" x="214" y="52" text-anchor="middle">43</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <path class="dg-line" d="M380 47 L486 35" marker-end="url(#dg-arrow-ftl)" />
+      <text class="dg-text dg-text--mono" x="430" y="34">42</text>
+      <path class="dg-line" d="M380 47 L486 80" marker-end="url(#dg-arrow-ftl)" />
+      <text class="dg-text dg-text--mono" x="436" y="80">43</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <rect class="dg-box dg-box--solid" x="140" y="32" width="44" height="30" rx="4" />
+      <text class="dg-text dg-text--on" x="162" y="52" text-anchor="middle">43</text>
+      <path class="dg-line dg-line--dashed" d="M380 47 L486 35" marker-end="url(#dg-arrow-ftl)" />
+      <text class="dg-text dg-text--mono" x="386" y="30">43 de novo</text>
+      <text class="dg-text dg-text--soft" x="130" y="117">B caiu sem confirmar: a 43 volta após o tempo de visibilidade e vai para A</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--soft" x="130" y="117">42 e 43 foram apagadas na confirmação: não há o que reler</text>
+    </g>
+
+    <text class="dg-text" x="10" y="170">Tópico</text>
+    <text class="dg-text dg-text--soft" x="10" y="188">cada assinante,</text>
+    <text class="dg-text dg-text--soft" x="10" y="204">uma cópia</text>
+    <rect class="dg-box" x="200" y="150" width="110" height="44" rx="6" />
+    <text class="dg-text" x="255" y="177" text-anchor="middle">tópico</text>
+    <g data-from="1" data-to="1">
+      <rect class="dg-box dg-box--solid" x="140" y="157" width="44" height="30" rx="4" />
+      <text class="dg-text dg-text--on" x="162" y="177" text-anchor="middle">42</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <path class="dg-line" d="M310 172 L486 160" marker-end="url(#dg-arrow-ftl)" />
+      <text class="dg-text dg-text--mono" x="390" y="160">42, 43</text>
+      <path class="dg-line" d="M310 172 L486 205" marker-end="url(#dg-arrow-ftl)" />
+      <text class="dg-text dg-text--mono" x="398" y="205">42, 43</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <path class="dg-line" d="M310 172 L486 160" marker-end="url(#dg-arrow-ftl)" />
+      <text class="dg-text dg-text--mono" x="390" y="160">44</text>
+      <rect class="dg-box dg-box--ghost" x="486" y="186" width="158" height="38" rx="8" />
+      <text class="dg-text dg-text--soft" x="130" y="242">B estava fora do ar: a 44 chegou só a A e se perdeu para B</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--soft" x="130" y="242">nada ficou guardado: não há o que reler</text>
+    </g>
+
+    <text class="dg-text" x="10" y="290">Log</text>
+    <text class="dg-text dg-text--soft" x="10" y="308">a mensagem fica,</text>
+    <text class="dg-text dg-text--soft" x="10" y="324">o leitor anda</text>
+    {[0, 1, 2, 3, 4, 5].map((i) => (
+      <rect class="dg-box dg-box--ghost" x={130 + i * 42} y="275" width="40" height="30" rx="4" />
+    ))}
+    {[0, 1].map((i) => (
+      <g>
+        <rect class="dg-box dg-box--solid" x={130 + i * 42} y="275" width="40" height="30" rx="4" />
+        <text class="dg-text dg-text--on" x={150 + i * 42} y="295" text-anchor="middle">{40 + i}</text>
+      </g>
+    ))}
+    {[2, 3].map((i) => (
+      <g data-from="1">
+        <rect class="dg-box dg-box--solid" x={130 + i * 42} y="275" width="40" height="30" rx="4" />
+        <text class="dg-text dg-text--on" x={150 + i * 42} y="295" text-anchor="middle">{40 + i}</text>
+      </g>
+    ))}
+    <g data-from="3">
+      <rect class="dg-box dg-box--solid" x="298" y="275" width="40" height="30" rx="4" />
+      <text class="dg-text dg-text--on" x="318" y="295" text-anchor="middle">44</text>
+    </g>
+
+    <g data-from="1" data-to="1">
+      <path class="dg-line dg-line--thick" d="M234 308 L234 322" />
+      <text class="dg-text dg-text--mono" x="234" y="336" text-anchor="middle">A</text>
+      <path class="dg-line dg-line--thick" d="M234 260 L234 272" />
+      <text class="dg-text dg-text--mono" x="246" y="270">B</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--thick" d="M318 308 L318 322" />
+      <text class="dg-text dg-text--mono" x="318" y="336" text-anchor="middle">A</text>
+      <path class="dg-line dg-line--thick" d="M318 260 L318 272" />
+      <text class="dg-text dg-text--mono" x="330" y="270">B</text>
+      <path class="dg-line" d="M382 290 L486 285" marker-end="url(#dg-arrow-ftl)" />
+      <text class="dg-text dg-text--mono" x="410" y="282">42, 43</text>
+      <path class="dg-line" d="M382 290 L486 330" marker-end="url(#dg-arrow-ftl)" />
+      <text class="dg-text dg-text--mono" x="418" y="328">42, 43</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--thick" d="M360 308 L360 322" />
+      <text class="dg-text dg-text--mono" x="360" y="336" text-anchor="middle">A</text>
+      <path class="dg-line dg-line--thick" d="M318 260 L318 272" />
+      <text class="dg-text dg-text--mono" x="330" y="270">B</text>
+      <path class="dg-line" d="M382 290 L486 285" marker-end="url(#dg-arrow-ftl)" />
+      <text class="dg-text dg-text--mono" x="420" y="282">44</text>
+      <path class="dg-line dg-line--dashed" d="M382 290 L486 330" marker-end="url(#dg-arrow-ftl)" />
+      <text class="dg-text dg-text--mono" x="392" y="345">44, ao voltar</text>
+      <text class="dg-text dg-text--soft" x="130" y="368">B continua do offset em que parou</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M234 308 L234 322" />
+      <text class="dg-text dg-text--mono" x="234" y="336" text-anchor="middle">A</text>
+      <path class="dg-line dg-line--thick" d="M360 260 L360 272" />
+      <text class="dg-text dg-text--mono" x="372" y="270">B</text>
+      <path class="dg-line" d="M382 290 L486 285" marker-end="url(#dg-arrow-ftl)" />
+      <text class="dg-text dg-text--mono" x="410" y="282">42 a 44</text>
+      <text class="dg-text dg-text--soft" x="130" y="368">A volta o offset e reprocessa, enquanto a retenção guardar</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O passo 3 tem uma sutileza que vale nomear. Na fila, a 43 foi processada duas vezes se B chegou a fazer o trabalho antes de cair. No log, se A voltar o offset no passo 4, vai processar 42, 43 e 44 de novo, com todos os efeitos colaterais: SMS, cobranças, chamadas a terceiros. Replay sem consumidor idempotente é um incidente agendado.
+
+## Onde cada produto mora
+
+Um mapa com o comportamento padrão de cada produto, conferido na documentação em dezembro de 2026. Detalhes de produto mudam; confira de novo antes de decidir.
+
+| Produto | Modelo | Quem guarda a posição | Depois de lida | Nuance que importa |
+|---|---|---|---|---|
+| Amazon SQS | Fila | Broker (tempo de visibilidade) | Apagada no `DeleteMessage` | Pelo menos uma vez; filas FIFO ordenam por grupo de mensagens |
+| Amazon SNS | Tópico | Ninguém | Entregue ou descartada | Durável só com SQS atrás; tópicos FIFO A2A arquivam e permitem replay |
+| RabbitMQ (fila) | Fila | Broker (ack) | Removida no ack | Mais detalhes no artigo de RabbitMQ desta série |
+| RabbitMQ (exchange fanout ou topic) | Tópico com filas | Broker, por fila ligada | Uma cópia por fila | Sem fila ligada, a mensagem é descartada ou devolvida |
+| RabbitMQ Streams | Log | Consumidor (ou o broker, com o plugin de streams) | Fica até a retenção | Sem limite configurado, cresce até o disco acabar |
+| Kafka (consumer group) | Log | Consumidor, offset por partição | Fica até a retenção (7 dias por padrão) | Paralelismo limitado ao número de partições |
+| Kafka (share group) | Fila sobre log | Broker, por registro | Fica no log | Declarado pronto na 4.2; use a 4.2.1 ou superior (corrige deadlock crítico); ordem não garantida |
+| Redis Lists | Fila | Ninguém | Removida ao ler | Sem ack; o `LMOVE` permite montar um à mão |
+| Redis Pub/Sub | Tópico efêmero | Ninguém | Nunca guardada | No máximo uma vez |
+| Redis Streams | Log com grupos | Grupo (último ID e pendentes) | Fica até o corte por tamanho ou ID | Em memória: retenção custa RAM |
+| Google Pub/Sub | Tópico com fila por assinatura | Assinatura (ack) | Descartada no ack, por padrão | 7 dias para não confirmadas; retenção no tópico permite voltar no tempo |
+| Kinesis Data Streams | Log | Consumidor (a biblioteca de consumo da AWS, KCL, guarda o checkpoint numa tabela do DynamoDB) | Fica até a retenção (24 h a 365 dias) | Leitura compartilhada de 2 MB/s por shard; filas sobre o stream no modo sob demanda |
+
+Duas linhas merecem atenção. No Kinesis, consumidores comuns [dividem entre si 2 MB/s de leitura por shard](https://docs.aws.amazon.com/streams/latest/dev/enhanced-consumers.html); ter "leitores independentes" não significa vazão independente, a menos que você pague pelo *enhanced fan-out*, que dá a cada consumidor registrado os seus próprios 2 MB/s por shard. E há um teto: 20 consumidores registrados por stream no modo sob demanda padrão, divididos com as filas sobre o stream. E no Redis Streams o log é real, mas a memória é o limite: guardar uma semana de histórico na RAM tem um preço que o disco do Kafka não tem.
+
+## Quando usar e quando evitar
+
+**Fila** quando a mensagem é trabalho: mandar um e-mail, gerar um PDF, processar um pagamento, redimensionar uma imagem. Um executor por tarefa, paralelismo subindo instâncias, mensagem que some quando o trabalho termina. Evite quando mais de um interessado precisa da mesma mensagem, quando a ordem entre mensagens importa e você tem mais de um consumidor, ou quando alguém vai querer reprocessar o passado.
+
+**Tópico com fila por assinante** quando a mensagem é um fato com alguns interessados conhecidos e cada um precisa de todos os fatos a partir de agora. É o fan-out mais simples de operar, e cada assinante ganha as propriedades de uma fila (ack, DLQ, paralelismo). Evite quando os assinantes mudam com frequência e cada novo precisa do histórico, ou quando o número de assinantes cresce a ponto de as cópias pesarem.
+
+**Tópico efêmero** (Redis Pub/Sub, tópico sem nada atrás) quando perder a mensagem não é problema porque a próxima a substitui: notificação de tela, invalidação de cache em que o pior caso é um dado velho por alguns segundos, sinal de presença. Evite para qualquer coisa que alguém vá contar, cobrar ou auditar.
+
+**Log** quando muitos consumidores independentes leem os mesmos fatos, quando o replay é requisito (reprocessar após bug, popular um serviço novo, reconstruir uma visão), quando a ordem por chave importa, ou quando o volume é alto o bastante para que guardar uma vez e ler N vezes seja mais barato que copiar N vezes. Evite quando o que você tem é uma fila de tarefas com dois consumidores e nenhum requisito de replay: você vai operar partições, offsets, retenção e atraso para obter o que uma fila dá de fábrica.
+
+## Como falha em produção
+
+As falhas típicas vêm de usar um modelo achando que é outro.
+
+**O segundo consumidor na fila.** O primeiro incidente da introdução. Acontece porque, no código, assinar uma fila e assinar um tópico parecem iguais. Sintoma: cada consumidor processa uma fração das mensagens e ninguém reclama até o painel não bater com o banco.
+
+**Tempo de visibilidade menor que o processamento.** O consumidor ainda está trabalhando quando a mensagem reaparece e outro a pega. Vira processamento duplicado em regime, não em exceção. A documentação do SQS recomenda começar com o tempo típico de processamento e estender o prazo durante o trabalho, como um sinal de vida periódico.
+
+**A mensagem venenosa.** A que sempre falha volta para a fila, falha de novo, volta de novo. Sem limite de tentativas e DLQ, ela consome capacidade para sempre; num log com consumer group, é pior: ela trava a partição inteira, como no relato da Uber.
+
+**O acúmulo que não cabe.** O caso do Slack: o consumidor desacelera, a fila cresce e o armazenamento da fila é que cai. Fila em memória sem limite e sem alarme de idade da mensagem é um incidente esperando a primeira lentidão do banco.
+
+**O assinante que não estava lá.** Tópico efêmero com consumidor que reinicia; exchange do RabbitMQ publicando antes de a fila do consumidor novo existir (a mensagem é descartada ou devolvida, e quase ninguém trata a devolução); SNS esgotando as novas tentativas para um endpoint HTTP fora do ar, sem DLQ. Em todos, a perda é silenciosa.
+
+**A retenção menor que a pior queda.** Um consumidor de log fica parado mais tempo do que a retenção. Quando volta, o offset dele aponta para dados que já foram apagados. O Kafka decide o que fazer pela configuração `auto.offset.reset`, que vale [para quando não há offset inicial ou quando ele não existe mais no servidor](https://kafka.apache.org/42/configuration/consumer-configs/), e o padrão é `latest`: pular para o fim. O consumidor volta a funcionar, os gráficos ficam verdes e tudo o que ficou no meio foi pulado sem erro. A regra que eu adotaria: retenção maior que o pior tempo de recuperação plausível do consumidor mais lento, com folga, e alarme de atraso bem antes desse limite. Há uma segunda armadilha no mesmo lugar: o Kafka também descarta os offsets confirmados de um grupo sem membros ativos depois de `offsets.retention.minutes`, cujo padrão é de 7 dias (10.080 minutos). Um grupo desligado por oito dias volta sem posição, mesmo que o tópico guarde 30 dias, e cai na regra do `auto.offset.reset`.
+
+**O replay que repete o mundo.** Voltar o offset reprocessa também os efeitos colaterais. Se o consumidor manda SMS, ele manda de novo. Replay precisa ser planejado junto com idempotência e, às vezes, com um modo de execução que desliga os efeitos externos.
+
+## Do tamanho do seu problema
+
+Para ter números, um cenário hipotético: 100 mensagens por segundo em média, 2 KB cada, dois consumidores. Num mês de 30 dias, são 259,2 milhões de mensagens e cerca de 17 GB por dia. Preços da região us-east-1 (Norte da Virgínia), tirados das tabelas públicas da AWS de dezembro de 2026 ([SQS](https://aws.amazon.com/sqs/pricing/), [SNS](https://aws.amazon.com/sns/pricing/), [Kinesis](https://aws.amazon.com/kinesis/data-streams/pricing/) e [MSK](https://aws.amazon.com/msk/pricing/)); servem como ordem de grandeza, não como orçamento.
+
+**O mais simples: uma tabela no banco que você já tem.** `SKIP LOCKED` no PostgreSQL, um worker que pega lotes de linhas pendentes. Custo de infraestrutura adicional: zero. A tarefa entra na mesma transação que o dado que a gerou, o que elimina de graça um problema que, com broker separado, exige padrões como o *outbox* (assunto de outro artigo da série). O limite é a carga que isso põe no banco; meça antes de presumir que ele não aguenta.
+
+**A fila gerenciada: SQS.** Cada mensagem custa três requisições (enviar, receber, apagar). Sem lote, 777,6 milhões de requisições a US$ 0,40 por milhão: cerca de **US$ 310 por mês**. Esse número é de uma fila com consumidores concorrentes, em que cada mensagem é lida uma vez; se os dois consumidores precisam de todas as mensagens, é o caso do fan-out a seguir. Com lotes de 10 nas três operações, no melhor caso, cerca de **US$ 31** (10 mensagens de 2 KB somam 20 KB, abaixo dos 64 KB que contam como uma requisição). Mas receber e apagar em lote é configuração do consumidor; enviar em lote exige que o produtor junte mensagens antes de mandar, com um buffer e uma pequena espera. Só com receber e apagar em lote, cada mensagem custa 1,2 requisição e a conta fica em cerca de **US$ 124**. A diferença entre US$ 310 e US$ 31 costuma passar despercebida, e boa parte dela vem de uma decisão de desenho no produtor, não de uma linha de configuração. Atenção ao tamanho: cada pedaço de 64 KB da mensagem conta como uma requisição.
+
+**Fan-out: SNS com uma fila por assinante.** A publicação no SNS custa US$ 0,50 por milhão, perto de **US$ 130 por mês** para 259,2 milhões de mensagens, e a entrega para filas SQS não é cobrada pelo SNS. Cada fila assinante soma as suas requisições de receber e apagar: cerca de US$ 207 por mês sem lote, US$ 21 com lote de 10. Somando, o fan-out com duas filas custa cerca de **US$ 544 por mês** sem lote e **US$ 171** com lote de 10 no SQS. É aí que aparece o custo proporcional aos assinantes: o terceiro consumidor custa o mesmo que o segundo.
+
+**O log gerenciado: Kinesis sob demanda.** Gravação a US$ 0,08 por GB (518 GB no mês: US$ 41), US$ 0,04 por hora de stream (US$ 29) e leitura a US$ 0,04 por GB por consumidor (US$ 21 cada). Com dois consumidores, cerca de **US$ 112 por mês**, contra os US$ 171 a 544 do fan-out com duas filas, e com 24 horas de retenção incluídas; guardar até 7 dias é cobrado à parte por GB-mês, e acima disso há outra faixa de preço. O terceiro consumidor custa só a leitura dele. Existe também o modo On-demand Advantage, sem taxa por hora e com leitura mais barata, mas com compromisso mínimo de vazão por conta; só compensa em volumes muito maiores que este.
+
+**O log que você opera: Kafka no MSK.** Três brokers `kafka.m7g.large` a US$ 0,204 por hora dão perto de US$ 450 por mês só em máquinas (num mês de 730 horas), mais o disco: sete dias de retenção com fator de replicação 3 (cada mensagem guardada em três brokers) são cerca de 363 GB, uns US$ 36 a US$ 0,10 por GB-mês. Perto de **US$ 485 por mês** antes de transferência de dados entre zonas e da folga de disco que ninguém provisiona no limite. E o custo maior não está na fatura: está em quem entende partições, rebalanceamento, retenção e atraso às três da manhã.
+
+A conta da retenção é sempre a mesma: **GB por dia × dias retidos × réplicas × preço do GB-mês**. No cenário, 30 dias em vez de 7 no Kafka passam o disco de cerca de 363 GB para cerca de 1,6 TB (17,28 GB × 30 × 3). Retenção é uma decisão de negócio (quanto tempo de replay vale pagar), não um valor padrão a aceitar.
+
+Nesse volume, repare, todas as opções são baratas, e o que as separa é modelo e operação, não fatura. Os sinais para subir de degrau são outros:
+
+- **Da tabela para a fila gerenciada:** a fila começa a disputar recursos com as consultas do produto, ou o volume de linhas processadas e apagadas passa a pesar na manutenção do banco.
+- **Da fila para o tópico com filas:** apareceu o segundo interessado na mesma mensagem. Não ponha um segundo consumidor na fila.
+- **Do tópico com filas para o log:** os assinantes passam de um punhado, assinantes novos precisam do histórico, o reprocessamento vira rotina, ou a ordem por chave entre vários leitores vira requisito.
+- **E o sinal para descer:** se ninguém consegue citar quem leu o log a partir de um offset antigo nos últimos seis meses, você pode estar pagando retenção, partições e atraso por uma fila.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho, eu faria três perguntas antes de qualquer nome de produto.
+
+**Isto é trabalho ou é fato?** "Enviar o SMS ao destinatário" é trabalho: tem um executor, termina e pode sumir. "Pacote saiu para entrega" é fato: aconteceu, interessa a quem ainda nem existe e pode precisar ser relido. Trabalho pede fila. Fato pede tópico com filas ou log. Muita arquitetura confusa vem de publicar fatos numa fila (e descobrir o segundo interessado tarde) ou de usar um log como fila de tarefas (e descobrir o teto das partições). O próximo artigo da série, sobre comando, evento e documento, aprofunda essa distinção.
+
+**Quem vai querer esta mensagem daqui a um ano, e vai precisar do passado?** Se a resposta é "só este worker", a fila basta e o resto é custo. Se é "não sei, mas provavelmente outros times", o log compra a opção de dizer sim sem pedir carga especial ao time produtor. Essa opção tem preço de operação, e o staff é quem pergunta se a organização está pronta para pagá-lo, não só se a tecnologia aguenta.
+
+**Qual é a pior queda plausível de um consumidor, e a retenção cobre?** Vale para todos os modelos: a retenção da fila do SQS (padrão de 4 dias, até 14), da assinatura do Pub/Sub, do log. Escreva o número ao lado do desenho. Quem nunca escreveu esse número costuma descobri-lo num incidente.
+
+Depois disso, sim, o produto. Com share groups no Kafka, streams no RabbitMQ, filas sobre o Kinesis e arquivamento no SNS, a maior parte dos brokers sérios já oferece mais de um modelo. A escolha do produto passa a ser sobre operação, ecossistema, custo e o que o time já sabe operar, e esse é o assunto do artigo "Como escolher o broker". O modelo de consumo, esse, você escolhe primeiro, caso a caso, e pode ser diferente em cada seta do mesmo diagrama.
+
+## Para aprofundar
+
+- [Design do Kafka](https://kafka.apache.org/42/design/design/), Apache Kafka. A seção sobre posição do consumidor é a melhor explicação curta de por que um log não é uma fila.
+- [The Log: What every software engineer should know about real-time data's unifying abstraction](https://web.archive.org/web/20201230153448/https://engineering.linkedin.com/distributed-systems/log-what-every-software-engineer-should-know-about-real-time-datas-unifying), Jay Kreps, 2013. O texto que popularizou o log como abstração central de integração de dados.
+- [Publish-Subscribe Channel](https://www.enterpriseintegrationpatterns.com/patterns/messaging/PublishSubscribeChannel.html) e [Durable Subscriber](https://www.enterpriseintegrationpatterns.com/patterns/messaging/DurableSubscription.html), Gregor Hohpe e Bobby Woolf, *Enterprise Integration Patterns*. O vocabulário que os produtos reinventam com outros nomes.
+- [Scaling Slack's Job Queue](https://slack.engineering/scaling-slacks-job-queue/), Slack, 2017. Uma fila em memória que travou com o próprio acúmulo, e a correção incremental.
+- [Enabling Seamless Kafka Async Queuing with Consumer Proxy](https://www.uber.com/blog/kafka-async-queuing-with-consumer-proxy/), Uber, 2021. Por que usar consumer groups como fila de trabalho dói, anos antes dos share groups.
+- [KIP-932: Queues for Kafka](https://cwiki.apache.org/confluence/display/KAFKA/KIP-932%3A+Queues+for+Kafka), Apache Kafka. A proposta dos share groups, com as trocas de ordem e entrega explicadas.
+- [Streams](https://www.rabbitmq.com/docs/streams), RabbitMQ, e [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/), Redis. O log dentro de produtos conhecidos por outra coisa.
+- [Consume records with a queue](https://docs.aws.amazon.com/streams/latest/dev/queues-overview.html), AWS. Filas sobre o Kinesis, com a recomendação de quando usar fila e quando ler o stream.

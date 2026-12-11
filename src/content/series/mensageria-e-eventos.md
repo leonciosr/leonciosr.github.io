@@ -10,6 +10,7 @@ items:
   - title: Fila, tópico e log
     level: S
     summary: Três modelos que parecem iguais no diagrama e se comportam muito diferente em produção.
+    slug: fila-topico-e-log
   - title: 'Comando, evento e documento: nomes, intenção e dono'
     level: S
     summary: Por que evento é fato no passado, comando é pedido e quem é dono de cada um.
