@@ -50,6 +50,7 @@ items:
   - title: Postmortems que ensinam
     level: Staff
     summary: Incidentes reais com Redis e o que eles dizem sobre dependência crítica.
+    slug: redis-postmortems-que-ensinam
   - title: Redis, Valkey ou outro em 2026
     level: Staff
     summary: Licenças, forks e serviços gerenciados na hora de escolher.

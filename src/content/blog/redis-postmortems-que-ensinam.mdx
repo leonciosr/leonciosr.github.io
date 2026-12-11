@@ -1,0 +1,308 @@
+---
+title: 'Postmortems que ensinam: o Redis como dependência crítica'
+description: 'Seis incidentes públicos com Redis (GitHub, Grab, Discord, Coinbase, Kenna e o próprio Redis Cloud) e o que eles têm em comum: o servidor quase nunca é o culpado. Como classificar o Redis no seu sistema, um pre-mortem em perguntas e um game day para perdê-lo de propósito.'
+date: 2026-12-11
+tags: ['Redis', 'Sistemas Distribuídos', 'Staff Engineering']
+series: redis-sistemas-distribuidos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Às 00h23 UTC de 28 de janeiro de 2016 (a noite do dia 27 no horário do Brasil), uma falha breve de energia no datacenter principal do GitHub reiniciou pouco mais de 25% dos servidores. Os balanceadores de carga ficaram de pé, e boa parte dos servidores de aplicação também. Mesmo assim, o site ficou fora do ar por duas horas e seis minutos. O [relatório do incidente](https://github.blog/news-insights/company-news/january-28th-incident-report/) explica por quê: vários clusters Redis tinham perdido membros, alguns perderam todos, e os processos da aplicação simplesmente não subiam sem eles. A frase que importa é esta: "We had inadvertently added a hard dependency on our Redis cluster being available within the boot path of our application code". Em português: sem perceber, alguém tinha posto o Redis no caminho de inicialização do código. A aplicação que tinha CPU, memória e rede sobrando ficou parada esperando uma peça que, no desenho de todo mundo, era secundária.
+
+Este é o penúltimo artigo da série, e ele não ensina um comando novo. Ele junta incidentes reais, publicados pelas próprias empresas, e pergunta o que dizem sobre o Redis como dependência. Um *postmortem* é o relatório escrito depois de um incidente: o que aconteceu, por que, e o que muda. Os bons são escritos sem caça a culpados, e por isso são a fonte mais honesta sobre como sistemas falham.
+
+A minha tese, depois de ler esses relatórios lado a lado: **quase nunca é o servidor Redis que derruba o sistema. O que derruba é o papel que o Redis passou a ter sem ninguém decidir, e o incidente mora na fronteira: no cliente que fala com ele, na camada que depende dele e no que fica atrás dele quando ele some.** Por isso a pergunta útil não é "o Redis é confiável?". É "o que este sistema faz quando o Redis some, fica lento, volta vazio ou troca de primário?", feita antes do incidente e conferida num ensaio.
+
+## Quatro jeitos de o Redis falhar para você
+
+Do ponto de vista de quem depende dele, o Redis falha de quatro formas. Vale separá-las porque cada uma pede uma defesa diferente, e porque times costumam testar só a primeira.
+
+**Some.** A conexão é recusada ou não responde. É a falha que todo mundo imagina, e ainda assim pega gente desprevenida.
+
+**Fica lento.** Responde, mas tarde. Para o cliente, uma resposta que chega depois do prazo (o *timeout*) é igual a uma que não chegou, com um agravante: enquanto espera, ele segura uma conexão, uma thread, uma requisição do usuário.
+
+**Volta vazio.** Responde rápido, mas sem os dados: reinício sem persistência, um `FLUSHALL` (o comando que apaga todas as chaves), despejo por memória cheia. Para um cache, cada leitura vira falta e a carga vai toda para quem está atrás.
+
+**Troca de primário.** O nó que aceitava escritas mudou, por failover (a promoção automática de uma réplica) ou por mudança de topologia. O servidor resolve em segundos; o cliente precisa perceber e reconectar sem perder a cabeça.
+
+Os seis incidentes abaixo cobrem as quatro formas, cada um com uma classe diferente de falha. Em cada um separo três coisas: o que aconteceu, o que o postmortem diz que mudou ou que se comprometeu a mudar, e o que isso ensina para o desenho.
+
+## GitHub, 2016: o Redis que ninguém sabia que era obrigatório
+
+O resto da história do GitHub ajuda a entender o tamanho do problema. Todos os servidores que não voltaram eram da mesma classe de hardware, e os discos deles não eram reconhecidos depois do religamento, por um defeito conhecido de firmware; os que voltaram sem problema eram de outra classe. Os servidores afetados se espalhavam por muitos racks e fileiras, e os membros de vários clusters Redis, distribuídos por racks diferentes justamente para sobreviver a falhas localizadas, reiniciaram todos. Só quando os clusters Redis foram reconstruídos em hardware alternativo, a aplicação conseguiu subir.
+
+O que o GitHub se comprometeu a mudar: testes que garantem que a aplicação sobe com certos sistemas externos fora do ar; *circuit breakers* melhores (o disjuntor que, depois de várias falhas seguidas, para de chamar a dependência e devolve uma resposta degradada); e ferramentas internas de recuperação, como o provisionamento, com a mesma exigência de disponibilidade dos sistemas do usuário. O relatório reconhece o limite: há um conjunto mínimo de dependências sem o qual nada funciona.
+
+**O que ensina.** A palavra-chave é *inadvertently*. Ninguém decidiu que o Redis era obrigatório no boot. O relatório não diz o que a inicialização fazia com ele; os usos típicos são ler uma configuração, aquecer um cache ou registrar algo, e a dependência nasce sozinha. Diagrama de arquitetura não mostra isso, porque o diagrama mostra o que o time acha que existe. O único jeito confiável de descobrir é ligar a aplicação com o Redis fora e ver o que acontece, de preferência num teste automatizado que roda a cada mudança, como o GitHub se comprometeu a fazer.
+
+E o detalhe do hardware tem uma lição própria: espalhar réplicas por racks protege de falha de rack, não de falha de classe. Se todos os nós compartilham firmware, imagem de sistema, versão de biblioteca ou configuração, compartilham também o defeito.
+
+## Grab, 2019: a réplica que derrubou 95% das chamadas
+
+Em 15 de fevereiro de 2019, uma réplica de um cluster Redis da Grab, a empresa de transporte e entregas do Sudeste Asiático, falhou e precisou ser substituída. O cluster era um ElastiCache com três shards (as fatias em que as chaves são divididas), cada um com duas réplicas. Pelo cálculo do próprio time, perder uma réplica não deveria afetar nada. O [postmortem da Grab](https://engineering.grab.com/preventing-pipeline-calls-from-crashing-redis-clusters) conta o que aconteceu com o Apollo, o serviço que guarda a disponibilidade dos motoristas: "roughly only 1 in 21 calls to Apollo, a primary transport booking service, succeeded", durante o minuto que o cluster levou para se recuperar. Mais de 95% das chamadas falharam, e as corridas caíram junto.
+
+O servidor fez tudo certo. O defeito estava no cliente, em três camadas que se somaram:
+
+- Para aliviar a CPU dos primários, as leituras eram mandadas para as réplicas (a opção `ReadOnly` da biblioteca, com o roteamento por latência desligado). Quando uma réplica sumiu, todo comando destinado a ela falhou.
+- As leituras iam em *pipeline* (vários comandos enviados de uma vez, sem esperar cada resposta), e a biblioteca da Grab falhava o pipeline inteiro se um comando falhasse. O código da aplicação, por sua vez, tratava qualquer erro como falha total.
+- O cliente só atualizava a visão do cluster uma vez por minuto. Durante esse minuto, continuou mandando leituras para um nó que não existia mais.
+
+As escritas não foram afetadas, porque iam para os primários e o cliente acompanhava o estado deles em tempo real. O time resumiu assim: o comportamento "completely breached our intention of having multiple replicas". As correções propostas: um cliente separado para pipelines, com roteamento por latência ligado, para que as leituras pudessem ir aos primários, ao custo de mais CPU neles, o que devolve a tensão original; tratar o erro de cada comando do pipeline em vez de descartar o lote; e recarregar a topologia quando um pipeline falha.
+
+**O que ensina.** Redundância no servidor não vale nada se o cliente transforma uma falha parcial em total. Cada decisão era razoável sozinha (ler de réplica alivia o primário, pipeline reduz idas e vindas, topologia a cada minuto economiza chamadas); juntas, fizeram da réplica, a peça que existia para dar segurança, um ponto único de falha. É o mesmo recado do incidente do ChatGPT em 2023, que nasceu [de um defeito na biblioteca cliente](https://openai.com/index/march-20-chatgpt-outage/) e que o [artigo sobre o Redis Cluster](/blog/redis-cluster-na-pratica/) contou: a biblioteca cliente faz parte do sistema distribuído, e é a parte menos testada contra falhas.
+
+## Discord, 2017: o failover deu certo, o resto não
+
+Em 13 de outubro de 2017, às 14:01 no horário do Pacífico, o Discord recebeu alertas de anomalia. Em um minuto, os engenheiros viram que o primário de um cluster Redis usado pela API estava inacessível e que o cluster já tinha promovido a réplica. A causa era uma migração automática feita pelo Google Cloud na máquina do primário. Até aqui, alta disponibilidade funcionando como no livro.
+
+O [postmortem do Discord](https://discordstatus.com/incidents/qk9cdgnqnhcn) conta o resto. A troca de primário disparou um defeito **já conhecido** no jeito como as instâncias da API tratavam o failover do Redis, e cuja correção já estava agendada. A degradação da API revelou uma regra de cache de borda mal configurada numa rota cara, e a carga derrubou um cluster Cassandra não crítico. Depois de dois reinícios escalonados, a API se estabilizou às 14:57. Quase 45 minutos depois, às 15:41, veio uma nova onda: nós dos serviços de servidores (*guilds*), sessões e notificações (*push*) se comportando mal, alguns até ficarem sem memória. O time reiniciou o serviço inteiro, reconectando milhões de clientes ao longo de uns 20 minutos, e no meio disso achou uma configuração de reconexão errada por erro humano. O serviço voltou por completo às 16:52, quase três horas depois do primeiro alerta.
+
+As ações listadas: subir a prioridade das correções de failover do Redis, mudar a rota mal cacheada e criar alertas para os sinais da cascata. O relatório admite que a ligação exata entre a falha parcial da API e a queda total não estava clara, e uma atualização três dias depois acrescentou que os alertas novos pegaram um comportamento parecido e que a investigação apontava possíveis falhas numa biblioteca, ainda sem explicação completa.
+
+**O que ensina.** Duas coisas. A primeira: failover não é um evento do Redis, é um evento do sistema inteiro. O Sentinel (o processo que vigia o Redis e promove uma réplica) ou o próprio cluster terminam a parte deles em segundos; o que vem depois depende de cada cliente reconectar, descartar conexões velhas e não entrar em pânico em grupo. A segunda é a que mais me incomoda nesse caso: o defeito era conhecido e estava na fila. Na minha leitura, um bug de failover parece de baixa prioridade porque failover é raro, e é por ser raro que ele aparece num dia qualquer, com a fila ainda cheia. O caso do [GitHub em março de 2026](https://github.blog/news-insights/company-news/addressing-githubs-recent-availability-issues-2/), em que o failover funcionou e deixou o cluster sem nenhum primário gravável (contado no [artigo sobre durabilidade](/blog/redis-quando-cai/)), fecha o mesmo argumento pelo lado do servidor: só o ensaio mostra se a troca de primário funciona de ponta a ponta.
+
+## Coinbase, 2021: a manada que o Redis não pediu
+
+Na sexta-feira, 29 de janeiro de 2021, a API da Coinbase ficou fora do ar das 4:25 às 9:31 no horário do Pacífico, cerca de cinco horas. O [postmortem](https://www.coinbase.com/blog/incident-post-mortem-january-29-2021) logo apontou um cluster Redis que guardava cotações usadas na conversão de moedas, com a CPU a 100%, derrubando endpoints e jobs. O Redis foi a vítima do gatilho, mas o relato também o descreve como subdimensionado: o desenho já não tinha folga para o cache de cima esvaziar.
+
+Uma ressalva antes dos detalhes: a página original da Coinbase recusou a leitura automática, e reconstruí o caso a partir de trechos e de cópias do postmortem em sites de terceiros. Os horários, o gatilho no Memcached, o laço de timeouts, o monitor que só via sucesso e o subdimensionamento aparecem de forma consistente nessas cópias; outros números e a lista completa de ações eu não confirmei.
+
+Acima do Redis havia mais duas camadas de cache: Memcached e a CDN (a rede de distribuição que guarda respostas perto do usuário). Um nó do Memcached reiniciou. Todas as chaves que ele guardava viraram faltas ao mesmo tempo, e cada falta foi buscar o dado no Redis, com muito mais conexões abertas pelos clientes do que o normal. É o que se chama de *cache stampede* (estouro de manada): muitas requisições perdem o cache no mesmo instante e correm juntas para a mesma fonte.
+
+O pior veio depois. Com o Redis sobrecarregado, as consultas estouravam o timeout; sem resposta, o Memcached e a CDN não tinham o que gravar; sem cache, cada nova requisição voltava a ser uma falta. O ciclo de faltas e timeouts manteve o Redis sobrecarregado durante todo o incidente, apesar de várias tentativas de reduzir a carga. O gatilho, um reinício de um nó, durou pouco; o incidente durou horas.
+
+<StepDiagram
+  caption="O laço do caso Coinbase: um cache que reinicia empurra todas as faltas para o Redis, os timeouts impedem a recarga e a sobrecarga se sustenta sozinha."
+  steps={[
+    { title: 'Normal', text: 'A API lê as cotações do Memcached e da CDN. Quase tudo é acerto; as poucas faltas vão ao Redis, que tem folga.' },
+    { title: 'Um nó do cache reinicia', text: 'As chaves daquele nó viram faltas ao mesmo tempo, e todas vão ao Redis de uma vez, com muito mais conexões abertas que o normal.' },
+    { title: 'O Redis satura', text: 'CPU a 100%. As consultas passam do prazo, e cada timeout vira falha para a API. Se o cliente repete sem limite, piora.' },
+    { title: 'O laço se fecha', text: 'Sem resposta do Redis, o cache acima não tem o que gravar. Cada requisição seguinte também é falta. O reinício acabou; a sobrecarga continua.' },
+    { title: 'O que quebra o laço', text: 'Uma busca por chave em vez de mil (coalescer), servir o valor velho enquanto recarrega, um teto de concorrência para o Redis e capacidade com folga, que foi a correção que a Coinbase relatou.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 280" role="img" aria-label="Três caixas: API, Memcached e CDN, e Redis de cotações. Normalmente a API lê do cache e poucas faltas vão ao Redis. Quando um nó do cache reinicia, todas as faltas vão direto ao Redis com muito mais conexões; o Redis chega a 100% de CPU e devolve timeouts; o cache não reabastece e o laço se mantém. No último passo, as saídas: uma busca por chave, valor velho e teto de conexões.">
+    <defs>
+      <marker id="dg-arrow-postmortems" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="20" y="40" width="130" height="60" rx="6" />
+    <text class="dg-text" x="85" y="75" text-anchor="middle">API</text>
+
+    <rect class="dg-box" x="255" y="40" width="150" height="60" rx="6" />
+    <text class="dg-text" x="330" y="66" text-anchor="middle">Memcached</text>
+    <text class="dg-text" x="330" y="88" text-anchor="middle">e CDN</text>
+
+    <rect class="dg-box" x="490" y="40" width="130" height="60" rx="6" />
+    <text class="dg-text" x="555" y="66" text-anchor="middle">Redis</text>
+    <text class="dg-text dg-text--soft" x="555" y="88" text-anchor="middle">cotações</text>
+
+    <path class="dg-line" d="M150 70 L253 70" marker-end="url(#dg-arrow-postmortems)" />
+
+    <g data-to="1">
+      <path class="dg-line dg-line--dashed" d="M405 70 L488 70" marker-end="url(#dg-arrow-postmortems)" />
+      <text class="dg-text dg-text--soft" x="446" y="125" text-anchor="middle">poucas faltas</text>
+    </g>
+
+    <g data-from="2">
+      <text class="dg-text dg-text--soft" x="330" y="125" text-anchor="middle">nó reiniciado</text>
+      <path class="dg-line dg-line--thick" d="M85 100 L85 200 L555 200 L555 102" marker-end="url(#dg-arrow-postmortems)" />
+      <text class="dg-text" x="320" y="190" text-anchor="middle">todas as faltas juntas, muito mais conexões</text>
+    </g>
+
+    <g data-from="3">
+      <text class="dg-text" x="555" y="28" text-anchor="middle">CPU 100%</text>
+      <path class="dg-line dg-line--dashed" d="M600 102 L600 240 L40 240 L40 102" marker-end="url(#dg-arrow-postmortems)" />
+      <text class="dg-text dg-text--soft" x="320" y="262" text-anchor="middle">timeout: para a API, é falha</text>
+    </g>
+
+    <g data-from="4" data-to="4">
+      <text class="dg-text" x="330" y="155" text-anchor="middle">o cache não reabastece: falta gera falta</text>
+    </g>
+
+    <g data-from="5">
+      <text class="dg-text" x="330" y="155" text-anchor="middle">saídas: uma busca por chave, valor velho, teto</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Esse padrão tem nome na literatura: [falha metaestável](https://sigops.org/s/conferences/hotos/2021/papers/hotos21-s11-bronson.pdf), estudada por Bronson e coautores em 2021, em que o sistema fica preso numa sobrecarga que continua depois que o gatilho passou, sustentada pelo próprio comportamento dele (repetições, caches que não se recompõem). A pista para reconhecer: o gatilho já acabou e o gráfico não volta.
+
+Há um segundo achado que vale tanto quanto o primeiro. O monitor do lado do cliente não contava as consultas que estouravam o timeout, então o time só via as chamadas bem-sucedidas, que caíam durante o incidente. Num painel assim, uma sobrecarga parece uma queda de tráfego. Pelos mesmos trechos, o reinício do Memcached só foi descoberto depois, porque não aparecia em nenhum painel. Do lado do servidor, a [documentação do `INFO`](https://redis.io/docs/latest/commands/info/) traz `failed_calls` e `rejected_calls` por comando, além de uma seção `errorstats`; se o seu painel não mostra erros e timeouts, ele mente nos piores dias.
+
+A saída também não foi simples. Segundo os trechos, aumentar a máquina no lugar não aliviou a CPU, e a solução foi um cluster novo, muito maior, com ajuste do tamanho dos pools de conexão. Também consta que esse cluster não usava réplicas de leitura, o que contrasta com a Grab: lá a réplica existia e foi o problema; aqui faltava, e a CPU dos primários carregava tudo.
+
+**O que ensina.** O Redis pode ser a vítima de um cache. Cada camada costuma ser dimensionada para a taxa de faltas normal da camada de cima; quando a de cima esvazia, a de baixo recebe a carga inteira. A pergunta de desenho é: se o cache acima de você zerar agora, você aguenta? Se não, você precisa de um mecanismo que limite a manada (uma busca por chave enquanto as outras esperam, servir o valor velho, teto de concorrência, e repetição com limite e espera aleatória, o *jitter*, para que o cliente não vire parte da manada), não só de mais máquinas.
+
+## Kenna Security: o comando que esvaziou o cache e derrubou o vizinho
+
+O caso seguinte não tem postmortem formal; foi contado por uma engenheira de confiabilidade (SRE, *site reliability engineering*) da Kenna Security ao [blog da Honeybadger em 2019](https://www.honeybadger.io/blog/safeguarding-redis/), sem data do incidente. Uma mudança de código fez os valores antigos do cache quebrarem com o código novo. Em vez de reverter a mudança, alguém rodou no console de produção o equivalente Rails do `FLUSHDB` (o comando que apaga todas as chaves do banco lógico selecionado). O cache foi zerado, como se queria. Só que ele também guardava relatórios calculados a partir do Elasticsearch. Os clientes abriram o painel de relatórios, o cache estava vazio, e o Elasticsearch, nas palavras dela, "lit up like a Christmas Tree": CPU no máximo em todos os nós. O time precisou abrir vários consoles para recalcular os relatórios à mão.
+
+A mudança que a Kenna adotou foi tornar os consoles de aplicação em produção somente leitura por padrão. O texto da Honeybadger acrescenta a defesa do lado do servidor: renomear ou desativar `FLUSHALL`, `FLUSHDB`, `CONFIG` e `SWAPDB` com `rename-command`. O mesmo texto observa que o ElastiCache não aceita `rename-command`, o que é mais um motivo para a ACL.
+
+**O que ensina.** É o mecanismo da Coinbase uma camada abaixo: esvaziar o cache transfere carga para quem está atrás. E a interface mais perigosa do Redis costuma ser um humano com um console aberto num dia ruim. A ferramenta certa hoje é a ACL (a lista de controle de acesso por usuário, desde o Redis 6). A [documentação](https://redis.io/docs/latest/operate/oss_and_stack/management/security/acl/) cita a segurança operacional como um dos dois motivos para usá-la, com o exemplo de um worker que não precisa poder chamar `FLUSHALL`. A categoria `@dangerous` agrupa `FLUSHALL`, `KEYS`, `CONFIG`, `DEBUG` e outros; um usuário da aplicação criado com `+@all -@dangerous` já elimina boa parte do risco. Teste na subida da aplicação: `INFO` e `CONFIG` também são `@dangerous`, e algumas bibliotecas os chamam ao conectar; libere só o que a biblioteca exigir, com `+info`, por exemplo. E um detalhe que pega muita gente: restringir o usuário a um padrão de chaves (`~tenant1:*`) não o impede de rodar `FLUSHALL`, porque o comando não recebe chave; é preciso negar o comando explicitamente.
+
+## Redis Cloud, 2016: quando quem cai é o fornecedor
+
+O último caso é do próprio fornecedor. Em 8 de fevereiro de 2016, a Redis Labs (hoje Redis) teve uma queda grave num dos clusters do Redis Cloud no Google Cloud, e [publicou o postmortem](https://redis.io/blog/february-8th-outage-post-mortem/) dois dias depois. A atualização semanal do software de gestão, aplicada a componentes considerados não críticos, disparou num desses processos um laço infinito que consumia recursos até a máquina parar de responder. Às 17:41 UTC caiu o primeiro nó, e o failover automático funcionou. Às 17:45, mais quatro nós pararam. Com a maioria do cluster fora, a recuperação automática não era possível.
+
+A recuperação manual foi recriar o cluster do zero sem a atualização e religar os discos antigos aos nós novos. Os bancos sem persistência voltaram imediatamente, vazios. Os com persistência voltaram carregando os dados do disco para a memória, num tempo proporcional ao tamanho: o último banco, o maior, só voltou às 20:38, quase três horas depois. No meio, o provedor de DNS limitou a taxa dos pedidos de exclusão de registros, as repetições da ferramenta não trataram isso direito, e registros tiveram de ser removidos à mão. As ações: suspender as atualizações automáticas, revalidar os testes das mudanças de operação e tratar a limitação de DNS.
+
+**O que ensina.** Três coisas para quem compra Redis como serviço. Serviço gerenciado reduz trabalho, não elimina o seu plano para a queda dele; o failover do fornecedor também tem limite (aqui, a perda da maioria dos nós). O tempo de recuperação a partir do disco cresce com o tamanho do banco: deixar o Redis crescer sem olhar é escolher, sem saber, quanto tempo ficar fora. E, como no GitHub, as ferramentas de recuperação (DNS, provisionamento) precisam funcionar justamente no dia ruim, que é quando quase nunca foram testadas.
+
+## Os casos que a série já contou
+
+Além do ChatGPT e do GitHub de 2026, citados acima, outros incidentes com Redis já apareceram nos artigos anteriores e cabem na mesma moldura:
+
+- **Twilio, 2013:** o saldo de cobrança morava no Redis, um primário reiniciou sem o estado e clientes foram cobrados de novo. A lição sobre verdade e atomicidade está no [artigo sobre transações](/blog/redis-atomico-nao-e-transacional/).
+- **redis-operator, 2026:** o operador de Kubernetes que promovia um pod vazio a primário e apagava as réplicas, no [artigo sobre durabilidade](/blog/redis-quando-cai/).
+- **GitLab, 2026, e AppSignal, 2018:** filas que encheram a memória do Redis e derrubaram o resto, no [artigo sobre filas](/blog/redis-filas/). O caso do Slack, com a fila que travou porque até retirar um job exigia memória livre, está no [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/).
+- **GitLab, 2020 e 2022, e Medusa, 2026:** varreduras de chaves e despejo por memória saturando o único thread, no [primeiro artigo da série](/blog/redis-um-thread-so/).
+- **PostHog, 2025:** o limitador de taxa com a chave errada, no [artigo sobre rate limiting](/blog/redis-rate-limiting/).
+
+## O padrão entre os incidentes
+
+Postos lado a lado, os seis casos novos ficam assim:
+
+| Incidente | Como o Redis falhou para o sistema | Onde estava o defeito | A lição de desenho |
+|---|---|---|---|
+| GitHub, jan. 2016 | Sumiu | Boot da aplicação dependia dele, sem ninguém saber | Ligue a aplicação com o Redis fora, em teste automático |
+| Grab, fev. 2019 | Mudou a topologia (réplica caiu) | Cliente: leitura em réplica, pipeline tudo ou nada, topologia velha por 1 min | Falha parcial não pode virar total no cliente |
+| Discord, out. 2017 | Trocou de primário | Defeito conhecido no failover do cliente; cascata para outros serviços | Failover é evento do sistema inteiro; defeito de caminho raro não pode esperar |
+| Coinbase, jan. 2021 | Ficou lento (sobrecarga) | Cluster sem folga; cache acima reiniciou; timeouts impediram a recarga; monitor via só sucesso | Dimensione para o cache de cima vazio; monitore erro e timeout |
+| Kenna, sem data | Voltou vazio (comando humano) | Console de produção com poder de apagar tudo | Esvaziar cache transfere carga; ACL nega o perigoso |
+| Redis Cloud, fev. 2016 | Sumiu (maioria do cluster) | Atualização de software de gestão do fornecedor | Gerenciado não é imune; recuperação cresce com o tamanho |
+
+Três padrões aparecem quando se lê a tabela por coluna, e não por linha.
+
+**O servidor Redis quase nunca é o culpado principal.** Em cinco dos seis casos, o Redis fez exatamente o que prometia: caiu quando a máquina caiu, promoveu a réplica, respondeu até saturar, apagou o que mandaram apagar. Mesmo no sexto, o defeito estava no software de gestão do fornecedor, não no motor do Redis. O que transformou falhas normais em incidentes foi a fronteira: o cliente, o código de inicialização, a camada de cache de cima, o vizinho de trás, a pessoa com o console.
+
+**O defeito costuma ser descobrível antes.** Só o Discord sabia dele: a correção estava agendada. O GitHub não sabia, mas um teste simples, subir a aplicação com o Redis desligado, teria mostrado. A Coinbase, pelo próprio relato, tinha um cluster subdimensionado e um painel que só mostrava sucesso. Isso não é crítica a esses times, que publicaram tudo com honestidade rara. É o que eu vejo se repetir: postmortem raramente revela o desconhecido, ele revela o que dava para ter encontrado e ninguém procurou ou priorizou, porque o caminho raro costuma perder para a funcionalidade nova na fila. É a melhor justificativa que conheço para fazer o exercício antes, e é disso que tratam as seções seguintes.
+
+**A falha se espalha pelo que está em volta.** Nenhum desses incidentes ficou contido no Redis. A API do Discord levou Cassandra, sessões e notificações junto; a Coinbase perdeu endpoints e jobs; o cache da Kenna derrubou o Elasticsearch. O raio de impacto (quanto do sistema cai junto quando uma peça cai) é decidido no desenho dos clientes e das camadas vizinhas, não na configuração do Redis.
+
+## Como classificar o Redis no seu sistema
+
+O ponto de partida de staff é dar nome ao papel que o Redis tem, por família de chaves, porque o mesmo servidor costuma acumular três papéis e cada um aceita uma falha diferente. Uso três categorias.
+
+**Cache.** O dado existe em outro lugar e pode ser recalculado. Perder o Redis deveria custar só latência e carga extra na origem. Se custa disponibilidade, o cache virou dependência sem ninguém decidir, como no GitHub.
+
+**Coordenação e estado refazível.** Locks, limitadores de taxa, filas de jobs, contadores, o buffer de IDs desta série. O dado não existe em outro lugar, mas pode ser reconstruído, reconciliado ou tolerado com alguma perda. Perder o Redis custa uma funcionalidade, um comportamento degradado ou algumas duplicatas, e cada um precisa ter um plano escrito.
+
+**Fonte de verdade.** O dado só existe no Redis e a perda não se refaz: saldo, registro de idempotência, sessão que não pode cair. A série inteira argumentou que esse papel raramente deveria ser do Redis, e quando é, a [durabilidade precisa ser escolhida](/blog/redis-quando-cai/), não herdada.
+
+Com o papel definido, a tabela a preencher é esta, uma linha por família de chaves:
+
+| Papel | Se sumir | Se ficar lento | Se voltar vazio | Se trocar de primário | O que exigir |
+|---|---|---|---|---|---|
+| Cache | Serve da origem, com teto de carga | Timeout curto; tratar como falta só com teto de concorrência | Aquecimento gradual; origem aguenta a carga sem cache? | Reconecta sem erro visível | App sobe sem ele; origem dimensionada para o cache vazio |
+| Coordenação | Comportamento degradado definido (*fail open* ou *fail closed*: liberar ou bloquear quando ele cai) | Timeout curto e decisão explícita | Reconstruir ou aceitar perda; quem percebe? | Lock pode ter dois donos; fila pode duplicar | Plano escrito por funcionalidade; instância separada do cache |
+| Fonte de verdade | Para a operação, não chuta | Espera ou recusa, nunca assume | Inaceitável sem cópia em outro lugar | Janela de perda medida | Durabilidade escolhida; preferir o banco |
+
+A coluna que mais revela é "se voltar vazio". Para cache, "é só recarregar" até alguém perguntar se a origem aguenta (Coinbase, Kenna). Para coordenação, o vazio é onde moram as duplicatas: o lock que some, o buffer de IDs que recomeça, o limitador que zera.
+
+Uma regra que tiro dessa tabela: **papéis diferentes não dividem a mesma instância.** Cache quer despejo por memória e nenhuma persistência; coordenação quer `noeviction` (a política que recusa escrita em vez de despejar chaves), réplica e janela de perda conhecida. Na mesma instância, um dos dois sai perdendo, e o `FLUSHDB` de quem queria limpar o cache leva junto o lock de quem não esperava.
+
+## Pre-mortem: o incidente antes do incidente
+
+O *pre-mortem* é uma técnica proposta por Gary Klein na [Harvard Business Review em 2007](https://hbr.org/2007/09/performing-a-project-premortem): em vez de perguntar "o que pode dar errado?", o grupo supõe que o projeto já fracassou e cada pessoa explica por quê. "O que pode dar errado" convida à defesa do desenho; "já deu errado, por quê?" convida à imaginação e tira o constrangimento de ser a pessoa pessimista da sala.
+
+Para o Redis, a frase que eu usaria para abrir a reunião é: "Estamos daqui a seis meses. O Redis derrubou o produto por três horas e o postmortem está sendo escrito. O que ele diz?". E as perguntas abaixo, tiradas dos incidentes deste artigo, servem de roteiro quando a imaginação travar:
+
+1. **A aplicação sobe com o Redis fora?** Não "deveria subir": existe um teste que prova? (GitHub)
+2. **Qual é o timeout de cada chamada ao Redis, e quem o escolheu?** O padrão da biblioteca não é uma escolha. Um timeout de segundos numa dependência de milissegundos é um convite para a fila de requisições crescer. (Coinbase)
+3. **O que o cliente faz numa falha parcial?** Uma réplica caída derruba as leituras? Um erro num pipeline descarta o lote? Com que frequência ele atualiza a topologia? (Grab)
+4. **O que acontece no failover, do lado de cada cliente?** Quanto tempo até todos os serviços reconectarem, e se há algum defeito conhecido nesse caminho esperando na fila. (Discord)
+5. **Se o cache acima do Redis zerar, ou o próprio Redis zerar, quem está atrás aguenta?** Com qual número? (Coinbase, Kenna)
+6. **Quem consegue rodar `FLUSHALL`, `KEYS` ou `CONFIG` em produção, e por qual caminho?** Console, script, ferramenta de administração. (Kenna)
+7. **Quanto tempo leva para recuperar do disco, com o tamanho de hoje?** E as ferramentas de recuperação (DNS, provisionamento) funcionam no dia em que o resto está fora? (Redis Cloud, GitHub)
+8. **Que papéis dividem esta instância?** Se a resposta tiver cache e coordenação juntos, a próxima pergunta é qual dos dois a política de memória está traindo.
+9. **O painel mostra erros e timeouts do lado do cliente, ou só sucesso?** (Coinbase)
+10. **Quando foi a última vez que alguém derrubou este Redis de propósito?**
+
+As respostas viram duas listas: o que se corrige agora e o que se ensaia no game day. Pergunta sem resposta é o resultado mais valioso da reunião.
+
+## Game day: perder o Redis de propósito
+
+Um *game day* é um ensaio marcado: o time provoca uma falha num ambiente parecido com produção, ou em produção com escopo controlado, e observa o sistema, o processo e as pessoas ao mesmo tempo. A [AWS o trata como boa prática de confiabilidade](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel_testing_resiliency_game_days_resiliency.html), com a recomendação de terminar sempre com lições documentadas. Para o Redis, um roteiro que funciona:
+
+**Antes.** Escreva uma hipótese por cenário, no formato "quando X, esperamos Y, medido por Z". Um exemplo hipotético: "quando o primário do Redis de sessões cair, esperamos menos de 1% de erros por até 30 segundos e nenhum login perdido, medido pela taxa de 5xx e pelas reautenticações". Defina quem conduz, quem observa, o critério para abortar e como voltar. Avise quem atende o cliente.
+
+**Os cenários, um para cada jeito de falhar.**
+
+- **Sumir:** bloqueie o acesso ao Redis. O [Toxiproxy](https://github.com/Shopify/toxiproxy), um proxy de rede criado pela Shopify para testes de resiliência, faz isso sem mexer no servidor (o próprio README usa o Redis como exemplo). Confira também o boot: reinicie uma instância da aplicação com o Redis fora.
+- **Ficar lento:** injete latência de algumas centenas de milissegundos no mesmo proxy. É o cenário que mais surpreende, porque revela timeouts esquecidos e pools de conexão esgotados.
+- **Voltar vazio:** em ambiente de teste, com carga realista, rode `FLUSHALL` no cache e meça o que acontece com o banco atrás. Aqui se descobre se a origem aguenta.
+- **Trocar de primário:** provoque um failover. No ElastiCache, a [API `TestFailover`](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/AutoFailover.html#auto-failover-test) faz isso de forma controlada; em Sentinel, `SENTINEL FAILOVER`. Meça quanto tempo cada serviço leva para voltar a escrever, não só o Redis.
+
+**Durante.** Comece pelo menor raio de impacto (ambiente de teste, depois uma fatia pequena de produção). Use os painéis do plantão: descobrir que eles não mostram o problema é um achado tão bom quanto qualquer outro. Cronometre quanto tempo leva para alguém, sem saber do ensaio, perceber.
+
+**Depois.** Compare cada hipótese com o que aconteceu, escreva o postmortem do ensaio e ponha as correções na fila com a prioridade de um incidente real. Game day que não gerou nenhuma correção costuma ter sido tímido.
+
+## Os sinais que teriam avisado
+
+Os postmortems também dizem o que faltava nos painéis. Os alertas que cobrem a maior parte dos casos deste artigo:
+
+- **Erros e timeouts do lado do cliente**, por serviço. É o sinal que faltou na Coinbase e o primeiro a aparecer na Grab.
+- **Erros do lado do servidor:** `failed_calls`, `rejected_calls` e `errorstats` (ver acima).
+- **Conexões abertas (`connected_clients`) e `rejected_connections`.** Um salto grande e repentino nas conexões é a assinatura de uma manada.
+- **Taxa de faltas (`keyspace_misses` em relação aos acertos) e `evicted_keys`.** Faltas subindo de repente indicam um cache que esvaziou; despejo numa instância de coordenação indica um papel errado.
+- **CPU do thread principal por nó**, que no Redis satura um núcleo antes de a máquina parecer cheia.
+- **Tempo de recuperação estimado**, ou seja, o tamanho do conjunto de dados, olhado com a pergunta do Redis Cloud: quanto tempo leva para carregar isto do disco?
+
+Nas entrevistas de System Design que conduzo, muitos candidatos, inclusive sênior, desenham o Redis no quadro e nunca perguntam como saberiam se ele está saudável. É a mesma lacuna da Coinbase, só que antes do incidente.
+
+## Quando usar e quando evitar
+
+Ponha o Redis no caminho crítico quando o papel dele está nomeado, cada um dos quatro jeitos de falhar tem um comportamento definido, e esse comportamento foi visto num ensaio.
+
+Evite quando ninguém sabe o que acontece se ele voltar vazio, quando a aplicação não sobe sem ele e ninguém decidiu isso, quando cache e coordenação dividem a instância por conveniência, ou quando a tranquilidade vem de "tem réplica" ou "é gerenciado". Grab, Discord, GitHub e Redis Cloud tinham réplica, failover ou um fornecedor cuidando disso, e caíram mesmo assim.
+
+## Do tamanho do seu problema
+
+Os preços abaixo são do ElastiCache na região US East (N. Virginia), sob demanda, com mês de 730 horas, da [lista de preços oficial em JSON](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/us-east-1/index.json) publicada em 10 de dezembro de 2026, a mesma dos outros artigos da série. São ordens de grandeza.
+
+**O mais simples, de custo zero.** A tabela de papéis preenchida, um teste automatizado que sobe a aplicação com o Redis fora, timeouts escolhidos de propósito, um usuário de ACL para a aplicação sem `@dangerous`, os alertas da seção anterior e um game day por trimestre em ambiente de teste com o Toxiproxy, que é software livre. Não custa nada além de tempo de engenharia, e cobre a maior parte das lições dos seis casos: GitHub, Grab, Kenna e o monitor cego da Coinbase.
+
+**O meio-termo: separar por papel.** Um Redis de cache sem réplica e sem persistência, como um `cache.t4g.small` com Valkey a US$ 0,0256 por hora, uns US$ 19 por mês, e um Redis de coordenação com primário e réplica em zonas diferentes, como um par de `cache.r7g.large` com Valkey a US$ 0,1752 por hora cada, uns US$ 256 por mês. Com o motor Redis OSS, os mesmos nós custam cerca de 25% mais. Some a isso um failover provocado com regularidade (o limite da `TestFailover` está no [artigo sobre durabilidade](/blog/redis-quando-cai/)). O ganho é que o cache pode ser esvaziado e despejar à vontade sem levar locks e filas junto.
+
+**A escala: proteger a origem e conter o raio.** Quando o volume é grande o bastante para que o cache vazio derrube o banco, entram os mecanismos contra manada do caso Coinbase e um cache local em memória no próprio processo (o remédio da Salesforce no [artigo sobre o Redis Cluster](/blog/redis-cluster-na-pratica/)). E isolar o raio de impacto com instâncias por domínio ou grupo de clientes, para que um Redis em pane derrube uma fatia, não o produto. O custo é sobretudo de engenharia e operação.
+
+Sinais para subir de degrau:
+
+- **Do simples para a separação por papel:** o mesmo Redis guarda cache e algo que não pode sumir, ou alguém já precisou pensar duas vezes antes de limpar o cache.
+- **Da separação para a escala:** o game day de "voltar vazio" mostrou que a origem não aguenta, ou o tempo de recarga do cache passou de minutos.
+- **E o sinal para descer:** se nada no Redis precisa sobreviver a uma queda e a origem aguenta sem ele, réplica e persistência são custo sem benefício.
+
+## Como decidir (visão staff)
+
+A decisão de staff aqui não é técnica no sentido estreito. Nada nos relatos indica falta de conhecimento de Redis. O que faltou foi alguém com a função explícita de perguntar o que acontece quando ele falha, e tempo reservado para responder.
+
+Numa revisão de desenho, eu faria três perguntas.
+
+**"Qual é o papel do Redis aqui, por família de chaves, e onde isso está escrito?"** Gosto de ver a tabela de papéis anexada ao documento de desenho, porque ela sobrevive à saída de quem a escreveu e impede que o próximo time guarde saldo no Redis do cache.
+
+**"O que o cliente faz em cada um dos quatro jeitos de falhar?"** Sumir, ficar lento, voltar vazio, trocar de primário. A resposta tem de vir do código ou de um ensaio, não da documentação do Redis.
+
+**"Quais defeitos de caminho raro estão na fila, e desde quando?"** Esta é a pergunta que o caso do Discord deixa. Um defeito de failover conhecido é um incidente com data marcada e hora desconhecida. Quem decide prioridades precisa ver esses itens com o peso do impacto deles, não com o da frequência.
+
+E duas decisões que valem para a organização, não para um sistema. A primeira: game day como rotina, com dono e calendário, para que "derrubar o Redis de propósito" seja um evento normal e não uma ousadia. A segunda: postmortems lidos fora do time que os escreveu. Um time que lê um postmortem alheio por mês e pergunta "isso aconteceria aqui?" faz, de graça, metade do pre-mortem.
+
+Esta série começou com um thread só e chega aos postmortems com o mesmo fio: o Redis é uma ferramenta excelente com contratos estreitos e bem documentados. Ele raramente quebra a promessa dele. Quem quebra é o desenho que esqueceu de perguntar qual era a promessa. Falta uma pergunta, que muda de natureza: dado tudo isso, qual Redis (ou qual outra coisa) escolher em 2026. É o assunto do último artigo.
+
+## Para aprofundar
+
+- [January 28th Incident Report](https://github.blog/news-insights/company-news/january-28th-incident-report/), GitHub, 2016. A dependência no boot e a lista de mudanças.
+- [Preventing Pipeline Calls from Crashing Redis Clusters](https://engineering.grab.com/preventing-pipeline-calls-from-crashing-redis-clusters), Grab, 2019. Como uma réplica caída derrubou 95% das chamadas, com o código da biblioteca.
+- [Unavailable Guilds & Connection Issues](https://discordstatus.com/incidents/qk9cdgnqnhcn), Discord, 2017. Failover, cascata e reconexão em massa, minuto a minuto.
+- [Incident Post Mortem: January 29, 2021](https://www.coinbase.com/blog/incident-post-mortem-january-29-2021), Coinbase. A manada vinda do Memcached e o monitor que só via sucesso. Lido por trechos e cópias; a página recusou o acesso automático.
+- [What if I called FLUSHALL on your Redis instance?](https://www.honeybadger.io/blog/safeguarding-redis/), Honeybadger, 2019. O caso Kenna e as defesas contra comandos destrutivos.
+- [February 8th outage – post-mortem](https://redis.io/blog/february-8th-outage-post-mortem/), Redis Labs, 2016. Um fornecedor de Redis contando a própria queda.
+- [Metastable Failures in Distributed Systems](https://sigops.org/s/conferences/hotos/2021/papers/hotos21-s11-bronson.pdf), Bronson, Aghayev, Charapko e Zhu, HotOS 2021. Por que alguns sistemas não voltam sozinhos depois que o gatilho passa.
+- [ACL](https://redis.io/docs/latest/operate/oss_and_stack/management/security/acl/), documentação Redis. A categoria `@dangerous` e o uso de ACL para segurança operacional.
+- [Building and testing resilient Ruby on Rails applications](https://shopify.engineering/building-and-testing-resilient-ruby-on-rails-applications), Shopify, 2015. A matriz de resiliência (cada dependência contra cada parte da aplicação) e o Toxiproxy.
+- [REL12-BP05 Conduct game days regularly](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel_testing_resiliency_game_days_resiliency.html), AWS Well-Architected. Como estruturar um game day.
