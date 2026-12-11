@@ -10,6 +10,7 @@ items:
   - title: 'Subir na nuvem pela primeira vez: o mínimo de que você precisa'
     level: S
     summary: Onde hospedar, quais serviços são de fato necessários e o que pode esperar.
+    slug: subir-na-nuvem-pela-primeira-vez
   - title: 'API Gateway: quando um Kong vale a pena'
     level: S+
     summary: Gateway robusto, proxy reverso ou nada, e o que decide entre eles.
