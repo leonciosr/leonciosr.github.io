@@ -42,6 +42,31 @@ Contexto como produto (`AGENTS.md`) · Especificar antes de gerar · Revisar có
 ### 8. Engenharia Staff+ Hoje
 Do código ao problema (S) · Pensar como produto (S) · Decidir sob incerteza (S+) · Escrever para decidir (S+) · Influência sem autoridade (S+) · Priorização e ambiguidade (S+) · Verificação na era da IA (S+) · Conversas difíceis, partes 1 e 2 (S+) · Alinhamento de expectativas (S+) · Tornar o trabalho visível (S+) · Liderança técnica dentro do time (S+) · Liderança técnica entre times (Staff) · Impacto e negócio (Staff) · Multiplicar o time (Staff) · Carreira Staff+ e Principal (Staff). Nasce da experiência do autor, com casos reais anonimizados. Roteiro em `src/content/series/engenharia-staff-hoje.md` (rascunho).
 
+## Séries propostas (2026-12-11, aguardam decisão)
+
+Nascem da análise de infográficos que circulam no LinkedIn (REST vs eventos, conceitos de microsserviços, Kafka vs RabbitMQ, flag/canary/blue-green, roadmap de System Design, roadmap de agentes). Os infográficos servem de mapa do que o mercado discute, não de fonte: vários simplificam demais ou estão desatualizados, e essas lacunas viram ganchos dos artigos.
+
+### 9. Mensageria e Arquitetura Orientada a Eventos (proposta: primeira série técnica)
+Substitui o artigo único "Orientada a eventos" da série 1 e absorve o Transactional Outbox da série 2.
+- **Fundamentos:** Síncrono ou assíncrono: o que muda de verdade (S) · Fila, tópico e log (S) · Comando, evento e documento: nomes, intenção e dono (S) · Os três sabores de evento: notificação, transferência de estado e event sourcing (S+)
+- **Garantias:** Semânticas de entrega e o mito do "exatamente uma vez" (S+) · Idempotência e deduplicação (S+) · Ordenação, partições e chave (S+) · Falhas: retry, backoff, DLQ, mensagem venenosa e backpressure (S+) · Publicar sem perder: dual write, Outbox e CDC (Staff)
+- **Ferramentas:** SQS, SNS e EventBridge (S+) · RabbitMQ: exchanges, quorum queues e streams (S+) · Kafka, partes 1 e 2: o log, consumer groups, retenção, compactação e share groups (S+) · Redis como fila: Lists, Pub/Sub, Streams e BullMQ (S) · Como escolher o broker (Staff)
+- **Contratos:** Esquemas, compatibilidade e schema registry (S+) · Versionar eventos e comandos (Staff)
+- **Arquitetura:** Coreografia ou orquestração (S+) · Consistência eventual na experiência do usuário (S+) · Observar sistemas assíncronos: lag, correlação e tracing (S+) · Quando não usar eventos (Staff)
+
+### 10. Entrega Segura em Produção
+Feature flags e a dívida que deixam (S) · Rolling, blue-green e canary (S+) · Migração de banco sem parar: expand/contract (S+) · Rollback ou roll forward (S+) · SLO e error budget como critério de liberação (Staff)
+
+### 11. APIs e Comunicação
+REST, gRPC e GraphQL (S) · WebSockets, SSE e long polling (S) · Idempotência em APIs (S+) · Versionar APIs (S+) · Rate limiting (S+) · Autenticação e autorização entre serviços (S+) · BFF (S+)
+
+### 12. Fundamentos e Projetos Clássicos
+Requisitos não funcionais e estimativa de guardanapo (S) · Latência e vazão (S) · Modelos de consistência (S+) · Consenso e eleição de líder, Raft na intuição (Staff) · Estudos de caso: encurtador de URL, rate limiter, chat, feed, notificações, pagamentos (S+ a Staff)
+
+### Ajustes nas séries aprovadas
+- Série 3: incluir Service Mesh, Sidecar e Ambassador (S+).
+- Série 6: incluir RAG: chunking, busca vetorial e avaliação da recuperação (S+).
+
 ### Temas quentes incorporados
 - MCP e protocolos de agentes (série 5).
 - Arquitetura evolutiva e fitness functions (série 1).
