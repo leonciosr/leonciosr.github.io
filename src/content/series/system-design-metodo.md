@@ -39,9 +39,14 @@ items:
     level: S+
     summary: Os padrões que fazem um bom engenheiro sair com um "não".
     slug: os-erros-que-reprovam
-  - title: Entrevista na era da IA
+  - title: 'Entrevista na era da IA, parte 1: a IA na sala'
     level: S+
-    summary: Desenhar sistemas com LLM e entrevistar onde a IA é permitida ou proibida.
+    summary: Onde a IA é permitida ou proibida, a cola e o que muda no que a rodada avalia.
+    slug: entrevista-na-era-da-ia
+  - title: 'Entrevista na era da IA, parte 2: o modelo dentro do desenho'
+    level: S+
+    summary: Desenhar com um LLM como componente que erra, demora, custa e cai.
+    slug: entrevista-na-era-da-ia-parte-2
   - title: Simulação comentada de ponta a ponta
     level: Staff
     summary: Uma entrevista inteira, com a restrição que muda no meio e as respostas de um sênior e de um staff.
