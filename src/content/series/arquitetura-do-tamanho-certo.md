@@ -23,6 +23,7 @@ items:
   - title: 'Postgres para quase tudo: busca, vetores e cache'
     level: S+
     summary: Um banco para operar, o teto de cada função e quando trocar.
+    slug: postgres-para-quase-tudo
   - title: Monolito primeiro, e como ele cresce
     level: S+
     summary: Do monolito ao monolito modular e aos serviços extraídos, só quando dói.

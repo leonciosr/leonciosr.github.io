@@ -484,7 +484,7 @@ Conferi a aritmética. **Análise própria:** a comparação se inverte com 10×
 **Armadilhas prováveis:**
 - Escolher TimescaleDB pelo recurso que só existe na licença TSL (compressão, continuous aggregates) e depois querer rodar em serviço gerenciado que só oferece a edição Apache.
 - Elasticsearch para busca simples (e esquecer o pipeline de sincronização).
-- Banco de vetores dedicado antes de testar pgvector (o próprio guia da AWS recomenda avaliar pgvector primeiro).
+- Banco de vetores dedicado antes de testar pgvector (o guia da AWS recomenda avaliar pgvector primeiro para quem já opera Aurora PostgreSQL; é fornecedor que vende as alternativas).
 - Banco de grafo para três saltos que uma CTE recursiva resolve; ou CTE recursiva para dez saltos.
 - Benchmarks de fornecedor contraditórios (CTE × Neo4j).
 
@@ -613,7 +613,7 @@ Conferi a aritmética. **Análise própria:** a comparação se inverte com 10×
 
 | Tema | Fonte | O que diz | Selo |
 |---|---|---|---|
-| Guia AWS | [Choosing an AWS database service](https://docs.aws.amazon.com/decision-guides/latest/databases-on-aws-how-to-choose/databases-on-aws-how-to-choose.html), 24/11/2026 | Critérios: migração, dados, operação, resiliência, desempenho, segurança; app novo: DSQL, Aurora PG ou DynamoDB; solo ou time pequeno: "starting with one database"; vetor: pgvector primeiro. | Lido |
+| Guia AWS | [Choosing an AWS database service](https://docs.aws.amazon.com/decision-guides/latest/databases-on-aws-how-to-choose/databases-on-aws-how-to-choose.html), 24/11/2026 | Critérios: migração, dados, operação, resiliência, desempenho, segurança; app novo: DSQL, Aurora PG ou DynamoDB; solo ou time pequeno: "starting with one database"; vetor: pgvector primeiro para quem já opera Aurora PostgreSQL. | Lido |
 | Popularidade | Stack Overflow 2025 (artigo 2) | | Lido |
 | Admired 2025 | resumos secundários | PostgreSQL 65,5% admired, 46,5% desired. | Abstract |
 | Radar | Thoughtworks (artigo 12) | Não achei blip "Postgres for everything". | Abstract |

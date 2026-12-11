@@ -1,0 +1,410 @@
+---
+title: 'Postgres para quase tudo: busca, vetores e cache'
+description: 'Busca em português com tsvector e pg_trgm, vetores com pgvector, cache em tabela UNLOGGED e atributos em JSONB: até onde cada função aguenta dentro do Postgres, com números de benchmarks públicos e quem os mediu, quanto custa o sistema a mais e o sinal concreto para tirar cada uma de lá.'
+date: 2026-12-11
+tags: ['System Design', 'Arquitetura', 'Custo', 'Performance']
+series: arquitetura-do-tamanho-certo
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um marketplace de móveis usados. São 200 mil anúncios ativos, três pessoas de engenharia e um Postgres gerenciado na AWS que guarda tudo. Num mesmo trimestre, o produto pede quatro coisas: uma busca que ache "Sofá retrátil" quando alguém digita "sofa retratil" e que perdoe erro de digitação; um bloco de "anúncios parecidos"; uma página inicial mais rápida, porque a consulta dos destaques por cidade ficou pesada; e atributos diferentes por categoria (sofá tem lugares, mesa tem material).
+
+Uma pessoa recém-chegada ao time, vinda de uma empresa grande, desenha a resposta que conhece: OpenSearch para a busca, um banco vetorial gerenciado para os parecidos, Redis para o cache, MongoDB para os atributos "porque é flexível" e uma fila gerenciada para os e-mails. Cinco sistemas novos ao lado do banco que já existe. Cada escolha, isolada, é defensável; juntas, transformam um time de três pessoas num time de operação de seis sistemas.
+
+A tese deste artigo: **fique no Postgres enquanto cada função cabe num teto que você mediu, e tire as funções de lá uma de cada vez, quando um sinal concreto aparecer. O argumento para ficar não é a fatura; é que cada sistema a mais vira uma cópia dos seus dados que precisa ser sincronizada, reconciliada e vigiada pelo resto da vida do produto.** A fatura importa no começo, e vamos fazer a conta. Mas o custo que decide é o que não aparece nela.
+
+"Postgres para tudo" virou slogan. Um [texto representativo da tese](https://www.amazingcto.com/postgres-for-everything/), de Stephan Schmidt, lista o que o Postgres substitui (Redis, MongoDB, Kafka, RabbitMQ, Elasticsearch, entre outros) e diz para trazer a ferramenta especializada só quando o Postgres de fato bater no limite, e não quando você acha que vai bater (tradução livre). Não diz onde fica o limite. É isso que este artigo faz, função por função: o que montar, onde está o teto, com números de quem mediu, e o sinal de saída. O lado de quem já decidiu sair fica para "Séries temporais, busca e grafo: os bancos de nicho", na série de bancos de dados.
+
+## O custo de um sistema a mais
+
+Quando a busca mora no Postgres, o índice de busca é atualizado na mesma transação que grava o anúncio. Se o vendedor muda o título e o `COMMIT` volta com sucesso, a próxima busca já encontra o título novo. Não existe índice atrasado, anúncio apagado que ainda aparece na busca nem job noturno de reconciliação. Um backup, uma regra de acesso e um painel de monitoramento cobrem tudo.
+
+Quando a busca vai para o OpenSearch, o Postgres continua sendo a fonte da verdade e o OpenSearch vira uma cópia derivada. Alguém precisa levar cada mudança de um para o outro. Gravar nos dois a partir da aplicação é o erro clássico (uma das escritas falha e os dois divergem em silêncio); o caminho correto é a [outbox ou o CDC](/blog/outbox-e-cdc/) (captura de mudanças: um processo lê o log do banco e aplica cada alteração no índice). Esse processo atrasa, para, precisa de alerta, de reprocessamento e de um job que compare os dois de tempos em tempos. E o produto passa a conviver com uma janela em que o anúncio já mudou no banco e ainda não mudou na busca.
+
+<StepDiagram
+  caption="Cada função que sai do Postgres vira uma cópia derivada com o seu próprio caminho de sincronia. O desenho final mostra três dos cinco sistemas da proposta, os que dependem de sincronia com o banco; os passos mostram que dá para chegar lá uma função de cada vez."
+  steps={[
+    { title: 'Um banco', text: 'Busca, vetores, cache e fila são tabelas e índices no mesmo Postgres. Uma transação grava o dado e o índice juntos; um backup e um alerta cobrem tudo.' },
+    { title: 'Sai a busca', text: 'O OpenSearch recebe uma cópia pela outbox ou pelo CDC. O Postgres continua sendo a fonte da verdade; agora existe atraso, reprocessamento e reconciliação.' },
+    { title: 'Saem vetores e cache', text: 'Cada sistema novo traz outra sincronia, outro backup ou estratégia de reconstrução, outro alerta, outra atualização de versão e outra credencial para guardar.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 320" role="img" aria-label="No alto, a aplicação. Embaixo à esquerda, o Postgres com dados do produto e fila com SKIP LOCKED. À direita, três sistemas: OpenSearch, banco vetorial e Redis, cada um ligado ao Postgres por uma linha tracejada rotulada sincronia, e a aplicação lendo de todos. No primeiro passo, busca, vetores e cache estavam dentro do Postgres.">
+    <defs>
+      <marker id="dg-arrow-pgtudo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="240" y="14" width="160" height="44" rx="6" />
+    <text class="dg-text" x="320" y="41" text-anchor="middle">Aplicação</text>
+    <path class="dg-line" d="M290 58 L190 106" marker-end="url(#dg-arrow-pgtudo)" />
+
+    <rect class="dg-box" x="20" y="110" width="220" height="176" rx="6" />
+    <text class="dg-text" x="34" y="134">Postgres</text>
+    <text class="dg-text dg-text--soft" x="34" y="160">dados do produto</text>
+    <text class="dg-text dg-text--soft" x="34" y="182">fila: SKIP LOCKED</text>
+    <g data-to="1">
+      <text class="dg-text dg-text--soft" x="34" y="208">busca: tsvector</text>
+    </g>
+    <g data-to="2">
+      <text class="dg-text dg-text--soft" x="34" y="232">vetores: pgvector</text>
+      <text class="dg-text dg-text--soft" x="34" y="256">cache: UNLOGGED</text>
+    </g>
+
+    <g data-from="2">
+      <rect class="dg-box" x="430" y="100" width="190" height="44" rx="6" />
+      <text class="dg-text" x="525" y="127" text-anchor="middle">OpenSearch</text>
+      <path class="dg-line dg-line--dashed" d="M240 122 L426 122" marker-end="url(#dg-arrow-pgtudo)" />
+      <text class="dg-text dg-text--mono" x="335" y="114" text-anchor="middle">sincronia</text>
+      <path class="dg-line" d="M360 58 L470 96" marker-end="url(#dg-arrow-pgtudo)" />
+    </g>
+
+    <g data-from="3">
+      <rect class="dg-box" x="430" y="160" width="190" height="44" rx="6" />
+      <text class="dg-text" x="525" y="187" text-anchor="middle">Banco vetorial</text>
+      <path class="dg-line dg-line--dashed" d="M240 182 L426 182" marker-end="url(#dg-arrow-pgtudo)" />
+      <text class="dg-text dg-text--mono" x="335" y="174" text-anchor="middle">sincronia</text>
+
+      <rect class="dg-box" x="430" y="220" width="190" height="44" rx="6" />
+      <text class="dg-text" x="525" y="247" text-anchor="middle">Redis</text>
+      <path class="dg-line dg-line--dashed" d="M240 242 L426 242" marker-end="url(#dg-arrow-pgtudo)" />
+      <text class="dg-text dg-text--mono" x="335" y="234" text-anchor="middle">sincronia</text>
+
+      <text class="dg-text dg-text--soft" x="320" y="308" text-anchor="middle">3 sistemas novos, 3 sincronias, 3 painéis de alerta a mais</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O [primeiro artigo da série](/blog/a-bazuca-e-o-carro-basico/) faz a conta de cada [ficha de inovação](https://mcfunley.com/choose-boring-technology) em dinheiro, gente e plantão; aqui ela tem um ingrediente a mais, o mais caro de todos: a consistência entre cópias.
+
+Isso não quer dizer nunca sair. Quer dizer que sair tem preço, e o preço precisa ser pago por um ganho que você consegue medir.
+
+## Busca textual: português, acento e erro de digitação
+
+### O que montar
+
+O Postgres tem busca textual completa desde a versão 8.3, de 2008, e ela entende português. O tipo `tsvector` guarda o texto já quebrado em lexemas, que são as palavras reduzidas ao radical por um *stemmer* (o algoritmo que corta sufixos para que "cadeira" e "cadeiras" virem a mesma coisa). O tipo `tsquery` guarda a pergunta. O operador `@@` diz se um casa com o outro, e um índice GIN (índice invertido: para cada lexema, a lista de linhas que o contêm) acha os candidatos sem ler a tabela inteira.
+
+O primeiro tropeço de quem busca em português é o acento. A configuração `portuguese` que vem no Postgres faz o stemming, mas não tira acento: "retrátil" vira `'retrátil'` e "retratil" vira `'retratil'`, dois lexemas diferentes, e quem digita sem acento não acha o anúncio. Já "sofá" e "sofa" caem no mesmo `'sof'`, porque o stemmer corta o fim da palavra: o acento atrapalha só em parte das palavras, e um teste rápido com a palavra errada passa. A extensão `unaccent` resolve, encaixada como um dicionário antes do stemmer:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS unaccent;
+
+-- Cópia da configuração portuguesa, com unaccent antes do stemmer
+CREATE TEXT SEARCH CONFIGURATION pt_br (COPY = portuguese);
+ALTER TEXT SEARCH CONFIGURATION pt_br
+  ALTER MAPPING FOR hword, hword_part, word WITH unaccent, portuguese_stem;
+
+CREATE TABLE anuncios (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  categoria  text NOT NULL,
+  preco      numeric(10,2) NOT NULL,
+  titulo     text NOT NULL,
+  descricao  text NOT NULL DEFAULT '',
+  atributos  jsonb NOT NULL DEFAULT '{}',
+  -- Título pesa mais (A) que descrição (B) na nota
+  busca      tsvector GENERATED ALWAYS AS (
+    setweight(to_tsvector('pt_br', titulo), 'A') ||
+    setweight(to_tsvector('pt_br', descricao), 'B')
+  ) STORED
+);
+
+CREATE INDEX anuncios_busca_idx ON anuncios USING gin (busca);
+```
+
+O SQL deste artigo foi rodado para este artigo num PostgreSQL 19 (o [PGlite](https://pglite.dev/), uma compilação do Postgres para WebAssembly que roda no Node; serve para conferir comportamento, não desempenho; o RDS ainda está no 18, e nenhum dos comportamentos testados muda entre as duas versões). Com a configuração `portuguese`, a consulta "sofa retratil" **não** acha o anúncio "Sofá retrátil"; com a `pt_br`, acha, e a frase "Sofá retrátil, cadeiras estofadas" vira `'cadeir' 'estof' 'retratil' 'sof'`: sem acento, no radical. A consulta fica assim:
+
+```sql
+SELECT id, titulo, ts_rank(busca, q) AS nota
+FROM anuncios, websearch_to_tsquery('pt_br', 'sofa retratil') AS q
+WHERE busca @@ q
+ORDER BY nota DESC
+LIMIT 20;
+```
+
+A função `websearch_to_tsquery` aceita o que uma pessoa digita numa caixa de busca: palavras soltas, aspas para frase exata e sinal de menos para excluir (`cadeira -escritorio` traz as cadeiras de jantar e deixa de fora a de escritório). Com quatro anúncios de teste, o sofá com "retrátil" no título ganhou nota 0,997 e o sofá-cama, que só menciona "retrátil" na descrição, 0,408. O peso por campo funciona.
+
+Um detalhe: a coluna gerada é guardada (`STORED`), então mudar a configuração `pt_br` depois reescreve a tabela inteira. Escolha a configuração antes de ter milhões de linhas.
+
+### Erro de digitação: pg_trgm, e onde ele não ajuda
+
+A busca textual não perdoa erro de digitação: "retratl" não vira o lexema de "retrátil". Para isso existe a extensão `pg_trgm`, que quebra o texto em trigramas (sequências de três letras) e mede a semelhança pela fração de trigramas em comum, com índice GIN.
+
+Aqui mora uma armadilha que o PGlite confirmou: `unaccent()` é declarada `STABLE`, não `IMMUTABLE` (o resultado depende de qual dicionário está configurado), e o Postgres recusa usá-la num índice com a mensagem "functions in index expression must be marked IMMUTABLE". A saída comum é uma função de embrulho que fixa o dicionário e promete imutabilidade:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+CREATE FUNCTION sem_acento(text) RETURNS text
+  LANGUAGE sql IMMUTABLE PARALLEL SAFE STRICT
+  RETURN public.unaccent('public.unaccent'::regdictionary, $1);
+
+CREATE INDEX anuncios_titulo_trgm_idx
+  ON anuncios USING gin (sem_acento(lower(titulo)) gin_trgm_ops);
+
+-- A entrada do usuário passa pelo mesmo embrulho que o título
+SELECT id, titulo
+FROM anuncios
+WHERE sem_acento(lower('Sofá retratl')) <% sem_acento(lower(titulo))
+ORDER BY word_similarity(sem_acento(lower('Sofá retratl')),
+                         sem_acento(lower(titulo))) DESC
+LIMIT 10;
+```
+
+A promessa é sua: se alguém trocar as regras do `unaccent`, o índice fica errado sem aviso e precisa de `REINDEX`.
+
+Os números mostram até onde o trigrama ajuda. "sofa retratl" contra "sofa retratil 3 lugares" deu semelhança de 0,85 e passou com folga do limiar padrão de 0,6. "cadera" contra "cadeira de escritorio" deu 0,57 e **não passou**; só aparece se você baixar o limiar para 0,5 (`SET pg_trgm.word_similarity_threshold = 0.5`), aceitando mais falso positivo. E "sfoa", com duas letras trocadas de lugar, deu 0,20 contra "sofa retratil 3 lugares": palavra curta com transposição destrói os trigramas. Trigrama perdoa letra faltando em palavra longa; não é corretor ortográfico. O desenho que funciona é a busca textual primeiro e o trigrama só quando ela volta vazia.
+
+### O teto: ranquear custa uma conta por linha que casa
+
+O GIN acha rápido quais linhas casam. Ordenar por relevância é outra história: `ts_rank` é calculado para **cada** linha que casou, e só depois o `LIMIT 20` corta. Termo raro, dezenas de linhas. "Sofá" num marketplace de móveis, dezenas de milhares, lidas e pontuadas a cada consulta.
+
+A Neon publicou em junho de 2025 [o número mais concreto desse teto](https://neon.com/blog/postgres-full-text-search-vs-elasticsearch): em 10 milhões de linhas, uma consulta de top-N ranqueado levou **38.797 ms** com a busca nativa e 81 ms com o `pg_search` (uma extensão que traz o ranqueamento BM25, o padrão dos motores de busca, para dentro do Postgres). Contagem simples: 22.214 ms contra 770 ms. Dois cuidados ao ler: a Neon oferece o `pg_search`, então tem interesse no resultado, e o texto não descreve o hardware nem mostra a consulta e quantas linhas casaram, então 38 segundos é um caso ruim plausível, não o típico. Use como ordem de grandeza, não como promessa. A lição que sobrevive aos cuidados: o custo da busca nativa cresce com o número de linhas que casam, não com o tamanho da tabela.
+
+O outro teto é de qualidade. O `ts_rank` conta ocorrências com pesos; não sabe que uma palavra rara vale mais que uma comum (o que o BM25 faz), não tem sinônimos do seu domínio nem agrega facetas ("142 sofás, 38 cinza, 12 até R$ 500") com a eficiência de um motor de busca. Num catálogo de 200 mil itens isso é ajuste fino; num produto em que a busca **é** o produto, é o coração do negócio.
+
+Há um degrau intermediário: extensões de BM25 dentro do Postgres. O `pg_search` (do ParadeDB, sob licença AGPL, que obriga a abrir o código de quem oferece o software modificado como serviço) e o [`pg_textsearch`](https://www.postgresql.org/about/news/pg_textsearch-v10-3264/) (da Tiger Data, 1.0 em abril de 2026, licença PostgreSQL) trazem o BM25 para dentro do banco. O porém é do provedor: nas listas de extensões do [Amazon RDS](https://docs.aws.amazon.com/AmazonRDS/latest/PostgreSQLReleaseNotes/postgresql-extensions.html) e do [Aurora PostgreSQL](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraPostgreSQLReleaseNotes/AuroraPostgreSQL.Extensions.html) consultadas em 11 de dezembro de 2026, nenhuma das duas aparece. Quem está no RDS ou no Aurora não tem esse degrau.
+
+E o caso que mostra o teto mais alto do que se imagina: em maio de 2025, a [Instacart contou](https://company.instacart.com/tech-innovation/how-instacart-built-a-modern-search-infrastructure-on-postgres) que tirou a busca do Elasticsearch e levou para um Postgres fatiado em vários servidores, com índices GIN e uma versão modificada do `ts_rank`, e trocou o serviço de vetores (FAISS) pelo pgvector. Com um modelo normalizado, a carga de escrita caiu 10 vezes, a busca ficou cerca de duas vezes mais rápida e, num teste A/B, as buscas sem resultado caíram 6% (o pgvector ficou marginalmente mais lento que o FAISS nos maiores varejistas, com recall melhor). Um motivo declarado foi ter dois sistemas de recuperação com resultados inconsistentes. O cuidado: é uma empresa com bilhões de itens e um time capaz de operar Postgres fatiado; o caso prova que o teto existe bem acima do seu marketplace, não que o caminho é barato.
+
+### Quando sair
+
+O sinal de saída da busca não é "temos muitos anúncios". É um destes, medido:
+
+- a latência do top-N para os **termos mais comuns** passa do orçamento que você definiu, mesmo depois de filtrar por categoria ou cidade antes de ranquear;
+- o produto precisa de relevância que o `ts_rank` não entrega (sinônimos do domínio, BM25, facetas sobre milhões de documentos, autocompletar sobre vários campos) e o seu provedor não oferece extensão de BM25;
+- as consultas de busca começam a disputar CPU e memória com as transações do produto, e uma réplica de leitura dedicada já não basta.
+
+## Vetores: pgvector e a memória
+
+### O que montar
+
+"Anúncios parecidos" é busca por vizinhança: cada anúncio vira um vetor (um *embedding*, a lista de números que um modelo de linguagem produz para representar o significado do texto) e "parecido" é "perto". O [pgvector](https://github.com/pgvector/pgvector) adiciona o tipo `vector` e dois índices aproximados, que trocam um pouco de *recall* (a fração dos vizinhos verdadeiros que a busca devolve) por muita velocidade.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+
+ALTER TABLE anuncios ADD COLUMN embedding vector(1536);
+
+-- HNSW: melhor relação velocidade × recall, build mais lento, mais memória
+CREATE INDEX CONCURRENTLY anuncios_embedding_idx
+  ON anuncios USING hnsw (embedding vector_cosine_ops);
+
+-- Os 6 mais parecidos com o anúncio 42
+SELECT id, titulo
+FROM anuncios
+WHERE id <> 42
+ORDER BY embedding <=> (SELECT embedding FROM anuncios WHERE id = 42)
+LIMIT 6;
+```
+
+O operador `<=>` é a distância de cosseno (mede o ângulo entre os dois vetores e ignora o tamanho deles). Os índices: HNSW (um grafo de vizinhança em camadas), com melhor relação entre velocidade e recall, e IVFFlat (agrupa os vetores em listas), que constrói mais rápido e usa menos memória. Comece pelo HNSW. A versão 1.0 do pgvector saiu em [8 de dezembro de 2026](https://github.com/pgvector/pgvector/blob/master/CHANGELOG.md); guarde a data.
+
+### O teto em números
+
+O benchmark público mais recente e cuidadoso sobre o tema é da [Percona, de 29 de outubro de 2026](https://www.percona.com/blog/benchmarking-vector-search-in-six-database-engines/), assinado por Evgeniy Patlan. Ele comparou seis motores com o mesmo conjunto: 990 mil vetores de 1.536 dimensões (o conjunto dbpedia-openai), índice HNSW com M = 16 (o número de vizinhos por nó do grafo), numa máquina grande (Xeon Gold 6230, 64 CPUs e 120 GB de memória para o banco). O pgvector testado foi o 0.8.6. Os números:
+
+- **Vazão com um cliente:** 679 consultas por segundo com recall de pelo menos 0,90; 462 com 0,95; 210 com 0,99.
+- **Com 32 clientes:** 4.798 consultas por segundo, com p99 (o tempo abaixo do qual ficam 99% das consultas) de 10,8 ms.
+- **Construção e tamanho:** 40,9 minutos até poder consultar (26,9 de carga e 14,0 de índice, com 8 processos em paralelo); índice de 7,6 GiB e tabela de 7,6 GiB.
+
+Com recall 0,99, MariaDB 12.3, Valkey e pgvector ficaram a menos de 1,3 vez um do outro (o autor diz que a diferença entre os dois primeiros, 277 contra 264, não se separa de ruído numa execução só). As ressalvas: é um conjunto, uma máquina, uma execução, sem repetição; o pgvector foi compilado sem as instruções vetoriais mais novas do processador (só até AVX2); e nenhum banco vetorial dedicado (Qdrant, Milvus, Pinecone) entrou na comparação. Mas os números respondem à pergunta que importa para quem está decidindo ficar: de 210 (recall 0,99) a 679 (recall 0,90) consultas por segundo por cliente, milhares com concorrência, p99 na casa de 10 ms, em um milhão de vetores. Para o bloco de "parecidos" de um marketplace, é folga de ordens de grandeza.
+
+O teto real está na memória, e dá para fazer a conta [de guardanapo](/blog/estimativa-de-guardanapo/). Um vetor de 1.536 dimensões em `float4` ocupa 6.152 bytes (medido com `pg_column_size`). No benchmark, um milhão de vetores dá uns 15 GiB, metade na tabela e metade no índice (o índice HNSW guarda a sua própria cópia dos vetores). O que a busca percorre é o índice, uns 7,6 GiB por milhão, e é ele que precisa ficar na memória: se sai do cache, cada passo pelo grafo vira uma leitura de disco espalhada. Isso é o mecanismo, não uma medida: o Percona não testou o cenário de cache frio. A tabela pesa no disco e, quando há filtro, também na memória, porque o Postgres lê as linhas dos candidatos para aplicar o `WHERE`. O Percona registra ainda um pico de 43,5 GiB de memória do processo durante a carga e a construção, sem dizer em que fase; trate como custo de construir, não de servir. A escada abaixo é estimativa minha, linear:
+
+- **200 mil anúncios:** índice de uns 1,5 GiB (uns 3 GiB com a tabela). Cabe com folga numa instância de 16 GiB junto com o resto do produto.
+- **1 milhão:** índice de uns 7,6 GiB (uns 15 com a tabela). Cabe numa instância de 16 GiB, mas toma metade da memória que atende o produto; para ter folga, 32 GiB.
+- **10 milhões:** índice de uns 76 GiB (uns 150 com a tabela). Aqui a conversa é outra: quantização (guardar cada número com menos bits), réplicas dedicadas, fatiamento ou um sistema especializado.
+
+Antes de subir de instância, há duas alavancas. O tipo `halfvec` guarda cada número em 16 bits: o vetor cai para 3.080 bytes, com perda pequena de precisão (meça no seu caso). E quando o grafo deixa de caber em `maintenance_work_mem` durante a construção, o Postgres avisa ("hnsw graph no longer fits into maintenance_work_mem after N tuples"): esse aviso no log é o primeiro sinal de que o teto está perto.
+
+### A armadilha do filtro
+
+O caso real quase nunca é "os mais parecidos do catálogo inteiro". É "os mais parecidos **nesta cidade**, **nesta categoria**". E aqui o índice aproximado tem um comportamento que derruba quem não conhece.
+
+O HNSW, por padrão, olha um número fixo de candidatos (`hnsw.ef_search`, 40 por padrão) e **depois** aplica o filtro do `WHERE`. Se o filtro é seletivo (deixa passar uma fração pequena das linhas; seletividade de 1% é uma linha em cada cem), a maioria dos 40 candidatos é descartada e a consulta devolve menos linhas do que o `LIMIT` pediu, às vezes nenhuma, sem erro. No benchmark da Percona, com filtro de 1% de seletividade, o recall caiu para 0,10: consultas que pediam 10 vizinhos voltavam com um ou dois.
+
+O efeito foi reproduzido para este artigo no PGlite, com o pgvector 0.8.7: 20 mil anúncios, 1% deles na categoria "raro", índice HNSW, `LIMIT 10`, forçando o uso do índice, com três sementes aleatórias diferentes.
+
+```sql
+SET hnsw.iterative_scan = off;           -- padrão até a 0.8.x
+SELECT count(*) FROM (
+  SELECT id FROM anuncios
+  WHERE categoria = 'raro'
+  ORDER BY embedding <=> '[0.5,0.5,0.5]'
+  LIMIT 10
+) s;                                      -- resultado: 0, 0 e 1
+
+SET hnsw.iterative_scan = strict_order;  -- continua buscando até completar
+-- mesma consulta                         -- resultado: 10 nas três
+```
+
+Zero ou uma linha com o padrão antigo (o vazio é típico, não garantido), dez com a busca iterativa, em que o índice continua andando pelo grafo até achar linhas que passem no filtro, com tetos de `hnsw.max_scan_tuples` (20 mil por padrão) e de memória. Há dois modos: `strict_order` mantém a ordem exata por distância; `relaxed_order` aceita resultados ligeiramente fora de ordem. A versão 1.0 do pgvector liga a busca iterativa por padrão, e o README avisa que isso pode piorar consultas com filtro por distância no `WHERE`. E aqui volta a data: **no RDS, em 11 de dezembro de 2026, a versão mais nova disponível é a 0.8.6** (só nas versões menores mais recentes, como a 18.7; o PostgreSQL 19 ainda está em preview com a 0.8.2). No Aurora PostgreSQL, a mais nova é a 0.8.2. No serviço gerenciado, hoje, ligue a busca iterativa na mão.
+
+Parente da armadilha: num índice compartilhado por vários clientes, os vetores de um afetam o recall e a velocidade do outro; o README recomenda particionar por cliente.
+
+### Quando um banco vetorial dedicado paga
+
+O [guia de escolha de banco da AWS](https://docs.aws.amazon.com/decision-guides/latest/databases-on-aws-how-to-choose/databases-on-aws-how-to-choose.html) (atualizado em 24 de novembro de 2026) diz que, para quem já opera Aurora PostgreSQL, o primeiro passo é avaliar o pgvector nos bancos que a equipe já conhece; vale lembrar que é um fornecedor que também vende as alternativas. Concordo com o ponto, e os sinais de que chegou a hora de sair são estes:
+
+- o índice, mesmo em `halfvec`, não cabe na memória da maior instância que você aceita pagar, ou a reconstrução passa a levar horas e trava a troca de modelo;
+- filtros muito seletivos continuam devolvendo pouco recall mesmo com a busca iterativa, e o produto depende deles;
+- a busca vetorial exige réplicas só para ela, e o custo delas passa o de um serviço dedicado.
+
+Nenhum desses sinais é "começamos a usar IA". Vetor é só mais um índice até que a memória ou o filtro digam o contrário.
+
+## Cache: o que o Postgres faz e o que só o Redis faz
+
+A palavra cache esconde três coisas diferentes, e o Postgres resolve bem duas delas.
+
+**A primeira é o cache que você já tem.** O Postgres guarda as páginas mais usadas em memória (o `shared_buffers`, mais o cache do sistema operacional). Muita gente que pede "um Redis para a home" tem, na verdade, uma consulta sem índice ou uma instância com pouca memória. Olhe o plano de execução antes de olhar o Redis.
+
+**A segunda é o resultado caro de calcular.** "Destaques por cidade" agrega pedidos, avaliações e visualizações. Isso cabe numa *materialized view*, uma consulta cujo resultado fica gravado como tabela e é recalculado quando você manda:
+
+```sql
+CREATE MATERIALIZED VIEW destaques_por_cidade AS
+  SELECT cidade, categoria, count(DISTINCT pedido_id) AS vendas, avg(nota) AS nota_media
+  FROM pedidos JOIN avaliacoes USING (pedido_id)
+  WHERE criado_em > now() - interval '30 days'
+  GROUP BY cidade, categoria;
+
+-- Sem isto, o REFRESH CONCURRENTLY falha
+CREATE UNIQUE INDEX ON destaques_por_cidade (cidade, categoria);
+
+REFRESH MATERIALIZED VIEW CONCURRENTLY destaques_por_cidade;
+```
+
+O detalhe que morde: sem `CONCURRENTLY`, o `REFRESH` trava a leitura da view enquanto recalcula, e a home para junto. Com `CONCURRENTLY`, as leituras continuam, mas o Postgres exige um índice único na view; sem ele, o comando falha com "cannot refresh materialized view ... concurrently" (conferido para este artigo). E o recálculo é sempre da consulta inteira, não incremental: se ela leva dez minutos, o seu cache tem, no mínimo, dez minutos de atraso e dez minutos de carga a cada rodada.
+
+**A terceira é o cache chave-valor com expiração**: a resposta de uma API externa, a sessão, o resultado de uma busca cara. Dá para fazer com uma tabela `UNLOGGED`, que não escreve no WAL (o *write-ahead log*, o diário que garante a durabilidade e alimenta as réplicas) e por isso é bem mais rápida para escrever:
+
+```sql
+CREATE UNLOGGED TABLE cache (
+  chave     text PRIMARY KEY,
+  valor     jsonb NOT NULL,
+  expira_em timestamptz NOT NULL
+);
+CREATE INDEX cache_expira_em_idx ON cache (expira_em);
+
+-- Gravar (ou sobrescrever)
+INSERT INTO cache (chave, valor, expira_em)
+VALUES ('home:sp', '{"destaques":[1,2,3]}', now() + interval '5 minutes')
+ON CONFLICT (chave) DO UPDATE
+  SET valor = EXCLUDED.valor, expira_em = EXCLUDED.expira_em;
+
+-- Ler só o que não expirou
+SELECT valor FROM cache WHERE chave = 'home:sp' AND expira_em > now();
+
+-- Limpar de tempos em tempos (pg_cron ou um job da aplicação), em lotes
+DELETE FROM cache WHERE ctid IN (
+  SELECT ctid FROM cache WHERE expira_em < now() LIMIT 10000
+);
+```
+
+O preço está na [documentação do `CREATE TABLE`](https://www.postgresql.org/docs/current/sql-createtable.html): a tabela é **truncada automaticamente** depois de uma queda ou de um desligamento sujo, e o conteúdo **não vai para as réplicas**. Para cache, perder o conteúdo é aceitável; o efeito colateral, que aparece na seção de falhas, nem sempre.
+
+### O que o Postgres não substitui
+
+Agora o lado honesto. Em setembro de 2025, Vik, do blog dizzy.zone, [mediu exatamente isso](https://dizzy.zone/2025/09/24/Redis-is-fast-Ill-cache-in-Postgres/) num laboratório caseiro: Postgres 17 com tabela `UNLOGGED` contra Redis 8, cada um com 2 CPUs e 8 GiB, 30 milhões de chaves. O Redis ganhou nas cargas de leitura, escrita e mista; o Postgres saturou os dois núcleos, o Redis usou cerca de 1,3. A `UNLOGGED` ajudou muito na escrita e quase nada na leitura. Mesmo assim, o autor diz que usaria o Postgres na maioria dos projetos, para não ter mais uma dependência. É um teste caseiro, com os números em gráficos, mas a direção bate com o mecanismo:
+
+- **Latência por operação.** Um `GET` no Redis é uma busca num dicionário em memória, num [único thread](/blog/redis-um-thread-so/), sem plano de consulta. Um `SELECT` no Postgres passa por análise, plano e visibilidade de versões (o MVCC, que decide qual versão da linha cada transação enxerga). Abaixo de um milissegundo, o Redis está noutra categoria.
+- **Conexões.** O Postgres cria um processo do sistema operacional por conexão, e cache é acessado muitas vezes, por muitos processos, com consultas minúsculas.
+- **Expiração e despejo nativos.** No Redis, cada chave tem prazo próprio (`EXPIRE`) e, quando a memória acaba, ele descarta as menos usadas sozinho (a política `allkeys-lru`). No Postgres, expiração é coluna mais job, não existe despejo por memória, e o `DELETE` em massa gera linhas mortas para o vacuum (a rotina que recicla o espaço das linhas apagadas) limpar.
+- **Primitivas.** Contador atômico a milhares de incrementos por segundo, [limite de requisições](/blog/redis-rate-limiting/), conjuntos ordenados. Dá para imitar em SQL; a disputa por linha sob carga cobra o preço.
+
+### Quando sair
+
+O sinal para trazer o Redis é um destes:
+
+- as leituras de cache aparecem no topo do `pg_stat_statements` (a extensão que soma o custo de cada consulta) e somam uma fatia relevante da CPU do primário;
+- o produto precisa de leitura abaixo de um milissegundo, ou de contador e limite de requisições em alta frequência;
+- o conjunto de chaves cresce sem limite e você precisa de despejo por memória, não de um job de limpeza.
+
+Quando chegar a hora, o artigo [Redis, Valkey ou outro em 2026](/blog/redis-valkey-ou-outro-em-2026/) cobre a escolha do motor e do provedor.
+
+## Atributos flexíveis: o lado de ficar no JSONB
+
+Sofá tem lugares e tipo de tecido; mesa tem material e formato; cadeira de escritório tem ajuste de altura. Uma coluna para cada atributo de cada categoria vira uma tabela com duzentas colunas quase todas vazias; uma tabela por categoria vira um esquema que muda toda semana. É aqui que nasce o "vamos de MongoDB".
+
+O Postgres tem o meio-termo: colunas normais para o que toda linha tem e é filtrado sempre (categoria, preço, cidade, vendedor), e uma coluna `jsonb` para o que é esparso. A coluna `atributos` da tabela lá de cima já é isso, e um índice GIN atende a consulta de contenção:
+
+```sql
+CREATE INDEX anuncios_atributos_idx ON anuncios USING gin (atributos jsonb_path_ops);
+
+SELECT id, titulo
+FROM anuncios
+WHERE categoria = 'sofas' AND atributos @> '{"retratil": true}';
+```
+
+O cuidado é não pôr dentro do JSONB o que é comum a quase todas as linhas: o planejador do Postgres enxerga mal o que está lá dentro e pode escolher um plano desastroso, como a [Heap contou em 2016](https://www.heap.io/blog/when-to-avoid-jsonb-in-a-postgresql-schema). Os mecanismos (estatística por chave, custo de atualizar um documento grande) e a comparação com um banco de documentos são de "Postgres com JSONB ou MongoDB", na série de bancos de dados. Atributos de anúncio são pequenos, esparsos e mudam pouco: para o marketplace, a resposta é ficar.
+
+## E a fila
+
+O quinto pedido, avisar o vendedor sem travar a resposta, é uma tabela de tarefas com `SELECT ... FOR UPDATE SKIP LOCKED`, gravada na mesma transação do dado. O artigo [Assíncrono com pouco dinheiro, parte 1: fila no Postgres](/blog/fila-no-postgres/) mostra a tabela, as retentativas e como ela falha. A lógica é a mesma deste artigo: a fila no banco compra a transação junto com o dado, e isso vale mais que a fila gerenciada até o sinal dela aparecer.
+
+## Como falha em produção
+
+Ficar no Postgres troca os problemas de sincronia por problemas de vizinhança. Estes são os que eu procuraria primeiro.
+
+**O vizinho barulhento.** A busca com termo comum, a reconstrução do índice HNSW e o recálculo da materialized view disputam CPU, memória e disco com o checkout. O pior é o índice vetorial: se ele ocupa metade da memória, as páginas do produto saem do cache e consultas rápidas passam a ler disco. Uma réplica de leitura isola a **leitura** da busca e dos vetores; ela não isola a **construção** dos índices, porque numa réplica física o índice é construído no primário e chega pelo WAL. Construa com `CREATE INDEX CONCURRENTLY`, fora do pico, e com `maintenance_work_mem` dimensionado para aquela sessão.
+
+**Os que já apareceram acima.** O bloco de parecidos que volta vazio com filtro seletivo (monitore quantos resultados cada consulta devolve, não só a latência); o índice da função `sem_acento` que mente depois que alguém troca as regras do `unaccent`; e a home que trava quando alguém tira o `CONCURRENTLY` do refresh "porque estava lento".
+
+**O cache que esvazia no pior momento.** A tabela `UNLOGGED` é truncada depois de uma queda e não existe na réplica. Num failover (a troca automática para a réplica quando o primário cai), o novo primário sobe com o cache vazio, e toda a carga que o cache segurava cai de uma vez sobre um banco que acabou de se recuperar, com muitos pedidos recalculando o mesmo valor ao mesmo tempo. Se o cache segura carga de verdade, e não só latência, ele precisa sobreviver ao failover: argumento para o Redis.
+
+**O vacuum que não acompanha.** Cache com `DELETE` em massa, fila e tabelas de alta rotatividade produzem linhas mortas. No mesmo banco, uma transação longa (um relatório de uma hora, uma sessão esquecida aberta) impede a limpeza de todas ao mesmo tempo: o modo de falha do artigo da fila, multiplicado.
+
+## Do tamanho do seu problema
+
+Preços da AWS em us-east-1, sob demanda, mês de 730 horas, tirados dos arquivos oficiais de preço publicados em 10 e 11 de dezembro de 2026 ([RDS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.csv), [OpenSearch](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonES/current/us-east-1/index.json), ElastiCache conforme o [artigo da série de Redis](/blog/redis-valkey-ou-outro-em-2026/)) e da [página do Pinecone](https://www.pinecone.io/pricing/) na mesma data. São ordens de grandeza; em São Paulo a conta sobe. Na tabela, Multi-AZ é uma instância com réplica síncrona em outra zona de disponibilidade da AWS, para a troca automática quando a principal cai; Single-AZ é uma instância só.
+
+| Peça | Opção | Por mês (aprox.) |
+|---|---|---|
+| Postgres que já existe | RDS `db.r7g.large` (16 GiB) Multi-AZ + 100 GB gp3 | US$ 372 |
+| Postgres pequeno | RDS `db.t4g.medium` (4 GiB) Single-AZ | US$ 47 + disco |
+| Réplica de leitura para busca e vetores | mais um `db.r7g.large` Single-AZ + 100 GB | US$ 186 |
+| Instância maior para vetores | `db.r7g.xlarge` (32 GiB) / `2xlarge` (64 GiB), Single-AZ, sem disco | US$ 349 / US$ 698 |
+| Busca dedicada, mínima | OpenSearch `t3.small.search`, um nó | US$ 26 + disco |
+| Busca dedicada, produção | OpenSearch 3 × `r7g.large.search` + 3 × 100 GB gp3 | US$ 426 |
+| Busca dedicada, serverless | OpenSearch Serverless clássico, mínimo de 2 OCUs (a unidade de capacidade do serviço) | US$ 350 |
+| Cache | ElastiCache Valkey `cache.t4g.small` / par `r7g.large` | US$ 19 / US$ 256 |
+| Vetores dedicados | Pinecone Standard, mínimo | US$ 50 + uso |
+
+Três observações sobre a tabela. O Pinecone tem um plano gratuito pequeno, que serve para testar. O OpenSearch Serverless tem agora coleções "NextGen" sem mínimo, que vão a zero depois de dez minutos paradas, o que ajuda ambiente de teste, não busca com tráfego o dia todo. E o nó único de OpenSearch serve para experimentar: sem réplica, uma falha é a busca fora do ar até reconstruir o índice.
+
+**A opção mais simples que resolve o marketplace:** tudo no Postgres que já existe. Custo marginal perto de zero; anúncios, vetores (índice de uns 1,5 GiB) e atributos cabem no `r7g.large`. O trabalho é de engenharia: configuração `pt_br`, índices, busca iterativa ligada, materialized view com `CONCURRENTLY`.
+
+**O degrau seguinte, ainda sem sistema novo:** uma réplica de leitura para busca e vetores, por uns US$ 186, ou uma instância maior. Isola a leitura pesada do checkout sem criar cópia para sincronizar à mão.
+
+**A proposta dos cinco sistemas, na parte que tem preço aqui:** OpenSearch de produção (US$ 426), par de ElastiCache (US$ 256) e Pinecone no mínimo (US$ 50) somam uns US$ 730 por mês além do banco. O MongoDB e a fila gerenciada ficam fora da conta, então é um piso: a fatura total vai para pelo menos três vezes a de hoje. E a tabela não tem a linha mais cara: só nesses três, três caminhos de sincronia, três sistemas para atualizar, três painéis de alerta, e alguém que entende de OpenSearch quando o cluster ficar amarelo às três da manhã.
+
+Os sinais de troca de cada função estão no fim da seção dela; os da fila, no [artigo da fila](/blog/fila-no-postgres/).
+
+## Como decidir (visão staff)
+
+**Escreva o sinal de saída antes de precisar dele.** Para cada função que fica no Postgres, registre no documento de decisão uma linha: a métrica, o limiar e o plano. Por exemplo (p95 é o tempo abaixo do qual ficam 95% das consultas): "Busca: p95 do top-20 para os 50 termos mais buscados acima de 300 ms por uma semana, com réplica dedicada; plano: avaliar extensão BM25 no provedor, depois OpenSearch via outbox." O número é seu; o que importa é que exista antes da pressão. Sem ele, a saída acontece por moda ou tarde demais.
+
+**Isole a carga antes de trocar a tecnologia.** Entre "tudo no primário" e "sistema novo" existem degraus baratos: réplica de leitura para busca e vetores, um usuário de banco por função com `statement_timeout` e `work_mem` próprios, janelas para construir índices. A maioria dos problemas de vizinhança se resolve aqui.
+
+**Mantenha a interface estreita no código.** A aplicação não deveria saber que a busca é `tsvector`. Um módulo de busca com duas ou três funções (buscar, sugerir, reindexar um anúncio) faz da saída uma troca de implementação. E o sistema novo nasce como cópia derivada, reconstruível do zero a partir do banco; teste essa reconstrução antes de precisar dela.
+
+**O teto do seu Postgres é o teto do seu provedor.** O RDS não oferece as extensões de BM25 e está atrás no pgvector; outro provedor tem outra lista. Ao escolher onde hospedar o banco, a lista de extensões pesa tanto quanto o preço por hora, porque fecha ou abre degraus anos depois.
+
+**Saia uma função de cada vez, e pela razão certa.** A primeira a sair costuma ser a que muda de natureza: a busca, quando relevância vira diferencial, ou o cache, quando latência abaixo de um milissegundo vira requisito. Vetor, contra a intuição de que IA exige um banco novo, tende a ficar mais tempo do que se imaginava, porque o teto é de memória e memória se compra. Se três funções querem sair ao mesmo tempo, desconfie: o problema provavelmente é tamanho ou vizinhança, e a resposta é isolar ou crescer.
+
+**E onde "Postgres para tudo" está errado.** Se o time já opera OpenSearch bem, com a sincronia pronta, o custo marginal é baixo e o argumento enfraquece. Se a busca **é** o produto, investir cedo num motor de busca é estratégia, não exagero. A regra não é "nunca sair"; é "saia por um sinal que você consiga apontar num gráfico".
+
+Voltando ao marketplace: os quatro pedidos do trimestre cabem no banco que já existe, com meia dúzia de comandos SQL e uma lista escrita dos sinais que mandariam cada função embora. Se um dia a busca precisar sair, o time vai saber por quê, e vai tirar uma peça, não montar cinco.
+
+## Para aprofundar
+
+- [pgvector](https://github.com/pgvector/pgvector), o README: índices, busca iterativa, filtros, multi-cliente e escala.
+- [Benchmarking Vector search in six database engines](https://www.percona.com/blog/benchmarking-vector-search-in-six-database-engines/), Percona, outubro de 2026, com as ressalvas.
+- [Comparing Native Postgres, ElasticSearch, and pg_search](https://neon.com/blog/postgres-full-text-search-vs-elasticsearch), Neon, 2025 (fornecedor).
+- [How Instacart Built a Modern Search Infrastructure on Postgres](https://company.instacart.com/tech-innovation/how-instacart-built-a-modern-search-infrastructure-on-postgres), 2025.
+- [Redis is fast, I'll cache in Postgres](https://dizzy.zone/2025/09/24/Redis-is-fast-Ill-cache-in-Postgres/), 2025.
+- Documentação do PostgreSQL: [busca textual](https://www.postgresql.org/docs/current/textsearch.html), [pg_trgm](https://www.postgresql.org/docs/current/pgtrgm.html), [unaccent](https://www.postgresql.org/docs/current/unaccent.html) e [CREATE TABLE](https://www.postgresql.org/docs/current/sql-createtable.html) (a parte de `UNLOGGED`).
+- [Choose Boring Technology](https://mcfunley.com/choose-boring-technology), Dan McKinley, 2015.
