@@ -18,6 +18,7 @@ items:
   - title: 'Os três sabores de evento'
     level: S+
     summary: Notificação, transferência de estado e event sourcing, e o acoplamento escondido em cada um.
+    slug: tres-sabores-de-evento
   - title: Semânticas de entrega e o mito do "exatamente uma vez"
     level: S+
     summary: No máximo uma, pelo menos uma e o que os fornecedores querem dizer com "exactly-once".
