@@ -60,8 +60,20 @@ Feature flags e a dívida que deixam (S) · Rolling, blue-green e canary (S+) ·
 ### 11. APIs e Comunicação
 REST, gRPC e GraphQL (S) · WebSockets, SSE e long polling (S) · Idempotência em APIs (S+) · Versionar APIs (S+) · Rate limiting (S+) · Autenticação e autorização entre serviços (S+) · BFF (S+)
 
-### 12. Fundamentos e Projetos Clássicos
-Requisitos não funcionais e estimativa de guardanapo (S) · Latência e vazão (S) · Modelos de consistência (S+) · Consenso e eleição de líder, Raft na intuição (Staff) · Estudos de caso: encurtador de URL, rate limiter, chat, feed, notificações, pagamentos (S+ a Staff)
+### 12. System Design: o método (entrevista e trabalho real)
+Para quem vai encarar a rodada de System Design numa big tech (Google, AWS e afins) e para quem desenha sistemas no dia a dia. Método próprio, sem copiar frameworks de cursos (ex.: RESHADED, da Educative).
+O que a entrevista avalia, por nível (S) · Do enunciado aos requisitos: funcionais, não funcionais e escopo (S) · Estimativa de guardanapo e números que valem decorar (S) · Latência e vazão (S) · API, dados e o primeiro desenho que funciona de ponta a ponta (S) · Aprofundar sem esperar ser levado: gargalos e trade-offs (S+) · Modelos de consistência e consenso na intuição (S+) · Comunicar o desenho: quadro, narrativa e tempo (S+) · Os erros que reprovam (S+) · Entrevista na era da IA (S+) · Simulação comentada de ponta a ponta (Staff)
+
+### 13. System Design na Prática: Projetos Clássicos
+Cada caso em uma ou duas partes, aplicando o método da série 12 e linkando os blocos das séries 2, 3, 9 e 11. Cada caso tem pelo menos um diagrama animado ou simulador.
+Encurtador de URL (S) · Rate limiter distribuído (S) · Notificações (S+) · Chat (S+) · Feed de notícias (S+) · Busca e autocompletar (S+) · Streaming de vídeo (S+) · Localização e corridas (S+) · Métricas e alertas (S+) · Armazenamento chave-valor distribuído (Staff) · Pagamentos (Staff) · Aplicação com LLM em produção (S+)
+
+### Interação e animação (proposta)
+Referência de qualidade: https://designed-to-scale.vercel.app/ (curso interativo em inglês; não copiar). Diferencial nosso: texto completo legível sem JavaScript (busca, prévia de link, leitor de tela), animação como ilha que só ensina, preto e branco por tokens, profundidade de trade-off e casos reais.
+- **Nível 1, diagrama estático em SVG** com fluxo animado por CSS. Zero JavaScript.
+- **Nível 2, diagrama em passos:** botões Anterior/Próximo e legenda por passo. Sem JavaScript, todos os passos aparecem em sequência.
+- **Nível 3, simulador:** controles (sliders, botões) que mudam o comportamento, como anel do Consistent Hashing, partições e consumer groups, token bucket, estados do Circuit Breaker. TypeScript puro com SVG, sem framework.
+- **Regras:** `prefers-reduced-motion` mostra o estado final; animação automática com mais de 5 s tem pausa (WCAG 2.2.2); estado distinguido por forma, traço e rótulo, nunca só por tom; cada animação tem texto equivalente; primitivos em `src/components/ui/` e na vitrine `/design-system/`. Posts com animação são `.mdx`.
 
 ### Ajustes nas séries aprovadas
 - Série 3: incluir Service Mesh, Sidecar e Ambassador (S+).
