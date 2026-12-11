@@ -1,0 +1,361 @@
+---
+title: 'Idempotência e deduplicação'
+description: 'A mensagem vai chegar de novo; o efeito não precisa acontecer de novo. De onde vem a chave, por que a tabela de processados precisa estar na mesma transação do efeito, por quanto tempo lembrar e a janela que sobra quando o efeito é um e-mail ou uma cobrança.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'System Design']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma bilheteria online de shows. O serviço de Pagamentos publica `PaymentApproved` (pagamento aprovado) com o número do pedido, e o serviço de Emissão consome: gera os ingressos com QR code, registra cada código no sistema de catracas do local do show (uma API do parceiro que opera a entrada) e manda o e-mail com os ingressos. A fila é uma SQS, e o consumidor confirma a mensagem só depois de terminar, como recomenda o [artigo anterior desta série](/blog/semanticas-de-entrega/). O exemplo é hipotético, montado com peças comuns.
+
+Abre a venda de uma turnê grande. O provedor de e-mail fica lento, cada mensagem passa a levar 40 segundos para ser processada, e o tempo de visibilidade da fila (o prazo em que a mensagem fica escondida dos outros consumidores enquanto um deles trabalha nela) está em 30 segundos, o [padrão do SQS](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SetQueueAttributes.html). As mensagens reaparecem enquanto o primeiro consumidor ainda trabalha, e um segundo consumidor emite tudo de novo. Nos setores com cadeira numerada, nada acontece: a tabela de assentos tem uma restrição de unicidade por show e cadeira, e a segunda emissão falha. Na pista, que não tem assento, os pedidos afetados ganham dois conjuntos de ingressos, os dois registrados nas catracas, os dois válidos, e dois e-mails. Alguns clientes percebem que têm ingressos sobrando e os anunciam num site de revenda.
+
+A primeira correção é conferir, antes de emitir, se o pedido já tem ingressos. As duplicatas caem, mas não zeram: duas cópias que chegam juntas consultam juntas, as duas veem "nenhum ingresso" e as duas emitem. A segunda correção é um `SET NX` no Redis com o número do pedido antes de processar; só um consumidor consegue gravar a chave, e os outros pulam a mensagem. As duplicatas somem. Até a semana em que um deploy derruba consumidores no meio da emissão: a marca no Redis já estava gravada, os ingressos não. A mensagem volta, o próximo consumidor encontra a marca, conclui que o trabalho foi feito e confirma. Clientes pagaram e não receberam ingresso nenhum.
+
+O time passou, dentro do próprio consumidor e sem trocar de broker, pelos dois erros que o artigo anterior descreveu: repetir e perder. A tese deste artigo é que **idempotência não é um `if` antes do efeito. É uma marca gravada no mesmo lugar e na mesma transação que o efeito, com uma chave que nasce do fato de negócio e um prazo maior que a reentrega mais longa.** Quando o efeito mora fora do seu banco, como o e-mail e a catraca do parceiro, essa marca não pode ser gravada junto, e sobra uma janela que nenhum desenho fecha. Ela se estreita, se mede e se escolhe de que lado errar.
+
+## Natural ou construída
+
+Idempotente é a operação que pode ser repetida sem efeito adicional. Algumas já nascem assim. Marcar o pedido 7781 como pago (`UPDATE orders SET status = 'paid' WHERE id = 7781`) deixa o mesmo estado na primeira e na décima vez. Apagar um registro, gravar a posição atual de um entregador, cancelar o que já está cancelado: o [artigo sobre o primeiro desenho de ponta a ponta](/blog/primeiro-desenho-de-ponta-a-ponta/) mostra que o cancelamento de uma consulta dispensa chave de idempotência justamente por isso. O que essas operações têm em comum é que descrevem o **estado final**, não a mudança.
+
+Já "somar 50 pontos ao saldo", "inserir um ingresso", "mandar um e-mail" e "baixar uma unidade do estoque" descrevem uma mudança relativa ou criam algo novo. Repetir soma de novo, cria de novo, manda de novo.
+
+O primeiro movimento, e o mais barato, é transformar a operação relativa em absoluta quando dá. Em vez de "inserir um ingresso para o pedido 7781", "garantir que o pedido 7781 tenha os ingressos `7781-1` e `7781-2`", com o identificador derivado do pedido e uma restrição de unicidade. A segunda tentativa colide com a primeira e não cria nada. Foi isso que protegeu as cadeiras numeradas na abertura: a tabela tinha uma chave natural (show e cadeira), e o banco fez a deduplicação sem que ninguém tivesse pensado nela. A pista não tinha, e cada ingresso ganhava um identificador aleatório na hora da emissão. Cada tentativa, um ingresso novo.
+
+O estado final tem um limite que vale guardar desde já: ele aguenta ser aplicado duas vezes, mas não fora de ordem. Se o cancelamento do pedido e um pagamento aprovado atrasado chegam trocados, aplicar o "estado final" de cada um deixa o pedido pago depois de cancelado. Volto a isso na seção sobre ordem.
+
+Quando a operação não tem como ser absoluta (o e-mail, a chamada à catraca, o crédito de pontos sem um registro por evento), a idempotência precisa ser construída: guardar em algum lugar que aquele fato já produziu efeito. O resto do artigo responde a duas perguntas sobre essa marca: qual é a identidade do fato, e onde ela é gravada.
+
+## A chave: de onde ela vem
+
+Três candidatos aparecem em quase todo time.
+
+**O ID que o broker dá à mensagem.** É o mais à mão e o mais traiçoeiro, porque identifica uma entrega, não um fato. Na reentrega feita pelo próprio broker, costuma ser estável: numa fila padrão do SQS, a mensagem que volta mantém o `MessageId`, e o que muda é o *receipt handle*, o recibo que [muda a cada recebimento](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-queue-message-identifiers.html). Mas o `MessageId` é atribuído pelo SQS a cada `SendMessage`: numa fila padrão, se o produtor não recebeu a resposta e envia de novo, a mesma compra vira duas mensagens com dois IDs. (Numa fila FIFO, o reenvio dentro de 5 minutos é descartado pela deduplicação do envio, como o artigo anterior mostrou.) No Google Pub/Sub, a [documentação de entrega exatamente uma vez](https://docs.cloud.google.com/pubsub/docs/exactly-once-delivery) avisa que duplicatas vindas da publicação continuam possíveis, e elas chegam com outro ID. O Kafka nem tem ID de mensagem: o que identifica um registro é tópico, partição e offset, e isso muda se o produtor republica, se alguém reprocessa a partir de outro tópico ou se os dados são espelhados para outro cluster. A NServiceBus, um framework .NET cujo trabalho inclui deduplicar mensagens, escreve na [documentação do seu outbox](https://docs.particular.net/nservicebus/outbox/) que não é seguro supor que o ID nativo do transporte seja consistente entre despachos duplicados.
+
+**Uma chave de negócio.** O identificador do pagamento mais o tipo do fato: `payment-approved:98123`. Ela sobrevive a reenvio do produtor, a republicação, a troca de broker e a reprocessamento. É o que a Microsoft recomenda para o `MessageId` do Service Bus (amarrar ao processo de negócio, como o artigo anterior conta) e o que o padrão CloudEvents (um formato comum para descrever eventos) exige do produtor: a combinação `source` + `id` única para cada evento distinto, como vimos no [artigo sobre comando, evento e documento](/blog/comando-evento-e-documento/). O cuidado é a granularidade. A chave precisa identificar o fato, não a entidade: `order:7781` sozinho deduplicaria o pagamento aprovado e também o cancelamento do mesmo pedido, que é outro fato. E se um pedido pode ter dois pagamentos legítimos (um parcial e um complementar, por exemplo), a chave é o pagamento, não o pedido.
+
+**Um hash do conteúdo.** Calcula-se um resumo do corpo da mensagem (um SHA-256, por exemplo) e ele vira a chave. É útil quando o produtor não manda identidade nenhuma, como em webhooks de sistemas antigos. Tem dois problemas, em direções opostas. Mensagens legítimas e iguais viram uma só: duas compras idênticas do mesmo cliente no mesmo minuto, a mesma pegadinha que a deduplicação por conteúdo do SQS FIFO tem. E a mesma mensagem com uma diferença irrelevante vira duas: um campo `sent_at` com o horário do reenvio, a ordem dos campos do JSON mudando numa versão nova da biblioteca de serialização. Para funcionar, o hash precisa ser calculado sobre uma forma canônica dos campos que definem o fato, e aí você está, na prática, escolhendo uma chave de negócio com mais passos.
+
+| Origem da chave | Reentrega do broker | Reenvio do produtor | Reprocessamento e troca de broker | Risco principal |
+|---|---|---|---|---|
+| ID do broker | Em geral, estável | Muda | Muda | A duplicata parece mensagem nova |
+| Chave de negócio | Estável | Estável | Estável | Granularidade errada (entidade em vez de fato) |
+| Hash do conteúdo | Estável | Estável só se o corpo for idêntico | Estável só se o formato não mudar | Junta fatos iguais legítimos; separa cópias com campo variável |
+
+A regra que eu levaria para uma revisão de desenho: **a chave é do fato, e quem define o fato é o produtor, no contrato.** O consumidor que monta a chave a partir do que chega está adivinhando. O produtor que publica `payment_id` e `order_id` estáveis dá a cada consumidor a peça de que ele precisa. E, como o mesmo fato vai para vários consumidores (Emissão, Fidelidade, Antifraude), a marca é sempre por consumidor: Emissão ter processado `payment-approved:98123` não diz nada sobre Fidelidade.
+
+## A marca no mesmo lugar do efeito
+
+A forma canônica tem nome: **consumidor idempotente**, na [descrição de Chris Richardson](https://microservices.io/patterns/communication-style/idempotent-consumer.html), ou [receptor idempotente](https://www.enterpriseintegrationpatterns.com/patterns/messaging/IdempotentReceiver.html), no livro *Enterprise Integration Patterns*, de Gregor Hohpe e Bobby Woolf. Em vários frameworks ela aparece como *inbox* (caixa de entrada), o par do *outbox* que esta série trata no artigo sobre publicar sem perder. A ideia cabe numa frase: o consumidor grava a chave numa tabela de mensagens processadas, com restrição de unicidade, **na mesma transação** em que grava o efeito. Se a chave já existe, o `INSERT` não acontece, nada mais é feito, e a mensagem é só confirmada.
+
+```sql
+CREATE TABLE processed_messages (
+  consumer     text        NOT NULL,   -- 'ticket-issuer'
+  dedup_key    text        NOT NULL,   -- 'payment-approved:98123'
+  processed_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (consumer, dedup_key)
+);
+```
+
+E o consumidor, em pseudo-código:
+
+```python
+def handle(msg):
+    key = f"payment-approved:{msg.payment_id}"
+    with db.transaction() as tx:
+        inserted = tx.execute(
+            "INSERT INTO processed_messages (consumer, dedup_key) "
+            "VALUES ('ticket-issuer', %s) ON CONFLICT DO NOTHING",
+            [key],
+        ).rowcount
+        if inserted == 1:
+            issue_tickets(tx, msg.order_id)       # INSERT em tickets
+            queue_gate_sync(tx, msg.order_id)     # INSERT em pending_gate_calls; não chama o parceiro
+            queue_ticket_email(tx, msg.order_id)  # INSERT em pending_emails; não envia
+    broker.ack(msg)  # depois do commit, nos dois caminhos
+```
+
+Ande pelos pontos de queda, que é onde o desenho se prova.
+
+- O consumidor cai **antes do commit**: a transação é desfeita, nem a chave nem os ingressos existem. A mensagem volta e é processada como se fosse a primeira vez. Correto.
+- Cai **depois do commit e antes do ack**: a chave e os ingressos existem. A mensagem volta, o `INSERT` encontra a chave, nada é emitido, e o consumidor confirma. Correto.
+- **Duas cópias chegam juntas**, em dois consumidores: os dois tentam inserir a mesma chave. No PostgreSQL, no nível de isolamento padrão (`READ COMMITTED`), o segundo `INSERT` espera a transação do primeiro terminar; se ela confirmar, o segundo não insere e não emite; se ela for desfeita, o segundo segue e emite. Em níveis mais fortes (`REPEATABLE READ`, `SERIALIZABLE`), a [documentação de isolamento](https://www.postgresql.org/docs/current/transaction-iso.html) pede que a aplicação esteja pronta para repetir a transação quando houver erro de serialização, então o consumidor precisa de um laço curto de repetição em volta do bloco. Em qualquer caso, não existe a consulta prévia, então não existe a corrida entre consultar e agir.
+
+Compare com as três versões erradas que aparecem em produção. **Consultar e depois agir** (a primeira correção da abertura) tem a corrida entre as duas cópias. **Marcar antes, em outro lugar** (o `SET NX` da segunda correção) perde a mensagem quando o consumidor cai entre marcar e fazer. **Marcar depois, em outro lugar** repete o efeito quando o consumidor cai entre fazer e marcar. Cada versão errada é um dos dois erros do artigo anterior, reencenado em miniatura. Só a marca na mesma transação não tem nenhum dos dois, pelo mesmo motivo que o artigo anterior apontou para o "exatamente uma vez" de verdade: as duas escritas deixam de ser duas.
+
+<StepDiagram
+  caption="O mesmo consumidor de emissão, com a marca de processado gravada fora da transação do efeito e dentro dela. A queda acontece no mesmo ponto; só uma das linhas termina com um conjunto de ingressos."
+  steps={[
+    { title: 'A mensagem chega', text: 'Nas duas linhas, o consumidor recebe o pagamento aprovado do pedido 7781.' },
+    { title: 'O efeito é gravado', text: 'Em cima, a transação grava os ingressos e confirma; a marca de processado seria gravada depois, em outro lugar (um Redis, outro banco, outra transação). Embaixo, uma transação só grava os ingressos e a chave em processed_messages.' },
+    { title: 'O consumidor cai', text: 'Um deploy mata o processo depois do commit e antes do ack, nas duas linhas. Em cima, a marca ainda não tinha sido gravada.' },
+    { title: 'A mensagem volta', text: 'Em cima, o próximo consumidor procura a marca, não encontra e emite tudo de novo: dois conjuntos de ingressos para uma compra. Embaixo, o INSERT da chave encontra a linha que já existe, nada é emitido, e o consumidor só confirma.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 310" role="img" aria-label="Duas linhas do tempo de um consumidor que emite ingressos. Na linha de cima, com a marca fora da transação, o consumidor recebe o pedido 7781, grava os ingressos, cai antes de gravar a marca e, na reentrega, não acha a marca e emite um segundo conjunto de ingressos. Na linha de baixo, com a marca na mesma transação, o consumidor recebe o pedido 7781, grava ingressos e chave numa transação só, cai antes do ack e, na reentrega, o INSERT da chave conflita e ele só confirma a mensagem.">
+    <text class="dg-text" x="10" y="45">Marca fora</text>
+    <text class="dg-text dg-text--soft" x="10" y="63">da transação</text>
+    <path class="dg-line" d="M150 70 L410 70" />
+
+    <text class="dg-text" x="10" y="195">Marca na</text>
+    <text class="dg-text dg-text--soft" x="10" y="213">mesma transação</text>
+    <path class="dg-line" d="M150 210 L410 210" />
+
+    <rect class="dg-box dg-box--solid" x="150" y="55" width="96" height="30" rx="4" />
+    <text class="dg-text dg-text--on" x="198" y="75" text-anchor="middle">pedido 7781</text>
+    <rect class="dg-box dg-box--solid" x="150" y="195" width="96" height="30" rx="4" />
+    <text class="dg-text dg-text--on" x="198" y="215" text-anchor="middle">pedido 7781</text>
+
+    <g data-from="2">
+      <rect class="dg-box" x="258" y="55" width="104" height="30" rx="4" />
+      <text class="dg-text dg-text--mono" x="310" y="74" text-anchor="middle">tickets</text>
+      <text class="dg-text dg-text--soft" x="310" y="45" text-anchor="middle">commit</text>
+      <rect class="dg-box" x="258" y="188" width="104" height="44" rx="4" />
+      <text class="dg-text dg-text--mono" x="310" y="206" text-anchor="middle">tickets</text>
+      <text class="dg-text dg-text--mono" x="310" y="224" text-anchor="middle">+ processed</text>
+      <text class="dg-text dg-text--soft" x="310" y="178" text-anchor="middle">um commit</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M374 58 L398 82 M398 58 L374 82" />
+      <text class="dg-text dg-text--soft" x="386" y="45" text-anchor="middle">cai</text>
+      <path class="dg-line dg-line--thick" d="M374 198 L398 222 M398 198 L374 222" />
+      <text class="dg-text dg-text--soft" x="386" y="178" text-anchor="middle">cai</text>
+      <text class="dg-text dg-text--soft" x="150" y="118">a marca ficaria para depois, em outro lugar</text>
+    </g>
+
+    <g data-from="4">
+      <rect class="dg-box dg-box--ghost" x="420" y="48" width="250" height="44" rx="6" />
+      <text class="dg-text" x="545" y="66" text-anchor="middle">reentrega: não acha a marca</text>
+      <text class="dg-text" x="545" y="84" text-anchor="middle">2 ingressos para 1 compra</text>
+      <rect class="dg-box" x="420" y="188" width="250" height="44" rx="6" />
+      <text class="dg-text" x="545" y="206" text-anchor="middle">reentrega: a chave conflita</text>
+      <text class="dg-text" x="545" y="224" text-anchor="middle">nada é emitido, só o ack</text>
+      <text class="dg-text dg-text--soft" x="150" y="275">ou a transação inteira fica, ou nada fica</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Richardson descreve uma segunda forma, que muitas vezes é a melhor: guardar a identidade na própria entidade de negócio, em vez de numa tabela à parte. Se cada ingresso tem uma coluna `source_payment_id` com restrição de unicidade junto com o número do ingresso no pedido, a tabela de ingressos é a tabela de processados. É a versão generalizada do que salvou as cadeiras numeradas, e ela tem uma vantagem que a tabela à parte não tem: não expira.
+
+Repare nas duas últimas linhas do pseudo-código: `queue_gate_sync` e `queue_ticket_email` não chamam ninguém. Elas gravam a intenção. É o assunto da próxima seção, e é onde a garantia acaba. O exemplo a seguir usa o e-mail; a catraca segue o mesmo desenho.
+
+## O efeito que não mora no seu banco
+
+A transação do banco cobre o que está no banco. O e-mail sai por um provedor, o registro na catraca é uma chamada ao parceiro, a cobrança acontece no gateway de pagamento. Nenhum deles participa do seu `COMMIT`. Brandur Leach, num texto de 2017 que virou referência para quem implementa isso, [Implementing Stripe-like Idempotency Keys in Postgres](https://brandur.org/idempotency-keys), resume o problema numa frase: "once we make our first foreign state mutation, we're committed one way or another" (depois da primeira mudança de estado num sistema alheio, estamos comprometidos, de um jeito ou de outro).
+
+A tentação é pôr a chamada externa dentro da transação, para "garantir que tudo aconteça junto". É o pior dos arranjos. Se a chamada dá certo e o commit falha (um conflito, uma queda, um tempo limite), o e-mail saiu e nenhum registro diz isso; a reentrega manda de novo. E a transação fica aberta enquanto o provedor demora, segurando conexões e locks, justamente quando o provedor está lento, que foi o gatilho da abertura.
+
+O desenho que funciona separa as duas coisas e aceita uma janela entre elas, pequena e conhecida.
+
+**Primeiro, a intenção entra na transação.** Na mesma transação da mensagem, o consumidor grava uma linha "e-mail de ingressos do pedido 7781, pendente", com a chave primária no fato:
+
+```sql
+CREATE TABLE pending_emails (
+  order_id   bigint      NOT NULL,
+  kind       text        NOT NULL,   -- 'tickets'
+  status     text        NOT NULL DEFAULT 'pending',
+  sent_at    timestamptz,
+  PRIMARY KEY (order_id, kind)
+);
+```
+
+Agora a intenção é idempotente, pelo mecanismo da seção anterior: a reentrega da mensagem não cria uma segunda intenção. Brandur faz o mesmo com o recibo do seu exemplo, gravado como um job na mesma transação e entregue a uma fila só depois do commit. É a ideia do outbox aplicada ao consumidor.
+
+**Depois, um processo separado executa a intenção** e marca como feita:
+
+```python
+def send_pending(row):
+    email_provider.send(
+        to=row.customer_email,
+        template="tickets",
+        idempotency_key=f"ticket-email:{row.order_id}",  # do fato, nunca da tentativa
+    )
+    db.execute(
+        "UPDATE pending_emails SET status = 'sent', sent_at = now() "
+        "WHERE order_id = %s AND kind = %s",
+        [row.order_id, row.kind],
+    )
+```
+
+A janela está entre as duas linhas da função. Se o processo cai depois de o provedor aceitar o e-mail e antes do `UPDATE`, a linha continua pendente e o e-mail sai de novo. Não há arranjo do seu lado que feche esse intervalo, pelo mesmo motivo dos dois generais do artigo anterior: o seu banco e o provedor são dois sistemas, e você não tem como gravar nos dois de uma vez.
+
+Há uma segunda fonte de duplicata antes dessa: dois processos de envio que leem a mesma linha pendente e mandam os dois. A saída óbvia, `SELECT ... FOR UPDATE` segurando a linha durante a chamada, devolve o erro do começo desta seção: transação aberta enquanto o provedor demora. A saída que não segura transação é reservar a linha com um prazo. Cada processo tenta `UPDATE pending_emails SET locked_until = now() + interval '2 minutes' WHERE order_id = %s AND kind = %s AND status = 'pending' AND (locked_until IS NULL OR locked_until < now())`, confirma na hora, e só quem afetou uma linha chama o provedor. Para escolher a próxima linha livre sem que os processos esperem uns pelos outros, o `FOR UPDATE SKIP LOCKED` (pular as linhas que outra transação já travou) serve dentro dessa transação curta de reserva, não durante a chamada. Se o processo morrer com a reserva, ela vence e outro assume; a chave do fornecedor cobre a cópia que escapar.
+
+**O que estreita a janela é a chave de idempotência do fornecedor**, quando ele oferece. Ela leva a deduplicação para o lado de lá: a repetição chega com a mesma chave e o fornecedor devolve a resposta da primeira vez em vez de agir de novo. A [Stripe](https://docs.stripe.com/api/idempotent_requests) guarda o código e o corpo da primeira resposta, inclusive erros 500 (na API v1), e remove as chaves depois de pelo menos 24 horas. A [Resend](https://resend.com/docs/dashboard/emails/idempotency-keys), de e-mail, guarda por 24 horas e responde 409 se a mesma chave chegar com outro conteúdo ou enquanto a primeira requisição ainda está em andamento. A [Nylas](https://developer.nylas.com/docs/v3/email/idempotent-send/) guarda por 1 hora. O detalhe que decide se a chave protege alguma coisa está no comentário do código: ela precisa nascer do fato (`ticket-email:7781`), não da tentativa. Uma chave aleatória gerada a cada chamada é só um cabeçalho a mais. Brandur repassa à Stripe uma chave derivada do registro local, exatamente por isso.
+
+Com a chave, a janela muda de natureza. Deixa de ser "toda vez que o processo cai entre enviar e marcar" e passa a ser "toda vez que a repetição chega depois que o fornecedor esqueceu a chave". Uma linha pendente que fica três dias parada porque o processo de envio estava quebrado, e é reprocessada depois, passou da janela da Resend e manda o e-mail de novo. É por isso que a tese do artigo fala em janela que sobra: ela encolhe, mas tem tamanho.
+
+**Quando o fornecedor não tem chave**, há três saídas, em ordem de preferência.
+
+- **Consultar antes de repetir.** Se a API deixa buscar pela sua referência (um campo de metadados, um identificador externo), a linha pendente há mais de alguns minutos é conferida antes de ser reenviada. A cobrança com resultado desconhecido não se repete; se consulta.
+- **Negociar o contrato.** Para a catraca, a diferença entre `POST /tickets` (cria um ingresso) e `PUT /tickets/7781-1` (garante que o ingresso 7781-1 exista) é a diferença entre um parceiro que duplica e um que não duplica. Pedir a segunda forma ao parceiro é trabalho de staff, e é mais barato antes da integração do que depois do primeiro incidente.
+- **Escolher o lado do erro, por efeito.** O e-mail de ingressos duplicado é incômodo; o e-mail que nunca chega gera ligação no atendimento. Fico com pelo menos uma vez. Uma cobrança duplicada é estorno, reclamação e, como lembrou o artigo anterior, risco de contestação junto ao banco; uma cobrança que não aconteceu pode ser refeita depois de conferida. Ali, sem chave e sem consulta, eu prefiro marcar antes e reconciliar depois.
+
+A Airbnb descreveu em 2019 a sua biblioteca de idempotência para pagamentos, a Orpheus, no texto [Avoiding Double Payments in a Distributed Payments System](https://medium.com/airbnb-engineering/avoiding-double-payments-in-a-distributed-payments-system-2981f6b070bb), de Jon Chew. Pelos trechos públicos do texto, a estrutura é a mesma desta seção: cada requisição é dividida em uma fase antes da chamada remota, a chamada e uma fase depois dela; só as fases antes e depois gravam no banco, cada uma numa transação, e a chamada remota fica de fora delas.
+
+### Quando a ausência do registro vira "não foi feito"
+
+Um caso público que mostra o que acontece quando a ausência do registro é lida como "não foi feito" é o [incidente de cobrança da Twilio](https://www.twilio.com/en-us/blog/company/communications/billing-incident-post-mortem-breakdown-analysis-and-root-cause-html), de 18 de julho de 2013. Os saldos das contas ficavam num Redis com um primário e réplicas. Uma queda de rede desconectou todas as réplicas ao mesmo tempo; elas pediram ressincronização completa, o primário ficou sobrecarregado, e o diagnóstico, errado, foi de que o processo precisava ser reiniciado. O primário voltou lendo um arquivo de configuração errado: sem os dados de saldo e em modo somente leitura.
+
+O sistema de cobrança continuou funcionando do jeito que foi programado. Contas com recarga automática apareciam com saldo zero, e a recarga cobrava o cartão do cliente. A cobrança no cartão dava certo. A gravação do novo saldo falhava, porque o Redis não aceitava escrita. No próximo uso, o saldo continuava zero, e o cartão era cobrado de novo. A Twilio informa que 1,4% dos seus clientes foram afetados.
+
+Tire o Redis e o arquivo de configuração da história e sobra o padrão deste artigo: um efeito externo que dá certo, um registro local que não acontece, e um sistema que interpreta a falta do registro como "ainda não foi feito". Não é o intervalo estreito entre enviar e marcar, e sim a perda do estado inteiro, mas a lição é a mesma. Entre as medidas que a própria Twilio anunciou está validar a cobrança, em tempo real, contra os seus registros de contabilidade em partidas dobradas. É a consulta antes de repetir, na forma de reconciliação.
+
+## Por quanto tempo lembrar
+
+A tabela de processados não pode crescer para sempre, e toda limpeza cria uma pergunta: e se a mensagem voltar depois que a chave foi apagada? A NServiceBus responde sem rodeio: depois do prazo de retenção, uma mensagem repetida "will be seen as the first of its kind and will be reprocessed" (será vista como a primeira do seu tipo e processada de novo). E dá a regra: o prazo precisa ser maior que o tempo máximo em que uma mensagem pode ser tentada de novo, incluindo as tentativas atrasadas e as manuais.
+
+O prazo certo é uma conta com os números do seu sistema, não um chute redondo. Alguns pontos de partida, conferidos em dezembro de 2026:
+
+- O SQS guarda uma mensagem por até **14 dias** (o padrão é 4), segundo a [referência da API](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SetQueueAttributes.html). Uma mensagem pode ficar dias na fila de mensagens mortas (a DLQ, *dead-letter queue*, para onde vão as que falharam vezes demais) e ser devolvida à fila principal por um operador depois que o bug foi corrigido. Segundo a [documentação de DLQ](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html), numa fila padrão a expiração conta sempre a partir do envio original, então o caminho todo cabe nos 14 dias; numa FIFO o relógio recomeça quando a mensagem entra na DLQ, e o caminho pode passar disso.
+- O Kafka guarda o log por **7 dias** por padrão (`log.retention.hours` = 168, nas [configurações do broker](https://kafka.apache.org/42/configuration/broker-configs/)), e muitos times aumentam isso. Qualquer consumidor pode voltar o offset para o começo e reler tudo o que ainda está lá, como o [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/) mostrou.
+- Os [webhooks da Stripe](https://docs.stripe.com/webhooks) são tentados de novo por até três dias em produção, e o mesmo evento pode chegar mais de uma vez. O reenvio manual de um evento vai mais longe: até 15 dias pelo painel e até 30 dias pela linha de comando da Stripe.
+- E a reentrega manual dentro de casa não tem limite técnico: o operador que reprocessa "tudo do dia 3" numa sexta-feira à noite.
+
+A regra que eu usaria: o prazo da marca é o maior desses caminhos, com folga, escrito no documento de desenho. Se a fila guarda 14 dias e a DLQ é revisada uma vez por semana, 30 dias é uma escolha defensável; 24 horas, copiadas da Stripe porque "é o que a Stripe faz", não é. As 24 horas da Stripe servem a uma retentativa típica de cliente de API, que é curta. O seu caminho é outro.
+
+Quanto custa lembrar por 30 dias? Num exemplo hipotético de 1 milhão de mensagens por dia, são 30 milhões de linhas. Com a chave, o nome do consumidor, a data e o índice da chave primária, conte algo entre 150 e 200 bytes por linha no PostgreSQL, ou seja, perto de 5 GB. Na [lista de preços do RDS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.json) publicada em 10 de dezembro de 2026, disco gp3 para PostgreSQL em uma zona só, no Norte da Virgínia, custa US$ 0,115 por GB por mês: menos de um dólar por mês. O custo real não é o disco. É uma escrita a mais, com índice, para cada mensagem, e a limpeza.
+
+A limpeza tem uma armadilha. Apagar 1 milhão de linhas por dia com `DELETE` gera trabalho de `VACUUM` (a coleta de linhas mortas do PostgreSQL) e inchaço da tabela. A [documentação de particionamento](https://www.postgresql.org/docs/current/ddl-partitioning.html) recomenda o caminho óbvio: particionar por data e descartar a partição inteira, o que evita esse custo. O óbvio quebra a deduplicação se for feito do jeito mais natural. Uma restrição de unicidade numa tabela particionada precisa incluir a coluna de partição, porque cada partição só garante unicidade dentro dela mesma. Se a partição é por `processed_at`, a chave primária vira `(consumer, dedup_key, processed_at)`, e a reentrega de amanhã, com outro `processed_at`, não colide com nada. A saída é particionar por uma data que venha da mensagem e não mude entre reentregas, como a data em que o fato aconteceu:
+
+```sql
+CREATE TABLE processed_messages (
+  consumer    text NOT NULL,
+  dedup_key   text NOT NULL,
+  event_date  date NOT NULL,   -- vem da mensagem, nunca de now()
+  PRIMARY KEY (consumer, dedup_key, event_date)
+) PARTITION BY RANGE (event_date);
+
+CREATE TABLE processed_messages_default
+  PARTITION OF processed_messages DEFAULT;
+```
+
+Três ressalvas, porque essa troca muda o consumidor. O `INSERT` passa a gravar `event_date`, extraída da mensagem; sem ela, a chave não bate com a da primeira entrega. As partições dos próximos dias precisam ser criadas com antecedência, por uma rotina agendada, ou as mensagens de amanhã não terão onde ser gravadas. E uma reentrega cuja data cai numa partição que já foi descartada não acha lugar: sem partição `DEFAULT`, o PostgreSQL recusa a linha, o consumidor falha e a mensagem fica girando entre a fila e a DLQ. A partição `DEFAULT` recebe essas linhas sem erro, mas repare no que isso significa: a marca original já foi apagada, então essa mensagem velha será processada de novo. Ela é a fronteira do prazo, escrita no banco. Se o efeito não aguenta isso, a alternativa é tratar a data antiga como "velha demais para deduplicar" e mandar a mensagem para revisão humana, em vez de processá-la ou repeti-la em laço. Um detalhe operacional: a partição `DEFAULT` precisa ser vigiada e esvaziada, porque, segundo a [documentação do `CREATE TABLE`](https://www.postgresql.org/docs/current/sql-createtable.html), a cada partição nova o PostgreSQL varre a `DEFAULT` para conferir que ela não guarda linhas que pertenceriam à nova, e essa varredura fica lenta se ela crescer. A rotina que cria as partições com antecedência evita que linhas atuais caiam ali.
+
+E o reprocessamento além de qualquer prazo? Num Kafka com retenção longa, alguém pode reler um ano de eventos, e nenhuma tabela de processados razoável cobre um ano. Duas defesas. A identidade gravada na entidade de negócio, que não expira: o ingresso `7781-1` existe ou não existe, para sempre. E um modo de reprocessamento que desliga os efeitos externos, porque reler um ano de pagamentos não deveria mandar um ano de e-mails.
+
+## Deduplicação no broker ajuda, mas não substitui
+
+O artigo anterior mostrou o que cada fornecedor deduplica: o SQS FIFO descarta envios repetidos por 5 minutos, o Service Bus por 10 minutos no padrão, o produtor idempotente do Kafka descarta lotes repetidos por partição e por sessão do produtor, e o Redis 8.6 trouxe o `IDMP` para o `XADD`, como contado no [artigo sobre o Redis como fila](/blog/redis-filas/). Todos protegem o mesmo trecho do caminho: do produtor ao broker, quando o produtor não sabe se a publicação deu certo.
+
+Nenhum protege a reentrega ao consumidor, que é o assunto deste artigo. E as janelas estão em outra ordem de grandeza: minutos, contra os dias da seção anterior. A aplicação que chama `send` duas vezes porque ela mesma repetiu publica duas mensagens, com ou sem produtor idempotente.
+
+Use a deduplicação no broker quando ela for barata, porque reduz o volume de duplicatas que chega ao consumidor e o ruído nas métricas. Mas desenhe o consumidor como se ela não existisse. Se você desligasse o recurso amanhã, nada deveria mudar além da taxa de conflitos na tabela de processados.
+
+## Ordem e idempotência
+
+A deduplicação impede que o mesmo fato produza efeito duas vezes. Não impede que dois fatos diferentes cheguem fora de ordem, e aí a idempotência ingênua faz o estrago com toda a correção do mundo.
+
+Volte à bilheteria. O cliente compra, desiste dentro do prazo, e o pedido 7781 gera dois fatos: `PaymentApproved` e, minutos depois, `OrderCancelled` (pedido cancelado). Por uma retentativa, o pagamento aprovado chega ao consumidor depois do cancelamento. Cada mensagem tem a sua chave, nenhuma é duplicata, as duas passam pela tabela de processados. O consumidor cancela um pedido que ainda não emitiu e, em seguida, emite ingressos para um pedido cancelado.
+
+A defesa é uma versão por entidade, atribuída pelo produtor na ordem em que os fatos aconteceram no banco dele. Cada evento do pedido 7781 carrega `order_version`, e o consumidor só aplica o que for mais novo do que o que ele já viu:
+
+```sql
+INSERT INTO ticket_orders (order_id, status, version)
+VALUES (:order_id, :new_status, :event_version)
+ON CONFLICT (order_id) DO UPDATE
+   SET status = EXCLUDED.status, version = EXCLUDED.version
+ WHERE ticket_orders.version < EXCLUDED.version;
+```
+
+O `INSERT` importa: o primeiro evento de um pedido, seja ele qual for, precisa criar a linha. Um `UPDATE ... WHERE version < :event_version` sozinho não acharia linha quando o cancelamento chega antes de tudo, e o consumidor leria "nada atualizado" como "evento antigo" e descartaria justamente o cancelamento. Com o `INSERT ... ON CONFLICT`, se nenhuma linha é afetada (ela existe com versão igual ou maior), o evento é antigo ou repetido, e a resposta é a mesma: confirmar e ignorar. Se uma linha é afetada, aí sim o consumidor segue para o efeito. A versão faz o papel de chave de deduplicação e de guarda de ordem ao mesmo tempo. O cancelamento (versão 3) chega primeiro e cria a linha como cancelada; o pagamento aprovado atrasado (versão 2) chega, não afeta nada, não emite nada.
+
+Isso funciona para eventos que carregam estado ("o pedido agora está cancelado"). Para eventos que carregam mudança ("some 50 pontos"), comparar versões não basta: pular a versão 4 porque a 5 chegou antes perde os pontos da 4. Ali a regra vira "só aplico a versão atual + 1", e o que chega adiantado espera, o que significa reter mensagens, tentar de novo depois e conviver com uma fila travada se uma versão nunca chegar. É mais um argumento para eventos que carregam o estado, como discutido no [artigo sobre os três sabores de evento](/blog/tres-sabores-de-evento/). E a ordem em si, quem a garante e a que custo, é o assunto do próximo artigo da série, sobre partições e chave.
+
+## Redis SET NX como deduplicação
+
+O `SET NX` aparece em quase todo time como a primeira ideia de deduplicação: um comando, atômico, rápido, com prazo de validade embutido. O [artigo sobre locks no Redis](/blog/redis-lock-distribuido/) usa o mesmo comando para outra finalidade, e muitos dos limites são parentes. Para deduplicação, são quatro.
+
+**Ele mora em outro lugar.** O Redis não participa da transação do seu banco, então você volta à escolha entre marcar antes (e perder, como na abertura) e marcar depois (e repetir). A variação mais esperta, gravar "em processamento" com prazo curto antes e "feito" com prazo longo depois, estreita a janela; não a fecha. O [artigo sobre atomicidade no Redis](/blog/redis-atomico-nao-e-transacional/) chegou à mesma conclusão por outro caminho: atômico não é idempotente.
+
+**A réplica pode não ter a chave.** A replicação do Redis é assíncrona por padrão, e a própria [documentação de replicação](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/) avisa que, mesmo com o comando `WAIT`, escritas confirmadas "can still be lost during a failover" (ainda podem ser perdidas numa troca de primário). Uma chave de deduplicação perdida numa troca de primário é uma mensagem processada de novo, exatamente no momento de instabilidade em que as reentregas se concentram.
+
+**A chave pode ser removida por falta de memória.** Quando o Redis atinge o limite de memória, ele aplica uma [política de remoção](https://redis.io/docs/latest/develop/reference/eviction/). A política `volatile-lru` remove, entre as chaves com prazo de validade, as usadas há mais tempo, e é o padrão do ElastiCache (o serviço de Redis gerenciado da AWS) para Valkey e Redis OSS, segundo a [documentação da AWS](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/ParameterGroups.Engine.html). No Redis instalado por conta própria, o padrão é `noeviction`: em vez de apagar marcas, as escritas começam a falhar com erro de memória quando há limite configurado, o que também derruba a deduplicação. Chaves de deduplicação têm prazo de validade e quase nunca são lidas de novo: são as candidatas perfeitas. Um Redis de deduplicação dividido com um cache que cresce num pico apaga as marcas justamente quando o volume, e com ele as reentregas, sobe.
+
+**Memória custa mais que disco.** Trinta dias de marcas, que no PostgreSQL custam menos de um dólar por mês em disco, ocupam gigabytes de RAM (meça com `MEMORY USAGE` numa amostra de chaves antes de apostar num número).
+
+Onde ele serve bem: como filtro barato na frente, para duplicatas inofensivas (uma notificação push repetida, um recálculo de cache), e como primeira camada que poupa o banco do trabalho repetido mais comum, com a restrição de unicidade do banco como a camada que vale. Como única defesa de um efeito que alguém vai contar ou cobrar, não.
+
+## Quando usar e quando evitar
+
+**Construa idempotência no consumidor** sempre que o efeito for contado, cobrado, auditado ou visto pelo cliente, ou seja, quase sempre. Com qualquer broker que entregue pelo menos uma vez, e são todos, não é melhoria, é requisito. A pergunta não é se, é qual mecanismo.
+
+**Prefira a forma natural** quando a operação puder ser reescrita como estado final ou como criação com identidade derivada do fato. Uma restrição de unicidade na tabela de negócio custa uma linha na definição da tabela e não expira.
+
+**Use a tabela de processados** quando o efeito são várias escritas em tabelas diferentes, ou quando nenhuma delas tem uma chave natural para o fato. Ela exige que o efeito e a marca estejam no mesmo banco. Se o consumidor grava em dois bancos, a tabela num deles não protege o outro.
+
+**Use intenção registrada e chave do fornecedor** para todo efeito externo. Evite chamar o fornecedor de dentro da transação do banco, e evite gerar a chave a cada tentativa.
+
+**Evite a deduplicação como substituta da ordem.** Fatos diferentes fora de ordem passam por qualquer tabela de processados. E evite deduplicar o que não precisa: uma métrica que vira média ou a posição de um entregador no mapa aguentam a repetição sem custo, e a escrita extra por mensagem, ali, é só despesa.
+
+## Como falha em produção
+
+**Consultar e depois agir.** O sintoma: pares de efeitos com milissegundos de diferença, concentrados nos picos em que o tempo de visibilidade estoura. Nunca aparece em teste com uma instância.
+
+**A marca antes do efeito, em outro lugar.** O sintoma chega pelo atendimento: clientes que pagaram e não receberam, sem erro no log, sem mensagem na DLQ, concentrados nos minutos de um deploy.
+
+**A chamada externa dentro da transação.** O sintoma: e-mails duplicados que coincidem com erros de commit no log, e conexões do banco esgotadas quando o fornecedor fica lento.
+
+**A chave da tentativa, e não do fato.** O UUID gerado a cada publicação, a chave de idempotência gerada a cada chamada ao fornecedor. A deduplicação existe no código e não deduplica nada. O sintoma nos dados: pares de efeitos idênticos com chaves diferentes e segundos de diferença.
+
+**A chave da entidade, e não do fato.** `order:7781` como chave faz o consumidor ignorar o cancelamento porque já processou o pagamento do mesmo pedido. Essa falha é a mais difícil de achar, porque o sintoma é algo que não aconteceu.
+
+**A marca global, e não por consumidor.** Uma tabela de processados compartilhada, sem a coluna do consumidor, em que o primeiro serviço a processar um evento faz todos os outros pularem.
+
+**O prazo menor que a reentrega.** O sintoma: duplicatas que aparecem em bloco no dia em que alguém devolve a DLQ à fila, ou e-mails repetidos depois que o processo de envio volta de uma parada longa.
+
+**O lote marcado de uma vez.** O consumidor processa cem itens e grava uma marca para o lote. Cai no item 60 e a reentrega refaz os 59 que deram certo. O artigo anterior contou o caso da LaunchNotes, em que a retentativa de um job reenviou o e-mail ao lote inteiro de destinatários. A marca precisa ter a mesma granularidade do efeito.
+
+**A limpeza que quebra a deduplicação.** A tabela particionada por `processed_at`, cuja chave primária passa a incluir a data do processamento e deixa de colidir; o sintoma é a taxa de conflitos caindo a zero depois da migração. Ou o `DELETE` noturno de milhões de linhas, que não bloqueia os `INSERT` dos consumidores, mas gera inchaço, trabalho de `VACUUM`, log de transações e I/O justamente na tabela que todos usam; o sintoma é a latência dos consumidores subindo toda madrugada.
+
+**O reprocessamento que repete o mundo.** Voltar o offset de um consumidor que manda e-mails, para corrigir um cálculo, sem um modo que desligue os efeitos externos.
+
+**A ausência do registro lida como "não foi feito".** O caso Twilio. Sempre que o efeito externo pode ter acontecido sem registro local, o sistema precisa distinguir "não fiz" de "não sei", e "não sei" pede consulta, não repetição.
+
+## Do tamanho do seu problema
+
+Os números abaixo usam o exemplo hipotético de 1 milhão de mensagens por dia e preços de disco da lista do RDS publicada em 10 de dezembro de 2026, região us-east-1. São ordem de grandeza, não orçamento.
+
+**O mais simples: restrição de unicidade na tabela de negócio.** O ingresso com identificador derivado do pagamento, o crédito de pontos com a coluna `source_event_id` única, a linha da fatura com o número do pedido. Custo de infraestrutura: zero. Custo de desenho: pensar na identidade do fato antes de escrever o `INSERT`. Resolve a maior parte dos consumidores cujo efeito é uma linha no banco, não expira e não precisa de limpeza. Se eu pudesse deixar uma única recomendação, seria esta.
+
+**O degrau seguinte: tabela de processados no mesmo banco.** Para efeitos que tocam várias tabelas ou que não têm chave natural. Custo de disco com 30 dias de marcas: perto de 5 GB, menos de US$ 1 por mês. Custo real: uma escrita com índice por mensagem e uma rotina de limpeza, de preferência por partições com a data vinda da mensagem. Um milhão por dia são uns 12 por segundo na média: uma escrita indexada a mais por mensagem é desprezível nessa escala. Na minha leitura, o degrau seguinte só vira assunto com volume centenas de vezes maior no mesmo banco, ou quando a latência desse `INSERT` aparece no p99 (o tempo que 99% das mensagens não ultrapassam) do consumidor.
+
+**Para cada efeito externo: intenção registrada e chave do fornecedor.** Uma tabela de pendências por tipo de efeito, um processo que as executa e a chave derivada do fato. Custo de infraestrutura: zero, se o processo roda nas instâncias que você já tem. Custo real: disciplina, e uma reconciliação periódica para os fornecedores sem chave.
+
+**A opção de escala: deduplicação junto do processamento particionado.** Quando a escrita extra por mensagem no banco central vira o gargalo, a saída é levar a marca para perto de quem processa. A Segment, no [relato de 2017](https://www.twilio.com/en-us/blog/insights/exactly-once-delivery) que o artigo anterior citou, particionou o fluxo pela chave da mensagem no Kafka e guardou as marcas num RocksDB (um banco embutido no próprio processo) em cada consumidor. Num pipeline que vai de tópico Kafka a tópico Kafka, o processamento exatamente uma vez do Kafka Streams (a biblioteca de processamento de fluxos do Kafka) grava a saída e o avanço da leitura na mesma transação do Kafka e dispensa a tabela de processados, mas só dentro do Kafka: o efeito num e-mail ou num banco de fora volta ao problema deste artigo. O custo aqui é de gente e de operação, não de fatura: armazenamento local que precisa ser reconstruído quando uma partição muda de dono, e uma janela de deduplicação que, no relato da Segment, encolhia sob carga.
+
+**Os sinais de troca:**
+
+- **Da restrição na entidade para a tabela de processados:** o efeito passou a envolver mais de uma tabela, ou a mesma mensagem produz efeitos que não têm um identificador natural comum.
+- **Da tabela de processados para a deduplicação local ao processamento:** a escrita da marca aparece entre as mais caras do banco (na ordem de milhares de mensagens por segundo no mesmo banco, não de dezenas), ou o consumidor já foi particionado por chave por outros motivos e o banco central virou o ponto de contenção.
+- **E o sinal de que algo está errado, em qualquer degrau:** a taxa de conflitos na tabela de processados (as duplicatas descartadas) sobe. Ela é a medida direta de quantas reentregas o sistema está produzindo. Um salto quase sempre aponta para tempo de visibilidade curto demais, rebalanceamento de consumidores (a redistribuição de partições entre eles) em excesso ou um produtor repetindo publicações.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de um consumidor, eu faria cinco perguntas, nesta ordem.
+
+**Qual é a identidade do fato, e ela está no contrato?** Não "qual é o ID da mensagem", mas "o que torna este pagamento aprovado diferente de qualquer outro". Se a resposta depende do broker, a deduplicação vai quebrar na primeira republicação ou na primeira troca de broker. Se a resposta não está no esquema da mensagem, é uma conversa com o time produtor, e é a conversa mais barata do projeto inteiro.
+
+**Onde mora o efeito, e a marca mora junto?** Aponte no diagrama a escrita que importa e a escrita da marca. Se estão em lugares diferentes, já se sabe qual dos dois erros o sistema vai cometer, e falta só descobrir quando.
+
+**Por quanto tempo uma cópia pode voltar?** Some retenção da fila, permanência na DLQ, reprocessamento manual e reprocessamento de log. Escreva o número no documento, e escreva o prazo da marca ao lado. Se o segundo for menor, a próxima duplicata já tem data.
+
+**Para cada efeito externo: tem chave? por quanto tempo? e se não tem, qual lado do erro?** E-mail, SMS, cobrança, API de parceiro, cada um com a sua resposta. Esta pergunta costuma revelar que o efeito mais caro do fluxo é justamente o que não tem proteção nenhuma, e que a solução é uma conversa com o parceiro, não código.
+
+**Como saber que está funcionando?** A taxa de duplicatas descartadas por consumidor, a idade das intenções pendentes mais antigas e uma reconciliação periódica entre o seu registro e o do fornecedor. Nas entrevistas de System Design que conduzo, poucos candidatos perguntam como vão saber se a operação está saudável; em idempotência essa pergunta vale ouro, porque a falha de um consumidor idempotente mal feito é quase sempre silenciosa.
+
+O que quero que fique deste artigo é uma mudança no lugar onde se olha. A pergunta "já processei esta mensagem?" leva ao `if`, ao `SELECT` antes do `INSERT`, ao `SET NX` antes do trabalho. A pergunta "onde está gravado que este fato já produziu efeito, e esse registro está no mesmo commit do efeito?" leva ao desenho certo, e mostra com clareza onde ele acaba: na fronteira do seu banco, onde começa a janela que sempre sobra. Essa janela não se esconde. Se mede, se estreita com a chave do fornecedor e se escolhe, efeito por efeito, de que lado errar.
+
+## Para aprofundar
+
+- [Pattern: Idempotent Consumer](https://microservices.io/patterns/communication-style/idempotent-consumer.html), Chris Richardson. A tabela de processados e a alternativa de guardar a identidade na entidade de negócio, em poucas linhas.
+- [Implementing Stripe-like Idempotency Keys in Postgres](https://brandur.org/idempotency-keys), Brandur Leach, 2017. Fases atômicas, pontos de recuperação e o tratamento de efeitos externos, com código. A melhor leitura para a seção sobre o efeito que não mora no seu banco.
+- [NServiceBus Outbox](https://docs.particular.net/nservicebus/outbox/), Particular. Um framework explicando com franqueza o que a deduplicação do lado do consumidor cobre, o prazo de retenção e por que o ID nativo do transporte não serve.
+- [Idempotent requests](https://docs.stripe.com/api/idempotent_requests), Stripe. As regras de uma chave de idempotência do lado do fornecedor: resposta guardada, prazo, conferência dos parâmetros.
+- [Billing Incident Post-Mortem](https://www.twilio.com/en-us/blog/company/communications/billing-incident-post-mortem-breakdown-analysis-and-root-cause-html), Twilio, 2013. Um efeito externo que dá certo, um registro que não acontece, e o que isso faz com o cartão dos clientes.
+- [Avoiding Double Payments in a Distributed Payments System](https://medium.com/airbnb-engineering/avoiding-double-payments-in-a-distributed-payments-system-2981f6b070bb), Jon Chew (Airbnb), 2019. A mesma estrutura de fases, aplicada a pagamentos em escala.
+- [Semânticas de entrega e o mito do "exatamente uma vez"](/blog/semanticas-de-entrega/), o artigo anterior desta série. Por que as duplicatas existem e o que cada broker promete de fato.

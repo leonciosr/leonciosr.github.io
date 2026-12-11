@@ -26,6 +26,7 @@ items:
   - title: Idempotência e deduplicação
     level: S+
     summary: Chave de idempotência, tabela de processados e a janela que sempre sobra.
+    slug: idempotencia-e-deduplicacao
   - title: Ordenação, partições e chave
     level: S+
     summary: Ordem só existe dentro de uma partição, e a escolha da chave decide quase tudo.
