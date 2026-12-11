@@ -1,0 +1,295 @@
+---
+title: 'Por que um thread só é a vantagem'
+description: 'O Redis executa um comando de cada vez. É isso que dá atomicidade de graça a cada comando e, pelo mesmo motivo, deixa um KEYS ou um DEL de chave gigante parar todos os clientes. Como funciona, como diagnosticar e quando um thread deixa de bastar.'
+date: 2026-12-11
+tags: ['Redis', 'Sistemas Distribuídos', 'Performance']
+series: redis-sistemas-distribuidos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um time com um Redis que responde em menos de um milissegundo há meses. Numa terça-feira, o p99 (o tempo abaixo do qual ficam 99% das requisições) de quase todas as APIs salta para um segundo, por alguns segundos, de hora em hora. Não aparece erro em lugar nenhum. O painel da máquina do Redis mostra um núcleo em 100% e os outros sete quase parados. Depois de um dia de investigação, o culpado é um job de limpeza que alguém escreveu na semana anterior: ele chama `KEYS sessao:*` para achar sessões velhas.
+
+O exemplo é inventado, mas o padrão não é. Em fevereiro de 2026, um usuário da plataforma de e-commerce Medusa [abriu um relato](https://github.com/medusajs/medusa/issues/14774) com exatamente esse sintoma: a biblioteca de cache chamava `KEYS` a cada limpeza por etiqueta, numa base de cerca de 330 mil chaves, e cada chamada travava o Redis de 60 a 130 ms, com pico de 1.050 ms. Os workers enchiam o log de erros de conexão.
+
+Duas perguntas saem daí. Por que um servidor que faz centenas de milhares de operações por segundo para inteiro por causa de um comando? E por que, em mais de quinze anos, os mantenedores nunca "consertaram" isso colocando mais threads para executar comandos?
+
+A resposta para as duas é a mesma, e é a ideia que atravessa esta série inteira: **o thread único não é uma limitação que o Redis tolera, é o contrato que o torna útil para coordenação**. Ele dá atomicidade sem lock a cada comando. O preço é que cada comando passa a ser problema de todos os clientes. Quem entende isso para de perguntar "quantas operações por segundo o Redis aguenta" e passa a perguntar "qual é o comando mais longo que eu deixo rodar aqui".
+
+## Um thread, uma fila
+
+A [documentação de latência](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/) descreve o Redis como "*mostly* single threaded": um único processo atende todos os clientes usando multiplexação. Multiplexação é a técnica em que um thread só vigia milhares de conexões ao mesmo tempo e trabalha naquela que tiver dados prontos, sem ficar parado esperando nenhuma delas. A própria documentação compara com o Node.js. Esse laço que espera eventos, atende o que está pronto e volta a esperar se chama *event loop* (laço de eventos).
+
+A consequência que importa: o Redis executa um comando de cada vez, do começo ao fim. Enquanto um `INCR` roda, nada mais roda. Isso parece lento até você olhar o tamanho de cada pedaço de trabalho. A mesma página diz que o tempo de processamento costuma estar na faixa de submicrossegundos. Os dados estão na memória, não há disco no caminho do comando e não há lock para adquirir, porque não existe outro thread disputando a mesma estrutura. A maior parte dos comandos do dia a dia (`GET`, `SET`, `INCR`, `LPUSH`, `HSET` de um campo) tem custo constante ou logarítmico.
+
+O "*mostly*" da frase esconde o resto do processo, que vale conhecer porque é onde moram algumas surpresas:
+
+| Onde roda | O quê | Desde |
+|---|---|---|
+| Thread principal | Execução de **todos** os comandos, scripts Lua e Functions (scripts com nome, guardados no próprio servidor); expiração ativa de chaves; eviction (o despejo de chaves quando a memória bate no limite); a chamada `fork()` | Sempre |
+| I/O threads | Ler do socket, interpretar o protocolo, escrever as respostas | 6.0, refeitas no 8.0 |
+| Threads de fundo | `fsync` do AOF (o arquivo de registro de escritas), liberação de memória de chaves apagadas com `UNLINK` ou com lazyfree ligado | 2.4 (disco), 4.0 (`UNLINK`) |
+| Processo filho | Gravar o snapshot RDB (`BGSAVE`) e reescrever o AOF (`BGREWRITEAOF`) | Sempre |
+
+### O que as I/O threads mudaram (e o que não mudaram)
+
+O mito mais comum hoje é "o Redis 8 virou multithread". Ele tem uma parte verdadeira. As I/O threads existem desde a versão 6.0 e foram [reescritas no Redis 8.0](https://redis.io/blog/redis-8-0-m03-is-out-even-more-performance-new-features/). No desenho novo, o thread principal distribui os clientes entre as I/O threads, elas leem e interpretam os pedidos, **o thread principal executa os comandos e gera as respostas**, e as I/O threads escrevem as respostas de volta. O padrão continua sendo `io-threads 1`, ou seja, desligado. O próprio [`redis.conf`](https://raw.githubusercontent.com/redis/redis/unstable/redis.conf) sugere ligar só em máquinas com quatro núcleos ou mais, deixando pelo menos um livre. Com 8 threads, o Redis mediu de 37% a 112% a mais de vazão, dependendo do comando; é número do fornecedor.
+
+O Valkey (o fork do Redis mantido pela Linux Foundation desde 2024) fez a mesma escolha no 8.0, lançado em setembro de 2024, e declarou a intenção. No [texto da equipe](https://valkey.io/blog/unlock-one-million-rps/), as I/O threads cuidam de leitura, interpretação, escrita, espera por eventos de rede e liberação de memória, e o desenho "keeps Valkey command execution single-threaded, simple". Eles mediram de 360 mil para 1,19 milhão de requisições por segundo em relação ao 7.2, com `SET` em sequência numa instância C7g.16xlarge da AWS. Também é número de quem fez, com a carga mais favorável possível, e o próprio texto avisa que inclui outra melhoria (prefetch de memória, que adianta a leitura dos dados que o comando vai usar), não só as I/O threads.
+
+Na prática, as I/O threads tiram do thread principal o trabalho de rede, que numa carga de comandos pequenos com muitas conexões (e mais ainda com TLS, a criptografia da conexão) pode ser a maior parte do tempo. Elas não fazem dois comandos rodarem ao mesmo tempo. Então quem conclui "agora é multithread, preciso proteger meu `INCR` com lock" está errado, e quem conclui "agora o `KEYS` não trava mais ninguém" também.
+
+## A atomicidade que vem de graça
+
+Volte ao `INCR`. Dois clientes mandam `INCR pedidos:contador` no mesmo milissegundo, com o valor atual em 41. Como o servidor executa um comando por vez, um deles roda inteiro (lê 41, grava 42, responde 42) e só então o outro roda (lê 42, grava 43, responde 43). Não existe um estado intermediário que o segundo cliente possa ver, porque ler, somar e gravar acontecem dentro de um comando só, e nenhum outro comando começa antes de ele terminar.
+
+Num banco multithread, o mesmo resultado exige um lock na linha ou uma operação atômica do hardware, e o banco precisa provar que fez certo. No Redis, a garantia é um efeito colateral do modelo de execução. Ninguém precisou implementar exclusão mútua para o `INCR`, nem para o `LPOP`, nem para o `SET ... NX`. É por isso que tanta coisa de coordenação mora no Redis:
+
+- **Contadores e cotas:** `INCR`, `INCRBY`, `HINCRBY`. O limitador de taxa mais simples é um `INCR` com prazo de validade.
+- **Lock com prazo:** `SET recurso valor NX PX 30000` grava só se a chave não existe e já define o prazo, num comando. Duas chamadas separadas (`SETNX` e depois `PEXPIRE`) deixam uma janela em que o processo pode morrer com o lock sem prazo.
+- **Distribuição de trabalho:** `LPOP`, `SPOP`, `LMOVE` entregam cada item a um cliente só. No [artigo sobre o buffer de IDs](/blog/redis-buffer-de-ids/) mostrei, com um simulador, como "ler e depois remover" em dois comandos gera duplicata, e "remover e devolver" num comando não gera.
+- **Rankings e filas por prioridade:** `ZADD`, `ZINCRBY`, `ZPOPMIN`.
+
+Duas ressalvas, porque a palavra "atômico" engana.
+
+A primeira: a garantia vale **por comando**. Se o seu código faz `GET`, decide algo na aplicação e depois faz `SET`, são duas idas ao servidor, e outro cliente pode entrar entre elas. Para estender a atomicidade a vários comandos existem `MULTI`/`EXEC`, `WATCH`, scripts Lua e Functions, e cada um tem pegadinhas próprias (nenhum deles desfaz o que já foi feito se algo falhar no meio). Esse é o assunto do próximo artigo da série, "Atômico não é transacional".
+
+A segunda: a garantia vale **dentro de um servidor**. Num Redis Cluster (o modo em que as chaves são divididas entre vários primários), cada primário tem o seu thread, e um comando que toca chaves de *slots* diferentes (as fatias em que o cluster divide as chaves) é recusado com o erro `CROSSSLOT`. Entre um primário e a réplica dele, a replicação é assíncrona, e um failover (a promoção de uma réplica quando o primário cai) pode desfazer um comando que o cliente viu dar certo. Os dois temas têm artigo próprio na série.
+
+## O outro lado: o comando mais lento é de todos
+
+A mesma propriedade que dá atomicidade cobra o seu preço sem pedir licença. Se o thread executa um comando por vez, um comando que leva 800 ms faz **todos** os outros esperarem 800 ms. A documentação diz sem rodeio: quando um pedido é lento, todos os outros clientes esperam por ele.
+
+Siga o diagrama para ver a diferença entre a fila andando e a fila parada.
+
+<StepDiagram
+  caption="O thread principal do Redis executa um comando por vez: isso dá atomicidade e, pelo mesmo motivo, faz um comando longo atrasar todos os outros. As caixas não estão em escala: um KEYS real pode durar milhares de vezes um GET."
+  steps={[
+    { title: 'Um comando por vez', text: 'Os comandos de vários clientes chegam pela rede e o thread principal executa um de cada vez, do começo ao fim. Cada um leva microssegundos, então a fila anda rápido.' },
+    { title: 'Atomicidade de graça', text: 'Os clientes B e C mandam INCR na mesma chave quase ao mesmo tempo. Um roda inteiro, depois o outro: um recebe 42, o outro 43. Não há lock, porque nunca há dois comandos rodando juntos.' },
+    { title: 'Chega um comando lento', text: 'Um KEYS * numa base grande ocupa o thread inteiro. Os comandos que chegam nesse intervalo, mesmo um GET de microssegundos, ficam esperando.' },
+    { title: 'Todo mundo paga', text: 'Quando o KEYS termina, a fila anda. A latência de cada comando que esperou é a duração do KEYS mais a dele. O Redis não ficou lento para um cliente: ficou parado para todos.' },
+    { title: 'O mesmo trabalho em fatias', text: 'Com SCAN, a varredura vira muitos comandos curtos. Entre uma fatia e outra, os demais clientes são atendidos. O trabalho total é parecido; a espera de cada um, não.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 240" role="img" aria-label="Linha do tempo do thread principal do Redis. Comandos curtos de vários clientes são executados um após o outro. Quando um KEYS ocupa o thread, os comandos que chegam esperam e só rodam depois dele. Com SCAN, a varredura é dividida em fatias curtas intercaladas com os comandos dos outros clientes.">
+    <defs>
+      <marker id="dg-arrow-thread" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text dg-text--soft" x="20" y="24">thread principal: um comando por vez</text>
+    <path class="dg-line" d="M20 172 L620 172" marker-end="url(#dg-arrow-thread)" />
+    <text class="dg-text dg-text--soft" x="620" y="192" text-anchor="end">tempo</text>
+
+    <g data-from="1" data-to="2">
+      {[
+        { x: 20, w: 60, t: 'GET A' },
+        { x: 86, w: 70, t: 'INCR B' },
+        { x: 162, w: 70, t: 'INCR C' },
+        { x: 238, w: 60, t: 'SET D' },
+        { x: 304, w: 60, t: 'GET B' },
+        { x: 370, w: 70, t: 'LPOP A' },
+      ].map((c) => (
+        <g>
+          <rect class="dg-box" x={c.x} y="120" width={c.w} height="40" rx="4" />
+          <text class="dg-text dg-text--mono" x={c.x + c.w / 2} y="145" text-anchor="middle">{c.t}</text>
+        </g>
+      ))}
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text dg-text--mono" x="121" y="110" text-anchor="middle">→ 42</text>
+      <text class="dg-text dg-text--mono" x="197" y="110" text-anchor="middle">→ 43</text>
+      <text class="dg-text dg-text--soft" x="20" y="222">nenhum comando começa antes de o anterior terminar</text>
+    </g>
+
+    <g data-from="3" data-to="4">
+      <rect class="dg-box" x="20" y="120" width="60" height="40" rx="4" />
+      <text class="dg-text dg-text--mono" x="50" y="145" text-anchor="middle">GET A</text>
+      <rect class="dg-box dg-box--solid" x="86" y="120" width="360" height="40" rx="4" />
+      <text class="dg-text dg-text--mono dg-text--on" x="266" y="145" text-anchor="middle">KEYS * (varre todas as chaves)</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text dg-text--soft" x="140" y="52">chegaram e esperam</text>
+      {[
+        { x: 140, w: 60, t: 'GET B' },
+        { x: 210, w: 60, t: 'SET C' },
+        { x: 280, w: 70, t: 'INCR D' },
+      ].map((c) => (
+        <g>
+          <rect class="dg-box dg-box--ghost" x={c.x} y="62" width={c.w} height="30" rx="4" />
+          <text class="dg-text dg-text--mono" x={c.x + c.w / 2} y="82" text-anchor="middle">{c.t}</text>
+        </g>
+      ))}
+    </g>
+    <g data-from="4" data-to="4">
+      {[
+        { x: 452, w: 50, t: 'GET B' },
+        { x: 506, w: 50, t: 'SET C' },
+        { x: 560, w: 58, t: 'INCR D' },
+      ].map((c) => (
+        <g>
+          <rect class="dg-box" x={c.x} y="120" width={c.w} height="40" rx="4" />
+          <text class="dg-text dg-text--mono" x={c.x + c.w / 2} y="145" text-anchor="middle">{c.t}</text>
+        </g>
+      ))}
+      <rect class="dg-box dg-box--ghost" x="140" y="62" width="60" height="30" rx="4" />
+      <text class="dg-text dg-text--mono" x="170" y="82" text-anchor="middle">GET B</text>
+      <text class="dg-text dg-text--soft" x="140" y="52">GET B chega aqui…</text>
+      <path class="dg-line dg-line--dashed" d="M200 77 L477 77 L477 116" marker-end="url(#dg-arrow-thread)" />
+      <text class="dg-text dg-text--soft" x="486" y="100">…e só roda aqui</text>
+      <text class="dg-text dg-text--soft" x="20" y="222">latência de cada um = espera pelo KEYS + o próprio comando</text>
+    </g>
+
+    <g data-from="5">
+      {[
+        { x: 20, w: 60, t: 'GET A', s: false },
+        { x: 86, w: 50, t: 'SCAN', s: true },
+        { x: 140, w: 50, t: 'GET B', s: false },
+        { x: 194, w: 50, t: 'SCAN', s: true },
+        { x: 248, w: 50, t: 'SET C', s: false },
+        { x: 302, w: 50, t: 'SCAN', s: true },
+        { x: 356, w: 56, t: 'INCR D', s: false },
+        { x: 416, w: 50, t: 'SCAN', s: true },
+        { x: 470, w: 50, t: 'GET A', s: false },
+        { x: 524, w: 50, t: 'SCAN', s: true },
+      ].map((c) => (
+        <g>
+          <rect class={c.s ? 'dg-box dg-box--solid' : 'dg-box'} x={c.x} y="120" width={c.w} height="40" rx="4" />
+          <text class={c.s ? 'dg-text dg-text--mono dg-text--on' : 'dg-text dg-text--mono'} x={c.x + c.w / 2} y="145" text-anchor="middle">{c.t}</text>
+        </g>
+      ))}
+      <text class="dg-text dg-text--soft" x="20" y="222">SCAN em fatias: a fila volta a andar entre uma fatia e outra</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Há uma conta que ajuda a sentir o tamanho do estrago. Num exemplo inventado, um Redis recebendo 50 mil comandos por segundo que trava por 200 ms acumula uns 10 mil comandos esperando. Se os clientes têm timeout curto e tentam de novo, os novos pedidos entram na mesma fila e a recuperação demora mais que o próprio travamento. O comando lento dura 200 ms; o incidente dura bem mais.
+
+### Os suspeitos de sempre
+
+A documentação cita exemplos (`SORT`, `LREM`, `SUNION`) e manda checar a complexidade de cada comando, ou seja, como o custo cresce com o tamanho dos dados: O(1) é constante, O(N) cresce junto com o número de elementos. A página de cada comando informa a sua. Eu olharia sempre antes de usar um comando que não conheço.
+
+- **`KEYS`**: percorre todas as chaves do banco. A [página do comando](https://redis.io/docs/latest/commands/keys/) diz que um notebook de entrada varre 1 milhão de chaves em 40 ms e pede para não usar em código de aplicação. Repare no caso Medusa: 330 mil chaves e 60 a 130 ms por chamada. Pela proporção da documentação seriam uns 13 ms, então o caso real ficou de 4 a 10 vezes pior (a conta é minha; o casamento do padrão, a resposta de 21 MB e o hardware explicam parte). Use o número da documentação como piso, nunca como estimativa.
+- **Leitura inteira de coleção grande**: `SMEMBERS`, `HGETALL`, `LRANGE lista 0 -1`, `ZRANGE` sem limite. Num conjunto de dez elementos, nada. Num de cinco milhões, que cresceu sem ninguém olhar, é um `KEYS` disfarçado.
+- **Operações entre conjuntos e ordenação**: `SUNION`, `SINTER`, `SORT`. A documentação cita a interseção de dois conjuntos grandes como exemplo de comando que pode levar "a considerable amount of time".
+- **`DEL` de chave grande**: apagar uma string é barato, mas apagar uma lista, um hash ou um conjunto custa proporcional ao número de elementos, porque cada um precisa ter a memória liberada. Um `DEL` de uma chave com milhões de itens trava o thread enquanto libera.
+- **Scripts Lua e Functions longos**: a [documentação de programabilidade](https://redis.io/docs/latest/develop/programmability/) diz que o script bloqueia todas as atividades do servidor enquanto roda. Existe um limite, 5 segundos por padrão (`busy-reply-threshold`), mas ele não mata o script: o Redis passa a responder `BUSY` para todos os outros clientes. Se o script ainda não escreveu nada, `SCRIPT KILL` resolve; se já escreveu, a única saída é `SHUTDOWN NOSAVE`, que derruba o servidor sem salvar. Um laço mal escrito vira uma parada de produção com reinício forçado.
+- **Expiração em massa**: o Redis apaga chaves vencidas aos poucos, dez vezes por segundo. Mas, se 25% ou mais das chaves com prazo vencem no mesmo segundo, o ciclo de expiração fica rodando até baixar dessa marca, e bloqueia enquanto isso. Acontece quando um processo grava milhões de chaves com o mesmo `EXPIREAT`. Um pouco de aleatoriedade no prazo resolve.
+
+### Fora dos comandos: fork, páginas enormes e eviction
+
+Nem todo travamento vem de um comando que alguém mandou.
+
+**Fork.** Para gravar o snapshot RDB ou reescrever o AOF, o Redis cria um processo filho com `fork()`, e essa chamada roda no thread principal. O sistema operacional precisa copiar a tabela de páginas do processo (o mapa entre memória virtual e física). A documentação dá a conta: uma instância de 24 GB, com páginas de 4 kB, tem uma tabela de 48 MB para copiar. Os tempos medidos vão de 9 a 13 ms por GB em máquina física ou VMware a 239 ms por GB em instâncias antigas do EC2 baseadas em Xen e 424 ms por GB numa VM Xen da Linode. Fazendo a conta para os 24 GB: algo como 220 a 310 ms parado em hardware moderno a cada snapshot, e mais de 5 segundos no pior caso antigo. O campo `latest_fork_usec` do `INFO` mostra quanto o último fork levou na sua máquina; é o número que vale. Vale saber que o Valkey 9.2, de novembro de 2026, [passou a oferecer](https://github.com/valkey-io/valkey/releases/tag/9.2.0) snapshot sem fork, feito por uma thread de fundo; é opcional e desligado por padrão.
+
+**Transparent huge pages.** É um recurso do Linux que agrupa memória em páginas de 2 MB em vez de 4 kB. Depois do fork, pai e filho compartilham as páginas, e cada escrita do pai copia a página inteira antes de alterar (cópia na escrita). Com páginas grandes, poucos comandos bastam para copiar quase toda a memória do processo: latência alta e uso de memória muito maior. A documentação manda desligar (`echo never > /sys/kernel/mm/transparent_hugepage/enabled`). Em serviço gerenciado, isso é problema do provedor; em máquina própria, é seu.
+
+**Eviction.** Quando a memória bate no `maxmemory`, o thread principal escolhe e apaga chaves antes de aceitar escritas novas. O GitLab publicou em 2022 uma [investigação detalhada](https://about.gitlab.com/blog/how-we-diagnosed-and-resolved-redis-latency-spikes/) sobre um cache cuja memória chegava a 64 GB e que, a cada poucos minutos, entrava num ciclo: o despejo saturava o thread, os pedidos se acumulavam nos buffers dos clientes, os buffers consumiam memória, e mais memória exigia mais despejo. Eram cerca de 2 milhões de requisições acima de 1 segundo por dia útil. Ajustar o Redis (a insistência do despejo, o `lazyfree-lazy-eviction`) não resolveu. A correção principal foi baixar, em etapas, o prazo de validade padrão do cache de duas semanas para oito horas, sem efeito relevante na taxa de acerto; moveram ainda algumas chaves para cache no próprio cliente e um grupo delas para outra instância. A memória parou de encostar no limite e o ciclo sumiu.
+
+## Como isso falha em produção
+
+Os três casos públicos que encontrei com detalhe suficiente mostram três faces diferentes do mesmo contrato.
+
+**O comando proibido que entrou pela biblioteca.** No caso Medusa, ninguém escreveu `KEYS` na aplicação. Ele estava dentro da biblioteca de cache, num caminho que só rodava em atualização de produto e só doía com centenas de milhares de chaves. O relato foi aberto em fevereiro de 2026, marcado como inativo e fechado como "não planejado" em março, e resolvido em abril pelo [PR #14869](https://github.com/medusajs/medusa/pull/14869), que removeu as duas varreduras com `KEYS` da limpeza por etiqueta em vez de trocá-las por `SCAN`: a limpeza já sabia quais chaves tinha tocado, então a varredura global era desnecessária. Muitas vezes a melhor troca para um `KEYS` não é um `SCAN`, é não precisar procurar. A lição: a lista de comandos que chegam ao seu Redis inclui os das suas dependências, e você só a conhece olhando o servidor, não o código.
+
+**O comando "seguro" em rajada.** Em fevereiro de 2020, o redis-cache do GitLab.com, com cerca de 30 milhões de chaves, teve o único núcleo saturado várias vezes no mesmo dia. O [registro do incidente](https://gitlab.com/gitlab-com/gl-infra/production/-/issues/1617) aponta uma mudança recém-publicada no ambiente canário (a fatia de servidores que recebe a versão nova primeiro) que chamava o `delete_matched` do cache do Rails, que usa `SCAN` para achar as chaves e `DEL` para apagar. O próprio registro reconhece que o `SCAN` devolve resultados aos poucos justamente para dar a vez aos outros clientes, e mesmo assim as rajadas dominaram a CPU enquanto duravam. A mudança foi revertida. A lição é a mais sutil do artigo: o `SCAN` resolve a espera de cada cliente, não o custo total. Varrer 30 milhões de chaves custa varrer 30 milhões de chaves, em fatias ou não.
+
+**O teto que não se compra.** O GitLab trata isso como capacidade, não como incidente. O [runbook de particionamento funcional](https://runbooks.gitlab.com/redis/redis-functional-partitioning/) diz que o Redis, por ser quase todo single-thread, tem um teto rígido de CPU por instância, e que as I/O threads tiram dele só uma pequena porcentagem. A resposta deles foi separar cargas em instâncias diferentes por finalidade, cada uma com o próprio thread, e a meta de longo prazo é o Redis Cluster, que o runbook ainda dá como não implementado. Repare no contraste com os números de fornecedor das I/O threads: numa carga real e variada, o ganho foi pequeno. A comparação não é exata, porque o runbook não tem data e provavelmente descreve as I/O threads anteriores ao Redis 8. Ainda assim, minha hipótese é que o gargalo deles era execução, não rede.
+
+Os três têm algo em comum: em nenhum deles o Redis "caiu". Ele continuou fazendo exatamente o que promete, um comando de cada vez. Quem falhou foi a premissa de que o custo de um comando é só de quem o chamou.
+
+## Como diagnosticar
+
+A assinatura de um bloqueio, vista do cliente, é o p99 de **todos** os comandos subindo junto, inclusive `GET` e `PING`, que não têm como ser lentos. Se só um tipo de comando ficou lento, o problema provavelmente é ele. Se todos ficaram, alguém está segurando o thread. A partir daí, cinco ferramentas, todas nativas:
+
+**`SLOWLOG`.** Registra os comandos cuja execução passou de `slowlog-log-slower-than`, que vem em 10.000 microssegundos (10 ms), guardando os últimos 128. A [documentação](https://redis.io/docs/latest/commands/slowlog-get/) frisa um detalhe importante: o tempo medido é só o da execução, sem rede nem envio da resposta, que é justamente o período em que o thread não atende mais ninguém. Cada entrada traz os argumentos, o endereço e o nome do cliente, então dá para achar o culpado. Eu baixaria o limite para algo coerente com o seu orçamento de latência (se o seu SLO, a meta de latência que você prometeu, é de poucos milissegundos, 10 ms é tarde demais para avisar) e daria nome às conexões com `CLIENT SETNAME`, para o registro dizer qual serviço mandou o comando.
+
+**Monitor de latência e `LATENCY DOCTOR`.** O [monitor de latência](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency-monitor/) vem desligado (`latency-monitor-threshold 0`). Com `CONFIG SET latency-monitor-threshold 100` (em serviço gerenciado, `CONFIG SET` costuma ser bloqueado e o ajuste vai pelo grupo de parâmetros do provedor), ele passa a registrar tudo que bloqueou o servidor por 100 ms ou mais, separado por evento: `command` e `fast-command` (comandos), `fork`, `expire-cycle` (expiração), `eviction-cycle` (despejo), escritas do AOF. Ele pega o que o `SLOWLOG` não vê, porque fork e eviction não são comandos. `LATENCY DOCTOR` devolve um relatório em texto com a análise e sugestões.
+
+**`INFO commandstats` e `INFO latencystats`.** O [`INFO`](https://redis.io/docs/latest/commands/info/) traz, por comando, o número de chamadas e o tempo médio de CPU por chamada (`usec_per_call`), e, em `latencystats`, os percentis p50, p99 e p99.9, ligados por padrão. Um `cmdstat_smembers` com média de milissegundos conta a história sozinho. Na seção de CPU, `used_cpu_user_main_thread` e `used_cpu_sys_main_thread` mostram quanto o thread principal consome; é a métrica de saturação que importa, não a CPU da máquina. Na de memória, `lazyfree_pending_objects` mostra quanto falta liberar em segundo plano.
+
+**`redis-cli --bigkeys`, `--memkeys` e `--keystats`.** Varrem o keyspace (o conjunto de todas as chaves) com `SCAN` e reportam as maiores chaves por número de elementos e por memória. A [documentação do redis-cli](https://redis.io/docs/latest/develop/tools/cli/) diz que dá para rodar num servidor ocupado e oferece `-i` para pausar entre as fatias. Depois do caso GitLab, eu rodaria numa réplica, com pausa, e fora do pico.
+
+**`redis-cli --latency` e `--intrinsic-latency`.** O primeiro mede a latência de `PING` em tempo real. O segundo roda **na máquina do servidor** e mede quanto o próprio sistema operacional ou o hipervisor (a camada que roda as máquinas virtuais) atrasa um processo, sem nem conectar ao Redis. A documentação mostra uma VM com 9,7 ms de latência intrínseca: abaixo disso o Redis não tem como responder, e nenhuma configuração dele resolve.
+
+### E para não precisar diagnosticar
+
+- **Tire os comandos perigosos do alcance da aplicação.** `KEYS`, `FLUSHALL` e companhia estão na categoria `@dangerous` das ACLs (as listas de permissão por usuário). Um usuário de aplicação com `-@dangerous` não consegue chamá-los. Cuidado: `INFO`, `SLOWLOG` e `LATENCY` também ficam fora com essa regra, então o usuário do monitoramento precisa de permissão separada para os três.
+- **Apague chaves grandes com `UNLINK`.** Disponível desde o 4.0, o [`UNLINK`](https://redis.io/docs/latest/commands/unlink/) tira a chave do keyspace em tempo constante e deixa a liberação da memória para outro thread. As opções `lazyfree-*` estendem isso ao despejo, à expiração e ao próprio `DEL`. Aqui há uma diferença pouco conhecida entre os dois projetos: no Redis, todas vêm desligadas; no Valkey, [viraram padrão no 8.0](https://github.com/valkey-io/valkey/blob/8.0.0/valkey.conf). Quem migra de um para o outro muda o comportamento de latência sem mudar uma linha de código.
+- **Não deixe coleção crescer sem dono.** Chave que só recebe `SADD` e nunca é podada vira o próximo `SMEMBERS` de cinco milhões. Divida por tempo ou por faixa (`eventos:2026-12-11` em vez de `eventos`), ou use os comandos incrementais (`SSCAN`, `HSCAN`, `ZSCAN`).
+- **Scripts curtos, com limite de trabalho explícito.** Um script que percorre "todos os itens" de uma estrutura é um `KEYS` com outro nome.
+- **Espalhe os prazos de validade.** Um prazo base mais alguns segundos aleatórios evita a expiração em massa.
+
+## Escalar sem trair o modelo
+
+Se um thread é o teto, como se escala? Há três respostas, e só uma delas mexe no modelo.
+
+**Mais threads só para rede.** As I/O threads do Redis 8 e do Valkey 8 em diante. Ajudam quando o gargalo é aceitar conexões, ler, interpretar e responder, o que costuma acontecer com muitos clientes, respostas pequenas e TLS. Não ajudam quando o thread principal está ocupado executando.
+
+**Mais threads de execução, cada um com seu pedaço.** É o que o Redis Cluster faz: as chaves são divididas em 16.384 slots, cada primário cuida de alguns, e cada primário tem o seu thread. A atomicidade continua valendo dentro de cada primário. A partição funcional do GitLab é a versão manual disso: em vez de dividir por chave, divide por finalidade.
+
+**Mudar o modelo.** Aqui entram os projetos multithread, e a comparação precisa ser honesta.
+
+O [KeyDB](https://github.com/Snapchat/KeyDB), mantido pela Snap, roda o event loop do Redis em vários threads e protege a tabela principal com um spinlock (um lock em que o thread fica tentando de novo em vez de dormir). Foi a aposta mais conhecida, mas a última versão publicada no GitHub é a 6.3.4, de outubro de 2023. Três anos sem versão nova é sinal suficiente para não começar nada com ele hoje.
+
+O [Dragonfly](https://github.com/dragonflydb/dragonfly) segue outro caminho: cada thread é dono de uma fatia das chaves (desenho *shared-nothing*, sem nada compartilhado entre threads), e operações com várias chaves são coordenadas por um protocolo de transação, sem mutex. É ativo (versão 2.2.0 publicada em dezembro de 2026) e promete compatibilidade com a API do Redis, mas o próprio README fala em cerca de 185 comandos, "roughly equivalent to Redis 5.0 API". E a licença mudou: a partir da 2.1, é a Dragonfly Source-Available License, que permite uso em produção sem licença comercial até 100 vCPUs somadas, e proíbe oferecê-lo como banco de dados independente para terceiros. Fontes secundárias que ainda falam em BSL estão desatualizadas.
+
+Nenhum desses muda a física do problema. Um comando que percorre cinco milhões de elementos continua percorrendo cinco milhões de elementos. O que muda é quem fica esperando por ele, e a resposta exata depende de como cada motor divide o trabalho, o que vale testar com a sua carga antes de acreditar em qualquer gráfico. E enquanto o Redis e o Valkey escolhem de propósito manter a execução num thread só, os dois maiores projetos do ecossistema estão dizendo a mesma coisa: a simplicidade do modelo vale mais que a vazão extra. Nas notas do Valkey até a 9.2 (novembro de 2026), não achei mudança nesse ponto: a 9.2 levou mais trabalho para as I/O threads (o tráfego do barramento do cluster) e para threads de fundo, mas os comandos continuam no thread principal.
+
+## Do tamanho do seu problema
+
+Os preços abaixo são do ElastiCache da AWS na região us-east-1 (Virgínia), sob demanda, da [lista de preços oficial em JSON](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/us-east-1/index.json) publicada em 10 de dezembro de 2026 (a [página de preços](https://aws.amazon.com/elasticache/pricing/) mostra só exemplos), com o mês de 730 horas. São ordens de grandeza; em outra região ou outro provedor, a conta muda. Repare de passagem que o mesmo nó custa uns 20% menos com o motor Valkey do que com o Redis OSS.
+
+**O mais simples: uma instância e disciplina.** Para a maioria dos sistemas, um único Redis dá conta com folga, desde que ninguém rode comando O(N) em estrutura grande. Um nó `cache.t4g.small` (1,37 GiB) com Valkey sai por US$ 0,0256 por hora, uns US$ 19 por mês; com Redis OSS, US$ 0,032, uns US$ 23. É uma instância de desempenho variável, com créditos de CPU: serve para começar, não para carga pesada constante. O custo real aqui não é o nó, é a disciplina: ACL sem `@dangerous` para a aplicação, `UNLINK`, `SLOWLOG` com alerta, monitor de latência ligado. Tudo isso é configuração, não infraestrutura.
+
+**O meio-termo: uma instância por finalidade.** Quando cache, sessões, filas e limitação de taxa dividem o mesmo Redis, o job de limpeza do cache atrasa o login. Separar por finalidade, como o GitLab fez, isola os efeitos e multiplica os threads. Um `cache.r7g.large` (13,07 GiB, 2 vCPUs) com Valkey custa US$ 0,1752 por hora, uns US$ 128 por mês; com uma réplica para failover, uns US$ 256 por instância lógica. As 2 vCPUs não dobram a execução: em geral, uma fica com o thread principal e a outra com o processo filho do fork, as threads de fundo e o sistema operacional, além das I/O threads do provedor.
+
+**A escala: cluster, e I/O threads se o gargalo for rede.** Três shards de `cache.r7g.large`, cada um com primário e réplica, são seis nós: uns US$ 767 por mês em Valkey. Em troca, você ganha três threads de execução e perde comandos entre chaves de slots diferentes, o que pode exigir mudar o modelo de chaves. Ligar I/O threads custa núcleos, não nós: faz sentido num nó maior (o `cache.r7g.xlarge`, com 4 vCPUs, sai por US$ 0,3496 por hora, uns US$ 255 por mês) quando a CPU do thread principal está alta por causa de rede. No ElastiCache não há o que ligar: a [documentação da AWS](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Scaling-considerations.html) diz que, nos tipos de nó suportados, o serviço já leva rede e TLS para threads dedicadas por padrão (o Enhanced I/O Multiplexing exige Redis OSS 7.0.4 ou Valkey 7.2.6 em diante), então o nó maior ajuda sem configuração. A métrica a vigiar é a `EngineCPUUtilization`, que mede só o thread principal; a `CPUUtilization` soma as I/O threads e engana.
+
+Comprar uma máquina maior, sozinha, quase não ajuda a execução: ela traz memória e núcleos que o thread principal não usa. Só um núcleo mais rápido o deixa mais rápido.
+
+Sinais de que é hora de subir um degrau:
+
+- A CPU do thread principal (`used_cpu_user_main_thread` mais `used_cpu_sys_main_thread`, medida como taxa, ou a `EngineCPUUtilization` no ElastiCache) fica alta por longos períodos **sem** nada relevante no `SLOWLOG`. Se o `SLOWLOG` tem culpados, o problema é o comando, não a capacidade: conserte antes de comprar.
+- Cargas de natureza diferente começam a se atrapalhar (o pico de uma atrasa a outra). É o sinal para separar por finalidade.
+- Pela minha leitura (não é regra do fornecedor), se o tempo do thread principal está mais em `sys` do que em `user`, ele está gastando com chamadas de sistema de rede, e as I/O threads devem ajudar; se está em `user`, ele está executando comandos, e só dividir as chaves ajuda.
+
+E o sinal para não subir: se ninguém consegue mostrar o thread principal saturado com dado, o cluster é complexidade sem problema.
+
+## Quando usar e quando evitar
+
+O modelo de execução serial é a ferramenta certa quando:
+
+- As operações são pequenas e de custo constante ou logarítmico: contadores, locks com prazo, filas, rankings, sessões, cache de objetos de tamanho controlado.
+- Você precisa de atomicidade por operação e quer evitar lock na aplicação. Um `INCR` no Redis é mais simples e mais correto que qualquer "ler, somar, gravar" com lock distribuído.
+- A carga cabe num núcleo, ou se divide naturalmente por chave ou por finalidade.
+
+E é a ferramenta errada quando:
+
+- O trabalho é varrer, agregar ou cruzar muitos dados: relatório, busca por padrão, "todas as chaves que...". Isso é trabalho de banco com índice ou de processamento em lote, não de um servidor que para todo mundo enquanto calcula.
+- Uma estrutura vai crescer sem limite e precisa ser lida inteira.
+- A lógica de negócio quer morar num script longo "para ser atômica". Se a atomicidade exige segundos de execução, o desenho está pedindo outra coisa.
+- Cargas críticas e cargas pesadas dividem a mesma instância. Um cache com despejo intenso não deveria morar junto com o lock que protege um pagamento.
+
+## Como decidir (visão staff)
+
+A pergunta que eu faria numa revisão de desenho é: **qual é o comando mais caro que este Redis aceita, e quem pode chamá-lo?** Se a resposta é "qualquer serviço pode mandar qualquer comando", o Redis é um recurso compartilhado sem dono, e o pior comando de qualquer time vira o p99 de todos os times. Isso pede regra escrita: um orçamento de tempo por comando derivado do SLO (se o p99 prometido é de 5 ms, um comando de 50 ms é um incidente, não uma lentidão), ACL por serviço e alerta de `SLOWLOG` que chega a quem mandou o comando.
+
+A segunda é sobre isolamento. Coordenação crítica (lock, cota, idempotência) e cache volumoso têm perfis opostos: um quer previsibilidade, o outro aceita despejo e varredura. Colocar os dois no mesmo thread é escolher que o pior dia do cache seja também o pior dia do pagamento. Separar custa uma instância a mais; não separar custa um incidente que ninguém consegue explicar de primeira.
+
+A terceira é sobre como você vai saber. Nas entrevistas de System Design que conduzo, uma falha que se repete, inclusive em candidatos sênior e staff, é desenhar a solução sem se perguntar como saber se a operação está saudável. Com Redis, a resposta mínima cabe numa linha: CPU do thread principal, `SLOWLOG`, monitor de latência ligado e p99 por comando no cliente. Sem isso, o primeiro sinal de um `KEYS` esquecido é o p99 de todas as APIs, e a primeira hipótese de todo mundo vai ser a rede.
+
+Por fim, desconfie de dois atalhos com a mesma força. "Ligue as I/O threads" não resolve um thread ocupado executando. "Troque por um motor multithread" troca um problema que você entende por uma compatibilidade que precisa ser provada comando a comando, às vezes com uma licença diferente. Antes dos dois, vem a pergunta mais barata: qual comando está segurando a fila?
+
+## Para aprofundar
+
+- [Diagnosing latency issues](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/), documentação Redis. O texto de referência: modelo de execução, comandos lentos, fork, transparent huge pages, swap, AOF e expiração.
+- [Redis latency monitoring](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency-monitor/) e [`SLOWLOG GET`](https://redis.io/docs/latest/commands/slowlog-get/), documentação Redis.
+- [Redis 8.0-M03 is out](https://redis.io/blog/redis-8-0-m03-is-out-even-more-performance-new-features/), Redis, 2025. O desenho novo das I/O threads.
+- [Unlock 1 Million RPS](https://valkey.io/blog/unlock-one-million-rps/), Valkey, 2024. Por que o Valkey manteve a execução num thread.
+- [How we diagnosed and resolved Redis latency spikes with BPF and other tools](https://about.gitlab.com/blog/how-we-diagnosed-and-resolved-redis-latency-spikes/), GitLab, 2022. Uma aula de investigação de latência, com perf, flame graphs e bpftrace.
+- [Functional Partitioning](https://runbooks.gitlab.com/redis/redis-functional-partitioning/), runbook do GitLab. Como uma operação grande lida com o teto de um núcleo.
+- [Incidente de 2020-02-02](https://gitlab.com/gitlab-com/gl-infra/production/-/issues/1617), GitLab, e [medusajs/medusa#14774](https://github.com/medusajs/medusa/issues/14774), 2026. Os dois casos de varredura de chaves.
+- [O buffer de IDs no Redis, parte 1](/blog/redis-buffer-de-ids/), nesta série. A atomicidade por comando aplicada a um caso real.

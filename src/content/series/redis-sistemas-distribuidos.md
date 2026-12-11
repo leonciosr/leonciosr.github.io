@@ -6,6 +6,7 @@ items:
   - title: Por que um thread só é a vantagem
     level: S
     summary: Execução serial, atomicidade de graça e o comando lento que trava todo mundo.
+    slug: redis-um-thread-so
   - title: Atômico não é transacional
     level: S+
     summary: MULTI/EXEC, WATCH, Lua, Functions e o que acontece sem rollback.

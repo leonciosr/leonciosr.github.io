@@ -17,6 +17,7 @@ items:
   - title: Latência e vazão
     level: S
     summary: Latência como distribuição, a cauda, o fan-out e a Lei de Little.
+    slug: latencia-e-vazao
   - title: O primeiro desenho que funciona de ponta a ponta
     level: S
     summary: API, dados e fluxo antes de qualquer otimização.

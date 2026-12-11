@@ -1,0 +1,335 @@
+---
+title: 'Latência e vazão'
+description: 'Por que a média mente, como a cauda manda na experiência quando um pedido vira dezenas de chamadas, e por que a cauda de latência nasce, em boa parte, de espera em fila: utilização, batching, back-pressure, timeouts e orçamento de latência.'
+date: 2026-12-11
+tags: ['System Design', 'Performance', 'Sistemas Distribuídos']
+series: system-design-metodo
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um painel de operação numa terça-feira à tarde. Latência média da API: 45 ms. CPU das instâncias: 85%, estável. Taxa de erro perto de zero. Tudo verde. Ao mesmo tempo, o suporte abre o terceiro chamado do dia: "o checkout trava às vezes". Alguém roda o teste de carga de novo, que confirma o que o painel diz, e o chamado é fechado como "não reproduzido".
+
+Nenhum número desse painel está errado. Eles só respondem perguntas que ninguém fez. A média esconde quem esperou dois segundos; a CPU a 85% parece folga e é quase o contrário; o teste de carga, como veremos, provavelmente foi escrito de um jeito que não consegue enxergar a lentidão que procura.
+
+No [artigo anterior](/blog/estimativa-de-guardanapo/), a Lei de Little (concorrência = taxa × tempo) e a conta 1 − 0,99⁵ apareceram como ferramentas de estimativa. Aqui elas viram mecanismo, e a tese é esta:
+
+**A maior parte da cauda de latência não é trabalho, é espera. E espera se controla com folga, limite e prazo, não com código mais rápido.**
+
+Código mais rápido ajuda, claro. Mas um serviço que processa uma requisição em 10 ms pode entregar 460 ms no p99 (o tempo que 99% das requisições respeitam) quando a utilização chega a 90%, sem que uma linha dele piore, só porque a fila na frente dele encheu. Entender por quê muda o que você mede, o que você desenha e o que você responde na entrevista quando perguntam "e se a carga dobrar?".
+
+## Latência é uma distribuição, não um número
+
+Duas definições antes. **Latência** é o tempo entre o pedido e a resposta, visto por quem pediu. **Vazão** (*throughput*) é quanto trabalho o sistema conclui por unidade de tempo: requisições por segundo, mensagens por segundo, bytes por segundo. Elas parecem dois lados da mesma moeda e não são: um sistema pode ter vazão ótima e latência péssima (o caminhão de mudança leva muita coisa e demora), ou o contrário.
+
+Cada requisição tem a sua latência, e o conjunto delas forma uma distribuição. Resumi-la num número só joga fora quase tudo que importa. O [capítulo de monitoramento do livro de SRE do Google](https://sre.google/sre-book/monitoring-distributed-systems/) dá o exemplo: um serviço com média de 100 ms a 1.000 requisições por segundo pode ter 1% delas levando 5 segundos, e a média não conta isso a ninguém.
+
+O problema é pior do que "a média esconde os casos ruins". Latência real raramente tem a forma de sino. Ela costuma ter vários picos: a leitura que achou o dado em cache e a que foi ao banco, a requisição que pegou uma conexão aberta e a que precisou abrir uma, a que caiu no meio de uma pausa do coletor de lixo (o *garbage collector*, que para a aplicação para liberar memória). Um exemplo hipotético: 90% das leituras saem do cache em 5 ms e 10% vão ao banco e levam 200 ms. A média é 0,9 × 5 + 0,1 × 200 = 24,5 ms, um valor que **nenhuma requisição teve**. Ela fica no vale entre os dois picos, descrevendo um usuário que não existe.
+
+Por isso se fala em **percentis**. O p50 (a mediana) é o valor abaixo do qual ficam metade das medições; o p99, o valor abaixo do qual ficam 99%. No exemplo, o p50 é 5 ms e o p95 já é 200 ms. Dois números contam a história que a média escondeu: o caso comum é ótimo e um em cada dez é quarenta vezes pior.
+
+Mais um corte que o mesmo capítulo do SRE pede: separar a latência das respostas com sucesso da latência dos erros. Um erro 500 devolvido em 2 ms porque o banco recusou a conexão puxa a média para baixo e faz o painel melhorar justamente quando o sistema piorou. E o capítulo lembra que "a slow error is even worse than a fast error!": o erro lento cobra a espera e ainda não entrega nada.
+
+### Por que o p99 não é "só 1%"
+
+A objeção comum ao p99 é que ele fala de uma requisição em cem, e que otimizar para ela é perfeccionismo. A conta mostra o contrário. Um usuário não faz uma requisição: abrir uma tela de produto pode disparar dezenas de chamadas entre o aplicativo, a API e os serviços atrás dela. Se uma tela depende de 40 chamadas independentes e cada uma tem 1% de chance de cair na cauda, a chance de a tela inteira sentir pelo menos uma lenta é 1 − 0,99⁴⁰ ≈ 33%. O "1%" de cada serviço vira um terço das telas.
+
+É o mesmo mecanismo que transforma a cauda num problema de arquitetura quando um pedido se espalha por muitos servidores, e o artigo que melhor explicou isso é de 2013.
+
+## A cauda em escala
+
+Em [The Tail at Scale](https://www.barroso.org/publications/TheTailAtScale.pdf), publicado na *Communications of the ACM* em 2013, Jeffrey Dean e Luiz André Barroso, do Google, partem de um servidor que costuma responder em 10 ms mas tem p99 de um segundo. Se o pedido do usuário depende de um servidor só, um pedido em cem é lento. Se depende de **100 servidores em paralelo** (o *fan-out*, quando um pedido se abre em muitos subpedidos e só termina quando todos voltam), 63% dos pedidos passam de um segundo. A conta é a mesma de antes: 1 − 0,99¹⁰⁰ ≈ 63%. E mesmo com só um pedido em 10.000 lento por servidor, um serviço que consulta 2.000 servidores vê quase um em cada cinco pedidos de usuário passar de um segundo.
+
+O artigo traz também medidas de um serviço real do Google, com essa forma de árvore: um servidor raiz distribui o pedido por servidores intermediários até um número muito grande de servidores folha.
+
+| Medido na raiz | p50 | p99 |
+|---|---|---|
+| Uma folha qualquer terminar | 1 ms | 10 ms |
+| 95% das folhas terminarem | 12 ms | 70 ms |
+| Todas as folhas terminarem | 40 ms | 140 ms |
+
+Leia a última coluna de cima para baixo. Esperar todas as folhas custa 140 ms no p99; esperar 95% delas, 70 ms. Os autores concluem que esperar os 5% mais lentos responde por metade do p99 total. A cauda não está espalhada pelo sistema: está concentrada em poucos subpedidos que, por azar, pegaram o servidor errado na hora errada.
+
+De onde vem esse azar? A lista do artigo é longa e quase nada nela é bug: recursos compartilhados entre aplicações na mesma máquina (núcleos, cache do processador, banda de memória e de rede), processos de manutenção rodando em segundo plano, coleta de lixo, e várias camadas de fila em servidores intermediários e em switches de rede, que amplificam a variação. A frase que mais derruba intuição está numa seção à parte: cache, por melhor que seja, não ataca diretamente a cauda, a menos que o conjunto inteiro de dados da aplicação caiba nele. O cache melhora a mediana; a cauda é feita justamente das leituras que não acharam o dado lá.
+
+### O que fazer com a cauda
+
+A atitude que o artigo defende é tolerar a variação em vez de tentar eliminá-la, do mesmo jeito que sistemas tolerantes a falha convivem com máquinas que caem. As técnicas mais citadas:
+
+**Hedged requests** (pedidos de cobertura, como numa aposta em que você se protege apostando também no outro lado). O cliente manda o pedido para uma réplica e, se a resposta não vier em um certo tempo, manda uma cópia para outra réplica e fica com a primeira que chegar. Esperar o p95 esperado antes de mandar a cópia limita a carga extra a uns 5%. No teste do artigo, ler 1.000 chaves espalhadas por 100 servidores do BigTable com cópia após 10 ms derrubou o p99,9 de 1.800 ms para 74 ms, com só 2% a mais de pedidos.
+
+**Tied requests** (pedidos amarrados). Em vez de esperar, o cliente põe o pedido na fila de dois servidores ao mesmo tempo, cada cópia sabendo da existência da outra. Quando um servidor começa a executar, avisa o outro para cancelar. O artigo recomenda um atraso pequeno entre as duas cópias, de duas vezes o tempo médio de uma mensagem na rede (1 ms ou menos num datacenter moderno), para evitar que as duas filas vazias comecem juntas. No sistema de arquivos do Google, isso reduziu a mediana em 16% e o p99,9 em quase 40%, com menos de 1% de leitura de disco a mais.
+
+**Bom o suficiente** (*good enough*). Em sistemas de busca, responder quando uma fração aceitável das folhas já respondeu, em vez de esperar as últimas. O mesmo vale para partes não essenciais: a correção ortográfica que não respondeu a tempo simplesmente não aparece.
+
+**Filas rasas no nível de baixo.** Manter poucas operações pendentes nas filas do sistema operacional e controlar a prioridade numa fila própria, acima, para que o pedido de um usuário esperando passe na frente de um trabalho em lote.
+
+O diagrama abaixo mostra a cobertura num fan-out pequeno.
+
+<StepDiagram
+  caption="Hedged request num fan-out: a cópia para outra réplica só sai depois do tempo esperado para quase todas as respostas."
+  steps={[
+    { title: 'O pedido se espalha', text: 'A raiz manda um subpedido para cada uma das quatro folhas e só pode responder ao usuário quando todas voltarem.' },
+    { title: 'Três voltam rápido, uma demora', text: 'A folha 3 não tem defeito: o subpedido dela caiu atrás de uma fila, de uma pausa de coleta de lixo ou de um vizinho barulhento na mesma máquina.' },
+    { title: 'Passou do p95, sai a cópia', text: 'A raiz não espera mais: manda o mesmo subpedido para uma réplica da folha 3. Como isso só acontece com os pedidos mais lentos, a carga extra fica em poucos por cento.' },
+    { title: 'A primeira resposta vence', text: 'A réplica responde, a raiz completa o pedido e cancela o subpedido original. A latência do usuário passou a depender da mais rápida das duas, não da mais lenta de todas.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 270" role="img" aria-label="Um servidor raiz envia subpedidos a quatro folhas; três respondem rápido e a terceira demora; depois do tempo do p95, a raiz envia uma cópia do subpedido a uma réplica da terceira folha, que responde primeiro, e o subpedido original é cancelado">
+    <defs>
+      <marker id="dg-arrow-tail" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box dg-box--solid" x="20" y="100" width="100" height="44" rx="6" />
+    <text class="dg-text dg-text--on" x="70" y="127" text-anchor="middle">Raiz</text>
+    {[0, 1, 2, 3].map((i) => (
+      <path class="dg-line" d={`M120 122 L296 ${44 + i * 56}`} marker-end="url(#dg-arrow-tail)" />
+    ))}
+    {[0, 1, 3].map((i) => (
+      <g>
+        <rect class="dg-box" x="300" y={24 + i * 56} width="110" height="40" rx="6" data-to="1" />
+        <rect class="dg-box dg-box--solid" x="300" y={24 + i * 56} width="110" height="40" rx="6" data-from="2" />
+        <text class="dg-text" x="355" y={49 + i * 56} text-anchor="middle" data-to="1">Folha {i + 1}</text>
+        <text class="dg-text dg-text--on" x="355" y={49 + i * 56} text-anchor="middle" data-from="2">Folha {i + 1} ok</text>
+      </g>
+    ))}
+    <rect class="dg-box" x="300" y="136" width="110" height="40" rx="6" />
+    <text class="dg-text" x="355" y="161" text-anchor="middle" data-to="3">Folha 3</text>
+    <text class="dg-text dg-text--soft" x="355" y="161" text-anchor="middle" data-from="4">cancelada</text>
+    <text class="dg-text dg-text--soft" x="420" y="161" data-from="2" data-to="3">na fila…</text>
+    <g data-from="3">
+      <path class="dg-line dg-line--dashed" d="M70 144 L70 240 L540 240 L540 180" marker-end="url(#dg-arrow-tail)" />
+      <text class="dg-text dg-text--soft" x="150" y="232">cópia depois do p95</text>
+      <rect class="dg-box" x="485" y="136" width="110" height="40" rx="6" data-to="3" />
+      <text class="dg-text" x="540" y="161" text-anchor="middle" data-to="3">Réplica 3</text>
+    </g>
+    <g data-from="4">
+      <rect class="dg-box dg-box--solid" x="485" y="136" width="110" height="40" rx="6" />
+      <text class="dg-text dg-text--on" x="540" y="161" text-anchor="middle">Réplica 3 ok</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Essas ideias saíram do artigo e viraram configuração de ferramenta. O Cassandra tem a opção [`speculative_retry`](https://cassandra.apache.org/doc/latest/cassandra/reference/cql-commands/create-table.html), que a documentação chama de *rapid read protection*: quando a réplica consultada demora mais que um limite (um percentil da latência da tabela ou um tempo fixo), o coordenador manda leituras extras para as outras réplicas. O gRPC tem uma [`hedgingPolicy`](https://grpc.io/docs/guides/request-hedging) com número máximo de tentativas simultâneas (limitado a 5) e o atraso entre elas, e a própria documentação avisa que implementações ingênuas podem acrescentar carga significativa aos servidores.
+
+Esse aviso é o "quando evitar". Cobertura só funciona quando a lentidão é **interferência local**: uma máquina com azar enquanto as outras estão bem, que é exatamente a premissa do artigo do Google ("the source of latency is often not inherent in the particular request but rather due to other forms of interference"). Quando a lentidão vem de **sobrecarga geral**, todas as réplicas estão lentas pelo mesmo motivo, e mandar cópias aumenta a carga de quem já não aguenta. Na minha leitura, cobertura sem limite de carga extra é um gerador de incidente com boa intenção. Duas outras condições: a operação precisa ser segura de repetir (leitura, ou escrita idempotente, que produz o mesmo efeito se executada duas vezes), e só vale a pena com fan-out ou com cauda que realmente incomoda alguém.
+
+## Onde a cauda nasce: a fila
+
+O artigo do Google cita as filas como causa e diz algo que merece destaque: para muitos serviços, depois que a requisição **começa a executar**, a variação do tempo de conclusão cai bastante. A variação está na espera antes. Para entender por que a espera explode, vale um pouco de teoria de filas, na intuição.
+
+O modelo mais simples é o **M/M/1**: um servidor só, chegadas aleatórias e independentes (a sigla M indica o processo "sem memória" de chegadas e de tempos de serviço) e fila sem limite. Ele é uma caricatura, e é útil porque a caricatura acerta o formato da curva. Chame de **S** o tempo de serviço (quanto o trabalho em si demora, sem fila) e de **ρ** (rô) a utilização, a fração do tempo em que o servidor está ocupado. [Marc Brooker](https://brooker.co.za/blog/2021/08/05/utilization.html), engenheiro da AWS, resume o resultado: o número médio de itens no sistema é ρ / (1 − ρ). A 50% de utilização, um item; a 99%, noventa e nove.
+
+Aplique a Lei de Little do artigo anterior (tempo = itens no sistema ÷ taxa) e sai o tempo médio que cada requisição passa no sistema, fila mais serviço:
+
+**T = S / (1 − ρ)**
+
+| Utilização (ρ) | Tempo total ÷ tempo de serviço | Com S = 10 ms: média | p99 aproximado |
+|---|---|---|---|
+| 50% | 2× | 20 ms | 92 ms |
+| 70% | 3,3× | 33 ms | 153 ms |
+| 80% | 5× | 50 ms | 230 ms |
+| 90% | 10× | 100 ms | 460 ms |
+| 95% | 20× | 200 ms | 920 ms |
+| 99% | 100× | 1.000 ms | 4,6 s |
+
+A última coluna usa outra propriedade do modelo: nele, o tempo total segue uma distribuição exponencial, e o p99 de uma exponencial é cerca de 4,6 vezes a média (ln 100 ≈ 4,6). O modelo supõe também tempo de serviço exponencial, o que embute uma cauda no próprio serviço (mesmo sem fila, o p99 já seria 4,6 × S); com serviço mais regular, o número real é menor. Fica o que importa: o formato da explosão. É daí que vem o número da abertura: um serviço de 10 ms, a 90% de utilização, entrega p99 perto de meio segundo sem nenhuma linha de código ter piorado.
+
+<figure>
+  <svg class="dg" viewBox="0 0 640 310" role="img" aria-label="Curva do tempo total dividido pelo tempo de serviço em função da utilização: quase plana até 50 por cento, onde vale 2; sobe para 5 em 80 por cento, 10 em 90 por cento e dispara para 20 em 95 por cento">
+    <path class="dg-line" d="M60 20 L60 260 L600 260" />
+    <text class="dg-text dg-text--soft" x="60" y="282" text-anchor="middle">0%</text>
+    <text class="dg-text dg-text--soft" x="330" y="282" text-anchor="middle">50%</text>
+    <text class="dg-text dg-text--soft" x="492" y="282" text-anchor="middle">80%</text>
+    <text class="dg-text dg-text--soft" x="546" y="282" text-anchor="middle">90%</text>
+    <text class="dg-text dg-text--soft" x="600" y="282" text-anchor="middle">100%</text>
+    <text class="dg-text dg-text--soft" x="330" y="304" text-anchor="middle">utilização do gargalo</text>
+    <text class="dg-text dg-text--soft" x="50" y="252" text-anchor="end">1×</text>
+    <text class="dg-text dg-text--soft" x="50" y="144" text-anchor="end">10×</text>
+    <text class="dg-text dg-text--soft" x="50" y="24" text-anchor="end">20×</text>
+    <path class="dg-line dg-line--dashed" d="M600 20 L600 260" />
+    <path class="dg-line dg-line--thick" d="M60 248 L114 246.7 L168 245 L222 242.9 L276 240 L330 236 L384 230 L438 220 L492 200 L519 180 L546 140 L556.8 110 L567.6 60 L573 20" />
+    <circle class="dg-box dg-box--solid" cx="330" cy="236" r="4" />
+    <text class="dg-text" x="330" y="222" text-anchor="middle">2×</text>
+    <circle class="dg-box dg-box--solid" cx="492" cy="200" r="4" />
+    <text class="dg-text" x="478" y="192" text-anchor="end">5×</text>
+    <circle class="dg-box dg-box--solid" cx="546" cy="140" r="4" />
+    <text class="dg-text" x="532" y="136" text-anchor="end">10×</text>
+    <text class="dg-text dg-text--soft" x="110" y="60">tempo total ÷ tempo de serviço</text>
+    <text class="dg-text dg-text--soft" x="110" y="80">(M/M/1, T = S / (1 − ρ))</text>
+  </svg>
+  <figcaption>A curva é quase plana até a metade e vertical no fim: os últimos 20 pontos de utilização custam mais espera do que os primeiros 80.</figcaption>
+</figure>
+
+### A curva como intuição, não como dogma
+
+Ninguém deve dimensionar produção com essa tabela. Ela erra em três direções, e conhecer as três é o que separa usar a teoria de recitá-la.
+
+**Variabilidade muda a altura da curva.** A [fórmula de Kingman](https://en.wikipedia.org/wiki/Kingman%27s_formula), de 1961, generaliza a espera na fila para chegadas e serviços quaisquer: ela é aproximadamente ρ / (1 − ρ), vezes a média dos quadrados dos coeficientes de variação (o quanto os intervalos entre chegadas e os tempos de serviço variam em torno da própria média), vezes o tempo de serviço. O fator ρ / (1 − ρ) continua lá, então o formato da explosão não muda. O que muda é a escala: tráfego em rajadas e requisições de custo muito desigual (uma consulta leve e um relatório pesado na mesma fila) deixam tudo pior que o M/M/1; trabalho regular deixa melhor.
+
+**Vários servidores empurram a curva para a direita.** Num [outro texto](https://brooker.co.za/blog/2020/08/06/erlang.html), Brooker mostra que, com mais servidores atrás de uma fila só (o modelo M/M/c), a latência melhora para a mesma utilização: no exemplo dele, a meia carga, cerca de 13% das requisições precisam esperar com 5 servidores e cerca de 3,6% com 10. Uma máquina de 48 núcleos virtuais (vCPUs) a 80% não é um caixa de supermercado a 80%.
+
+**A fila que importa raramente é a CPU.** O gargalo costuma ser uma fila pequena e escondida: o pool de 10 conexões com o banco, um lock que serializa escritas, o único consumidor de uma partição. A CPU média da máquina pode estar em 40% enquanto esse pool está em 98%. Antes de aplicar qualquer curva, descubra qual recurso está na frente da fila.
+
+### Por que "rodar a 90% de CPU" é perigoso
+
+A frase aparece como sinal de eficiência ("estamos aproveitando bem as máquinas") e merece a pergunta: eficiente para quê? Para trabalho em lote, que só quer vazão, 90% é ótimo. Para um serviço interativo, há pelo menos três problemas.
+
+O primeiro é a curva: mesmo com vários núcleos, a espera perto de 100% cresce rápido, e o p99 sente antes da média.
+
+O segundo é a média no tempo. "90% de CPU" quase sempre é a média de um minuto. Dentro dele há segundos a 100%, e quando a chegada passa da capacidade, mesmo por instantes, a fila não cresce devagar: ela acumula enquanto durar o excesso e precisa de folga para escoar depois.
+
+O terceiro é o mais concreto. Três instâncias a 90% somam 270% de trabalho. Perca uma (um deploy, uma zona fora, uma máquina reciclada) e as duas restantes precisam de 135% cada: o serviço não fica lento, ele colapsa. As mesmas três a 60% ficam a 90% cada depois da perda, lentas mas de pé. Para perder uma de três e ainda ficar em 70%, cada uma precisa rodar a uns 47% no pico. Isso não é desperdício; é o preço da latência e da tolerância a falha, e precisa estar escrito como tal.
+
+Brooker tem uma frase que vale levar para o painel: latência em percentil alto é uma forma ruim de medir eficiência, mas um bom indicador antecipado de sobrecarga chegando. O p99 sobe antes de a média se mexer, porque é ele que sente a fila primeiro.
+
+## Vazão contra latência: o batching
+
+Se a fila é o problema, por que tanta gente junta requisições de propósito? Porque **batching** (agrupar vários itens numa operação só) troca um pouco de espera por muito menos custo fixo, e às vezes essa troca reduz a latência.
+
+O exemplo público mais claro é o produtor do Kafka. A configuração [`linger.ms`](https://kafka.apache.org/40/configuration/producer-configs/) diz quanto tempo o produtor espera por mais mensagens antes de mandar um lote, e a documentação a compara ao algoritmo de Nagle do TCP (que segura pacotes pequenos por um instante para mandá-los juntos). Ela também avisa o custo: com `linger.ms=50`, o número de requisições cai, mas mensagens enviadas sem carga podem esperar até 50 ms a mais. O detalhe interessante é a mudança de padrão no Kafka 4.0: o valor passou de 0 para 5 ms, com a justificativa de que os ganhos de eficiência de lotes maiores "typically result in similar or lower producer latency despite the increased linger". Esperar mais, para responder mais rápido.
+
+A conta de fila explica o paradoxo. Um exemplo hipotético: cada chamada ao destino custa 1 ms fixo (ida e volta na rede, cabeçalhos, confirmação) mais 0,05 ms por item.
+
+- **Um por um**, cada item custa 1,05 ms, e a capacidade máxima é de uns 950 itens por segundo. Chegando 900 por segundo, a utilização passa de 94%, e pela curva do M/M/1 cada item passa uns 19 ms no sistema.
+- **Em lotes**, esperando até 5 ms, chegam uns 4,5 itens por janela, e o lote custa 1 + 4,5 × 0,05 ≈ 1,2 ms a cada 5 ms. A utilização cai para uns 25%, e cada item espera em média uns 2,5 ms pelo lote mais 1,2 ms de envio: perto de 4 ms. A capacidade máxima, com lotes de 20, sobe para 10.000 itens por segundo.
+- **Com pouca carga**, digamos 10 itens por segundo, a conta inverte: um por um, cada item leva pouco mais de 1 ms; em lote, espera os 5 ms inteiros sozinho.
+
+O resumo do trade-off: batching ganha quando o custo fixo por operação domina e o sistema está perto da saturação; perde quando a carga é baixa e cada milissegundo conta. Por isso o bom batching tem dois limites, tamanho e tempo (`batch.size` e `linger.ms`, no Kafka): sai quando encher ou quando o prazo vencer, o que vier primeiro. Batching só por tamanho, sem prazo, é a receita para a mensagem que espera minutos numa madrugada sem tráfego.
+
+## Fila sem limite é falha adiada
+
+O M/M/1 tem uma premissa que esconde o pior caso: a chegada é menor que a capacidade. Quando a chegada passa da capacidade por tempo suficiente, não existe equilíbrio. A fila cresce sem parar, a latência de todo mundo cresce junto, e chega um ponto em que o servidor está trabalhando em requisições cujos clientes já desistiram. Ele está ocupado a 100% produzindo respostas que ninguém vai ler.
+
+Uma fila sem limite não evita essa falha; ela a adia e a esconde. Enquanto a memória aguenta, o painel mostra "zero erros" e a latência sobe; quando a memória acaba, o processo cai com milhares de requisições dentro. O [capítulo sobre falhas em cascata](https://sre.google/sre-book/addressing-cascading-failures/) do livro de SRE do Google é direto: para tráfego razoavelmente estável, costuma ser melhor ter filas pequenas em relação ao tamanho do pool de threads, algo como metade ou menos, para que um servidor sobrecarregado rejeite cedo. O mesmo capítulo sugere recusar com HTTP 503 quando o número de requisições em andamento passa de um limite e trocar a ordem de atendimento (atender primeiro as mais novas, ou descartar as que já esperaram demais) para não gastar trabalho com quem já foi embora.
+
+O nome geral disso é **back-pressure** (contrapressão): o componente que não aguenta mais avisa quem está antes para desacelerar, em vez de aceitar tudo e quebrar depois. O aviso pode ser uma rejeição rápida (429 ou 503), um bloqueio do produtor quando o buffer enche, ou o próprio protocolo (no TCP, a janela de recepção faz exatamente isso). O que não pode é aceitar trabalho sem limite e esperar o melhor.
+
+Qual limite? A Lei de Little volta aqui como ferramenta de controle. A Netflix publicou a biblioteca [concurrency-limits](https://github.com/Netflix/concurrency-limits), cujo README escreve a relação como `Limit = Average RPS * Average Latency` e explica por que um limite fixo não serve: em sistemas grandes que escalam sozinhos, um limite em requisições por segundo sai da validade rápido, e um limite de concorrência fixo é difícil de definir sem conhecer a fundo o hardware em que o serviço roda. A solução emprestada do controle de congestionamento do TCP é tratar o limite de concorrência como uma janela que se ajusta sozinha. No algoritmo Vegas da biblioteca, por exemplo, o tamanho da fila é estimado comparando a menor latência já vista com a latência atual: se a latência sobe acima do mínimo, há fila se formando, e o limite diminui.
+
+Um último detalhe que transforma problema em incidente: **retentativa** (*retry*). Brooker mostra, em [Open and Closed, Omission and Collapse](https://brooker.co.za/blog/2023/05/10/open-closed/), um sistema estável que, com clientes refazendo o pedido depois de um timeout de 15 ms, passa a ter fila crescendo sem limite. O cliente que desiste e tenta de novo não reduz a carga; ele a duplica justo no momento em que o servidor está mais lento.
+
+## Timeouts e o orçamento de latência
+
+Se a espera é o problema, o **timeout** (o tempo máximo que um cliente aceita esperar) é a ferramenta mais barata para limitá-la, e a mais negligenciada. A [documentação do gRPC](https://grpc.io/docs/guides/deadlines/) diz que, por padrão, o gRPC não define prazo nenhum: o cliente pode esperar para sempre. A recomendação dela é sempre definir um prazo realista. Em muitos clientes HTTP e de banco, o padrão também costuma ser generoso demais ou infinito.
+
+### Como escolher o número
+
+A [Amazon Builders' Library](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter), num texto de Marc Brooker de 2019, descreve uma boa prática para chamadas entre serviços: escolher uma taxa aceitável de timeouts falsos (o exemplo é 0,1%) e usar o percentil correspondente da latência do serviço chamado, o p99,9. O texto lista os dois erros: timeout alto demais perde a utilidade, porque os recursos ficam presos esperando; baixo demais aumenta o tráfego e a latência com retentativas e pode transformar um pequeno aumento de latência no serviço chamado numa queda completa, porque todas as requisições passam a ser repetidas.
+
+O mesmo texto traz a conta que todo desenho em camadas deveria fazer. Uma requisição atravessa cinco camadas até o banco, e cada camada faz até três tentativas. Se cada camada repete por conta própria, a carga no banco numa falha cresce 3⁵ = 243 vezes, "making it unlikely to ever recover". O livro de SRE faz a mesma conta com quatro tentativas em três camadas: 4³ = 64 tentativas no banco por ação do usuário. As saídas são repetir em um ponto só da pilha e limitar as retentativas por um orçamento, que a Amazon implementa com um *token bucket* (um balde de fichas: cada retentativa gasta uma ficha, as fichas se repõem num ritmo fixo, e sem ficha não há retentativa).
+
+### O orçamento entre serviços
+
+O timeout de cada chamada não pode ser escolhido isoladamente, porque o usuário só tem um prazo. Um exemplo hipotético: a página de confirmação do pedido tem como requisito p99 de 500 ms no servidor. O caminho:
+
+| Etapa | p99 medido | Acumulado |
+|---|---|---|
+| Gateway e autenticação | 20 ms | 20 ms |
+| Lógica do serviço de pedidos | 30 ms | 50 ms |
+| Preço e estoque, em paralelo (p99 medido da etapa inteira) | 120 ms | 170 ms |
+| Autorização no provedor de pagamento | 300 ms | 470 ms |
+
+Somar p99 costuma ser pessimista (é improvável que todas as etapas caiam na cauda na mesma requisição), mas para orçamento é o lado certo de errar. Na etapa em paralelo, use o p99 medido do bloco todo, não o maior dos dois: esperar duas chamadas juntas já tem cauda pior que cada uma (a conta de 1 − 0,99² do começo). Sobram 30 ms. Três conclusões aparecem só porque a tabela existe.
+
+Primeira: **não cabe retentativa no pagamento**. Um timeout de 300 ms seguido de uma segunda tentativa leva a etapa a 600 ms, mais que o orçamento inteiro. Ou a autorização vira assíncrona (a página responde "processando" e confirma depois), ou o requisito muda, ou a retentativa fica para quem tem tempo, que é o processo em segundo plano, não o usuário.
+
+Segunda: **a regra do p99,9 e o orçamento podem brigar**. Se o estoque tem p99,9 de 200 ms, a regra da Amazon pede timeout de 200 ms, e o orçamento só tem 120. Escolher 120 significa aceitar 1% de timeouts falsos. Quando as duas regras brigam, quem decide é o produto: degradar ("disponibilidade confirmada no próximo passo", o *good enough* do artigo do Google aplicado a um checkout), guardar o estoque em cache aceitando um dado um pouco velho, ou renegociar o requisito.
+
+Terceira: **o prazo precisa viajar com a requisição**. Se o estoque demorou 400 ms (porque o timeout dele estava solto), não faz sentido chamar o pagamento com os 50 ms que sobraram de um prazo de 500: ele não vai responder a tempo, e o trabalho será jogado fora. O livro de SRE chama isso de *deadline propagation* (propagação de prazo): em vez de cada servidor inventar o seu, cada chamada leva o tempo que ainda resta da requisição original, e quem recebe um pedido com prazo vencido nem começa. No gRPC, segundo a mesma documentação, a propagação vem ligada em algumas implementações (Java e Go, por exemplo) e precisa ser ativada em outras (como C++). A regra de bolso que decorre disso: o timeout de uma chamada interna é sempre menor que o da chamada que a contém; quando é maior, a camada de cima desiste e a de baixo continua trabalhando para ninguém.
+
+## Medir sem se enganar
+
+Toda a discussão acima depende de medir a distribuição direito. Há dois jeitos comuns de errar, e os dois produzem painéis tranquilizadores.
+
+### Média de percentis
+
+Percentis não se somam nem se tiram média. A [documentação do Prometheus](https://prometheus.io/docs/practices/histograms/) diz que quantis calculados no cliente (o tipo *summary*) não são agregáveis e que tirar a média deles produz valores estatisticamente sem sentido, com o exemplo `avg(http_request_duration_seconds{quantile="0.95"})` marcado como errado.
+
+Um exemplo hipotético mostra por quê. Duas instâncias atrás do mesmo balanceador. A instância A atende 995 requisições, todas em 10 ms. A instância B está com problema e atende 5, todas em 1 s. O p99 de A é 10 ms, o de B é 1 s, e a média dos dois é 505 ms. O p99 real das mil requisições é 10 ms, porque só 0,5% delas foram lentas. Agora mude para 980 em A e 20 em B: a média dos p99 continua 505 ms, mas o p99 real passou a ser 1 s, porque 2% das requisições foram lentas. O mesmo número errado nos dois casos, uma vez para cima, outra para baixo. A média de percentis não é nem limite superior nem inferior de nada.
+
+O mesmo vale no tempo: a média dos sessenta p99 de cada minuto não é o p99 da hora. E vale para os gráficos, que ao mostrar um dia inteiro numa tela reagrupam pontos e tiram média sem avisar, como Baron Schwartz explica em [Why Percentiles Don't Work the Way You Think](https://www.solarwinds.com/blog/why-percentiles-dont-work-the-way-you-think) (2016).
+
+A saída é guardar a distribuição, não o resumo. Um **histograma** conta quantas requisições caíram em cada faixa de tempo (de 0 a 10 ms, de 10 a 30, de 30 a 100, como sugere o capítulo de monitoramento do SRE), e contagens de faixas iguais se somam entre instâncias e entre janelas de tempo; o percentil se calcula depois, sobre a soma. Um cuidado prático da documentação do Prometheus: se o seu objetivo é "95% das requisições abaixo de 300 ms", é preciso ter uma fronteira de faixa exatamente em 300 ms, ou, nos histogramas clássicos, a conta não fecha (os nativos interpolam).
+
+### Omissão coordenada
+
+O segundo erro mora no teste de carga, e tem nome: **coordinated omission** (omissão coordenada), termo de Gil Tene, criador do [HdrHistogram](https://github.com/HdrHistogram/HdrHistogram). A maioria dos geradores de carga simples funciona em ciclo fechado: cada conexão manda uma requisição, espera a resposta e só então manda a próxima. Quando o servidor trava, o gerador trava junto. Ele deixa de enviar exatamente durante o período que deveria medir, e as requisições que um usuário real teria mandado nesse intervalo (e que esperariam o travamento inteiro) simplesmente não existem no relatório.
+
+O README do [wrk2](https://github.com/giltene/wrk2), a versão do Tene para a ferramenta `wrk`, mostra o tamanho do erro. Com o servidor congelado por cerca de 1,4 s durante o teste, o p99 medido do jeito ingênuo foi 6,04 ms; medido corretamente, 1,27 s, umas 200 vezes maior. A correção é manter uma taxa constante de envio, independente das respostas (a opção `-R`), e medir a latência a partir do momento em que a requisição **deveria** ter sido enviada, não de quando foi.
+
+Brooker chega ao mesmo lugar por outro caminho, em [Open and Closed, Omission and Collapse](https://brooker.co.za/blog/2023/05/10/open-closed/). Num servidor que responde em 0,1 ms em 99,9% das vezes e em 10 ms nas outras, a 80% de utilização, o p99 fica abaixo de 1 ms num sistema fechado com um cliente e passa de 25 ms num sistema aberto, em que as chegadas não dependem das respostas. Usuários na internet se comportam como sistema aberto: ninguém espera o pedido do vizinho terminar para clicar. Um teste em ciclo fechado mede um sistema que você não tem em produção.
+
+Volte ao painel da abertura com isso em mente. A média de 45 ms podia esconder um grupo inteiro de requisições lentas. A CPU a 85% num serviço interativo com poucas instâncias não sobrevive à perda de uma: com três, as outras duas iriam a uns 127%. E o teste de carga que "não reproduziu" provavelmente era fechado: quando o checkout travou, o gerador parou de pedir.
+
+## Como isso falha em produção
+
+As falhas desta área quase nunca chegam sozinhas. A sequência típica, num exemplo hipotético montado com os mecanismos acima:
+
+1. O serviço roda a 85% no pico, porque a média do minuto parecia folga e o p99 ninguém olhava.
+2. Uma zona cai, ou um deploy tira um terço das instâncias do ar por alguns minutos. As restantes passam de 100%.
+3. A fila do servidor, sem limite, absorve o excesso. Nada falha; tudo fica lento.
+4. Os clientes têm timeout menor que a nova latência e repetem. Cada camada repete por conta própria, e a carga multiplica.
+5. A cobertura (*hedging*) sem limite de carga extra, configurada para a cauda do dia normal, dispara em quase toda requisição e dobra o tráfego para réplicas que estão lentas pelo mesmo motivo.
+6. O servidor gasta a CPU respondendo pedidos que os clientes já abandonaram. A vazão útil cai para perto de zero com a CPU a 100%.
+7. Quando a zona volta, a carga normal já não basta para escoar a fila acumulada e as retentativas em voo. O sistema continua caído com capacidade sobrando, até alguém cortar tráfego na mão.
+
+Cada passo tem um freio barato que este artigo já apresentou: folga planejada para perder uma zona, fila limitada com rejeição rápida, retentativa num ponto só e com orçamento, cobertura com limite de carga extra, prazo propagado para descartar trabalho vencido. O que eles têm em comum é que nenhum deles deixa o código mais rápido.
+
+## Do tamanho do seu problema
+
+**Com pouco recurso** (um serviço, um banco, poucas instâncias), quase tudo que importa custa disciplina, não dinheiro.
+
+- **Histograma de latência por rota**, separando sucesso de erro, com uma fronteira de faixa exatamente no seu requisito. A conta de cardinalidade (o número de séries de métrica distintas, que é o que os serviços gerenciados cobram): 20 rotas × 2 (sucesso e erro) × uns 14 valores por histograma (12 faixas, contando a final "+Inf", mais a soma e a contagem) dá 560 séries por instância, 1.680 em três instâncias.
+- **A utilização do gargalo real**, não só a CPU: conexões em uso no pool, requisições em andamento, tamanho das filas.
+- **Timeout explícito em toda chamada remota**, retentativa num ponto só, filas com tamanho máximo.
+- **Um teste de carga em taxa constante** (o `wrk2 -R`, ou outro gerador em ciclo aberto) por uma tarde, subindo a taxa até o p99 dobrar. Esse ponto é a sua capacidade útil, menor que a capacidade máxima.
+
+O custo: Prometheus e Grafana numa máquina que já existe, ou o plano gratuito do [Grafana Cloud](https://grafana.com/pricing/), que pela tabela de dezembro de 2026 inclui 10 mil séries ativas de métrica e 50 GB de traces por mês. As 1.680 séries do exemplo cabem com folga.
+
+**Em escala** (dezenas de serviços, fan-out, times diferentes donos de cada etapa):
+
+- **Tracing distribuído** (o registro do caminho de cada requisição pelos serviços, em trechos com início e fim), para saber qual etapa come o orçamento. Na mesma tabela de dezembro de 2026, o plano Pro do Grafana Cloud parte de US$ 19 por mês e cobra, além do incluído, US$ 6,50 por mil séries de métrica e, nos traces, US$ 0,05 por GB processado, US$ 0,40 por GB gravado e US$ 0,10 por GB retido. Somando processar, gravar e reter (0,05 + 0,40 + 0,10), cada GB sai por perto de US$ 0,55: 500 GB por mês dão perto de US$ 275, fora o que o plano inclui. Com esse volume, amostrar os traces deixa de ser opção e vira desenho.
+- **Orçamento de latência escrito** por etapa, com prazo propagado.
+- **Limite de concorrência adaptativo** no lugar de limites fixos ajustados à mão.
+- **Cobertura de requisições** só nos caminhos com fan-out e leituras seguras de repetir, com teto de carga extra e métrica do quanto ela dispara.
+
+**Os sinais de troca:**
+
+- O trace mostra que o p99 do pedido é decidido pela folha mais lenta de um fan-out: é a hora de pensar em cobertura ou em responder "bom o suficiente".
+- A utilização do gargalo passa de uns 70% no pico, ou a perda de uma instância ou zona levaria as restantes acima disso: é a hora de capacidade, não de otimização.
+- Um incidente teve retentativas multiplicadas entre camadas: é a hora do orçamento de retentativas e de escolher o único ponto que repete.
+- O painel precisa do p99 de centenas de instâncias: confira que ele soma histogramas, e não tira média de percentis.
+
+## Como decidir (visão staff)
+
+Na entrevista, este tema aparece como pergunta de seguimento: "e se a carga dobrar?", "como você sabe que está saudável?", "por que esse timeout?". A resposta de sênior traz número e mecanismo: requisito em percentil ("p99 de 300 ms", não "baixa latência"), a conta do fan-out, a folha mais lenta, a folga para perder uma zona. Nas entrevistas que conduzo, é comum o desenho nascer para uma instância só, e com ela some a pergunta de quanta folga cada instância precisa quando uma das outras cai. Também é comum ninguém se perguntar como saberia, em produção, que a operação está saudável; o histograma por rota e a utilização do gargalo são essa resposta.
+
+No trabalho de quem tem escopo de staff, o tema vira acordo entre times e decisão de custo.
+
+**Folga é decisão de negócio, não sobra.** Rodar a 45% em vez de 85% custa quase o dobro de máquinas. Escreva o motivo ao lado do número (sobreviver à perda de uma zona com p99 dentro do requisito) para que ninguém "otimize" a folga numa revisão de custos sem saber o que está comprando.
+
+**O orçamento de latência é um contrato.** Cada time dono de uma etapa sabe o seu pedaço, mede o seu p99 e sabe que estourar o pedaço gasta o de outro. Sem esse contrato, cada serviço escolhe timeout e retentativa por conta própria, e a multiplicação de retentativas aparece no primeiro incidente.
+
+**A métrica errada é pior que nenhuma.** Proibir média de percentis no painel, exigir separação entre sucesso e erro e exigir fronteira de faixa no valor do requisito são decisões pequenas que evitam meses de discussão sobre "o p99 está bom?".
+
+**Teste de carga em ciclo aberto como critério de liberação.** Se o teste não envia em taxa constante, ele aprova o que a produção vai reprovar.
+
+**Desconfie de solução que só deixa a mediana melhor.** Cache, réplica de leitura, código mais rápido: todos melhoram o caso comum. Pergunte o que acontece com o p99 e com a fila quando a carga dobrar. Se a resposta for "nada muda", o problema não era o trabalho, era a espera.
+
+O sênior mede a distribuição, entende onde está a fila e escolhe timeouts que fazem sentido. O staff transforma isso em folga planejada, orçamento entre times e regra de medição, antes de o primeiro incidente ensinar do jeito caro.
+
+## Para aprofundar
+
+- [Jeffrey Dean e Luiz André Barroso: The Tail at Scale](https://www.barroso.org/publications/TheTailAtScale.pdf) (CACM, 2013: fan-out, hedged e tied requests, "good enough")
+- [Google SRE Book: Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/) (média contra distribuição, latência de erro)
+- [Google SRE Book: Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/) (filas, prazos, retentativas em camadas)
+- [Marc Brooker: Timeouts, retries and backoff with jitter](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter) (Amazon Builders' Library, 2019)
+- [Marc Brooker: Latency Sneaks Up On You](https://brooker.co.za/blog/2021/08/05/utilization.html), [Surprising Economics of Load-Balanced Systems](https://brooker.co.za/blog/2020/08/06/erlang.html) e [Open and Closed, Omission and Collapse](https://brooker.co.za/blog/2023/05/10/open-closed/)
+- [Gil Tene: wrk2](https://github.com/giltene/wrk2) (omissão coordenada explicada com números) e [HdrHistogram](https://github.com/HdrHistogram/HdrHistogram)
+- [Prometheus: Histograms and summaries](https://prometheus.io/docs/practices/histograms/) (por que não tirar média de quantis)
+- [Netflix: concurrency-limits](https://github.com/Netflix/concurrency-limits) (Lei de Little como limite adaptativo)
+- [Apache Kafka: configuração do produtor](https://kafka.apache.org/40/configuration/producer-configs/) (`linger.ms` e `batch.size`)
+- [gRPC: Deadlines](https://grpc.io/docs/guides/deadlines/) e [Request Hedging](https://grpc.io/docs/guides/request-hedging)
