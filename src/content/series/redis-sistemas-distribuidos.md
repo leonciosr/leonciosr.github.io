@@ -34,6 +34,7 @@ items:
   - title: 'O buffer de IDs, parte 2: como falha'
     level: Staff
     summary: Failover que devolve IDs, recarga em dobro, lacunas e como se defender.
+    slug: redis-buffer-de-ids-parte-2
   - title: Idempotência e dinheiro
     level: S+
     summary: Onde o Redis ajuda e onde só o banco garante.

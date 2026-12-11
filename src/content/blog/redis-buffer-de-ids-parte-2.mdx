@@ -1,0 +1,367 @@
+---
+title: 'O buffer de IDs no Redis, parte 2: como falha'
+description: 'Failover que devolve IDs, recarga em dobro, pods sem ID e lacunas: quantos números cada falha repete ou queima, qual defesa troca repetição por buraco e quanto custa fechar a janela.'
+date: 2026-12-11
+tags: ['Redis', 'Sistemas Distribuídos', 'Concorrência']
+series: redis-sistemas-distribuidos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+A [parte 1](/blog/redis-buffer-de-ids/) terminou com o buffer funcionando: muitos pods tiram IDs com um comando só, um processo mantenedor recarrega a lista quando ela chega ao gatilho, e a faixa de cada lote é reservada de forma atômica na fonte de verdade, o banco que decide quais números já saíram. Num dia normal, cada número tem um dono. A seção final listou onde isso quebra.
+
+Esta parte 2 abre as falhas daquela lista que mexem com os números (o despejo de chaves ficou na parte 1), com uma pergunta diferente da primeira. Lá a pergunta era "como o buffer funciona?". Aqui é: **quando ele falha, o que exatamente acontece com os números, quantos são, e qual falha o seu negócio aguenta?**
+
+Sigo com o desenho de referência e os números inventados da parte 1: pico de 500 IDs por segundo, capacidade de 10 mil, recarga de 4 segundos no pior caso. Do caso real, conto só o que a parte 1 contou, inclusive o gatilho de "60%", que pode ser restante ou consumido; quando a leitura muda a conta, mostro as duas.
+
+## Três perguntas, não uma
+
+"O buffer pode falhar" esconde três falhas de natureza diferente, e cada uma pede uma pergunta ao negócio.
+
+**O ID pode repetir?** Dois registros com o mesmo número. É a falha cara: duas notas, dois pedidos, duas linhas que outro sistema vai tratar como uma só. Ela vem de o Redis "esquecer" que entregou um número.
+
+**O ID pode faltar?** O pod pede e não recebe. A requisição espera, falha ou vai por outro caminho. É uma falha de disponibilidade, visível e, na maioria das vezes, recuperável.
+
+**Pode haver buraco?** Um número reservado que nunca chega a ninguém. Para um ID técnico, não importa. Para uma numeração que alguém audita, importa muito.
+
+A minha tese para esta parte é que **o buffer não falha no caminho feliz; falha nas bordas, e quase toda defesa boa é a mesma troca: na dúvida, queime o número.** Transformar uma possível repetição em buraco certo custa quase nada quando o ID é técnico e de 64 bits. Por isso a primeira decisão não é técnica: é descobrir qual das três o negócio tolera. Se buraco é aceitável, você tem uma saída barata para quase tudo. Se não é, o buffer talvez não seja o mecanismo certo.
+
+| Falha | Repete? | Falta? | Buraco? |
+|---|---|---|---|
+| Failover com réplica atrasada | sim | por alguns segundos | sim (o que sobrava na lista antiga) |
+| Reinício a partir de uma foto antiga | sim | não | sim |
+| Reinício sem persistência | não, se a reserva mora no banco | por um tempo | sim (o buffer inteiro) |
+| Dois mantenedores | não, com reserva atômica | não | não (sobra) |
+| O mesmo lote empurrado duas vezes | sim | não | não |
+| Recarga lenta | não | sim | não |
+| Pod que morre depois de tirar | não | não | sim |
+
+## Repetir: o failover que devolve IDs
+
+O [artigo sobre o que o Redis promete quando cai](/blog/redis-quando-cai/) mediu as janelas: a replicação é assíncrona, o primário responde antes de a réplica receber a escrita, e um failover (a promoção de uma réplica a primário) joga fora o que estava a caminho. Não vou repetir a teoria. Para o buffer, o que interessa é a consequência: um `LPOP` é uma escrita. Ele remove o número da lista. Se essa remoção não chegou à réplica, a réplica promovida ainda tem o número, e vai entregá-lo de novo.
+
+Use os botões para seguir a cena. O último passo repete a mesma queda com uma defesa que aparece mais abaixo.
+
+<StepDiagram
+  caption="Failover que devolve IDs: o primário entrega 1001 a 1003 e cai antes de replicar; a réplica promovida entrega 1001 de novo. No último passo, o pod A só usa o que a réplica confirmou."
+  steps={[
+    { title: 'O primário entrega 1001 a 1003', text: 'O pod A tira três IDs com LPOP. O primário remove os números e responde na hora; as remoções seguem para a réplica pelo fluxo de replicação, ainda a caminho.' },
+    { title: 'O primário cai', text: 'A máquina some antes de mandar as remoções. Na réplica, a lista ainda começa no 1001.' },
+    { title: 'A réplica promovida entrega 1001 de novo', text: 'O Sentinel promove a réplica. O pod B pede um ID e recebe 1001, que o pod A já usou. Ninguém recebeu erro: duplicata silenciosa.' },
+    { title: 'Na dúvida, queime o número', text: 'Mesma cena, outra regra: depois do LPOP, o pod A manda WAIT e só usa os IDs se a réplica confirmou a remoção. O WAIT voltou 0, então ele descarta 1001 a 1003. Quando o pod B recebe 1001, ninguém mais o usou: virou buraco, não duplicata.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 310" role="img" aria-label="Dois pods à esquerda, primário e réplica à direita, cada um com uma lista de IDs de 1001 a 1005. O primário entrega 1001, 1002 e 1003 ao pod A e cai antes de replicar as remoções. A réplica é promovida e entrega 1001 ao pod B, que fica duplicado. No último passo, o pod A confere com WAIT, recebe 0 e descarta os três IDs, então só o pod B usa o 1001.">
+    <defs>
+      <marker id="dg-arrow-ids-falha" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="20" y="30" width="130" height="44" rx="6" />
+    <text class="dg-text" x="85" y="57" text-anchor="middle">Pod A</text>
+    <rect class="dg-box" x="20" y="226" width="130" height="44" rx="6" />
+    <text class="dg-text" x="85" y="253" text-anchor="middle">Pod B</text>
+
+    <rect class="dg-box" x="330" y="20" width="290" height="96" rx="6" />
+    <text class="dg-text" x="345" y="42">Primário</text>
+    {[0, 1, 2].map((i) => (
+      <g>
+        <rect class="dg-box dg-box--ghost" x={345 + i * 54} y="56" width="48" height="40" rx="4" />
+        <text class="dg-text dg-text--mono dg-text--soft" x={369 + i * 54} y="81" text-anchor="middle">{1001 + i}</text>
+      </g>
+    ))}
+    {[3, 4].map((i) => (
+      <g>
+        <rect class="dg-box" x={345 + i * 54} y="56" width="48" height="40" rx="4" />
+        <text class="dg-text dg-text--mono" x={369 + i * 54} y="81" text-anchor="middle">{1001 + i}</text>
+      </g>
+    ))}
+    <text class="dg-text" x="606" y="42" text-anchor="end" data-from="2">fora do ar</text>
+
+    <path class="dg-line" d="M330 60 L152 52" marker-end="url(#dg-arrow-ids-falha)" />
+    <text class="dg-text dg-text--mono" x="241" y="40" text-anchor="middle">LPOP → 1001, 1002, 1003</text>
+
+    <g data-to="1">
+      <path class="dg-line dg-line--dashed" d="M475 116 L475 198" marker-end="url(#dg-arrow-ids-falha)" />
+      <text class="dg-text dg-text--soft" x="487" y="162">remoções a caminho…</text>
+    </g>
+
+    <rect class="dg-box" x="330" y="200" width="290" height="96" rx="6" />
+    <text class="dg-text" x="345" y="222" data-to="2">Réplica</text>
+    <text class="dg-text" x="345" y="222" data-from="3">Novo primário</text>
+    <g data-to="2">
+      <rect class="dg-box" x="345" y="236" width="48" height="40" rx="4" />
+      <text class="dg-text dg-text--mono" x="369" y="261" text-anchor="middle">1001</text>
+    </g>
+    <g data-from="3">
+      <rect class="dg-box dg-box--ghost" x="345" y="236" width="48" height="40" rx="4" />
+      <text class="dg-text dg-text--mono dg-text--soft" x="369" y="261" text-anchor="middle">1001</text>
+    </g>
+    {[1, 2, 3, 4].map((i) => (
+      <g>
+        <rect class="dg-box" x={345 + i * 54} y="236" width="48" height="40" rx="4" />
+        <text class="dg-text dg-text--mono" x={369 + i * 54} y="261" text-anchor="middle">{1001 + i}</text>
+      </g>
+    ))}
+
+    <g data-from="3">
+      <path class="dg-line" d="M330 240 L152 248" marker-end="url(#dg-arrow-ids-falha)" />
+      <text class="dg-text dg-text--mono" x="241" y="230" text-anchor="middle">LPOP → 1001</text>
+      <text class="dg-text" x="85" y="294" text-anchor="middle">usa 1001</text>
+    </g>
+
+    <text class="dg-text" x="85" y="96" text-anchor="middle" data-to="3">usa 1001</text>
+    <g data-from="3" data-to="3">
+      <text class="dg-text" x="20" y="165">duplicata: 1001 em dois pods</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--mono" x="20" y="96">WAIT 1 50 → 0</text>
+      <text class="dg-text dg-text--soft" x="20" y="116">descarta 1001 a 1003</text>
+      <text class="dg-text" x="20" y="165">sem duplicata: só B usa 1001</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### Quantos números voltam
+
+A conta do artigo sobre quedas era "escritas perdidas ≈ taxa de escrita × tamanho da janela". Para o buffer ela ganha um teto, e o teto é o detalhe que mais muda a conversa (análise minha):
+
+```text
+IDs repetidos ≈ mínimo(taxa de retirada × janela, IDs que estavam na lista no instante que voltou)
+```
+
+O segundo termo aparece porque o Redis não inventa números: o que volta é a lista como ela estava em algum momento passado. Se a réplica promovida está quatro minutos atrasada, ela tem a lista de quatro minutos atrás. Com 500 IDs por segundo, esses quatro minutos são 120 mil retiradas, mas a lista antiga tinha no máximo 10 mil números, e todos eles já foram entregues nesse meio-tempo. Voltam os 10 mil, não os 120 mil. O que o primário antigo ainda tinha na lista quando caiu, e a réplica nunca viu, não será entregue: isso vira buraco, não repetição, porque esses números já estavam reservados no banco.
+
+Com o exemplo inventado de 500 IDs por segundo e capacidade de 10 mil, as janelas do artigo sobre quedas viram:
+
+| O que aconteceu | Janela | IDs que podem voltar |
+|---|---|---|
+| Failover com a réplica em dia (atraso de 10 ms, número inventado) | milissegundos | ~5 |
+| Queda da máquina com AOF `everysec` | 1 a 2 s | 500 a 1.000 |
+| Durabilidade assíncrona do ElastiCache | até 10 s | até 5 mil |
+| Lado minoritário de uma partição no Redis Cluster | até 15 s | até 7.500 |
+| Reinício a partir de um RDB (a foto periódica) | minutos | até a capacidade: 10 mil |
+| Failover para réplica desconectada há 4 minutos (o Sentinel aceita) | minutos | até a capacidade: 10 mil |
+| Durabilidade síncrona do ElastiCache | zero | zero |
+
+Os números da última coluna também respeitam o teto: nenhum passa do que havia na lista no pior instante. No pico, ela está perto do piso, que é uns 4 mil na leitura "restante" do 60% e uns 2 mil na leitura "consumido" (a conta vem logo abaixo). Então "até 7.500" vale para uma partição que pega a lista cheia; no pico, a partição repete no máximo o piso.
+
+Duas consequências merecem atenção.
+
+**O tamanho do buffer é o tamanho do pior caso.** Na parte 1, buffer grande era seguro: mais tempo de sobrevivência com o banco fora, menos pedidos sem ID. Aqui ele cobra a conta. Tudo o que está guardado no Redis é o que pode voltar. A Asana mantém 24 horas de blocos de IDs no Redis, segundo o [post deles](https://asana.com/inside-asana/how-asana-built-resilient-id-allocation), que não fala de failover do Redis nem de duplicidade; não sei como eles tratam isso, e não vou supor.
+
+**É aqui que a leitura do "60%" importa.** O buffer vive entre o nível em que a recarga chega e a capacidade. Se 60% é o que resta, a recarga dispara com 6 mil e, com 4 segundos de recarga a 500 por segundo, o nível pode cair a uns 4 mil antes do lote chegar: o buffer passa o dia entre uns 4 mil e 10 mil números. Se 60% é o consumido, o gatilho é 4 mil restantes e o piso fica perto de 2 mil. O teto do pior caso é o mesmo (a capacidade), mas a leitura "restante" deixa, em média, mais números expostos a uma volta no tempo. Gatilho alto compra menos pedidos sem ID e paga com mais exposição. Nenhuma das duas está errada; é uma troca que vale escolher de propósito.
+
+### Primeira defesa: a unicidade no fim do caminho
+
+A defesa mais barata não está no Redis. É uma restrição de unicidade (`UNIQUE` ou chave primária) na tabela que grava o ID. Se o 1001 volta e o pod B tenta inserir um registro com ele, o banco recusa, e o pod pega outro ID e tenta de novo. A repetição vira um erro tratável, como o [artigo sobre idempotência](/blog/idempotencia-e-deduplicacao/) defende para mensagens repetidas: a garantia mora onde o efeito acontece.
+
+Ela tem dois limites. Só protege o que passa por ela: se o ID vai para uma mensagem, outra empresa ou um documento impresso antes de a linha ser gravada, a duplicata já saiu quando o banco reclama. E detecta, não previne: num reinício a partir de uma foto antiga, podem ser milhares de inserções recusadas em sequência, e o erro de chave duplicada vira a métrica que denuncia o failover.
+
+### Segunda defesa: só usar o ID que a réplica já tem
+
+O [`WAIT`](https://redis.io/docs/latest/commands/wait/) bloqueia o cliente até que um número de réplicas confirme ter recebido as escritas anteriores daquela conexão, ou até o prazo vencer, e devolve quantas confirmaram. A forma comum de usá-lo é "esperar para ter mais certeza". Para o buffer, existe uma forma melhor: **usar o resultado como filtro.**
+
+```text
+LPOP ids 100      # o pod tira um bloco de 100 IDs
+WAIT 1 50         # espera 1 réplica por até 50 ms; devolve quantas confirmaram
+# devolveu 1: a réplica já sabe que esses 100 saíram; pode usar
+# devolveu 0: descarta os 100 e tira outro bloco
+```
+
+Se a réplica confirmou, a remoção está nela, e uma promoção não devolve esses números. Se não confirmou, o pod não sabe se a remoção vai sobreviver, então joga o bloco fora. Se não houver failover, os 100 viram buraco; se houver, a réplica promovida entrega os 100 a outro pod, e ninguém mais os usou. Nos dois casos, nenhuma repetição. É o último passo do diagrama.
+
+Os detalhes decidem se isso protege:
+
+- **Peça todas as réplicas que podem ser promovidas.** Com duas réplicas, `WAIT 1` pode ser confirmado pela réplica B enquanto o Sentinel promove a C. A [documentação](https://redis.io/docs/latest/commands/wait/) também avisa que, mesmo assim, a escolha da réplica no failover é de melhor esforço e uma escrita replicada ainda pode se perder. O `WAIT` reduz a repetição a modos de falha difíceis de provocar; não a elimina. A unicidade no fim do caminho continua lá.
+- **Na mesma conexão, fora de script e de `MULTI`.** O `WAIT` só cobre as escritas da conexão em que ele roda, e dentro de um script ou de um `MULTI` ele não espera nada. Com um pool de conexões, garanta que `LPOP` e `WAIT` saem pela mesma. Num cliente que multiplexa tudo numa conexão só (o Lettuce faz isso por padrão), o `WAIT` segura os outros comandos dessa conexão enquanto espera (raciocínio meu, não testei); use uma conexão dedicada à retirada.
+- **Em bloco, não por ID.** Um `WAIT` custa pelo menos uma ida e volta até a réplica. Por ID, isso dobra a latência de cada retirada e anula o motivo de ter o buffer. Por bloco de 100, com 500 IDs por segundo no sistema todo, são uns 5 `WAIT` por segundo, e cada pod espera uma vez a cada cem números.
+- **Limite os descartes seguidos.** Se a réplica cai ou fica para trás, todo `WAIT` volta 0 depois do prazo inteiro. Um pod que descarta e tira outro bloco sem limite faz 20 tentativas por segundo (uma a cada 50 ms), queima 2 mil IDs por segundo e, com 50 pods (número inventado), 100 mil por segundo: os 10 mil do buffer somem em uma fração de segundo e o mantenedor passa a reservar faixas no ritmo em que são queimadas. Em 64 bits é desperdício; num espaço de 32 bits é o fim dele. A regra que eu usaria: dois ou três descartes seguidos e o pod para de retirar, falha rápido (a opção de "O pod que recebe nulo", mais abaixo) e dispara um alarme. É o dilema do `min-replicas-to-write` do artigo sobre quedas, segurança ou disponibilidade, decidido a favor da segurança e com barulho.
+
+### Terceira defesa: perceber o failover e queimar o buffer
+
+A [documentação de replicação](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/) diz que, toda vez que uma instância sobe do zero como primário ou uma réplica é promovida, ela gera um novo ID de replicação (o campo `master_replid` do `INFO replication`). O motivo é justamente o nosso: o primário antigo pode continuar vivo do outro lado de uma partição, e a nova história do conjunto de dados não pode se confundir com a velha.
+
+Isso dá ao mantenedor um sinal barato. Ele guarda o `master_replid` que viu na última verificação; se mudou, houve promoção ou reinício, e a lista atual é suspeita. Ele apaga a lista e empurra uma faixa recém-reservada.
+
+Repare no que essa defesa cobre e no que não cobre (análise minha). Ela não salva os primeiros números entregues depois da promoção, porque os pods tiram em milissegundos e o mantenedor verifica de tempos em tempos. Mas corta o pior caso da tabela. Com a réplica atrasada quatro minutos, a lista promovida tem até 10 mil números já entregues, e a 500 por segundo os pods levam uns 20 segundos para consumir tudo. Um mantenedor que verifica a cada segundo descarta a lista depois de umas 500 repetições, e não de 10 mil: defesa para a cauda, ao custo de um `INFO` por segundo.
+
+### Quarta defesa: fechar a janela no servidor
+
+As duas configurações do artigo sobre quedas valem aqui, com a conta do buffer.
+
+`min-replicas-to-write 1` com `min-replicas-max-lag 10` faz o primário recusar escritas, e `LPOP` é escrita, quando não tem uma réplica com no máximo 10 segundos de atraso. Isso limita o pior caso do primário isolado por partição a uns 10 segundos de retiradas, 5 mil no nosso exemplo, ao preço de o buffer parar de entregar quando as réplicas somem.
+
+A durabilidade síncrona do ElastiCache para Valkey, lançada em junho de 2026, fecha a janela: [nenhuma escrita confirmada se perde](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Durability.Options.html), ao preço de alguns milissegundos por escrita, que a retirada em blocos dilui como no `WAIT`. Exigências e preço estão em "Do tamanho do seu problema".
+
+### E a faixa por pod?
+
+Distribuir faixas em vez de números soltos só resolve se a faixa não passar pelo Redis. Se o pod reserva a sua direto no banco, no estilo hi/lo (cada processo pega um bloco "alto" da fonte de verdade e numera o "baixo" na memória), o failover do Redis deixa de existir para os IDs, com os custos que a parte 1 discutiu: buracos a cada pod que morre e a rajada de reservas no deploy. Se a lista guarda blocos, o failover devolve blocos: em vez de 5 IDs repetidos, 5 blocos inteiros. Por isso o `WAIT` por bloco me parece a combinação mais equilibrada: blocos para diluir o custo, confirmação para não repetir.
+
+### A marca d'água também tem réplica
+
+Até aqui a fonte de verdade foi tratada como sólida. A faixa é reservada com `UPDATE id_allocation SET max_id = max_id + 1000 ... RETURNING max_id`, e esse `max_id` é a marca d'água (*high-water mark*, o maior número já reservado). É ela que impede o banco de reemitir faixas, mesmo que o Redis perca tudo.
+
+Mas o banco também tem réplica, e a [documentação do PostgreSQL](https://www.postgresql.org/docs/current/warm-standby.html) é tão franca quanto a do Redis: a replicação por streaming é assíncrona por padrão, e se o primário cai, transações confirmadas podem não ter chegado à réplica, com perda proporcional ao atraso no momento do failover. Aplique ao buffer (análise minha): o mantenedor reserva 57001 a 58000, o `UPDATE` confirma, os números vão para o Redis e começam a ser entregues; o banco cai antes de replicar, a réplica é promovida com `max_id = 57000`, e a próxima reserva devolve de novo 57001 a 58000. Mil repetições de uma vez, vindas do lugar que deveria ser a garantia.
+
+O Leaf [reconhece o risco](https://tech.meituan.com/2017/04/21/mt-leaf.html): o MySQL deles usa replicação semissíncrona, que em alguns casos degrada para assíncrona e, em casos extremos, ainda pode causar inconsistência; para 100%, recomendam um MySQL com consenso do tipo Paxos.
+
+Há duas defesas mais baratas que trocar de banco.
+
+A primeira é pedir commit síncrono só na transação de reserva: no PostgreSQL, `synchronous_commit` [pode ser ajustado por transação](https://www.postgresql.org/docs/current/warm-standby.html), desde que exista uma réplica síncrona configurada. O custo em latência é, no mínimo, [uma ida e volta até a réplica](https://www.postgresql.org/docs/current/warm-standby.html) por reserva, com os locks da transação presos enquanto isso; como a reserva acontece uma vez a cada milhares de IDs, ele quase não aparece. O risco é outro, e a mesma página o descreve: se a réplica síncrona cair, esses commits podem nunca terminar. Com uma réplica só, o mantenedor trava na reserva e o buffer seca. A mitigação documentada é ter mais candidatas, por exemplo `synchronous_standby_names = 'ANY 1 (r1, r2)'`: qualquer uma das duas confirma, e a queda de uma não trava nada. O quórum troca a trava por uma réplica a mais para pagar e por uma pergunta para a ferramenta de failover (análise minha): com `ANY 1` de duas, só uma tem a reserva garantida, e é ela que precisa ser promovida. Com uma réplica só, decida como no `WAIT`, segurança ou disponibilidade, e escreva a decisão antes do incidente.
+
+A segunda é a mesma regra do resto do artigo: na dúvida, queime. Depois de um failover do banco, o mantenedor avança a marca d'água com folga, digamos 100 mil números (valor inventado), antes da primeira reserva. Em 64 bits, um buraco de 100 mil é ruído; uma faixa reemitida não é. O sinal para perceber o failover existe também no banco: ao terminar uma recuperação, o PostgreSQL [abre uma nova linha do tempo](https://www.postgresql.org/docs/current/continuous-archiving.html) (*timeline*), e a promoção de uma réplica é uma recuperação que termina; o número aparece em `SELECT timeline_id FROM pg_control_checkpoint()`. É o `master_replid` do banco.
+
+### O mesmo lote, duas vezes
+
+A última forma de repetição não vem de failover nem do banco, e a reserva atômica da parte 1 não a pega, porque acontece depois dela. O mantenedor reservou 57001 a 58000 e mandou o `RPUSH`. A conexão caiu antes da resposta. O lote entrou ou não?
+
+Não dá para saber, e o reflexo de mandar de novo é exatamente o erro. Se o primeiro `RPUSH` entrou, o segundo coloca os mesmos mil números de novo na lista, e cada um deles vai para dois pods. Pior: o reflexo nem precisa ser do seu código. O Lettuce, cliente Java muito usado, trabalha por padrão em modo "pelo menos uma vez": com a reconexão automática ligada, [os comandos na fila são reenviados depois de reconectar](https://redis.github.io/lettuce/advanced-usage/command-execution-reliability) e os que não terminaram com sucesso são reexecutados, e a própria documentação avisa que comandos podem ser executados mais de uma vez. O que segue é análise minha. Para o `RPUSH` de um lote, duplicata em massa; para um `LPOP`, o contrário: o primeiro número, cuja resposta se perdeu, vira buraco. Confira o que o seu cliente faz; não verifiquei os outros.
+
+A regra que resolve é curta: **um lote com resultado desconhecido é um lote queimado.** Não repita o mesmo `RPUSH`; reserve uma faixa nova e empurre essa. Se o primeiro entrou, o buffer tem sobra; se não entrou, a faixa antiga é buraco. Nenhuma repetição.
+
+Para não depender de disciplina (nem do cliente), dá para tornar o empurrão idempotente no próprio Redis, com um script que lembra o fim da maior faixa já empurrada e recusa qualquer faixa que não passe dele:
+
+```lua
+-- KEYS[1] = {ids}       a lista
+-- KEYS[2] = {ids}:fim   o fim da maior faixa já empurrada
+-- ARGV[1] = início da faixa, ARGV[2] = fim da faixa
+-- Lua usa double: vale para IDs até 2^53 (cerca de 9e15)
+local inicio = tonumber(ARGV[1])
+local fim = tonumber(ARGV[2])
+local maior = tonumber(redis.call('GET', KEYS[2]) or '0')
+if fim <= maior then
+  return 0  -- faixa repetida ou mais velha que a última: não empurra
+end
+for id = inicio, fim do
+  -- string.format evita notação científica em números grandes
+  redis.call('RPUSH', KEYS[1], string.format('%d', id))
+end
+redis.call('SET', KEYS[2], fim)
+return 1
+```
+
+O fim da faixa vem de uma reserva atômica, então só cresce e serve de token de barreira. As chaves usam a mesma *hash tag* (`{ids}`, o trecho entre chaves que decide o slot no Redis Cluster) para que o script possa tocar as duas. E o script é atômico no sentido do [artigo sobre atomicidade](/blog/redis-atomico-nao-e-transacional/): ninguém entra no meio, mas nada se desfaz se ele falhar no meio. E, enquanto ele roda, o Redis inteiro espera: para mil IDs são milissegundos; para faixas de dezenas de milhares, empurre em pedaços de mil, cada um com o seu fim como token.
+
+Dois cuidados. Se dois mantenedores reservam 57001 a 58000 e 58001 a 59000 e o segundo empurra primeiro, o primeiro é recusado e a sua faixa vira buraco; é a troca de sempre, aceitável. E o script não salva o caso do failover: se o lote e a chave `{ids}:fim` se perdem juntos numa promoção, um mantenedor que repete a mesma faixa a empurra de novo, e os números dela que os pods já tinham tirado do primário antigo voltam. Por isso a regra vem antes do script: o script protege contra a repetição automática; a regra protege contra a repetição depois de uma queda.
+
+## Repor e faltar: dois mantenedores, recarga lenta e o pod sem ID
+
+### Dois mantenedores
+
+A parte 1 resolveu o caso clássico: dois mantenedores (um deploy com duas réplicas, um processo que travou e voltou) que reservam faixas de forma atômica no banco recebem faixas diferentes, e o buffer ganha sobra, não duplicata. Um lock em volta da recarga, como o `SET recarga:ids <valor> NX PX 30000` do [artigo sobre lock distribuído](/blog/redis-lock-distribuido/), evita a sobra na maior parte do tempo. É um lock de eficiência: se ele falhar (o prazo vence no meio de uma reserva lenta, um failover o apaga), o custo é um lote a mais. A reserva atômica é o que faz o papel do *fencing token* (o número crescente que o recurso confere para recusar um dono antigo) nesse desenho.
+
+### A recarga que não chega a tempo
+
+A parte 1 deu a fórmula do gatilho: ele precisa cobrir o consumo de pico durante o pior tempo de recarga. Num dia ruim, o pior tempo de recarga cresce justamente porque o banco está lento, e um mantenedor que espera uma reserva de 30 segundos com 4 mil números restantes, a 500 por segundo, esvazia o buffer em 8. O gatilho expresso em tempo ("quando a recarga começa, há N segundos de consumo de pico na lista") é o que deixa isso visível, e o alarme da próxima seção é o que avisa antes.
+
+Dois ajustes ajudam. O tempo limite da reserva precisa ser menor que o tempo que o buffer aguenta, para ela falhar cedo e tentar de novo em vez de segurar o lock. E o prazo do lock de recarga precisa passar do pior tempo de reserva: lock de 30 segundos com reserva de 40 num dia ruim dá dois mantenedores justamente quando o banco é o gargalo.
+
+### O pod que recebe nulo
+
+Lista vazia é um estado normal do buffer, e o pod precisa de um plano escrito para ele. As opções, da mais simples para a mais robusta:
+
+**Esperar, com prazo.** Repetir com recuo exponencial (esperas cada vez maiores) até um limite menor que o orçamento de latência da requisição. Serve para soluços de segundos. Para um mantenedor parado, só atrasa o erro.
+
+**Falhar rápido.** Devolver um erro que o cliente sabe repetir (um 503 com `Retry-After`, por exemplo). É honesto e barato, e empurra a espera para quem consegue esperar.
+
+**Cair para a fonte de verdade, com limite.** O pod reserva um bloco pequeno direto no banco, com o mesmo `UPDATE ... RETURNING`. Sem limite, mil pods vão ao banco no mesmo segundo em que ele já está em apuros. A Asana resolve com uma requisição concorrente ao banco por pod do serviço de alocação; quem não consegue a vez volta ao chamador, que repete com recuo.
+
+Gerar o número localmente, a quarta opção que sempre aparece, só é segura num espaço que nenhum outro usa, e garantir esse espaço é, de novo, reservar uma faixa na fonte de verdade. No mesmo espaço do buffer, é trocar um pedido sem ID por uma duplicata. Eu recomendaria a terceira opção, com o caminho exercitado de verdade (a seção "Como decidir" volta a isso).
+
+## Buraco: os números que ninguém usou
+
+Juntando o que apareceu até aqui, os buracos vêm do pod que tira um ID (ou 100) e morre antes de usar, do bloco descartado porque o `WAIT` não confirmou, do lote queimado porque o `RPUSH` ficou sem resposta, do buffer descartado depois de um failover, do reinício sem persistência (até 10 mil números que nunca serão entregues) e da marca d'água avançada com folga.
+
+Vários deles são defesas. O buraco é o preço que este desenho paga para não repetir, e é um preço baixo quando o ID é técnico: uma chave primária de 64 bits não sente falta de alguns milhões de números. A sequência do PostgreSQL faz a mesma troca e [avisa na documentação](https://www.postgresql.org/docs/current/sql-createsequence.html): com `CACHE` maior que 1, os números pré-alocados e não usados se perdem quando a sessão termina.
+
+O buraco passa a importar quando alguém audita a sequência. O exemplo brasileiro é a numeração de nota fiscal eletrônica. Em São Paulo, quando há quebra na sequência com números que nunca foram usados, o contribuinte precisa apresentar um pedido de inutilização desses números [até o décimo dia do mês seguinte](https://legislacao.fazenda.sp.gov.br/Paginas/RC30185_2024.aspx). Um buffer que queima números como defesa geraria, a cada failover, um pedido de inutilização com prazo (e, fora do prazo, a mesma resposta trata o pedido como denúncia espontânea, que só afasta a multa se feita antes de qualquer procedimento ou fiscalização). Para esse tipo de numeração, na minha leitura, o buffer é o mecanismo errado: o número deveria nascer na mesma transação que grava o documento, num contador por série: uma linha atualizada com `UPDATE ... RETURNING` dentro dessa transação, e não um objeto `SEQUENCE`, porque o `nextval` [não volta atrás num rollback](https://www.postgresql.org/docs/current/functions-sequence.html) e deixa buraco. Se a transação do documento falha, o contador volta junto. O preço é a contenção: todas as notas da série passam, uma de cada vez, por aquela linha. Não é uma questão de desempenho; é uma questão de quem audita.
+
+## O que medir
+
+Nas entrevistas de System Design que conduzo, muitos candidatos, mesmo experientes, nem chegam a se perguntar como saberiam se o sistema está saudável. O buffer é um bom exercício, porque as falhas dele são silenciosas até o primeiro pedido sem ID ou a primeira chave duplicada. O mínimo que eu colocaria num painel:
+
+- **Segundos de consumo restantes**: nível da lista (`LLEN`) dividido pela taxa de retirada de pico, contada pelos pods. É o gatilho traduzido em tempo e o alarme principal: "buffer abaixo de X segundos de consumo", com X maior que o pior tempo de recarga medido.
+- **Tempo de recarga** em p99 e **idade da última recarga bem-sucedida**. Um mantenedor parado aparece aqui antes de aparecer no nível.
+- **Pedidos sem ID** e **reservas feitas pelo caminho de emergência**.
+- **Erros de chave duplicada** no consumidor final. Em operação normal, zero; acima disso, um failover devolveu números ou um lote foi repetido.
+- **Mudanças de `master_replid`** e **`WAIT` não confirmados**: o primeiro conta failovers e reinícios; o segundo mostra réplica atrasada antes de ela virar primário.
+
+## As alternativas, com as falhas na mesa
+
+A parte 1 comparou as alternativas pelo funcionamento. Com as três perguntas, a comparação fica mais honesta (a tabela é análise minha, a partir das fontes citadas):
+
+| Opção | Pode repetir? | Pode faltar? | Buracos? |
+|---|---|---|---|
+| Sequência do banco (`nextval`) | Só se um failover assíncrono do banco perder transações confirmadas, e aí as linhas somem junto | Quando o banco cai | Sim, em rollback e com `CACHE` |
+| Faixa por pod no banco (hi/lo) | Só pelo mesmo failover do banco, numa faixa inteira | Quando o banco cai e a faixa acaba | Sim, a cada pod que morre |
+| Snowflake e parecidos | Se o relógio volta ou dois processos usam o mesmo id de máquina | Quando o relógio volta e o gerador se recusa | Não se aplica |
+| UUIDv7 | Na prática, não | Não | Não se aplica |
+| Buffer no Redis | Em failover, reinício e lote repetido | Quando o buffer seca | Sim, em várias defesas |
+
+O Snowflake merece uma linha a mais, porque ele parece não ter estado e tem. O [README do Twitter](https://github.com/twitter-archive/snowflake/tree/snowflake-2010) diz que, se o relógio voltar, o gerador se recusa a emitir até o tempo passar do último ID emitido: a repetição por relógio vira falta, por desenho. A outra fonte de repetição é dois processos com o mesmo identificador de máquina, e com pods que nascem e morrem o tempo todo, atribuir esse número é coordenação. O Leaf resolve com nós sequenciais persistentes do ZooKeeper e uma cópia local em arquivo, para sobreviver ao ZooKeeper fora do ar. A dependência do Redis vira dependência do relógio e de um serviço de coordenação.
+
+O UUIDv7 tem, pela [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562.html), 74 bits aleatórios além dos de versão e variante. Um relógio que volta atrapalha a ordem, não a unicidade (análise minha). Se o formato permite 128 bits opacos, ele responde "não" às três perguntas, e nenhuma outra opção da tabela consegue isso.
+
+## Quando usar e quando evitar
+
+O buffer continua valendo nos casos da parte 1: formato de ID fixo, fonte de verdade que não pode ficar no caminho de cada requisição, pods efêmeros demais para faixas por processo. Esta parte acrescenta uma condição: **você sabe responder às três perguntas e tem a defesa correspondente.** A repetição é barrada pela unicidade ou evitada com `WAIT` por bloco e durabilidade; a falta tem um caminho de emergência limitado e exercitado; buracos são aceitáveis para quem consome o ID.
+
+Evite quando o número é auditado em sequência (fiscal, contábil, regulatório), quando o ID sai para o mundo antes de passar por uma restrição de unicidade e ninguém aceita pagar a durabilidade síncrona, ou quando o time não tem como operar um mantenedor com alarmes. Nesses casos, a sequência do banco é mais lenta e muito mais honesta.
+
+## Como falha em produção
+
+- **Erros de chave duplicada em rajada logo depois de um failover ou de um reinício do Redis.** IDs devolvidos. Olhe o `master_replid`, o atraso da réplica antes da queda e a persistência configurada.
+- **Duplicatas em blocos contínuos de exatamente um lote.** O mesmo `RPUSH` executado duas vezes: repetição do cliente ou do seu código depois de um timeout.
+- **Duplicatas em faixa inteira, alinhadas com a reserva, depois de um failover do banco.** A marca d'água voltou no tempo.
+- **Pedidos sem ID no horário de pico, com o mantenedor saudável.** Gatilho dimensionado pela média, ou vazão que cresceu sem ninguém mexer na configuração.
+- **Pedidos sem ID com o mantenedor "saudável" e a idade da última recarga crescendo.** Mantenedor travado, lock de recarga preso, ou `RPUSH` recusado por memória cheia (com `noeviction`, como a parte 1 avisou).
+- **Buffer vazio depois de um reinício, com o mantenedor recarregando faixas já usadas.** A reserva morava no mesmo Redis, sem persistência. É o pior caso de todos e o mais fácil de evitar: reserva no banco.
+
+## Do tamanho do seu problema
+
+Preços da região US East (N. Virginia), sob demanda, mês de 730 horas, da [lista de preços oficial do ElastiCache](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/us-east-1/index.json) publicada em 10 de dezembro de 2026, a mesma do [artigo sobre quedas](/blog/redis-quando-cai/). São ordens de grandeza. Uma diferença em relação àquele artigo: lá o nó era dimensionado pela memória dos dados; aqui a lista de 10 mil números cabe em kilobytes, então quem escolhe o nó é a exigência de cada opção, não a memória.
+
+**O mais simples: não ter o buffer.** UUIDv7 se o formato permitir, ou a sequência do banco, com `CACHE` se a vazão pedir. Custo adicional: zero. Para quase todo sistema, é a resposta, e as três perguntas deste artigo deixam de existir ou ficam com o banco.
+
+**Um buffer pequeno, que só abre buracos.** Um nó só de Redis, sem réplica e sem persistência, com a reserva no banco, retirada em blocos e o caminho de emergência limitado. É contraintuitivo, mas, sem réplica, não há failover para devolver números, e sem persistência não há foto antiga para voltar (análise minha). Se o nó morre, volta vazio: todos os modos de falha viram buraco e alguns minutos de caminho de emergência. Um `cache.t4g.small` com Valkey custa US$ 0,0256 por hora, uns US$ 19 por mês. A condição é o caminho de emergência aguentar o tempo de troca do nó, e o lote idempotente continuar valendo, porque a repetição do cliente não depende de réplica.
+
+**O meio-termo: alta disponibilidade com as defesas.** Primário e réplica em zonas diferentes, retirada em blocos com `WAIT` para todas as réplicas, detecção de failover pelo `master_replid`, lote idempotente, unicidade no consumidor e reserva com commit síncrono no banco. Um par de `cache.t4g.small` com Valkey, a US$ 0,0256 por hora cada, sai por uns US$ 37 por mês; a [página de Multi-AZ](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/AutoFailover.html) não restringe o tipo de nó. A repetição fica restrita aos modos raros que a documentação do `WAIT` admite, e a unicidade pega o resto.
+
+**Fechar a janela: durabilidade síncrona.** O ElastiCache para Valkey com durabilidade síncrona não perde escrita confirmada, ao custo de 18% sobre a hora do nó. O que pesa é outra coisa: ela exige Valkey 9.0, *cluster mode* e Multi-AZ, e [só aceita as famílias](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Durability.Limitations.html) R, M e C de rede com Graviton, sem os `t4g`. O nó mais barato elegível que encontrei na lista é o `cache.m6g.large`, a US$ 0,1192 por hora mais US$ 0,0215 de durabilidade síncrona: um par sai por uns US$ 205 por mês. O degrau é de uns US$ 37 para uns US$ 205, mais de cinco vezes, por uma lista que continua cabendo em kilobytes. Cada retirada leva alguns milissegundos, então só faz sentido com blocos. Mesmo aqui, eu manteria a unicidade no consumidor e a reserva síncrona no banco: a durabilidade do Redis não protege o `RPUSH` repetido nem a marca d'água.
+
+Sinais de troca:
+
+- **De nenhum buffer para o pequeno:** a parte 1 dá os três sinais (p99 do `nextval` pesando no orçamento de latência, quedas do banco virando janelas sem escrita, sequência como ponto de disputa), medidos em produção.
+- **Do pequeno para o meio-termo:** os minutos de caminho de emergência na troca do nó deixaram de ser aceitáveis, ou o banco não aguenta a rajada.
+- **Do meio-termo para a durabilidade síncrona:** o ID escapa para fora antes de qualquer restrição de unicidade (outro sistema, um documento, uma mensagem) e uma repetição tem custo que alguém consegue escrever em reais, maior que a diferença de uns US$ 170 por mês.
+- **E para descer:** se o seu ID é técnico, de 64 bits, e passa por uma chave primária antes de ir a qualquer lugar, as defesas do meio-termo talvez sejam mais do que o problema pede. Unicidade, lote idempotente e alarme de duplicata podem bastar.
+
+## Como decidir (visão staff)
+
+Do caso real conheço o desenho, não o tratamento de falhas, então não vou dizer como ele se comporta num failover. O que posso dizer é o que eu perguntaria numa revisão desse desenho, em qualquer empresa.
+
+**"Qual das três o negócio tolera?"** Escrito, por tipo de ID, numa frase: "este ID pode ter buracos; não pode repetir; pode faltar por até N segundos, e o cliente repete". Com ela, quase todas as decisões deste artigo viram consequência: se buraco é aceitável, a regra "na dúvida, queime" resolve a maior parte; se não é, o buffer provavelmente sai da mesa.
+
+**"Qual é o pior caso, em números?"** Quero ver a conta: taxa de retirada, janela de cada tipo de falha, e o teto que o conteúdo do buffer impõe. "Pode repetir até 10 mil IDs num failover com réplica atrasada" é uma frase que alguém do negócio consegue aprovar ou recusar. "A replicação é assíncrona" não é.
+
+**"Onde está a barreira final, e o que escapa dela?"** Para cada uso do ID, existe uma restrição de unicidade entre o `LPOP` e o mundo? Os usos que escapam são os que decidem se você precisa de `WAIT` ou de durabilidade síncrona.
+
+**"Quem pode repetir um comando sem você saber?"** O cliente com reconexão automática, o seu próprio código de repetição, o operador que roda o script de novo. Lote com resultado desconhecido é lote queimado.
+
+**"Quando o caminho sem Redis rodou pela última vez?"** Se a resposta é "no último incidente", ele não está testado. A Asana o exercita mandando uma pequena fração do tráfego real direto ao banco, e é a prática que eu copiaria primeiro.
+
+E uma provocação para quem desenha, não só para quem revisa. A pergunta "o Redis é confiável o suficiente para isto?" leva a discussões sobre réplicas e persistência que nunca terminam. A pergunta "quando o Redis esquecer, o que eu prefiro perder: um número ou a unicidade?" termina em cinco minutos, e quase sempre com a mesma resposta.
+
+## Para aprofundar
+
+- [O buffer de IDs no Redis, parte 1: o desenho](/blog/redis-buffer-de-ids/). O desenho de referência, a retirada atômica, o gatilho e o simulador.
+- [O que o Redis promete quando cai](/blog/redis-quando-cai/). As janelas de perda que esta parte converte em IDs.
+- [Redis replication](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/) e [`WAIT`](https://redis.io/docs/latest/commands/wait/), documentação Redis. O ID de replicação, o primário que volta vazio e o que o `WAIT` não promete.
+- [Command execution reliability](https://redis.github.io/lettuce/advanced-usage/command-execution-reliability), documentação do Lettuce. Pelo menos uma vez, no máximo uma vez, e por que o cliente pode executar o seu comando duas vezes.
+- [High availability, load balancing and replication](https://www.postgresql.org/docs/current/warm-standby.html), documentação PostgreSQL. A janela de perda da replicação assíncrona e o commit síncrono.
+- [Leaf: 美团点评分布式ID生成系统](https://tech.meituan.com/2017/04/21/mt-leaf.html), Meituan-Dianping, 2017. Segmentos, a durabilidade do banco de reserva, o relógio que volta e o workerID no ZooKeeper. Em chinês; a tradução automática dá conta.
+- [How Asana Built A Resilient ID Allocation System](https://asana.com/inside-asana/how-asana-built-resilient-id-allocation), Asana, 2026. O caminho de emergência com limite e exercitado.
+- [twitter-archive/snowflake](https://github.com/twitter-archive/snowflake/tree/snowflake-2010), Twitter, 2010, e [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562.html), IETF, 2024. As alternativas sem estoque compartilhado.
