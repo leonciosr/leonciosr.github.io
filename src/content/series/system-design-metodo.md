@@ -50,6 +50,7 @@ items:
   - title: Simulação comentada de ponta a ponta
     level: Staff
     summary: Uma entrevista inteira, com a restrição que muda no meio e as respostas de um sênior e de um staff.
+    slug: simulacao-comentada
 ---
 
 Esta série é para quem vai encarar a rodada de System Design numa empresa grande e para quem desenha sistemas no trabalho. O método é o mesmo: entender o problema, pôr número no que importa, desenhar algo que funciona de ponta a ponta e aprofundar onde o sistema vai doer.
