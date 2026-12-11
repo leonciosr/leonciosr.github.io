@@ -62,6 +62,7 @@ items:
   - title: Esquemas, compatibilidade e schema registry
     level: S+
     summary: Compatibilidade para trás e para frente e quem quebra quem.
+    slug: esquemas-compatibilidade-e-schema-registry
   - title: Versionar eventos e comandos
     level: Staff
     summary: Evolução de contrato sem parar consumidores, upcasting e o evento que não morre.

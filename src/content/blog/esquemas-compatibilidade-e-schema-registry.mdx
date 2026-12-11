@@ -1,0 +1,365 @@
+---
+title: 'Esquemas, compatibilidade e schema registry'
+description: 'Compatibilidade para trás e para frente é um acordo sobre quem sobe primeiro, produtor ou consumidor. O que muda de Avro para Protobuf e JSON Schema, o que um registro de esquemas confere e o que deixa passar, e como escolher o modo pelo lado que você não controla.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'Arquitetura']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma loja online, num exemplo hipotético montado com problemas comuns. O serviço de Pedidos publica `OrderPlaced` (pedido realizado) num tópico Kafka, em Avro, um formato binário em que cada mensagem segue um esquema declarado. Quatro times consomem: Estoque, Fidelidade, Antifraude e Dados. Há um registro de esquemas (*schema registry*, o serviço que guarda as versões de cada formato e recusa as que quebram a regra combinada) configurado no modo padrão, e o pipeline de integração contínua (o CI, que roda as verificações a cada mudança) confere todo esquema novo contra ele antes do merge.
+
+O time de Pedidos decide trocar o campo `couponCode`, um texto obrigatório com o código do cupom, por uma lista `discounts`, com lista vazia como padrão, porque agora um pedido pode ter vários descontos. Remove o campo antigo, abre o pull request, e o CI diz que o esquema novo é compatível. Merge, deploy numa terça às três da tarde.
+
+Quatro minutos depois, o consumidor de Fidelidade para. Cada mensagem nova chega com um esquema em que `couponCode` não existe, e o código de Fidelidade, gerado a partir do esquema antigo, exige esse campo e não tem valor padrão para pôr no lugar. O desserializador falha, a mesma mensagem volta, falha de novo, e o atraso do consumidor (o *lag*, quantas mensagens faltam ler) cresce. Pedidos reverte o deploy em vinte minutos. Não adianta: as mensagens que o produtor novo escreveu nesses vinte minutos continuam no tópico, e Fidelidade precisa passar por elas de algum jeito.
+
+Na reunião do pós-incidente, cada time tem um argumento. Pedidos seguiu a regra: o registro aprovou. Fidelidade não mudou nada: quem mudou foi Pedidos. E o registro estava certo também. O esquema novo *era* compatível no modo configurado. O que ninguém tinha escrito em lugar nenhum é o que aquele modo promete.
+
+A tese deste artigo é que **um modo de compatibilidade não é uma propriedade do esquema. É um acordo sobre quem sobe primeiro, produtor ou consumidor.** O registro confere o esquema; não confere a ordem do deploy, e não confere o significado. Por isso o modo certo se escolhe pelo lado que você não controla. Num evento lido por times que você não conhece, o produtor sempre sobe primeiro, e o modo padrão do registro mais conhecido do mundo Kafka protege o lado errado para esse caso.
+
+Este é o primeiro dos dois artigos de contratos da série. Aqui, as regras de compatibilidade e quem as faz cumprir. O que fazer quando a mudança é incompatível de verdade (tipo novo, versão no envelope, tópicos paralelos) fica para o próximo, "Versionar eventos e comandos".
+
+## Duas perguntas: quem escreveu e quem está lendo
+
+Toda conversa sobre compatibilidade fica mais simples com dois nomes. O **esquema do escritor** é o que o produtor usou para gravar a mensagem. O **esquema do leitor** é o que o consumidor tem no código para interpretá-la. Num sistema real, os dois raramente são iguais: o produtor mudou ontem, o consumidor muda na semana que vem, e o tópico guarda mensagens das duas épocas.
+
+Com esses nomes, as duas direções deixam de ser confusas:
+
+- **Compatível para trás** (*backward*): o leitor novo consegue ler dados escritos com o esquema antigo. "Para trás" porque o código novo olha para trás, para o que já está gravado.
+- **Compatível para frente** (*forward*): o leitor antigo consegue ler dados escritos com o esquema novo. O código de ontem aguenta o que vem amanhã.
+- **Compatível nos dois sentidos** (*full*, completa): as duas coisas ao mesmo tempo.
+
+Agora a parte que o nome esconde. Se o leitor novo lê dado antigo, então é seguro subir *o leitor* antes: os consumidores novos aguentam o que já está no tópico e o que o produtor antigo continua escrevendo. Se o leitor antigo lê dado novo, é seguro subir *o escritor* antes: o produtor novo pode publicar, e os consumidores antigos aguentam. A documentação da Confluent, em [Schema Evolution and Compatibility](https://docs.confluent.io/platform/current/schema-registry/fundamentals/schema-evolution.html), diz exatamente isso: no modo `BACKWARD`, atualize todos os consumidores antes de começar a produzir eventos novos; no `FORWARD`, atualize primeiro os produtores; no `FULL`, a ordem não importa.
+
+Volte à loja. Remover `couponCode` é compatível para trás e não para frente. O registro, no modo `BACKWARD`, aprovou corretamente; Pedidos subiu primeiro, e a ordem não estava escrita.
+
+## Quem sobe primeiro: a matriz
+
+O diagrama abaixo passa pelos casos que importam, com o mesmo produtor, o mesmo tópico e o mesmo consumidor. Use os botões para ver cada combinação de mudança e ordem.
+
+<StepDiagram
+  caption="Quem quebra quem: o mesmo tópico, mudanças de esquema diferentes e as duas ordens de deploy possíveis."
+  steps={[
+    { title: 'Hoje', text: 'Pedidos escreve com o esquema v1, o tópico só tem dados v1, Fidelidade lê com v1. Escritor e leitor iguais: nada a resolver.' },
+    { title: 'Remover um campo sem padrão, produtor primeiro', text: 'Pedidos sobe o v2 sem couponCode. Fidelidade, ainda no v1, recebe mensagens sem o campo e não tem valor padrão para ele: o desserializador falha. A mudança é BACKWARD, que promete consumidores primeiro. A ordem errada quebrou quem não mudou nada.' },
+    { title: 'A mesma remoção, consumidor primeiro', text: 'Fidelidade sobe o v2 antes. O leitor novo ignora o couponCode que ainda vem nas mensagens v1. Depois Pedidos sobe, e o tópico passa a ter v1 e v2, os dois legíveis. Mesma mudança, ordem certa, nenhuma falha.' },
+    { title: 'Adicionar um campo sem padrão, consumidor primeiro', text: 'Agora o v2 acrescenta salesChannel, obrigatório e sem padrão. Fidelidade sobe primeiro e lê mensagens v1, que não têm o campo: falha. É uma mudança FORWARD, que promete produtores primeiro. Na ordem inversa, o leitor antigo só ignoraria o campo novo.' },
+    { title: 'Adicionar um campo com padrão: qualquer ordem', text: 'Se salesChannel tem um padrão (por exemplo, null, que quer dizer não informado), o leitor novo usa o padrão nas mensagens v1 e o leitor antigo ignora o campo nas v2. FULL: produtor e consumidor sobem quando quiserem.' },
+    { title: 'Reler do começo: o transitivo', text: 'Meses depois, o v3 tira o padrão de salesChannel, porque todo produtor já envia o campo. Contra o v2, passa. Mas Dados relê o tópico desde o início com o v3 e encontra mensagens v1, sem o campo e agora sem padrão: falha. Só a checagem contra todas as versões pegaria.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 250" role="img" aria-label="Produtor Pedidos, tópico e consumidor Fidelidade, em seis cenas. Hoje: v1, v1 e v1, tudo funciona. Remoção de campo sem padrão com produtor primeiro: produtor v2, consumidor v1, quebra. Mesma remoção com consumidor primeiro: funciona. Campo novo sem padrão com consumidor primeiro: consumidor v2 lê dado v1 e quebra. Campo novo com padrão: qualquer ordem funciona. Releitura: consumidor v3 relê dado v1 desde o início e quebra, a menos que a checagem seja transitiva.">
+    <defs>
+      <marker id="dg-arrow-esq" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="20" y="70" width="170" height="80" rx="6" />
+    <text class="dg-text" x="105" y="100" text-anchor="middle">Pedidos (produtor)</text>
+    <path class="dg-line dg-line--thick" d="M190 110 L233 110" marker-end="url(#dg-arrow-esq)" />
+    <rect class="dg-box dg-box--ghost" x="235" y="80" width="170" height="60" rx="6" />
+    <text class="dg-text" x="320" y="103" text-anchor="middle">tópico</text>
+    <path class="dg-line dg-line--thick" d="M405 110 L448 110" marker-end="url(#dg-arrow-esq)" />
+    <rect class="dg-box" x="450" y="70" width="170" height="80" rx="6" />
+    <text class="dg-text" x="535" y="100" text-anchor="middle">Fidelidade (leitor)</text>
+
+    <g data-from="1" data-to="1">
+      <text class="dg-text" x="320" y="30" text-anchor="middle">Hoje: escritor e leitor no mesmo esquema</text>
+      <text class="dg-text dg-text--mono" x="105" y="128" text-anchor="middle">escreve v1</text>
+      <text class="dg-text dg-text--mono" x="320" y="126" text-anchor="middle">dados v1</text>
+      <text class="dg-text dg-text--mono" x="535" y="128" text-anchor="middle">lê com v1</text>
+      <text class="dg-text" x="320" y="195" text-anchor="middle">Funciona.</text>
+    </g>
+
+    <g data-from="2" data-to="2">
+      <text class="dg-text" x="320" y="30" text-anchor="middle">Remove couponCode (sem padrão): produtor sobe primeiro</text>
+      <text class="dg-text dg-text--soft" x="105" y="58" text-anchor="middle">1º a subir</text>
+      <text class="dg-text dg-text--mono" x="105" y="128" text-anchor="middle">escreve v2</text>
+      <text class="dg-text dg-text--mono" x="320" y="126" text-anchor="middle">dados v1 e v2</text>
+      <text class="dg-text dg-text--mono" x="535" y="128" text-anchor="middle">lê com v1</text>
+      <text class="dg-text" x="320" y="195" text-anchor="middle">Quebra: o leitor v1 exige couponCode e não tem padrão.</text>
+      <text class="dg-text dg-text--soft" x="320" y="220" text-anchor="middle">Mudança BACKWARD: a promessa era consumidores primeiro.</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <text class="dg-text" x="320" y="30" text-anchor="middle">A mesma remoção: consumidor sobe primeiro</text>
+      <text class="dg-text dg-text--soft" x="535" y="58" text-anchor="middle">1º a subir</text>
+      <text class="dg-text dg-text--mono" x="105" y="128" text-anchor="middle">escreve v1, depois v2</text>
+      <text class="dg-text dg-text--mono" x="320" y="126" text-anchor="middle">dados v1 e v2</text>
+      <text class="dg-text dg-text--mono" x="535" y="128" text-anchor="middle">lê com v2</text>
+      <text class="dg-text" x="320" y="195" text-anchor="middle">Funciona: o leitor v2 ignora o couponCode das mensagens v1.</text>
+    </g>
+
+    <g data-from="4" data-to="4">
+      <text class="dg-text" x="320" y="30" text-anchor="middle">Adiciona salesChannel (sem padrão): consumidor primeiro</text>
+      <text class="dg-text dg-text--soft" x="535" y="58" text-anchor="middle">1º a subir</text>
+      <text class="dg-text dg-text--mono" x="105" y="128" text-anchor="middle">escreve v1</text>
+      <text class="dg-text dg-text--mono" x="320" y="126" text-anchor="middle">dados v1</text>
+      <text class="dg-text dg-text--mono" x="535" y="128" text-anchor="middle">lê com v2</text>
+      <text class="dg-text" x="320" y="195" text-anchor="middle">Quebra: a mensagem v1 não tem o campo, e o leitor não tem padrão.</text>
+      <text class="dg-text dg-text--soft" x="320" y="220" text-anchor="middle">Mudança FORWARD: a promessa era produtores primeiro.</text>
+    </g>
+
+    <g data-from="5" data-to="5">
+      <text class="dg-text" x="320" y="30" text-anchor="middle">Adiciona salesChannel com padrão: qualquer ordem</text>
+      <text class="dg-text dg-text--mono" x="105" y="128" text-anchor="middle">v1 ou v2</text>
+      <text class="dg-text dg-text--mono" x="320" y="126" text-anchor="middle">dados v1 e v2</text>
+      <text class="dg-text dg-text--mono" x="535" y="128" text-anchor="middle">v1 ou v2</text>
+      <text class="dg-text" x="320" y="195" text-anchor="middle">Funciona: o leitor novo usa o padrão; o antigo ignora o campo.</text>
+      <text class="dg-text dg-text--soft" x="320" y="220" text-anchor="middle">Mudança FULL: cada lado sobe quando quiser.</text>
+    </g>
+
+    <g data-from="6">
+      <text class="dg-text" x="320" y="30" text-anchor="middle">v3 tira o padrão; Dados relê o tópico desde o início</text>
+      <text class="dg-text dg-text--mono" x="105" y="128" text-anchor="middle">escreve v3</text>
+      <text class="dg-text dg-text--mono" x="320" y="126" text-anchor="middle">dados v1, v2 e v3</text>
+      <text class="dg-text dg-text--mono" x="535" y="128" text-anchor="middle">relê com v3</text>
+      <text class="dg-text" x="320" y="195" text-anchor="middle">Quebra nas mensagens v1: sem o campo e, agora, sem padrão.</text>
+      <text class="dg-text dg-text--soft" x="320" y="220" text-anchor="middle">Contra o v2 passava. Só a checagem transitiva pega.</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+A mesma matriz, em tabela, para mudanças em Avro. A coluna da direita é a que deveria estar escrita no pull request de quem muda um esquema.
+
+| Mudança no esquema (Avro) | Modo mais forte em que passa | Quem sobe primeiro | Se a ordem for invertida, quem quebra |
+|---|---|---|---|
+| Adicionar campo com padrão | `FULL` | Qualquer um | Ninguém |
+| Remover campo que tinha padrão | `FULL` | Qualquer um | Ninguém no desserializador; atenção ao significado do padrão |
+| Remover campo sem padrão | `BACKWARD` | Consumidores | O consumidor antigo, ao ler mensagem nova |
+| Adicionar campo sem padrão | `FORWARD` | Produtor | O consumidor novo, ao ler mensagem antiga, inclusive numa releitura |
+| Promover tipo (`int` para `long`) | `BACKWARD` | Consumidores | O consumidor antigo, que não lê `long` como `int` |
+| Adicionar um símbolo a um enum | `BACKWARD`; `FULL` se o enum do leitor antigo declarar um símbolo padrão | Consumidores | O consumidor antigo, ao receber um símbolo que não conhece |
+| Tirar o padrão de um campo que todos já enviam | `FULL` contra a versão anterior; contra as mais antigas, só `FORWARD` | Depende do que ainda está no tópico | Quem reler mensagens anteriores ao campo |
+
+Duas linhas merecem atenção. A do enum é a quebra clássica de evento: Antifraude trata `PIX`, `CARD` e `BOLETO`, e um dia chega `WALLET`. A especificação do Avro manda usar o símbolo padrão do enum do leitor, quando existe, e sinalizar erro quando não existe; com o padrão declarado, o consumidor antigo não quebra, mas recebe algo como `UNKNOWN` e precisa saber o que fazer com isso. A última linha é a que passa em todos os testes de uma versão para a seguinte, e leva ao segundo eixo dos modos.
+
+### Contra a última versão ou contra todas
+
+Cada modo tem uma versão transitiva: `BACKWARD_TRANSITIVE`, `FORWARD_TRANSITIVE` e `FULL_TRANSITIVE` (na AWS Glue, os nomes são `BACKWARD_ALL`, `FORWARD_ALL` e `FULL_ALL`). A diferença é contra o que o esquema novo é comparado. O modo simples compara só com a versão anterior; o transitivo compara com todas as versões já registradas. A Confluent registra na mesma página que o padrão do registro dela é `BACKWARD`, e não `BACKWARD_TRANSITIVE`.
+
+Compatibilidade não é transitiva por natureza, e o passo 6 do diagrama mostra o porquê: tirar o padrão de `salesChannel` passa contra o v2, em que toda mensagem tem o campo, e quebra contra o v1, em que nenhuma tem. Cada passo isolado é inocente; a soma quebra.
+
+Quando isso importa? Sempre que mensagens de versões antigas ainda puderem ser lidas. Num Kafka com sete dias de retenção e deploys semanais, eu esperaria duas ou três versões vivas no tópico. Com armazenamento em camadas (a cópia barata do log em armazenamento de objetos, tema da [parte 2 sobre Kafka](/blog/kafka-parte-2-retencao-compactacao-e-share-groups/)) guardando trinta dias ou um ano, ou num tópico compactado, que guarda a última mensagem de cada chave para sempre, a mensagem v1 pode estar lá anos depois. A retenção é um consumidor do passado, e ele não aparece em nenhuma lista de assinantes. Na minha leitura, num log com retenção de verdade, o modo não transitivo é uma aposta de que ninguém vai reler, e alguém sempre relê: o time de Dados, o consumidor novo que começa do início, o reprocessamento depois de um defeito.
+
+Há um segundo motivo para o transitivo, do lado oposto: o consumidor atrasado. Um consumidor que ninguém atualiza há três versões lê, com o esquema v1, mensagens escritas com o v4. A checagem `FORWARD` simples compara o v4 com o v3, não com o v1 que esse consumidor ainda usa. Quando os consumidores não são seus, você não sabe em que versão cada um parou, e só a comparação com todas cobre o mais atrasado.
+
+### Por que o padrão é BACKWARD, e o argumento mais forte contra a tese
+
+O padrão da Confluent não é descuido, e o melhor defensor dele é a própria empresa. Robert Yokota, engenheiro da Confluent, escreveu em [Best Practices for Confluent Schema Registry](https://www.confluent.io/blog/best-practices-for-confluent-schema-registry/) (março de 2024) que a compatibilidade para trás, que é o padrão, deve ser preferida às outras. Os motivos do texto: ela permite ao consumidor ler mensagens antigas; o Kafka Streams (a biblioteca de processamento de fluxo do Kafka) exige pelo menos compatibilidade para trás, porque pode precisar reler mensagens antigas do tópico onde guarda o próprio estado; e evoluir para trás é o caminho mais natural, primeiro o consumidor aprende a mudança, depois o produtor a usa. Sobre a completa, o texto é direto: ela também permite ler mensagens antigas, mas pode ser restritiva demais, porque é uma checagem para trás nos dois sentidos, e isso a torna difícil de usar na prática. A alternativa que ele propõe não é um modo mais rígido, e sim regras de migração (*schema migration rules*): transformações declaradas junto do esquema que convertem a mensagem de uma versão para outra, nos dois sentidos, e aguentam até mudanças que seriam incompatíveis. A transitiva aparece como opção: se o esquema evolui mais de uma vez, dá para usar a compatibilidade para trás transitiva, para que o mesmo consumidor leia mensagens antigas de várias versões.
+
+É o argumento mais forte contra a tese deste artigo, e concordo com metade dele. A releitura é real, o Kafka Streams é real, e o `FULL` é de fato restritivo. A outra metade está numa frase do próprio texto: em mudanças compatíveis para frente, você atualiza os produtores e pode escolher nunca atualizar os consumidores, o que ele considera bastante restritivo. Para um evento lido por times que você não conhece, "nunca atualizar o consumidor" não é escolha, é o estado normal. Pedidos não sabe quem escuta `OrderPlaced`, não tem como esperar que todos atualizem, e vai fazer deploy na terça às três da tarde de qualquer jeito: **o produtor sempre sobe primeiro**. "Consumidores primeiro" vale para um comando, em que o receptor é um time conhecido e dono do contrato (o artigo [Comando, evento e documento](/blog/comando-evento-e-documento/) discute quem define o formato de cada tipo de mensagem), e para um pipeline interno de um time só. Não vale aqui.
+
+E as regras de migração? Pelo próprio exemplo do texto, quem aplica a transformação é o cliente: a regra de subida deixa o consumidor novo converter o formato antigo, e a de descida, o consumidor antigo converter o novo. Então elas só protegem quem lê com os serializadores da Confluent e as regras ligadas, algo que você não garante para consumidores que não conhece. E, na Confluent Cloud, regras de contrato de dados só existem no pacote Advanced, que tem custo base (os números estão mais abaixo). São uma ferramenta de versionamento poderosa, e o próximo artigo volta a elas.
+
+Para o caso estreito que este artigo defende, evento publicado a times que você não conhece, num log que alguém relê, a conta fica assim. O modo que protege quem ainda não atualizou, quando o produtor vai na frente, é o `FORWARD`, e transitivo, porque Fidelidade pode estar duas ou três versões atrás, não uma. A releitura pede `BACKWARD` contra todas as versões. Somados: `FULL_TRANSITIVE`. O Kafka Streams aceita, porque `FULL` inclui a compatibilidade para trás que ele exige.
+
+O preço vem em duas partes, e a segunda pesa mais. A primeira: em `FULL`, todo campo que um dia possa sair precisa ter padrão, e nenhum campo obrigatório novo entra sem padrão; tudo vira opcional, e a validação de "esse campo precisa estar aqui" vai para o código do consumidor. A segunda: o que era erro vira valor padrão. Se Pedidos remove `couponCode` num esquema em `FULL`, Fidelidade não quebra: lê `null`, conclui "sem cupom" e não dá os pontos. É o mesmo silêncio que, mais adiante, critico no Protobuf; aqui você o escolhe de olhos abertos. Três hábitos reduzem o dano: padrões que não se confundem com valor legítimo (`null` ou um `UNKNOWN` explícito, nunca um `0` num campo de valor ou um `web` plausível num canal); consumidor que trata o padrão como "não informado" e conta numa métrica quantas mensagens chegam assim, para a remoção aparecer num painel antes de aparecer no atendimento; e teste de contrato com os consumidores críticos, assunto mais abaixo. É um preço que eu pagaria num evento público da empresa, e não pagaria num comando entre dois serviços do mesmo time.
+
+## Cada formato quebra de um jeito
+
+As regras acima são de Avro. Protobuf e JSON Schema usam as mesmas palavras e se comportam de forma diferente, porque cada formato resolve de um jeito o problema de ler uma mensagem escrita com outro esquema.
+
+### Avro: o leitor precisa do esquema de quem escreveu
+
+A [especificação do Avro](https://avro.apache.org/docs/1.12.0/specification/) diz que os dados binários não incluem nomes de campo nem informação de tipo. Uma mensagem Avro é uma sequência de valores na ordem do esquema do escritor, e só faz sentido para quem tem esse esquema na mão. Daí a necessidade do registro: cada mensagem carrega um identificador do esquema do escritor, e o consumidor busca o esquema por ele.
+
+Com os dois esquemas, o leitor faz a resolução, campo a campo, pelo nome:
+
+- Campo que o escritor tem e o leitor não: o valor é ignorado.
+- Campo que o leitor tem e o escritor não: usa o padrão declarado no esquema do leitor; sem padrão, erro.
+- Tipos diferentes: algumas promoções são aceitas (`int` para `long`, `float` ou `double`; `long` para `float` ou `double`; `float` para `double`; `string` para `bytes` e vice-versa). O resto é erro.
+
+Tudo gira em torno do padrão. Um campo opcional em Avro é uma união com `null` e padrão `null`, e há um detalhe que pega muita gente: o padrão precisa casar com o *primeiro* tipo da união, então a forma certa é `["null", "string"]` com `"default": null`, e não o contrário. A página de evolução da Confluent registra essa regra explicitamente. Renomear campo é possível com *aliases* (nomes alternativos que o leitor aceita), mas o leitor antigo não conhece o nome novo, então o renome é compatível para trás e não para frente.
+
+Na loja, um `OrderPlaced` pronto para `FULL_TRANSITIVE` teria esta cara:
+
+```json
+{
+  "type": "record",
+  "name": "OrderPlaced",
+  "namespace": "br.com.loja.orders",
+  "fields": [
+    { "name": "orderId", "type": "string" },
+    { "name": "customerId", "type": "string" },
+    { "name": "totalCents", "type": "long" },
+    { "name": "currency", "type": "string", "default": "BRL" },
+    { "name": "couponCode", "type": ["null", "string"], "default": null },
+    { "name": "salesChannel", "type": ["null", "string"], "default": null }
+  ]
+}
+```
+
+`orderId` e `customerId` ficam obrigatórios, porque sem eles o fato não existe e eles nunca vão sair; se um dia saírem, não é evolução, é outro evento. O resto tem padrão, e por isso pode entrar e sair em qualquer ordem de deploy.
+
+### Protobuf: o número é o contrato, e o silêncio é o risco
+
+O Protobuf resolve o problema de outro jeito. Cada campo tem um número, e é o número, não o nome, que vai no fio. O [guia da linguagem](https://protobuf.dev/programming-guides/proto3/) lista as regras: adicionar campo é seguro; remover campo é seguro desde que o número nunca mais seja usado; `int32`, `uint32`, `int64`, `uint64` e `bool` são compatíveis entre si; mudar o número de um campo existente não é seguro. E o leitor antigo preserva os campos que não conhece, em vez de descartá-los, ao reserializar a mensagem em binário (ao converter para JSON, eles se perdem).
+
+No proto3, todo campo é opcional no fio. Isso parece ótimo para compatibilidade, e é: na tabela da Confluent, adicionar e remover campo opcional passa em todos os modos. O problema é o que acontece com o campo que sumiu. O guia é claro: quando um campo de presença implícita (o comportamento padrão do proto3) não está nos bytes, o objeto devolve o valor padrão do tipo, que é zero para números, texto vazio para strings, `false` para booleanos e o primeiro valor para enums; e, depois de ler a mensagem, não há como saber se o campo veio com o valor padrão ou não veio.
+
+Repita a remoção de `couponCode` em Protobuf. O consumidor de Fidelidade não quebra: lê texto vazio, conclui que o pedido não teve cupom e não dá os pontos da campanha. Nenhum erro, nenhum lag, nenhum alerta. Avro sem padrão, na ordem errada, quebra alto; Avro com padrão (o que o `FULL` exige) e Protobuf, na ordem errada, mentem baixo. Na minha leitura, mentir é pior, porque o primeiro alguém vê em quatro minutos e o segundo aparece no atendimento semanas depois, quando um cliente reclama dos pontos. A defesa existe: a palavra-chave `optional`, no proto3, dá presença explícita ao campo, e o consumidor consegue perguntar se ele veio. O guia recomenda `optional` por compatibilidade com o proto2 e com as edições do Protobuf; para o nosso problema, o ganho é a presença explícita.
+
+O segundo risco é o número reaproveitado. Se `couponCode = 5` sai e, um ano depois, alguém acrescenta `string referralCode = 5`, todo consumidor antigo vai ler o código de indicação como se fosse cupom. Se a remoção e o reuso entram em mudanças separadas, a comparação com a versão anterior só vê um campo novo, com número livre; nenhum verificador que olhe uma versão de cada vez percebe. A defesa é a regra do guia: ao remover um campo, reserve o número e o nome com `reserved`, e o compilador passa a recusar o reuso.
+
+Duas notas práticas. A Confluent recomenda `BACKWARD_TRANSITIVE` para Protobuf, porque acrescentar um tipo de mensagem novo ao arquivo não é compatível para frente. E existe uma ferramenta que confere tudo isso sem registro nenhum: o [`buf breaking`](https://buf.build/docs/breaking/) compara o esquema atual com uma versão anterior, inclusive a do ramo principal do Git (`buf breaking --against '.git#branch=main'`), em quatro níveis de rigor. O mais estrito, `FILE`, que é o padrão, pega quebras no código gerado (renomear um campo, por exemplo, não quebra o fio, mas quebra o código de quem usa o nome); o mais leniente, `WIRE`, só pega quebras no formato binário.
+
+### JSON Schema: o modelo aberto e a mudança que não passa
+
+JSON carrega os nomes de campo em cada mensagem, então o leitor não precisa do esquema do escritor para ler. Isso muda o papel do esquema: em vez de ser necessário para decodificar, ele vira uma regra de validação. E a pergunta deixa de ser "consigo ler?" e passa a ser "esta mensagem passa na validação do outro lado?".
+
+Aí entra um conceito que não existe nos outros dois formatos: o **modelo de conteúdo**. Um esquema JSON é **aberto** quando aceita propriedades que ele não declara (`additionalProperties: true`, ou o campo omitido, que tem o mesmo efeito) e **fechado** quando as recusa (`additionalProperties: false`). As consequências são contraintuitivas, e a [documentação da AWS Glue](https://docs.aws.amazon.com/glue/latest/dg/schema-registry.html) dá o exemplo mais claro que achei:
+
+- **No modelo aberto, adicionar um campo opcional não é compatível para trás.** O esquema antigo aceitava qualquer propriedade extra, então alguma mensagem antiga pode ter trazido um `salesChannel` com outro tipo (um número, digamos). O esquema novo, que declara `salesChannel` como texto, recusaria essa mensagem antiga.
+- **No modelo fechado, adicionar um campo opcional é compatível para trás, mas não para frente.** O esquema antigo, fechado, recusa a mensagem nova que traz o campo que ele não conhece.
+
+Junte as duas e chegue à conclusão incômoda: com as regras estritas, acrescentar um campo opcional a um esquema JSON não passa em `FULL` em nenhum dos dois modelos. A tabela da Confluent mostra exatamente isso na política `STRICT`, que é a padrão do registro dela: no modelo aberto, campo opcional novo só passa em `FORWARD`; no fechado, só em `BACKWARD`. A mudança mais comum da vida de um evento é a que o registro mais recusa. O contorno que muita gente usa, e que o próprio texto de boas práticas da Confluent descreve, é pôr o modo em `NONE` por um momento para registrar o esquema novo. O momento costuma durar mais do que deveria.
+
+Há duas saídas mais honestas. A primeira é a regra que a Zalando publicou nas suas [diretrizes de API](https://opensource.zalando.com/restful-api-guidelines/) (regras 209 e 210): o esquema de um evento não declara `additionalProperties: true`; o produtor define o campo novo no esquema *antes* de começar a publicá-lo; e o consumidor ignora campos que não conhece, sem erro, como um leitor tolerante (o padrão que Martin Fowler descreveu em [Tolerant Reader](https://martinfowler.com/bliki/TolerantReader.html): ler só o que precisa e ignorar o resto). Com essa disciplina, o risco teórico do modelo aberto, um campo não declarado com outro tipo, não acontece, porque nenhum campo é publicado sem estar declarado. As mesmas diretrizes trazem dois detalhes que valem o texto inteiro: remover um campo opcional do esquema não é permitido (pare de enviar, mas mantenha a declaração, senão ele pode voltar com outro tipo), e acrescentar um valor a uma enumeração é mudança incompatível, porque o consumidor que trata todos os casos não sabe o que fazer com o novo.
+
+A segunda saída é a política `LENIENT` (leniente) que a documentação atual da Confluent descreve: ela aceita mudanças sem olhar o modelo de conteúdo, e na tabela dela acrescentar e remover campo opcional passa nos três modos. Ela troca o rigor teórico pela disciplina da regra acima, que continua necessária.
+
+E há o mundo sem registro, que é o mais comum para JSON. No SNS com SQS ou no EventBridge, a mensagem não carrega identificador de esquema, e o [registro de esquemas do EventBridge](/blog/sqs-sns-e-eventbridge/) descobre a forma dos eventos a partir do tráfego, mas não valida nada. Ali, o esquema JSON só protege alguém se for conferido no CI, e o leitor tolerante é a única defesa em tempo de execução.
+
+### Os três lado a lado
+
+| | Avro | Protobuf | JSON Schema |
+|---|---|---|---|
+| O que vai no fio | Valores, sem nomes; precisa do esquema do escritor | Número e valor de cada campo | Nomes e valores |
+| O que torna uma mudança segura | Padrão declarado | Número nunca reaproveitado, `reserved` | Modelo de conteúdo e disciplina de declarar antes |
+| Verificação sem servidor | Plugin Maven da Confluent, em modo local | `buf breaking` contra o Git | Plugin Maven, em modo local; leitor tolerante |
+
+## O registro: o que ele faz e o que ele não faz
+
+Um registro de esquemas faz três coisas. Guarda as versões de cada esquema, com um identificador por versão. Recusa, na hora do registro, a versão que viola o modo configurado. E permite que cada mensagem leve só o identificador do esquema, em vez do esquema inteiro, com o consumidor buscando e guardando em cache o que não conhece.
+
+### O identificador dentro da mensagem
+
+No [formato da Confluent](https://docs.confluent.io/platform/current/schema-registry/fundamentals/serdes-develop/index.html), o primeiro byte da mensagem é zero (a versão do formato) e os quatro seguintes são o identificador do esquema; depois vêm os dados. No Protobuf, entra ainda uma lista curta de índices dizendo qual mensagem do arquivo `.proto` foi usada. São cinco bytes por mensagem no caso comum. A partir do Confluent Platform 8.1.1 existe uma alternativa: um identificador global de 16 bytes num cabeçalho da mensagem (`__value_schema_id`), deixando o corpo só com os dados. A documentação lista ressalvas importantes (estado do Kafka Streams, Kafka Connect, ksqlDB e até a partição da chave, que pode mudar se o identificador sair do corpo da chave), então eu trataria como opção para sistemas novos, não como migração casual.
+
+A AWS Glue usa o próprio formato: o serializador marca cada mensagem com o identificador da versão do esquema, que [na API dela](https://docs.aws.amazon.com/glue/latest/webapi/API_CreateSchema.html) é um UUID, e opcionalmente comprime os dados. Uma consequência provável, que não achei descrita em nenhuma documentação oficial (a AWS não publica a especificação do cabeçalho): os formatos não se misturam. Um consumidor com o desserializador da Confluent não lê uma mensagem escrita pelo serializador da Glue, e vice-versa. Escolher o registro é escolher a biblioteca que todo produtor e todo consumidor vão usar.
+
+Há uma consequência menos óbvia do Avro com registro: sem nomes de campo no binário, **o registro passa a ser necessário para ler o histórico**. A Confluent guarda os esquemas num tópico do próprio Kafka, o `_schemas`, com uma partição só, como um log de escrita antecipada, e a [documentação de produção](https://docs.confluent.io/platform/current/schema-registry/installation/deployment.html) manda configurá-lo compactado, com réplicas confirmando a escrita, e fazer backup dele. A leitura que faço disso: perder o `_schemas` sem backup é perder a capacidade de ler todas as mensagens Avro guardadas no cluster, inclusive as do ano passado no armazenamento em camadas. O tópico mais importante do seu Kafka pode ser o que tem menos bytes.
+
+### Subject: a unidade em que a compatibilidade é conferida
+
+Na Confluent, a compatibilidade é conferida por *subject* (assunto), o nome sob o qual as versões de um esquema se acumulam. A estratégia de nome decide o que é um subject:
+
+- **`TopicNameStrategy`**, o padrão: o subject é `<tópico>-value` (e `<tópico>-key` para a chave). Um esquema por tópico, e a compatibilidade é conferida dentro do tópico.
+- **`RecordNameStrategy`**: o subject é o nome completo do registro (`br.com.loja.orders.OrderPlaced`), em qualquer tópico. Um tópico pode misturar tipos, e a compatibilidade de `OrderPlaced` vale em todos os tópicos onde ele aparece.
+- **`TopicRecordNameStrategy`**: o subject é `<tópico>-<registro>`. Mistura tipos no tópico, mas confere a compatibilidade por tópico.
+
+A escolha importa quando um tópico carrega vários tipos de evento da mesma entidade (`OrderPlaced`, `OrderShipped` e `OrderCancelled` no mesmo tópico, para manter a ordem por pedido, assunto do artigo sobre [ordenação e chave](/blog/ordenacao-particoes-e-chave/)). Com a estratégia padrão, os três tipos precisam caber num esquema só, e o texto de boas práticas da Confluent recomenda exatamente isso, com uma união dos tipos, em vez das estratégias por registro, que deixam o número de tipos de um tópico crescer sem limite. A documentação lembra ainda que ksqlDB só trabalha com a estratégia padrão, e que o console da Confluent Cloud só mostra subjects com ela. Escolher por registro é uma decisão que você vai carregar.
+
+### Os três registros que você vai encontrar
+
+**Confluent Schema Registry.** O mais conhecido no mundo Kafka. Avro, Protobuf e JSON Schema. Arquitetura de primário único: várias instâncias, uma eleita para escrever e alocar identificadores. O servidor está sob a [Confluent Community License](https://github.com/confluentinc/schema-registry), com os clientes e serializadores em Apache 2.0. Padrão `BACKWARD`, política `STRICT` para JSON Schema. Duas configurações de produtor merecem atenção desde o primeiro dia: `auto.register.schemas` vem ligado (ver a seção sobre o CI), e a normalização (tratar como iguais esquemas que só diferem na ordem de propriedades ou na forma de escrever um nome) vem desligada, embora a própria Confluent a recomende fortemente.
+
+**AWS Glue Schema Registry.** [Sem servidor e sem custo](https://docs.aws.amazon.com/glue/latest/dg/schema-registry.html), com integração ao MSK, ao Kinesis Data Streams, ao Managed Service for Apache Flink e ao Lambda. Avro, JSON Schema e Protobuf. Oito modos: os seis de sempre, com o sufixo `_ALL` no lugar de `_TRANSITIVE`, mais `NONE` e `DISABLED` (que proíbe versões novas). A [biblioteca oficial](https://github.com/awslabs/aws-glue-schema-registry) usa `BACKWARD` quando nada é informado, deixa o auto-registro desligado por padrão e guarda esquemas em cache por 24 horas. Os limites rígidos são o que eu leria antes de adotar: 100 registros por região por conta, 170 KB por esquema e **10 mil versões de esquema por região por conta**. Esse último parece muito até alguém ligar o auto-registro num serviço que gera o esquema a cada build. E o conceito de *checkpoint* (a versão de referência contra a qual as novas são conferidas), que muda quando você troca o modo pelo console, é uma peculiaridade que vale entender antes do primeiro incidente.
+
+**Apicurio Registry.** De código aberto ([Apache 2.0](https://github.com/Apicurio/apicurio-registry)), com uma versão comercial da Red Hat e uma API compatível com a da Confluent (clientes da Confluent podem apontar para ele), e com mais tipos de artefato: além dos três formatos, OpenAPI, AsyncAPI, GraphQL e outros. Guarda os dados em PostgreSQL, a opção recomendada, ou no Kafka. A diferença que mais importa: as regras são opcionais. A [documentação da versão 3.0](https://docs.redhat.com/en/documentation/red_hat_build_of_apicurio_registry/3.0/html/apicurio_registry_user_guide/intro-to-registry-rules_registry) diz que, sem regra global configurada, nenhuma regra é aplicada. Um Apicurio recém-instalado guarda versões e não confere compatibilidade nenhuma até alguém ligar a regra.
+
+### O que nenhum registro confere
+
+É aqui que a tese volta. O registro confere a estrutura de duas versões. Ele não vê:
+
+- **A ordem do deploy.** O registro aprovou a remoção de `couponCode` porque ela cumpria `BACKWARD`. Quem subia primeiro não era pergunta dele.
+- **O significado.** Se `totalCents` passa a vir em reais, com o mesmo nome e o mesmo tipo, o esquema é idêntico. O artigo [Comando, evento e documento](/blog/comando-evento-e-documento/) já dizia que mudar o significado sem mudar o nome é a pior quebra de contrato possível, porque passa em todos os testes de esquema.
+- **O número reaproveitado com o mesmo tipo**, no Protobuf, e o zero silencioso do campo removido.
+- **Quem não usa o registro.** O consumidor que lê o JSON "na mão", o script do time de Dados, a ferramenta de terceiros.
+
+O caso público mais instrutivo que achei sobre esse limite é antigo e continua atual. Em [More Than Just a Schema Store](https://engineeringblog.yelp.com/2016/08/more-than-just-a-schema-store.html) (agosto de 2016), Chia-Chi Lin descreve o Schematizer, o registro que a Yelp construiu para um pipeline de bilhões de mensagens por dia e milhares de esquemas. Três escolhas chamam a atenção. A compatibilidade era conferida pelas regras de resolução do Avro, nos dois sentidos, dentro de um tópico: na prática, compatibilidade completa, e não só para trás. Um esquema incompatível não era recusado: ganhava automaticamente um tópico novo, e os consumidores migravam no seu tempo (é uma estratégia de versionamento, e o próximo artigo volta a ela). E a Yelp precisou de regras próprias além das do Avro: mudar a chave primária era incompatível, porque quebraria a compactação do tópico, e acrescentar um campo de dado pessoal a um esquema que não tinha dado pessoal também era, porque os dois tipos de dado moravam em tópicos separados, com acesso controlado. As duas regras são de significado e de governança, não de estrutura. Nenhum registro de prateleira as conhece.
+
+## Antes do deploy: o CI é a primeira porta, o registro é a última
+
+O registro recusa a versão incompatível na hora do registro. Se o registro acontece no deploy (o produtor com auto-registro), a recusa vira um produtor que sobe e não consegue publicar. É o pior momento para descobrir. A verificação tem de acontecer antes, no pull request, onde a correção custa um comentário.
+
+O desenho que eu recomendaria tem três camadas, e todas cabem num pipeline comum.
+
+**Conferir a mudança contra a versão anterior, sem servidor.** O esquema mora no repositório de quem é dono dele, e o CI compara a versão do pull request com a do ramo principal. Para Protobuf, `buf breaking`. Para Avro e JSON Schema, o [plugin Maven do registro da Confluent](https://docs.confluent.io/platform/current/schema-registry/develop/maven-plugin.html) tem uma meta, `test-local-compatibility`, que confere um esquema contra versões anteriores guardadas em arquivo, sem conectar a registro nenhum. Essa camada sozinha já resolve o problema para quem não tem registro.
+
+**Conferir contra o que está em produção, e registrar só pelo pipeline.** O mesmo plugin tem `test-compatibility`, que confere os esquemas locais contra o registro de verdade, e `register`, que registra. O exemplo da própria documentação é o fluxo certo: no pull request, `validate`, `test-local-compatibility` e `test-compatibility`; no merge no ramo principal, `register`. Nos produtores em produção, `auto.register.schemas=false`: ele vem ligado, e com ele o produtor registra sozinho o esquema que o código usa, de modo que qualquer deploy vira mudança de contrato. O texto de boas práticas da Confluent recomenda exatamente esse mecanismo mais controlado em produção. Desligado, o único caminho de um esquema novo até o registro é o pipeline.
+
+**Escrever a ordem do deploy junto com o esquema.** É a camada que quase ninguém tem e que teria evitado a terça-feira da loja. Se o modo do subject é `BACKWARD`, uma mudança que só passa em `BACKWARD` precisa de uma frase no pull request: "consumidores primeiro; Fidelidade e Dados já subiram?". Para eventos com consumidores que você não coordena, `FULL_TRANSITIVE`, e a ordem deixa de importar.
+
+### Teste de contrato: o que o registro não vê
+
+Teste de contrato guiado pelo consumidor (*consumer-driven contract testing*) inverte a pergunta. Em vez de o produtor declarar o esquema e o registro conferir a forma, cada consumidor escreve o que espera da mensagem: quais campos usa, com que tipos, às vezes com que valores. O produtor roda essas expectativas no CI dele. O [Pact](https://docs.pact.io/getting_started/how_pact_works), a ferramenta mais conhecida, tem um modo para mensagens que abstrai o broker (Kafka, SQS, SNS, Kinesis, RabbitMQ) e testa só o conteúdo, e um comando, [`can-i-deploy`](https://docs.pact.io/pact_broker/can_i_deploy), que responde sim ou não à pergunta "esta versão é compatível com as versões que estão no ambiente?". É exatamente a pergunta da ordem de deploy, respondida por máquina.
+
+O que cada um pega:
+
+| | Registro de esquemas | Teste de contrato |
+|---|---|---|
+| Quem escreve | O produtor (o esquema) | Cada consumidor (o que usa) |
+| O que confere | Forma de duas versões, num modo | O que cada consumidor real lê, contra o produtor real |
+| Pega a remoção de `couponCode`? | Só se o modo proibir | Sim, se Fidelidade declarou que usa o campo |
+| Pega `totalCents` virando reais? | Não | Só se o consumidor testou valores |
+| Pega ordem de deploy? | Não | Sim, com `can-i-deploy` |
+| Funciona com consumidor desconhecido? | Sim, protege todos pelo modo | Não: quem não escreveu contrato não está protegido |
+| Peso de operação | Um serviço no caminho de leitura | Um broker de contratos fora do caminho de produção, e disciplina de cada time |
+
+Os dois não competem. O registro protege todo mundo de um jeito grosseiro, inclusive quem você não conhece; o teste de contrato protege com precisão quem se deu ao trabalho de declarar. Na minha leitura, o teste de contrato paga bem nos poucos consumidores críticos de um evento (o que dá pontos, o que cobra, o que emite nota) e não escala como única proteção de um evento com vinte assinantes, porque o vigésimo primeiro nunca vai escrever o contrato dele.
+
+## Quando usar e quando evitar
+
+**Use um registro** quando as mensagens são binárias (Avro sempre; Protobuf quando o consumidor não tem o arquivo `.proto` compilado), quando os consumidores são de outros times e você não os conhece todos, e quando o log guarda o passado por tempo suficiente para que versões antigas sejam relidas. Kafka com Avro sem registro é quase uma contradição: alguém vai ter de distribuir o esquema do escritor de outro jeito.
+
+**Use só o repositório e o CI** quando os esquemas são poucos, os produtores e consumidores estão em poucos times, e o formato não exige o esquema do escritor em tempo de execução (JSON, ou Protobuf com o código gerado distribuído como biblioteca). A Loggi, num [texto de 2023](https://www.confluent.io/blog/building-an-event-driven-archtecture-that-cuts-costs-and-operational-burden/) sobre sua arquitetura de eventos, descreve parte desse arranjo: as definições em Protobuf de produtores e consumidores moram num repositório compartilhado. O texto não fala de registro nem de verificação de compatibilidade, então não sei como eles conferem as mudanças; o arranjo em si é um ponto de partida legítimo.
+
+**Evite** o registro como substituto de conversa sobre significado, e evite deixar o modo em `NONE` por conveniência (ver abaixo): mudança que só passa em `NONE` é incompatível, e o caminho é o do próximo artigo.
+
+## Como falha em produção
+
+**A ordem invertida.** A terça-feira da loja: modo `BACKWARD`, produtor primeiro, consumidor antigo quebrado. O agravante: reverter o produtor não tira do tópico as mensagens já escritas. O consumidor precisa subir a versão nova, ou pular as mensagens, ou lê-las com o esquema certo. Rollback de esquema, num log, não existe.
+
+**A releitura que encontra o passado.** Um consumidor novo começa do início do tópico, ou um reprocessamento volta trinta dias, e encontra uma versão que o modo não transitivo nunca comparou com a atual. Costuma aparecer no pior momento: durante a recuperação de outro incidente.
+
+**O auto-registro em produção.** Além do contrato que muda sem pull request, na Glue cada versão registrada por descuido consome um limite rígido de 10 mil por região por conta.
+
+**O `NONE` que ficou.** Alguém desligou a checagem para passar uma mudança de JSON Schema no modelo aberto e esqueceu de religar. Seis meses depois, uma remoção sem padrão passa sem aviso.
+
+**O que já apareceu e não dispara alerta.** O zero silencioso e o número reaproveitado do Protobuf, a perda do `_schemas` e os formatos que não se misturam estão nas seções acima. O que muda em produção é que nenhum deles dispara alerta: aparecem em reconciliação, auditoria ou reclamação.
+
+**O registro no caminho da leitura.** O consumidor que encontra um identificador que não tem em cache precisa do registro para ler. Um registro fora do ar, ou mal dimensionado para o pico de consumidores começando juntos depois de um deploy, vira indisponibilidade de leitura. Na Confluent Cloud, a página de pacotes registra um limite de 75 leituras e 25 escritas por segundo na API do registro, que vale a pena conhecer antes de cem pods subirem ao mesmo tempo.
+
+## Do tamanho do seu problema
+
+Os mesmos números de escala da série: a loja com cerca de 100 eventos por segundo, quatro consumidores, umas poucas dezenas de tipos de evento. Preços de dezembro de 2026.
+
+**A opção mais simples que resolve.** Esquemas no repositório do time dono, com o dono de cada tipo escrito ao lado, e verificação no CI contra o ramo principal: `buf breaking` para Protobuf, `test-local-compatibility` para Avro e JSON Schema, leitor tolerante em todo consumidor e a regra de declarar antes de publicar. Custo de infraestrutura: zero. Custo de gente: escrever o pipeline uma vez e manter a disciplina de revisar a ordem de deploy em cada mudança que não é `FULL`. Funciona bem com JSON no SNS com SQS ou no EventBridge, e com Protobuf distribuído como biblioteca.
+
+**O registro gerenciado de graça.** Se você está na AWS com MSK ou Kinesis, a Glue não cobra pelo registro; você paga o streaming que já paga. Na Confluent Cloud, o pacote Essentials do [Stream Governance](https://docs.confluent.io/cloud/current/stream-governance/packages.html) inclui 100 esquemas sem custo base, com SLA (o compromisso de disponibilidade) de 99,5%; acima disso, cada esquema é cobrado por hora, a um valor que a página não publica (e confira como versões contam nesse total antes de planejar). Para a loja, com algumas dezenas de tipos, cabe.
+
+**A opção de escala.** O pacote Advanced da Confluent Cloud começa em US$ 1 por hora, cerca de US$ 730 por mês, com até 20 mil esquemas, SLA de 99,99% e as regras de contrato de dados (validações e transformações declaradas junto do esquema). Autogerenciado, o registro da Confluent é leve: a documentação de produção diz que 1 GB de memória basta para cerca de 10 mil esquemas e que o uso de CPU é baixo. Duas instâncias `m7g.large` no EC2, a US$ 0,0816 por hora cada (lista pública da AWS de 11 de dezembro de 2026, Norte da Virgínia, o mesmo preço usado na [parte 1 sobre Kafka](/blog/kafka-parte-1-log-e-consumer-groups/)), dão perto de US$ 120 por mês, e são exagero para o volume. O custo de verdade é o mesmo de todo componente autogerenciado: backup do `_schemas`, atualização, monitoração, e alguém que saiba o que fazer quando o primário não se elege. O Apicurio soma a isso um PostgreSQL.
+
+**Teste de contrato** custa o broker de contratos (um serviço a mais, ou a versão gerenciada, que não precificamos aqui) e, principalmente, o tempo de cada time consumidor escrevendo e mantendo as expectativas.
+
+**O sinal de troca.** Do repositório para um registro: o primeiro consumidor binário de outro time que não tem o esquema compilado; o primeiro incidente em que ninguém sabia quem consumia um evento; ou a primeira releitura de dados de mais de um mês. Do registro sozinho para registro mais teste de contrato: o primeiro incidente de significado, um campo com o mesmo nome e o mesmo tipo que mudou de sentido. E do gratuito para o pago: quando o SLA do registro passa a ser o SLA da leitura dos seus consumidores críticos.
+
+## Como decidir (visão staff)
+
+Nas entrevistas técnicas que conduzo, um padrão aparece mesmo em candidatos sênior e staff: desenhar para uma instância só, como se o sistema inteiro mudasse de versão ao mesmo tempo. Compatibilidade de esquema é esse mesmo erro no mundo dos contratos. Não existe o momento em que todo mundo está na versão nova. Existe uma janela, que num log com retenção dura dias ou anos, em que várias versões convivem, e a pergunta do staff é o que acontece dentro dela.
+
+Numa revisão de desenho, eu faria quatro perguntas para cada tipo de mensagem.
+
+1. **Quem sobe primeiro, de verdade?** Não "quem deveria", mas quem, na prática, faz deploy quando quer. Se é o produtor e os consumidores são de outros times, o modo precisa proteger os consumidores antigos: `FORWARD` no mínimo, `FULL` se houver releitura.
+2. **Até onde alguém relê?** Se a resposta é "além do último deploy", e num log quase sempre é, o modo é transitivo.
+3. **Quem é dono do formato?** Comando, com receptor dono do contrato e conhecido, aceita `BACKWARD_TRANSITIVE`, e o receptor sobe primeiro. Fluxo interno de um time só, com Kafka Streams, precisa de pelo menos `BACKWARD`. Evento publicado a vários times, num log que alguém relê, pede `FULL_TRANSITIVE`, com duas ressalvas de formato. Em JSON Schema, a política `STRICT` recusa campo opcional novo em `FULL` nos dois modelos de conteúdo: use `LENIENT` com a disciplina da Zalando, ou `FORWARD_TRANSITIVE` com a releitura conferida no CI. Em Protobuf, a Confluent recomenda `BACKWARD_TRANSITIVE`, porque acrescentar um tipo de mensagem ao arquivo não é compatível para frente; na minha leitura, quem quiser `FULL_TRANSITIVE` paga com a regra de não acrescentar tipos a um arquivo já registrado.
+4. **O que o registro não vai ver, e quem escreveu a política?** Significado, unidade, número reaproveitado, padrão silencioso: para os consumidores críticos, teste de contrato; para todos, a regra de que significado novo pede nome novo. E o modo precisa ser política escrita da empresa, não configuração herdada do padrão do produto. A Zalando chega a exigir isso: a regra 245 das diretrizes pede que o dono de cada tipo de evento escolha com cuidado o modo de compatibilidade, porque é ele que permite evoluir o esquema sem quebrar consumidores sem querer.
+
+E quando a mudança não cabe em nenhum modo, quando o fato mudou de forma de verdade, a resposta não é desligar a checagem. É versionar: tipo novo, convivência, migração dos consumidores e a data em que o antigo morre. É o assunto do próximo artigo da série, "Versionar eventos e comandos".
+
+## Para aprofundar
+
+- [Schema Evolution and Compatibility](https://docs.confluent.io/platform/current/schema-registry/fundamentals/schema-evolution.html), Confluent. Os modos, a ordem de deploy de cada um e as tabelas de mudanças por formato, inclusive o modelo aberto e fechado do JSON Schema.
+- [Best Practices for Confluent Schema Registry](https://www.confluent.io/blog/best-practices-for-confluent-schema-registry/), Robert Yokota (Confluent, 2024). Auto-registro, normalização, estratégias de nome e o contorno do modelo aberto.
+- [AWS Glue Schema registry](https://docs.aws.amazon.com/glue/latest/dg/schema-registry.html), AWS. Os oito modos com exemplos por formato e os limites rígidos.
+- [Apache Avro Specification](https://avro.apache.org/docs/1.12.0/specification/), seção de resolução de esquema. Curta, e explica por que o padrão decide tudo.
+- [Language Guide (proto3)](https://protobuf.dev/programming-guides/proto3/), Google. As regras de atualização de mensagem, `reserved` e valores padrão.
+- [Breaking change detection](https://buf.build/docs/breaking/), Buf. Os quatro níveis de rigor e como rodar contra o Git.
+- [More Than Just a Schema Store](https://engineeringblog.yelp.com/2016/08/more-than-just-a-schema-store.html), Chia-Chi Lin (Yelp, 2016). Um registro com regras de significado e governança além da estrutura.
+- [Zalando RESTful API Guidelines](https://opensource.zalando.com/restful-api-guidelines/), regras 209, 210 e 245. A política mais clara que conheço para evoluir esquemas JSON de eventos.
+- [How Pact works](https://docs.pact.io/getting_started/how_pact_works), Pact. Teste de contrato guiado pelo consumidor, inclusive para mensagens.
