@@ -1,0 +1,311 @@
+---
+title: 'Lock distribuído com Redis: eficiência ou correção?'
+description: 'Por que todo lock com prazo de validade pode ter dois donos, o que o fencing token resolve, o que o debate sobre o Redlock ainda ensina e onde a garantia de verdade precisa morar.'
+date: 2026-12-11
+tags: ['Redis', 'Sistemas Distribuídos', 'Concorrência']
+series: redis-sistemas-distribuidos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um serviço com seis pods (cópias do serviço rodando no Kubernetes) e um job agendado que, uma vez por noite, recalcula o saldo de pontos de fidelidade de cada cliente e grava o resultado. Ninguém quer seis cálculos ao mesmo tempo, então alguém coloca um lock no Redis: quem conseguir criar a chave roda, os outros desistem. Funciona por meses. Numa noite, o pod que pegou o lock fica parado quarenta segundos numa coleta de lixo da JVM, o prazo do lock vence, outro pod pega o lock, faz o cálculo e grava. O primeiro acorda, termina o cálculo que começou com dados antigos e grava por cima. Nenhum erro no log. Os dois pods seguiram o protocolo à risca.
+
+Esse exemplo é hipotético, mas o mecanismo não é: é a linha do tempo que Martin Kleppmann desenhou em 2016 e que, uma década depois, continua sendo a melhor forma de entender lock distribuído. A tese deste artigo é uma só: **um lock com prazo de validade, em qualquer ferramenta, só garante exclusão enquanto o dono for rápido.** Para evitar trabalho repetido, isso basta, e um Redis só resolve. Para proteger a correção dos dados, a garantia precisa morar no recurso que você está protegendo, e o lock passa a ser uma otimização.
+
+## A pergunta que decide tudo
+
+Antes de qualquer comando, Kleppmann faz a pergunta que organiza o resto, no texto [How to do distributed locking](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html): para que serve o seu lock? Ele separa dois usos.
+
+O primeiro é **eficiência**: "Taking a lock saves you from unnecessarily doing the same work twice" (pegar o lock poupa você de fazer o mesmo trabalho duas vezes sem necessidade). Se o lock falhar e dois processos rodarem juntos, o custo é um pouco mais de CPU, um e-mail repetido, um relatório gerado duas vezes. Chato, não grave.
+
+O segundo é **correção**: "Taking a lock prevents concurrent processes from stepping on each others' toes and messing up the state of your system" (pegar o lock impede que processos concorrentes pisem uns nos outros e baguncem o estado do sistema). Se o lock falhar, o dado fica errado: saldo sobrescrito, arquivo corrompido, cobrança em dobro.
+
+O teste prático cabe numa frase: **se dois processos rodarem isso ao mesmo tempo, o que acontece?** Se a resposta é "gastamos o dobro", o lock é de eficiência. Se a resposta é "o dado fica errado", é de correção, e tudo o que vem a seguir muda.
+
+| | Lock de eficiência | Lock de correção |
+|---|---|---|
+| Exemplo | Reconstruir um cache, gerar um relatório, enviar um lembrete | Atualizar saldo, gravar arquivo compartilhado, reservar o último assento |
+| Se falhar | Trabalho duplicado | Dado errado ou dinheiro perdido |
+| Falha rara é aceitável? | Sim | Não |
+| O que basta | Um Redis só, com o padrão correto | Garantia no recurso protegido (fencing, versão, unicidade) |
+
+Errar a classificação custa caro nos dois sentidos: lock de eficiência tratado como se fosse de correção, ou, pior, lock de correção tratado como se fosse de eficiência. O primeiro erro gasta dinheiro com infraestrutura que não protege nada; o segundo corrompe dado em silêncio.
+
+## O lock certo num Redis só
+
+Comece pelo que funciona, porque muita implementação na internet erra aqui antes de chegar ao problema difícil. A [documentação oficial do padrão](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/) descreve a aquisição num comando só:
+
+```text
+SET lock:points-recalc 7f3a9c... NX PX 30000
+```
+
+`NX` cria a chave só se ela não existir; `PX 30000` dá a ela um prazo de validade (TTL, *time to live*) de 30 segundos. Os dois juntos, num comando, são o ponto. A versão antiga, com `SETNX` seguido de `EXPIRE`, tem um buraco: se o processo morre entre os dois comandos, a chave fica sem prazo e o lock nunca mais é liberado.
+
+O valor não é decoração. Ele precisa ser único por cliente e por pedido de lock (a documentação sugere 20 bytes de `/dev/urandom`), porque é ele que permite liberar com segurança. Liberar com um `DEL` simples é um erro clássico: o cliente A pega o lock, demora mais que o prazo, o lock expira, o cliente B pega o lock, e A termina e apaga a chave, que agora é de B. Um terceiro cliente entra e B passa a ter companhia. A liberação correta apaga a chave só se o valor ainda for o seu. No Redis 8.4 isso virou um comando, o [`DELEX`](https://redis.io/docs/latest/commands/delex/):
+
+```text
+DELEX lock:points-recalc IFEQ 7f3a9c...
+```
+
+Antes do 8.4, e em muita base de código que você vai encontrar, o mesmo efeito vem de um script Lua, que o Redis executa de forma indivisível:
+
+```lua
+if redis.call("get", KEYS[1]) == ARGV[1] then
+  return redis.call("del", KEYS[1])
+else
+  return 0
+end
+```
+
+No Valkey (o fork do Redis mantido pela Linux Foundation), o equivalente é o [`DELIFEQ`](https://valkey.io/commands/delifeq/), disponível desde a versão 9.0. Se você usa um serviço gerenciado, confira a versão antes de trocar o script pelo comando.
+
+Esse é o lock que Kleppmann recomenda para eficiência: um nó, aquisição condicional, liberação que confere o dono, e a própria documentação admitindo que ele serve onde uma corrida de vez em quando é aceitável. Ela também avisa que pôr uma réplica para cobrir a queda do primário quebra a exclusão: a replicação é assíncrona, o primário pode cair depois de confirmar o lock ao cliente A e antes de enviar a chave à réplica, a réplica é promovida sem a chave e o cliente B pega o mesmo lock. Essa troca automática do primário caído por uma réplica tem nome, *failover*, e vai aparecer de novo.
+
+## Por que a expiração é obrigatória, e por que ela é o problema
+
+Sem prazo, o lock não tem como se recuperar de um dono que morreu. O pod é derrubado no meio do trabalho, a chave fica lá, e ninguém mais roda o job até alguém apagar a chave na mão. A documentação chama isso de propriedade de vivacidade (*liveness*): mais cedo ou mais tarde, deve ser possível pegar o lock de novo, mesmo que o dono tenha caído.
+
+Um lock com prazo tem nome próprio na literatura: *lease*, ou concessão por tempo. O servidor não empresta o recurso para sempre, empresta por 30 segundos. E aqui está o nó: o servidor não tem como distinguir um dono que morreu de um dono que está só lento. Para ele, os dois param de dar sinal. Quando o prazo vence, ele libera, e é isso que torna o lock vivo. É também isso que torna possível ter dois donos.
+
+O dono lento, por sua vez, não sabe que ficou lento. Um processo parado por uma coleta de lixo não percebe a pausa; ele simplesmente executa a próxima linha quando volta, e para ele nenhum tempo passou.
+
+Escolher o prazo, então, é escolher entre dois males. Prazo curto libera rápido quando o dono morre, mas expira no meio do trabalho de um dono saudável num dia ruim. Prazo longo dá folga ao trabalho, mas deixa o job parado por mais tempo quando o dono morre. A saída habitual é um prazo curto com renovação periódica: o Redisson, cliente Java bastante usado, renova sozinho com um "cão de guarda" (*watchdog*) cujo prazo padrão é de [30 segundos](https://redisson.pro/docs/data-and-services/locks-and-synchronizers/). Segundo a documentação, ele prolonga o lock enquanto a instância do Redisson que o segura estiver viva; se você informa o prazo ao pegar o lock (o `leaseTime`), o lock é liberado sozinho ao fim desse prazo, sem renovação. Renovar reduz a janela, mas não a fecha: se o processo inteiro para, a thread que renova também para.
+
+## A pausa que faz dois donos
+
+Siga a linha do tempo, passo a passo. É a mesma situação do pod que abriu o artigo.
+
+<StepDiagram
+  caption="A linha do tempo de Kleppmann (2016): um lock com prazo, uma pausa e dois donos. O último passo mostra o fencing token."
+  steps={[
+    { title: 'O cliente 1 pega o lock', text: 'SET NX PX com prazo de 30 segundos. O Redis guarda a chave e o cliente começa a trabalhar: lê os dados, calcula.' },
+    { title: 'O cliente 1 para', text: 'Uma coleta de lixo que congela o processo, memória que o sistema jogou para o disco (swap), uma CPU disputada, um pacote preso na rede. O cliente não percebe que parou.' },
+    { title: 'O prazo acaba', text: 'O Redis apaga a chave quando o TTL vence. Nada avisa o cliente 1: ele está parado, e mesmo que não estivesse, o Redis não tem como avisá-lo.' },
+    { title: 'O cliente 2 pega o lock e grava', text: 'Legitimamente. A chave não existe, o SET NX dá certo, o cliente 2 faz o trabalho e grava o resultado no armazenamento.' },
+    { title: 'O cliente 1 volta e grava', text: 'Ele retoma da linha seguinte, acreditando que ainda tem o lock, e grava um resultado calculado com dados velhos por cima do resultado do cliente 2. O armazenamento aceita.' },
+    { title: 'Com fencing token', text: 'Cada concessão do lock leva um número crescente: 33 para o cliente 1, 34 para o cliente 2. O armazenamento lembra o maior número que já viu e recusa a escrita com 33.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 300" role="img" aria-label="Linha do tempo com quatro faixas: Redis, cliente 1, cliente 2 e armazenamento. O cliente 1 pega o lock e entra numa pausa longa; o prazo do lock vence; o cliente 2 pega o lock e grava; o cliente 1 volta e grava por cima. No último passo, com fencing token, o armazenamento recusa a escrita do cliente 1 porque o número 33 é menor que o 34 já visto.">
+    <defs>
+      <marker id="dg-arrow-lock" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text" x="10" y="55">Redis</text>
+    <text class="dg-text" x="10" y="125">Cliente 1</text>
+    <text class="dg-text" x="10" y="195">Cliente 2</text>
+    <text class="dg-text" x="10" y="265">Banco</text>
+    <path class="dg-line dg-line--dashed" d="M110 50 L630 50" />
+    <path class="dg-line dg-line--dashed" d="M110 120 L630 120" />
+    <path class="dg-line dg-line--dashed" d="M110 190 L630 190" />
+    <path class="dg-line dg-line--dashed" d="M110 260 L630 260" />
+    <text class="dg-text dg-text--soft" x="630" y="290" text-anchor="end">tempo →</text>
+
+    <g data-from="1">
+      <rect class="dg-box dg-box--solid" x="140" y="42" width="150" height="16" rx="3" />
+      <path class="dg-line" d="M140 120 L140 60" marker-end="url(#dg-arrow-lock)" />
+      <text class="dg-text dg-text--soft" x="146" y="96">pega o lock</text>
+    </g>
+    <g data-from="2">
+      <rect class="dg-box dg-box--ghost" x="170" y="108" width="290" height="24" rx="4" />
+      <text class="dg-text dg-text--soft" x="315" y="125" text-anchor="middle">pausa (coleta de lixo, swap, rede)</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M290 36 L290 64" />
+      <text class="dg-text dg-text--soft" x="290" y="28" text-anchor="middle">TTL vence</text>
+    </g>
+    <g data-from="4">
+      <rect class="dg-box" x="320" y="42" width="200" height="16" rx="3" />
+      <path class="dg-line" d="M320 190 L320 60" marker-end="url(#dg-arrow-lock)" />
+      <text class="dg-text dg-text--soft" x="326" y="170">pega o lock</text>
+      <path class="dg-line" d="M370 190 L370 252" marker-end="url(#dg-arrow-lock)" />
+      <text class="dg-text dg-text--soft" x="376" y="230">grava</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line" d="M490 120 L490 252" marker-end="url(#dg-arrow-lock)" />
+      <text class="dg-text dg-text--soft" x="496" y="160">grava</text>
+    </g>
+    <g data-from="5" data-to="5">
+      <text class="dg-text" x="496" y="284">escrita velha aceita</text>
+    </g>
+    <g data-from="6">
+      <text class="dg-text dg-text--mono" x="146" y="80">token 33</text>
+      <text class="dg-text dg-text--mono" x="326" y="154">token 34</text>
+      <text class="dg-text" x="496" y="284">33 &lt; 34: recusada</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O passo 5 é o que importa. Nenhum componente falhou: o Redis expirou a chave como prometido, o cliente 2 pegou um lock livre, o armazenamento gravou o que recebeu. O defeito está na suposição de que "eu tenho o lock" continua verdadeira entre o momento em que você o pegou e o momento em que você age.
+
+Pausas assim não são teóricas. Kleppmann lista as causas: coletas de lixo que param o mundo e que já duraram minutos, faltas de página (o processo precisa de memória que foi para o disco), leitura lenta de disco em rede, CPU disputada, um `SIGSTOP`. E a rede: ele lembra um [incidente do GitHub](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html) em que pacotes ficaram retidos na rede por cerca de 90 segundos. Um pedido de escrita que sai do cliente antes do prazo e chega ao armazenamento depois tem o mesmo efeito de uma pausa. E ele aponta um caso real: "This bug is not theoretical: HBase used to have this problem" (o bug não é teórico: o HBase já teve esse problema).
+
+A primeira ideia de quase todo mundo é conferir o lock antes de gravar. Kleppmann responde direto: "You cannot fix this problem by inserting a check on the lock expiry just before writing back to storage". A pausa pode acontecer entre a conferência e a escrita. Você só empurrou a janela alguns microssegundos para a frente; ela continua lá.
+
+Há ainda o relógio. A documentação do Redis avisa, na seção de ressalvas da [página do padrão](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/), que o Redis não usa relógio monotônico (um relógio que só anda para a frente, imune a ajustes) para expirar chaves. Se alguém ajusta a hora do servidor, ou o NTP (o protocolo que sincroniza relógios pela rede) dá um salto, chaves podem vencer antes da hora, e o lock passa a ter dois donos sem pausa nenhuma.
+
+## Fencing token: a garantia muda de lugar
+
+A solução de Kleppmann é o *fencing token*, algo como "ficha de barreira": um número que cresce a cada vez que o lock é concedido. O cliente 1 recebe 33, o cliente 2 recebe 34. Cada escrita no armazenamento leva o número junto, e o armazenamento guarda o maior número que já aceitou e recusa qualquer escrita com número menor. Quando o cliente 1 acorda e tenta gravar com 33, o armazenamento já viu 34 e diz não.
+
+Repare no que mudou. O lock continua podendo ter dois donos; isso não tem conserto. Quem impede o estrago é o recurso, que passou a saber qual dono é o mais recente. A garantia saiu do lock e foi para o recurso protegido.
+
+E isso cobra três coisas que o "coloca um lock no Redis" esconde.
+
+**O recurso precisa cooperar.** Ele tem que guardar o último token e conferir de forma indivisível, junto com a escrita. Num banco relacional, isso é uma condição no `UPDATE`:
+
+```sql
+UPDATE points_balance
+   SET points = :new_points,
+       last_token = :token
+ WHERE customer_id = :customer_id
+   AND last_token < :token;
+-- 0 linhas afetadas: alguém com token maior já passou por aqui. Aborte.
+```
+
+Num armazenamento de objetos, numa API de terceiro, num sistema legado, essa conferência pode simplesmente não existir. Um gateway de pagamento não sabe o que é o seu token 34. Ali, a defesa é outra: a chave de idempotência que o próprio gateway oferece (um identificador que faz o gateway tratar um pedido repetido como o mesmo, sem cobrar duas vezes), que é a forma como esse recurso coopera.
+
+**O token precisa ser gerado por quem concede o lock, de forma que nunca repita.** O padrão `SET NX PX` não gera número nenhum; o valor aleatório serve para liberar, não para ordenar. Kleppmann aponta essa ausência no Redlock e acha provável que gerar números crescentes com tolerância a falhas exija um algoritmo de consenso (protocolos em que vários servidores combinam um valor único, mesmo com falhas). Bibliotecas como o Redisson oferecem um [`RFencedLock`](https://redisson.pro/docs/data-and-services/locks-and-synchronizers/), que devolve um token crescente a cada aquisição e que, segundo a documentação, precisa ser conferido pelo serviço protegido. Uma observação minha, que vale testar no seu ambiente: se esse contador mora num primário Redis com réplica assíncrona, um failover pode perder os últimos incrementos, e a réplica promovida pode entregar de novo um número que já foi entregue. O token que nunca repete depende de um contador que nunca perde escrita.
+
+**Todo caminho de escrita precisa passar pelo token.** Um script de correção manual, um segundo serviço, um job antigo que grava direto: qualquer escrita sem token fura a barreira. Por isso Kleppmann termina pedindo "please enforce use of fencing tokens on all resource accesses under the lock" (por favor, exija fencing tokens em todo acesso ao recurso feito sob o lock).
+
+Agora a pergunta incômoda: se o recurso consegue conferir um token de forma atômica, você ainda precisa do lock? Para correção, não. O lock vira otimização: evita que dois processos façam o cálculo inteiro para um deles ser recusado no fim. É exatamente o lock de eficiência, agora com uma rede de proteção embaixo.
+
+## Redlock e o debate de 2016
+
+O Redlock é a proposta da própria documentação do Redis para um lock que sobreviva à queda de um nó sem depender de réplica. O algoritmo usa N primários independentes, sem replicação entre eles (a documentação usa N = 5):
+
+1. O cliente lê a hora atual.
+2. Tenta o mesmo `SET NX PX`, com a mesma chave e o mesmo valor aleatório, nos cinco, em paralelo, com um tempo limite curto em cada um (de 5 a 50 milissegundos para um prazo de 10 segundos, no exemplo da documentação).
+3. Mede quanto tempo levou. Só considera o lock seu se conseguiu na maioria (3 de 5) e se o tempo gasto é menor que o prazo.
+4. A validade que sobra é o prazo inicial menos o tempo gasto, menos uma folga para a diferença de ritmo entre relógios.
+5. Se falhou, libera em todos, inclusive nos que acha que não pegou.
+
+Para sobreviver a reinícios, a documentação pede `fsync` a cada escrita (forçar a gravação no disco antes de responder) ou o "reinício atrasado": um nó que caiu só volta depois de um pouco mais que o maior prazo em uso, para não participar de nenhum lock que estava ativo.
+
+### O que Kleppmann argumentou
+
+A crítica tem duas camadas. A primeira já apareceu: o Redlock não gera fencing token, então não protege o recurso contra o dono pausado. Nenhum algoritmo de lock resolve essa parte sozinho.
+
+A segunda é sobre o próprio algoritmo. A segurança do Redlock depende de suposições de tempo: atraso de rede limitado, pausas limitadas, erro de relógio limitado. Ele mostra dois cenários com cinco nós, A a E. No primeiro, o cliente 1 pega o lock em A, B e C (D e E inacessíveis); o relógio de C salta para a frente e a chave vence; o cliente 2 pega o lock em C, D e E. Os dois têm maioria. No segundo, o cliente 1 manda os pedidos aos cinco nós e entra numa pausa enquanto as respostas viajam; as chaves vencem em todos; o cliente 2 pega o lock; o cliente 1 acorda, lê as respostas que estavam paradas no buffer do sistema operacional e também acredita ter o lock.
+
+Os algoritmos de consenso usados em sistemas como ZooKeeper e etcd (Paxos, Raft, Zab) são desenhados para que a segurança não dependa de tempo: relógio serve só para decidir quando desconfiar de uma falha. A conclusão dele é que o Redlock é "neither fish nor fowl" (nem carne nem peixe): pesado e caro demais para lock de eficiência, inseguro para lock de correção.
+
+### O que antirez respondeu
+
+Salvatore Sanfilippo, o antirez, criador do Redis e do Redlock, respondeu em [Is Redlock safe?](http://antirez.com/news/101), e a resposta merece ser lida com a mesma atenção.
+
+Sobre o fencing token, ele faz duas observações afiadas. Primeiro, se o armazenamento consegue aceitar uma escrita só quando o token é maior que todos os anteriores, esse armazenamento já é linearizável (oferece uma ordem única e consistente para todas as operações), e você poderia coordenar ali mesmo. Segundo, quando a exclusão mútua falha, nas palavras dele, "you already lost" (você já perdeu); se existe outro jeito de resolver a corrida, talvez nem precisasse de um lock forte. Como alternativa ao token crescente, propõe usar o próprio valor aleatório do lock num esquema de *check-and-set* (conferir e gravar): o cliente marca o recurso com o seu valor ao começar e só grava no fim se a marca ainda for a sua. Lembra ainda que muitos recursos protegidos por lock não são transacionais (uma API externa, um objeto físico), e ali nenhum token pode ser conferido.
+
+Sobre o tempo, ele contesta o modelo. O Redlock não precisa de relógios sincronizados, só de que os processos contem o tempo num ritmo parecido, com erro pequeno em relação ao prazo. Pausas e atrasos durante a aquisição são cobertos pela segunda leitura do relógio no passo 3. O que sobra é o atraso depois dessa leitura, e esse, diz ele, é comum a todo lock que se libera sozinho, não só ao Redlock. Sobre os saltos de relógio, argumenta que dá para evitá-los na operação (ninguém mexe na hora à mão, o NTP ajusta devagar). E concede o ponto: "I think Martin is right that Redis and Redlock implementations should switch to the monotonic time API". No fim, mantém que não vê outros pontos que afetem a segurança e convida testes com o Jepsen.
+
+### A minha leitura
+
+Os dois estão certos em partes diferentes, e o tempo arbitrou boa parte do debate. A página oficial do Redis hoje tem uma ressalva sobre consistência que pede para implementar fencing tokens, "especially important for processes that can take significant time and applies to any distributed locking system" (especialmente importante para processos que podem demorar bastante, e vale para qualquer sistema de lock distribuído), e admite que o Redis não usa relógio monotônico para o TTL. Ou seja, as duas recomendações práticas de Kleppmann estão na documentação do próprio Redis.
+
+O ponto mais forte de antirez é, para mim, o mais útil para quem decide: se o recurso consegue conferir token ou fazer check-and-set, é ali que mora a garantia, e o lock fica secundário. Isso não salva o Redlock; reforça a tese de que a correção mora no recurso. E o ponto de que o atraso depois da aquisição atinge todo lock com prazo é verdade, e é justamente por isso que nenhum lock com prazo, sozinho, serve para correção.
+
+O que o Redlock compra, então, é disponibilidade: o lock continua funcionando com um ou dois nós fora. Para eficiência, isso raramente vale cinco primários independentes; um Redis que cai de vez em quando só faz o job rodar em dobro ou atrasar. Para correção, você vai precisar do token de qualquer jeito, e o token precisa de uma fonte que não repete. Sobra um nicho estreito.
+
+## Não é um problema do Redis
+
+Seria confortável concluir "troque o Redis pelo etcd e pronto". Em janeiro de 2020, o Jepsen (o projeto de Kyle Kingsbury que testa bancos e sistemas distribuídos sob falhas) publicou a [análise do etcd 3.4.3](https://jepsen.io/analyses/etcd-3.4.3), um armazenamento de chave e valor com consenso Raft, o mesmo que guarda o estado do Kubernetes. A conclusão sobre locks: "etcd locks (like all distributed locks) do not provide mutual exclusion" (os locks do etcd, como todos os locks distribuídos, não garantem exclusão mútua). Com prazos de dois segundos, cinco processos concorrentes e pausas de processo a cada cinco segundos, o teste perdeu cerca de 18% das atualizações confirmadas num conjunto protegido por lock. A recomendação foi a mesma de 2016: o recurso compartilhado deve receber um fencing token crescente, por exemplo a revisão do etcd associada à chave do lock.
+
+O consenso resolve uma parte real: a concessão do lock e a numeração do token não se perdem num failover, e o relógio não decide quem tem o lock. O que o consenso não resolve é o dono pausado. Isso nenhum serviço de lock resolve, porque o problema está entre o cliente e o recurso, fora do serviço.
+
+## Alternativas para correção
+
+Se o lock é de correção, a pergunta muda de "qual lock" para "onde a garantia mora". Em ordem do mais simples para o mais caro.
+
+**Nenhum lock: deixe o banco recusar.** Muita coisa que vira lock é, na verdade, "só pode existir um". Uma restrição de unicidade resolve sem prazo nem dono:
+
+```sql
+INSERT INTO job_run (job_name, run_date, status)
+VALUES ('points-recalc', '2026-12-10', 'running')
+ON CONFLICT (job_name, run_date) DO NOTHING;
+-- 1 linha: você roda. 0 linhas: alguém já reivindicou a execução desse dia.
+```
+
+O cuidado é que essa reivindicação não expira: se o processo morre, alguém precisa olhar a linha `running` velha e decidir. Para atualização concorrente do mesmo registro, a versão do registro faz o papel do token, o chamado controle otimista:
+
+```sql
+UPDATE account
+   SET balance = :new_balance, version = version + 1
+ WHERE id = :id AND version = :version_read;
+-- 0 linhas: alguém mudou a conta depois da sua leitura. Releia e tente de novo.
+```
+
+**O lock dentro do mesmo banco dos dados.** No PostgreSQL, `SELECT ... FOR UPDATE` trava as linhas lidas até o fim da transação, e [a documentação](https://www.postgresql.org/docs/current/explicit-locking.html) é explícita: os locks de linha são liberados no fim da transação. Para travar algo que não é uma linha (um job, um cliente inteiro), há os *advisory locks*, locks com significado definido pela aplicação. O de transação, `pg_advisory_xact_lock(key)`, é liberado sozinho no commit ou no rollback.
+
+A vantagem aqui não é o lock ser melhor; é que lock e dado compartilham o destino. Se a conexão cai ou o processo some, o banco libera o lock e desfaz a transação junto: a escrita do dono "morto" não fica. O dono pausado que volta encontra a transação abortada. Isso vale para as escritas feitas dentro daquela transação, naquele banco. Se o trabalho sob o lock grava num bucket ou chama uma API, você está de volta ao problema da pausa.
+
+Duas armadilhas de operação. O advisory lock de sessão (o que dura até você liberar ou a conexão fechar) não combina com pool de conexões em modo de transação: a [tabela de recursos do PgBouncer](https://www.pgbouncer.org/features.html) marca esse uso como "Never" (nunca suportado) nesse modo, porque a sua sessão lógica não é a mesma conexão do servidor. Além disso, o lock de sessão só é liberado quando o banco percebe que a conexão caiu, o que pode demorar se o keepalive TCP (a sondagem periódica que detecta conexão morta) estiver frouxo. E advisory locks ocupam a mesma memória compartilhada dos locks normais, com limite na casa das dezenas a centenas de milhares por servidor, segundo a documentação.
+
+**Um serviço de coordenação com consenso.** ZooKeeper ou etcd, quando a coordenação atravessa vários sistemas e não existe um banco comum. O ganho é o token que não repete: Kleppmann sugere o `zxid` (o número de ordem de cada alteração no ZooKeeper) ou a versão do znode (o nó de dados dele) (de preferência com a receita de lock pronta da biblioteca Curator), e o Jepsen sugere a revisão da chave no etcd. O custo é operar um cluster de consenso de três ou cinco nós, e o recurso ainda precisa conferir o token.
+
+## Como falha em produção
+
+Junte o que veio até aqui com o que a documentação avisa, e a lista de falhas reais fica concreta:
+
+- **Prazo menor que o pior caso do trabalho.** O TTL foi escolhido olhando a duração típica. O p99 (o tempo abaixo do qual ficam 99% das execuções) ou um dia com banco lento passa do prazo, e o lock vence com o trabalho em andamento. Meça a duração do trabalho sob o lock e alerte quando ela se aproximar do TTL.
+- **Liberação com `DEL`.** Apaga o lock de outro dono depois de uma expiração. Use `DELEX ... IFEQ`, `DELIFEQ` ou o script.
+- **Renovação que esconde travamento.** Com um *watchdog* numa thread separada, um processo que trava numa espera eterna (um *deadlock* na thread de trabalho, uma chamada sem timeout) continua renovando o lock indefinidamente. Ninguém mais roda o job, e o lock parece saudável. A renovação deveria depender de progresso real, não só de o processo estar vivo. (Análise minha, a partir de como o watchdog funciona.)
+- **Failover com réplica.** O cenário que a própria documentação descreve: o lock confirmado ao cliente A não chega à réplica, que é promovida, e o cliente B pega o mesmo lock.
+- **Lock num Redis de cache.** Chaves de lock sempre têm TTL, então as políticas de despejo `volatile-*`, que só removem chaves com prazo, as tratam como candidatas quando a memória enche, e a `volatile-ttl` remove primeiro as que estão mais perto de vencer (segundo a [documentação de eviction](https://redis.io/docs/latest/develop/reference/eviction/)). As políticas `allkeys-*` (por exemplo `allkeys-lru`, a mais comum em cache) removem qualquer chave, então o lock também entra no sorteio. Um lock pode sumir antes do prazo por falta de memória. Lock e cache em instâncias separadas, ou pelo menos memória com folga e alerta de despejo. (A conclusão sobre locks é minha.)
+- **Tempestade de novas tentativas.** Quem não pegou o lock tenta de novo em intervalo fixo, todos ao mesmo tempo. A documentação pede atraso aleatório entre tentativas.
+- **Redis fora do ar sem decisão tomada.** O Redis caiu: o job não roda (falha fechada) ou roda sem lock (falha aberta)? Para lock de eficiência, rodar em dobro de vez em quando pode ser melhor que não rodar. Para correção, a resposta está no recurso, não no Redis.
+
+Se o lock protege o processo que mantém um estoque compartilhado, como o mantenedor do [buffer de IDs](/blog/redis-buffer-de-ids/), vale a mesma lógica: o lock evita dois mantenedores na maior parte do tempo, e a reserva atômica na fonte de verdade é o que transforma dois mantenedores simultâneos em sobra, e não em duplicata. É o fencing daquele desenho.
+
+## Do tamanho do seu problema
+
+**O mais simples: talvez nem precise de lock distribuído.** Se só um processo pode fazer a coisa, rode um processo só (um job agendado com uma réplica, sem paralelismo). Se o problema é "só pode existir um", uma restrição de unicidade no banco que você já tem. Se é atualização concorrente, controle otimista com versão. Custo adicional de infraestrutura: zero.
+
+**Lock de eficiência: um Redis só, ou o banco.** `SET NX PX` com liberação que confere o dono, num Redis que você já opera. Se não opera Redis, um advisory lock do PostgreSQL faz o mesmo papel sem peça nova. Se precisar de um Redis gerenciado só para isso, o menor porte já sobra: a `cache.t4g.small` do ElastiCache custa US$ 0,032 por hora com Redis OSS e US$ 0,0256 com Valkey, sob demanda, em US East (N. Virginia), na [lista de preços oficial da AWS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/us-east-1/index.json) de dezembro de 2026: cerca de US$ 23 por mês com Redis OSS, sem réplica. Confira a tabela do seu provedor e região na data da decisão.
+
+**Lock de correção que atravessa sistemas: consenso mais fencing.** Um cluster etcd ou ZooKeeper de três nós. Em máquina, é barato: três `t4g.small` do EC2 a cerca de US$ 0,017 por hora cada, em US East (N. Virginia), em dezembro de 2026, dão perto de US$ 37 por mês; trate como ordem de grandeza. O custo real é de gente: alguém que entenda quórum (a maioria de nós que precisa concordar), backup, atualização e o que fazer quando o cluster perde a maioria. E o trabalho de fazer cada recurso protegido conferir o token.
+
+**Redlock.** Cinco primários independentes, idealmente em máquinas que falham de forma independente, com `fsync` a cada escrita ou reinício atrasado. No mesmo porte e na mesma tabela, são 5 × US$ 23,36 ≈ US$ 117 por mês, cinco vezes o lock de um nó, mais o custo de operar cinco instâncias independentes. E, para correção, ainda precisa de fencing. Eu só consideraria com um requisito explícito de disponibilidade do lock que um Redis só não atende e que o banco não pode cobrir. Antes de aceitar esse requisito, eu pediria para vê-lo escrito, com o custo de o lock ficar fora do ar por alguns minutos.
+
+Sinais de troca:
+
+- Do "sem lock" para o lock de eficiência: o trabalho duplicado passa a custar algo mensurável (CPU, chamadas pagas a terceiros, e-mails repetidos que geram reclamação).
+- Do lock de eficiência para a garantia no recurso: alguém responde "o dado fica errado" à pergunta "e se dois rodarem juntos?". Nesse momento, o próximo passo não é um lock mais forte, é o token, a versão ou a unicidade no recurso.
+- Para um serviço de consenso: a coordenação precisa atravessar sistemas sem um banco comum, e o token precisa sobreviver a falhas.
+
+## Quando usar e quando evitar
+
+Use lock distribuído no Redis quando:
+
+- O lock é de eficiência: evitar trabalho repetido, reduzir carga, desduplicar um job agendado.
+- Você aceita, por escrito, que numa pausa longa, num failover ou num despejo de memória dois processos rodem juntos.
+- O lock é uma otimização em cima de uma garantia que mora no recurso (versão, token, unicidade).
+
+Evite quando:
+
+- A única coisa que impede dado errado é o lock. Lock com prazo nenhum, em ferramenta nenhuma, serve como única barreira.
+- O recurso protegido mora no mesmo banco transacional que você já tem. O lock do banco compartilha o destino com os dados; o do Redis, não.
+- Você está pensando em Redlock para "ter mais segurança". Ele compra disponibilidade do lock, não correção.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho, a primeira pergunta que eu faria não é sobre Redis: "se dois processos rodarem isso ao mesmo tempo, o que acontece com o negócio?". A resposta classifica o lock, e a classificação decide o resto. Nas entrevistas técnicas que conduzo, a maior parte das falhas vem de não focar no problema real; aqui, isso tem uma forma concreta: pular essa pergunta e ir direto para a ferramenta.
+
+A segunda é sobre o tempo: "qual é o prazo do lock, e qual é o p99 do trabalho que ele protege?". Se ninguém sabe o p99, ninguém sabe quando o lock vai vencer no meio do trabalho. E eu pediria uma métrica para isso: quantas vezes o trabalho terminou depois de o lock ter vencido. Esse número é o seu alarme de dois donos; sem ele, a primeira notícia é o dado errado.
+
+A terceira, se o lock for de correção: "quem recusa a escrita velha?". Se a resposta é "ninguém, o lock impede", o desenho depende de pausas não acontecerem. Se a resposta é "o banco, pela versão" ou "o recurso, pelo token", o desenho aguenta o dia em que o lock falhar, e esse dia vem. Vale perguntar também de onde vem o token e se ele sobrevive a um failover.
+
+A quarta é sobre a dependência: "o que acontece quando o Redis do lock cai?". Falhar aberto ou fechado é decisão de produto, e precisa estar escrita antes do incidente, não decidida durante.
+
+Por último, uma provocação para o time: antes de adicionar o lock, veja se o problema some com um processo só, uma restrição de unicidade ou um `UPDATE ... WHERE versao = ?`. O melhor lock distribuído é o que você não precisou criar, e o segundo melhor é o que, quando falha, só custa um pouco de CPU.
+
+## Para aprofundar
+
+- [How to do distributed locking](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html), Martin Kleppmann, 2016. A pergunta eficiência ou correção, a linha do tempo da pausa e o fencing token. O assunto é aprofundado nos capítulos 8 e 9 do livro dele, *Designing Data-Intensive Applications*.
+- [Is Redlock safe?](http://antirez.com/news/101), Salvatore Sanfilippo, 2016. A resposta, com o modelo de tempo do Redlock e a alternativa de check-and-set.
+- [Distributed Locks with Redis](https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/), documentação do Redis. O padrão de um nó, o Redlock e a ressalva sobre fencing e relógio.
+- [Jepsen: etcd 3.4.3](https://jepsen.io/analyses/etcd-3.4.3), Kyle Kingsbury, 2020. Lock com consenso também tem dois donos sob pausa.
+- PostgreSQL: [Explicit Locking](https://www.postgresql.org/docs/current/explicit-locking.html), para `FOR UPDATE` e advisory locks.
+- Redis e Valkey: [`DELEX`](https://redis.io/docs/latest/commands/delex/) (Redis 8.4) e [`DELIFEQ`](https://valkey.io/commands/delifeq/) (Valkey 9.0).

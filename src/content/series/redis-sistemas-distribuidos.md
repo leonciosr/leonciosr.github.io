@@ -21,6 +21,7 @@ items:
   - title: Lock distribuído
     level: Staff
     summary: Eficiência ou correção, Redlock, a pausa que quebra o lock e o fencing token.
+    slug: redis-lock-distribuido
   - title: 'O buffer de IDs, parte 1: o desenho'
     level: S+
     summary: Um pool de IDs consumido por muitos pods, com retirada atômica e recarga no gatilho.

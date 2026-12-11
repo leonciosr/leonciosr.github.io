@@ -29,6 +29,7 @@ items:
   - title: Comunicar o desenho e pedir revisão
     level: S+
     summary: Quadro, narrativa e tempo, e por que pedir crítica da solução é força, não fraqueza.
+    slug: comunicar-o-desenho-e-pedir-revisao
   - title: Os erros que reprovam
     level: S+
     summary: Os padrões que fazem um bom engenheiro sair com um "não".

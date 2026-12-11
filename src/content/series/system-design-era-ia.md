@@ -1,0 +1,44 @@
+---
+title: System Design na Era da IA
+description: Como desenhar sistemas com IA no caminho do valor com a mesma robustez do System Design clássico (custo, latência, avaliação, falha e governança) e a cultura de engenharia em volta, olhando para 2027.
+draft: true
+items:
+  - title: 'Da curva ao chão: o que mudou e por que o clássico não basta'
+    level: S
+    summary: Componente probabilístico contra garantias determinísticas, e o que continua valendo.
+  - title: 'O sistema composto: mapa de uma aplicação com IA'
+    level: S
+    summary: Gateway, roteador, contexto, guardrails, modelo, cache e observabilidade no mesmo fluxo.
+  - title: Confiabilidade composta
+    level: S+
+    summary: Por que 95% por etapa vira 77% em cinco etapas, e quando trocar a etapa do modelo por código.
+  - title: 'Orçamento de tokens: custo e latência como requisito'
+    level: S+
+    summary: Tempo até o primeiro token, custo por conversa e o preço do multiagente.
+  - title: Gateway e roteamento de modelos
+    level: S+
+    summary: Um ponto de controle para custo, dados pessoais e troca de fornecedor, e o gargalo que ele cria.
+  - title: 'Cache semântico: quando parecido não é igual'
+    level: S+
+    summary: Taxa de acerto contra a resposta certa para a pergunta errada.
+  - title: 'Contexto é um pipeline de dados: RAG, frescor e permissão'
+    level: S+
+    summary: Ingestão, chunking, recuperação e quem pode ver qual documento.
+  - title: Evals como CI e portão de liberação
+    level: S+
+    summary: Análise de erro, juiz calibrado e o portão no pipeline.
+  - title: O modelo é uma dependência versionada
+    level: S+
+    summary: Fixar versão, atualizar sempre e o modelo que vai ser aposentado.
+  - title: Degradação silenciosa e observabilidade
+    level: S+
+    summary: Quando o problema não aparece no painel, e o que medir em produção.
+  - title: 'Segurança por arquitetura: trifeta letal e autonomia por risco'
+    level: Staff
+    summary: Dados privados, conteúdo não confiável e saída para fora, e como cortar uma das pernas.
+  - title: 'Cultura e governança: o papel do staff'
+    level: Staff
+    summary: Cultura de avaliação, plataforma de IA e o que muda até 2027.
+---
+
+O System Design clássico continua necessário, mas não basta quando há um modelo no caminho do valor: o componente central passa a ser probabilístico, caro por chamada, lento no primeiro token e capaz de errar com confiança. Esta série trata de como desenhar esses sistemas com a mesma robustez e de como construir a cultura de engenharia em volta deles, usando os relatórios de tendências da InfoQ e o Technology Radar como bússola e casos de produção como evidência.
