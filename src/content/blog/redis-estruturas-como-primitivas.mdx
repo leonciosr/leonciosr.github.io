@@ -1,0 +1,347 @@
+---
+title: 'Estruturas do Redis como primitivas de coordenação'
+description: 'INCR, SET NX, SPOP, sorted sets, bitmaps, HyperLogLog e Bloom vistos como decisões prontas: qual pergunta de sistema cada comando já responde, quanto custa em tempo e memória, como falha e quando outra ferramenta é melhor.'
+date: 2026-12-11
+tags: ['Redis', 'Sistemas Distribuídos', 'Concorrência']
+series: redis-sistemas-distribuidos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma campanha de lançamento: os mil primeiros clientes que finalizarem a compra ganham frete grátis. O serviço de checkout roda em vinte instâncias (pods, as cópias do serviço que o Kubernetes executa). Alguém escreve o óbvio: lê o contador no Redis com `GET`, confere se é menor que mil, soma um e grava com `SET`. Os testes passam. No dia, a campanha entrega 1.180 fretes grátis, e ninguém acha o erro no código, porque cada linha faz o que promete. Na reunião seguinte, a proposta é colocar um lock distribuído em volta do contador.
+
+O exemplo é inventado, mas o caminho é previsível: a corrida aparece, e a primeira reação é proteger o código que lê e escreve. A reação que resolve é outra. O Redis já tem um comando que soma e devolve o novo valor numa operação só: `INCR`. Quem recebe 1.000 ganhou; quem recebe 1.001 chegou tarde. Não há o que proteger, porque não há leitura separada da escrita.
+
+A tese deste artigo é essa, estendida a todas as estruturas: **cada estrutura do Redis traz decisões prontas, e o trabalho de desenho é achar aquela cuja operação já é a pergunta do problema.** "Quem chegou primeiro?" é `SET NX`. "Quem leva este cupom?" é `SPOP`. "Qual é a próxima tarefa vencida?" é um sorted set ordenado por hora. "Quantos visitantes distintos?" é um HyperLogLog. As estruturas que contam ou indexam sem guardar tudo (HyperLogLog, Bloom filter, o índice geográfico) entram pelo outro lado da mesma ideia: não decidem uma disputa, são aproximações ou índices prontos que respondem a pergunta sem você montar a resposta no cliente, e o preço é exatidão ou alcance. Quando você monta a mesma lógica no cliente com `GET` e `SET`, está reescrevendo, com uma corrida, algo que o servidor já faz sem ela.
+
+No [primeiro artigo da série](/blog/redis-um-thread-so/) vimos por que um comando é atômico: o thread principal executa um de cada vez. No [segundo](/blog/redis-atomico-nao-e-transacional/), o que acontece quando a lógica precisa de vários comandos. Este fica no meio: antes de juntar comandos num script, confira se um comando só já não faz o trabalho.
+
+## A resposta do comando é o árbitro
+
+Há um detalhe que transforma uma estrutura de dados em ferramenta de coordenação: os comandos de escrita **devolvem** algo, e esse algo decide a disputa.
+
+| Pergunta do sistema | Comando | A resposta que decide |
+|---|---|---|
+| Qual é o meu número na fila? | `INCR` | O valor depois da soma, único para cada chamador |
+| Sou o primeiro a fazer isto? | `SET chave valor NX EX 60` | `OK` para um, nulo para os outros |
+| Este item é novo neste conjunto? | `SADD` | 1 se entrou, 0 se já estava |
+| Qual item é meu? | `SPOP`, `LPOP`, `ZPOPMIN` | O próprio item, removido para os outros |
+| Fui eu quem tirou esta tarefa da agenda? | `ZREM` | 1 para quem removeu, 0 para quem chegou depois |
+| É a primeira vez hoje? | `SETBIT` | O valor **antigo** do bit |
+
+O erro que gera quase todas as corridas com Redis tem a mesma forma: **ler, decidir no cliente, escrever**. O padrão correto inverte a ordem: **escrever e ler a resposta**. A resposta da escrita é a única informação que nenhum outro cliente pode ter invalidado, porque ela foi produzida dentro do comando, sem ninguém no meio.
+
+O [artigo sobre o buffer de IDs](/blog/redis-buffer-de-ids/) mostra isso com um simulador: um pod que "confere" o próximo ID com `LINDEX` antes de tirá-lo com `LPOP` recebe duplicatas, e um pod que usa o que o próprio `LPOP` devolveu não recebe. Aqui não vou repetir a demonstração. Vou percorrer as estruturas uma a uma com a mesma lente: que pergunta ela responde, quanto custa (a complexidade, na notação Big-O que a documentação oficial publica para cada comando, e a memória), como falha e quando outra ferramenta faz melhor.
+
+## Contadores: `INCR` e `INCRBY`
+
+**O problema.** Números que precisam ser únicos ou exatos sob concorrência: a posição de um cliente numa promoção, o consumo de uma cota por cliente (quantas chamadas, quantos envios), um número de sequência por conversa, o total de itens processados por um job.
+
+**O comando.** O [`INCR`](https://redis.io/docs/latest/commands/incr/) soma um e devolve o novo valor; se a chave não existe, ela começa em zero. O `INCRBY` soma qualquer inteiro, inclusive negativo, e o `HINCRBY` faz o mesmo com um campo dentro de um hash. Custo O(1). A documentação limita a operação a inteiros de 64 bits com sinal e explica que o Redis guarda o número na representação inteira, sem o custo de uma string.
+
+```text
+INCR promo:frete:2026-12      # 1000  → este pedido ganhou
+INCR promo:frete:2026-12      # 1001  → este chegou tarde
+```
+
+A diferença em relação ao `GET` + `SET`: o cliente não pergunta "quantos já ganharam?" antes de agir. Ele age e descobre a própria posição na resposta. O contador passa de mil, e tudo bem: os que recebem mais de mil não ganham, e o número a mais mostra quanta procura sobrou.
+
+**`INCR` e o buffer de IDs não são a mesma coisa.** Quando o número em si é o produto (um ID novo, uma posição), o `INCR` é a fonte e basta. O buffer de IDs existe para o caso oposto: os números vêm de uma fonte de verdade fora do Redis, normalmente um banco, e o Redis só os distribui. A pergunta que separa os dois é onde mora o último número emitido quando tudo cai. Se a resposta é "no Redis", o contador é tão durável quanto o Redis, e isso tem consequências.
+
+**Como falha.**
+
+- **Contador que anda para trás.** A replicação é assíncrona. Se o primário responde 1.000 a um cliente, cai antes de a réplica receber essa escrita e a réplica é promovida, o próximo `INCR` devolve 1.000 de novo. Para uma promoção, é um frete a mais. Para um número que vira chave de registro em outro sistema, é uma duplicata. O mesmo vale para um reinício com persistência fraca: o contador volta ao valor da última foto em disco. Se a unicidade importa, ela precisa de uma restrição no banco que consome o número.
+- **Chave quente.** Um contador global recebe todas as escritas numa chave só. Num Redis só, isso é rápido; num cluster, a chave mora num único *slot* (a fatia de chaves de um primário), então mais primários não ajudam. A saída clássica é o contador fatiado: N chaves (`contador:{0}` a `contador:{15}`), cada cliente soma numa delas, e a leitura soma todas. Perde-se o número exato por chamada, que é justamente o que a promoção precisa. Contador fatiado serve para métricas, não para posição.
+- **Prazo de validade que não chega.** O padrão de contador por janela de tempo (`INCR` e depois `EXPIRE`) tem uma corrida que a [própria documentação do `INCR`](https://redis.io/docs/latest/commands/incr/) aponta: se o cliente morre entre os dois comandos, a chave fica sem prazo e o contador nunca zera. Vale olhar a janela que cada correção deixa:
+
+| Alternativa | O que sobra de janela |
+|---|---|
+| `INCR` e depois `EXPIRE chave 60` (o padrão da documentação) | O cliente morre entre os dois: a chave fica sem prazo para sempre, ou até alguém notar. |
+| `INCR` e depois `EXPIRE chave 60 NX` (a opção `NX` existe desde o [Redis 7.0](https://redis.io/docs/latest/commands/expire/) e só define o prazo se ainda não houver um) | O cliente morre entre os dois: a chave fica sem prazo até a próxima chamada, que o define. Conserta depois, não impede. |
+| `SET chave 0 EX 60 NX` e depois `INCR`, em duas idas ao servidor | Se a chave vencer entre os dois comandos, o `INCR` a recria sem prazo. Janela pequena, mas existe. |
+| Os dois comandos num script Lua, ou `SET ... EX ... NX` seguido de `INCR` dentro de `MULTI`/`EXEC` | O servidor executa os dois juntos, sem cliente que morra no meio e sem outro comando entre eles. É a única opção que fecha a janela. |
+
+A [documentação do `INCR`](https://redis.io/docs/latest/commands/incr/) mostra justamente a variante com script. E o `INCR` não mexe no prazo da chave, então somar não renova a janela.
+
+Contador com janela é a semente de um limitador de taxa, e limitar taxa direito (rajadas, janela deslizante, o que fazer quando o limitador cai) é o assunto do próximo artigo da série, "Rate limiting de verdade". Aqui fico só com o contador.
+
+**Quando outra ferramenta é melhor.** Se o número representa dinheiro ou estoque e precisa sobreviver a qualquer queda, o lugar é o banco, com um `UPDATE ... WHERE saldo >= x` que já devolve se deu certo. O [artigo sobre atomicidade](/blog/redis-atomico-nao-e-transacional/) faz essa comparação em detalhe.
+
+## Quem chega primeiro: `SET NX EX`
+
+**O problema.** Fazer algo no máximo uma vez por janela: enviar um único lembrete de carrinho abandonado por cliente a cada 24 horas, processar uma notificação de pagamento repetida só uma vez, deixar só um worker reconstruir um cache que expirou.
+
+**O comando.** `SET chave valor NX EX 86400` grava só se a chave não existe e já define o prazo, num comando. Custo O(1). Quem recebe `OK` faz o trabalho; quem recebe nulo sabe que outro já fez ou está fazendo.
+
+```text
+SET lembrete:cliente-42 1 NX EX 86400   # OK   → envia o e-mail
+SET lembrete:cliente-42 1 NX EX 86400   # (nil) → outro pod já enviou
+```
+
+O mesmo comando é a base do lock distribuído, que tem [artigo próprio na série](/blog/redis-lock-distribuido/), com o problema da pausa que faz dois donos. Aqui o uso é mais modesto: desduplicar. E a pergunta que decide se o Redis basta é a mesma do lock: o que acontece se a desduplicação falhar uma vez?
+
+**Como falha.** A chave pode sumir antes da hora de três jeitos: o prazo vence (o que é o comportamento desejado, mas significa que a proteção tem validade), a política de despejo de memória a remove, ou uma troca de primário (failover, a promoção de uma réplica quando o primário cai) a perde porque a escrita não chegou à réplica. Em qualquer um deles, o segundo `SET NX` recebe `OK` e o trabalho roda duas vezes. Para um e-mail de lembrete, é um incômodo. Para uma cobrança, é dinheiro em dobro.
+
+**Quando outra ferramenta é melhor.** Desduplicação que vale dinheiro mora no banco, com uma restrição de unicidade na tabela que registra o efeito (o pagamento, o pedido). O Redis pode ficar na frente como atalho, recusando a maioria das repetições sem tocar no banco, mas a garantia é do banco. A série volta a esse ponto no artigo "Idempotência e dinheiro".
+
+## Sorteio e distribuição: `SADD`, `SPOP` e `SRANDMEMBER`
+
+**O problema.** Distribuir itens únicos e intercambiáveis entre muitos pedidos simultâneos: códigos de cupom pré-gerados, vagas de um evento, convites de acesso antecipado. Cada item vai para um só dono, e não importa qual.
+
+**O comando.** Carregue os códigos num conjunto com `SADD` e distribua com [`SPOP`](https://redis.io/docs/latest/commands/spop/), que remove e devolve um membro aleatório. Custo O(1) sem o argumento `count`, O(N) com ele, onde N é quantos você pede. Quando o conjunto esvazia, a chave some e o `SPOP` devolve nulo: esgotou.
+
+```text
+SADD cupons:natal C7F2 Q9XA M3KD ...    # carga, feita uma vez
+SPOP cupons:natal                        # "Q9XA" → só este pedido recebe
+```
+
+O [`SRANDMEMBER`](https://redis.io/docs/latest/commands/srandmember/) é o primo que **não** remove: serve para mostrar, não para entregar. Com `count` positivo devolve membros distintos; com `count` negativo pode repetir. Usar `SRANDMEMBER` para escolher e `SREM` para tirar é exatamente o "ler e depois remover" do buffer de IDs: dois pedidos sorteiam o mesmo código antes de qualquer um removê-lo.
+
+**Memória.** Conjuntos pequenos usam codificações compactas. Segundo a [documentação de otimização de memória](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/memory-optimization/), um conjunto só de inteiros fica num *intset* (um vetor ordenado de inteiros) até 512 membros, e, desde o Redis 7.2, um conjunto pequeno de strings fica num *listpack* (um bloco contíguo de memória) até 128 membros de até 64 bytes. Acima disso vira tabela hash. A mesma página fala em até 10 vezes menos memória nas codificações compactas, 5 vezes em média. Para cem mil cupons de oito caracteres, você já está na tabela hash; meça com `MEMORY USAGE` em vez de estimar.
+
+**Como falha.**
+
+- **Combinar duas regras com dois comandos.** "Cada cupom para um só pedido" é o `SPOP`. "Cada cliente leva no máximo um cupom" é outra regra, e ela precisa de outra chave. Se o código faz `SPOP` e depois `SET cliente:42 cupom NX`, um cliente que clica duas vezes tira dois cupons e fica com um só: o segundo `SET` falha, mas o segundo cupom já saiu do conjunto e ninguém o recebeu. A ordem certa é marcar o cliente primeiro (`SET NX`) e só então tirar o cupom; e, se o processo morrer entre os dois, o cliente fica marcado sem cupom. Quando duas regras precisam valer juntas, é hora de um script curto, que é o assunto do [artigo sobre atomicidade](/blog/redis-atomico-nao-e-transacional/).
+- **Sorteio que precisa ser auditável.** A documentação do `SPOP` avisa que ele não serve quando você precisa de uma distribuição uniforme garantida. Para distribuir cupons equivalentes, isso não importa. Para sortear um prêmio entre participantes, importa: um sorteio com valor precisa ser justo e, de preferência, reproduzível por quem audita. Aí o sorteio é feito pela aplicação, com um gerador de números aleatórios adequado e a semente registrada, e o Redis no máximo guarda a lista de participantes.
+- **Comando O(N) num conjunto grande.** `SMEMBERS` num conjunto de um milhão de membros devolve um milhão de membros, e o servidor inteiro espera. O [primeiro artigo da série](/blog/redis-um-thread-so/) trata desse custo; para percorrer aos poucos, use `SSCAN`, que devolve um pedaço por chamada.
+
+**Quando outra ferramenta é melhor.** Se cada cupom tem valor fiscal ou precisa de rastro (quem levou, quando, em qual pedido), uma tabela no banco com `SELECT ... FOR UPDATE SKIP LOCKED` (que faz cada transação pular as linhas já travadas por outra) entrega o mesmo "um para cada" com durabilidade e histórico.
+
+## Ordem com nota: sorted sets
+
+Um sorted set é um conjunto em que cada membro carrega uma nota (o *score*), e o Redis mantém os membros ordenados por ela o tempo todo. A [documentação](https://redis.io/docs/latest/develop/data-types/sorted-sets/) descreve a implementação como duas estruturas juntas: uma *skip list* (uma lista ordenada com atalhos em vários níveis, que permite busca em tempo logarítmico) e uma tabela hash (para achar a nota de um membro direto). Por isso a maior parte das operações custa O(log N), e ler um trecho em ordem custa O(log N + M), onde M é quantos membros você devolve. Abaixo de 128 membros de até 64 bytes, o sorted set usa a codificação compacta listpack.
+
+É a estrutura mais versátil do Redis, porque "ordem por um número" descreve muitos problemas de sistema.
+
+### Ranking
+
+`ZINCRBY ranking 50 jogador:7` soma pontos e devolve a nota nova; `ZREVRANK ranking jogador:7` diz a posição em O(log N); `ZRANGE ranking 0 9 REV WITHSCORES` traz os dez primeiros. A [documentação de sorted sets](https://redis.io/docs/latest/develop/data-types/sorted-sets/) cita exatamente esse uso, inclusive o "você é o 4.932º melhor", que é a consulta que um banco relacional responde mal: para saber a posição de alguém, ele precisa contar quantos têm nota maior.
+
+E há uma operação de coordenação escondida no `ZADD`. Com a opção `GT` (desde o [Redis 6.2](https://redis.io/docs/latest/commands/zadd/)), o comando só atualiza a nota se a nova for maior. "Guardar o recorde de cada jogador" vira um comando, sem ler o recorde atual antes:
+
+```text
+ZADD recordes GT 8400 jogador:7   # grava se 8400 for maior que o recorde atual
+```
+
+**Duas armadilhas de ranking.** A primeira é o empate. Membros com a mesma nota ficam em ordem lexicográfica do nome, comparados byte a byte. Ou seja, entre dois jogadores com 8.400 pontos, o `jogador:10` fica antes do `jogador:7`, e quem chegou primeiro não tem vantagem nenhuma. A correção comum é embutir o desempate na nota, e aí aparece a segunda armadilha: a nota é um número de ponto flutuante de 64 bits, que só representa inteiros com exatidão até 2^53, perto de 9 × 10^15. Uma nota composta como `pontos × 10^10 + desempate` passa desse limite a partir de uns 900 mil pontos, e o desempate começa a ser arredondado sem aviso. Faça a conta do maior valor possível antes de escolher a fórmula.
+
+### Agenda de tarefas por horário
+
+Aqui a nota é a hora em que a tarefa deve rodar (um *timestamp*). `ZADD agenda 1765400000 job:7` agenda; quem quer saber o que venceu pede os membros com nota até agora. É assim que o Sidekiq, biblioteca de jobs para Ruby, guarda os jobs agendados e as novas tentativas: no [código do agendador](https://github.com/sidekiq/sidekiq/blob/main/lib/sidekiq/scheduled.rb), os conjuntos `schedule` e `retry` são sorted sets, e um comentário resume o desenho: a nota de um job é a hora em que ele deve ser processado.
+
+O ponto de coordenação é tirar a tarefa vencida sem que dois workers a peguem. Não existe um comando que remova por faixa de nota e devolva o removido para um só cliente, então o desenho usa a resposta do `ZREM` como árbitro. Siga os passos:
+
+<StepDiagram
+  caption="Agenda num sorted set: dois workers veem a mesma tarefa vencida, e a resposta do ZREM decide quem a executa."
+  steps={[
+    { title: 'A agenda', text: 'Cada tarefa é um membro do sorted set, com a hora de execução como nota. Agora são 1000: só o job:7, com nota 990, venceu.' },
+    { title: 'Os dois leem', text: 'Os workers A e B pedem a primeira tarefa vencida (ZRANGE agenda -inf 1000 BYSCORE LIMIT 0 1) quase ao mesmo tempo, e os dois recebem job:7.' },
+    { title: 'O erro: decidir pela leitura', text: 'Se cada worker executa o que leu e só depois remove, job:7 roda duas vezes. Nenhum comando falhou; a decisão foi tomada com uma leitura que já estava velha.' },
+    { title: 'O certo: decidir pela resposta', text: 'Cada worker manda ZREM agenda job:7 antes de executar. O Redis remove uma vez só: A recebe 1 e executa; B recebe 0 e desiste. A tarefa roda uma vez.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 240" role="img" aria-label="Um sorted set chamado agenda com três tarefas ordenadas por horário; dois workers leem a mesma tarefa vencida, job:7; quem recebe 1 do ZREM executa a tarefa e quem recebe 0 desiste, então ela roda uma vez só">
+    <defs>
+      <marker id="dg-arrow-zset" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text dg-text--soft" x="10" y="22">Redis · agenda</text>
+    <rect class="dg-box" x="10" y="40" width="180" height="30" rx="4" data-to="3" />
+    <rect class="dg-box dg-box--ghost" x="10" y="40" width="180" height="30" rx="4" data-from="4" />
+    <text class="dg-text dg-text--mono" x="22" y="60">job:7 · 990</text>
+    <rect class="dg-box" x="10" y="80" width="180" height="30" rx="4" />
+    <text class="dg-text dg-text--mono" x="22" y="100">job:8 · 1005</text>
+    <rect class="dg-box" x="10" y="120" width="180" height="30" rx="4" />
+    <text class="dg-text dg-text--mono" x="22" y="140">job:9 · 1200</text>
+    <path class="dg-line dg-line--thick" d="M6 75 L194 75" />
+    <text class="dg-text dg-text--soft" x="10" y="174">acima da linha: vencido</text>
+
+    <rect class="dg-box" x="260" y="34" width="120" height="36" rx="6" />
+    <text class="dg-text" x="320" y="57" text-anchor="middle">Worker A</text>
+    <rect class="dg-box" x="260" y="150" width="120" height="36" rx="6" />
+    <text class="dg-text" x="320" y="173" text-anchor="middle">Worker B</text>
+
+    <text class="dg-text dg-text--soft" x="550" y="22" text-anchor="middle">execução</text>
+    <rect class="dg-box" x="470" y="34" width="160" height="152" rx="6" />
+
+    <g data-from="2">
+      <path class="dg-line dg-line--dashed" d="M190 55 L258 52" marker-end="url(#dg-arrow-zset)" />
+      <path class="dg-line dg-line--dashed" d="M190 55 L258 162" marker-end="url(#dg-arrow-zset)" />
+      <text class="dg-text dg-text--soft" x="320" y="88" text-anchor="middle">lê job:7</text>
+      <text class="dg-text dg-text--soft" x="320" y="204" text-anchor="middle">lê job:7</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <path class="dg-line" d="M380 52 L468 72" marker-end="url(#dg-arrow-zset)" />
+      <path class="dg-line" d="M380 168 L468 148" marker-end="url(#dg-arrow-zset)" />
+      <text class="dg-text" x="550" y="104" text-anchor="middle">job:7 rodou</text>
+      <text class="dg-text" x="550" y="128" text-anchor="middle">2 vezes</text>
+    </g>
+
+    <g data-from="4">
+      <text class="dg-text dg-text--mono" x="320" y="108" text-anchor="middle">ZREM → 1, executa</text>
+      <text class="dg-text dg-text--mono" x="320" y="224" text-anchor="middle">ZREM → 0, desiste</text>
+      <path class="dg-line" d="M380 52 L468 72" marker-end="url(#dg-arrow-zset)" />
+      <text class="dg-text" x="550" y="104" text-anchor="middle">job:7 rodou</text>
+      <text class="dg-text" x="550" y="128" text-anchor="middle">1 vez</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O Sidekiq vai um passo além e junta a leitura e o `ZREM` num script Lua curto, que pega um job vencido por vez. O comentário no código explica que ir de um em um reduz o risco de perder jobs entre o momento em que saem da agenda e o momento em que entram numa fila de trabalho. Repare também no que o Sidekiq promete sobre precisão: a [documentação de jobs agendados](https://github.com/sidekiq/sidekiq/wiki/Scheduled-Jobs) diz que o agendador confere a agenda a cada cinco segundos, mais ou menos, e que não foi feito para ter precisão de segundos. Uma agenda num sorted set é tão pontual quanto quem a consulta.
+
+Nenhum dos dois desenhos resolve outra coisa: o worker que remove a tarefa e morre antes de executá-la. A tarefa saiu da agenda e não rodou. É o mesmo problema de toda fila que entrega e esquece, e o [artigo sobre filas no Redis](/blog/redis-filas/) trata das saídas (mover para uma lista "em andamento", vigia que devolve o que ficou parado).
+
+### Fila por prioridade
+
+Com a prioridade na nota, [`ZPOPMIN`](https://redis.io/docs/latest/commands/zpopmin/) remove e devolve o membro de menor nota, em O(log(N) × M) para M membros; o `BZPOPMIN` espera bloqueado até aparecer algo. É a mesma decisão pronta do `SPOP`, com ordem. E tem o mesmo limite da agenda: tirou, é seu, e se você morrer, sumiu.
+
+### Janela deslizante
+
+Guardar cada evento com o horário como nota e apagar os antigos com `ZREMRANGEBYSCORE` dá uma janela exata dos últimos N segundos. É a base do limitador de taxa por "log deslizante", e é também um exemplo de que a estrutura certa pode ser cara demais: a ClassDojo [contou em 2021](https://engineering.classdojo.com/2021/08/25/even-better-rate-limiting) que trocou esse desenho por um contador aproximado porque o sorted set tinha virado gargalo de CPU. Os detalhes ficam para o artigo de rate limiting.
+
+### Geo: um sorted set com nota de geohash
+
+O índice geográfico do Redis (para achar entregadores, lojas ou bicicletas num raio) é, por dentro, um sorted set. O [`GEOADD`](https://redis.io/docs/latest/commands/geoadd/) intercala os bits de latitude e longitude num inteiro de 52 bits (a técnica se chama geohash) e usa esse número como nota; o `GEOSEARCH` busca num raio em O(N + log M), e não existe `GEODEL`: remove-se com `ZREM`. A distância trata a Terra como esfera, com erro de até 0,5% segundo a documentação. A armadilha prática é a do membro sem prazo, logo abaixo: o entregador que desligou o aplicativo continua no mapa até alguém removê-lo, então o desenho precisa de um segundo sorted set com a hora da última posição e de um processo que limpe os parados. Polígonos, rotas e consultas que cruzam geografia com outros filtros são trabalho de PostGIS ou de um motor de busca; o próprio Redis diz que o tipo Geo é para casos simples.
+
+### Como sorted sets falham
+
+- **Chave grande.** Um ranking global com 50 milhões de jogadores é uma chave só, num slot só, num thread só. Ler o top 10 continua barato; apagar a chave com `DEL` libera 50 milhões de membros de uma vez e trava o servidor (use `UNLINK`, que libera em segundo plano). Copiar, migrar ou expirar a chave também custa proporcional ao tamanho.
+- **Chave quente.** Todas as escritas do ranking vão para o mesmo primário. Fatiar o ranking em várias chaves divide a carga, mas destrói a pergunta "qual é a minha posição global", que passa a exigir juntar as fatias.
+- **Leitura que devolve demais.** `ZRANGE` com dezenas de milhares de resultados é O(log N + M) com M grande; a documentação pede cautela exatamente aí.
+- **Membro sem prazo.** Um membro de sorted set não tem prazo de validade próprio, só a chave inteira. Conjuntos simples ganharam prazo por membro no Redis 8.12, com o [`SEXPIRE`](https://redis.io/docs/latest/commands/sexpire/); sorted sets, até onde conferi, não. Um ranking semanal se resolve com uma chave por semana; uma agenda com tarefas canceladas precisa de quem as remova.
+
+**Quando outra ferramenta é melhor.** Ranking com filtros variáveis (por país, por período arbitrário, por categoria) é consulta de banco com índice ou de um motor de análise. Agenda de tarefas que não podem se perder pertence a uma tabela no banco ou a um agendador com disco; o sorted set funciona bem como índice rápido na frente, com a verdade guardada em outro lugar.
+
+## Contar sem guardar: HyperLogLog
+
+**O problema.** Quantos usuários distintos viram este post hoje? Quantas buscas diferentes houve nesta hora? A resposta exata exige lembrar cada elemento já visto para não contá-lo duas vezes, e a memória cresce com o número de elementos distintos.
+
+**O comando.** O HyperLogLog (HLL) é um algoritmo que troca exatidão por memória fixa. A [documentação](https://redis.io/docs/latest/develop/data-types/probabilistic/hyperloglogs/) resume: usa até 12 KB por chave, com erro padrão de 0,81%, e estima conjuntos de até 2^64 elementos. `PFADD` adiciona em O(1) por elemento; `PFCOUNT` devolve a estimativa; `PFMERGE` junta vários HLLs num só, que estima a união.
+
+```text
+PFADD vistos:post-81:2026-12-11 user:42 user:77 user:42
+PFCOUNT vistos:post-81:2026-12-11        # 2
+```
+
+**O que 0,81% quer dizer.** Erro padrão é um desvio padrão. Para um milhão de visitantes distintos, a estimativa costuma cair a uns 8.100 do valor real, e quase sempre (cerca de 95% das vezes, pela regra de dois desvios) a menos de 16.200. Para um contador de visualizações exibido na tela, ninguém percebe. Para uma fatura cobrada por usuário ativo, alguém vai perceber.
+
+**Memória.** A [página do `PFCOUNT`](https://redis.io/docs/latest/commands/pfcount/) detalha a representação: um HLL com poucos elementos fica numa forma esparsa, compacta; quando cresce, passa para a forma densa, uma string de 12.288 bytes. Ou seja, os 12 KB são o teto por chave, e a maioria das chaves de baixo volume fica bem abaixo dele.
+
+**O caso do Reddit.** Em 2017, o Reddit [contou como passou a exibir visualizações de posts](https://www.redditinc.com/blog/view-counting-at-reddit/) contando usuários distintos. Nos slides da palestra de Krishnan Chandra, engenheiro de dados do Reddit, [na QCon.ai de 2018](https://www.infoq.com/presentations/algorithms-counting-reddit), a conta que justifica a escolha é direta: guardar os IDs exatos de um post com 1,5 milhão de visitantes custaria uns 12 MB só em IDs de 8 bytes, contra no máximo 12 KB de um HLL. Eles usaram o HLL do próprio Redis, citando o erro de 0,81%. O desenho também ensina onde o Redis fica: os HLLs moram no Redis como armazenamento de curto prazo, e o Cassandra (um banco distribuído, feito para gravar muito) guarda as contagens e os HLLs a longo prazo, com a gravação de cada post limitada a uma a cada 10 segundos. Eles separaram o Redis dos HLLs do Redis do motor de regras, e configuraram o dos HLLs com `allkeys-lru`: se a memória apertar, o Redis pode despejar um HLL, porque há cópia no Cassandra. A estrutura faz a coordenação; o registro durável mora fora.
+
+**Como falha.**
+
+- **Usar o HLL para desduplicar.** O [`PFADD`](https://redis.io/docs/latest/commands/pfadd/) devolve 1 se algum registrador interno mudou, e não "este elemento é novo". Um elemento inédito pode não mudar nada, e o HLL não guarda os elementos, então não há como perguntar "o usuário 42 já está aqui?". Para essa pergunta, a estrutura é um conjunto ou um Bloom filter.
+- **União sim, interseção não.** `PFMERGE` dos sete dias dá os distintos da semana com o mesmo erro. "Quantos voltaram ontem e hoje" é uma interseção, e calculá-la por soma e subtração de estimativas soma os erros. Para interseção, bitmaps.
+- **Contagem de várias chaves de uma vez.** `PFCOUNT` com uma chave usa um valor guardado e é quase de graça. Com várias chaves, ele junta tudo na hora e, segundo a documentação, pode levar na ordem de um milissegundo; num servidor de um thread, um painel que pede isso a cada atualização vira latência de todo mundo. E, mesmo com uma chave, o `PFCOUNT` é tecnicamente uma escrita: ele grava a contagem calculada nos últimos bytes do HLL, como cache, e propaga para as réplicas, o que importa para quem pensa em mandar essas leituras para réplica.
+- **Sem remoção.** Não dá para tirar um elemento de um HLL, e também não há o que tirar: ele não guarda os elementos, só atualiza registradores, então a contribuição de um usuário não pode ser desfeita nem localizada depois. Isso tem dois lados. A [documentação](https://redis.io/docs/latest/develop/data-types/probabilistic/hyperloglogs/) lembra que guardar IP ou outro identificador pessoal é proibido em alguns países, e é aí que o HLL ajuda, porque só o resumo fica no Redis. Mas o identificador ainda passa pela sua aplicação a caminho do `PFADD`; se isso conta como tratamento de dado pessoal no seu caso, a resposta vem de quem cuida de privacidade na empresa, não da estrutura.
+
+**Quando outra ferramenta é melhor.** Se o número precisa ser exato (cobrança, auditoria), `COUNT(DISTINCT ...)` num banco analítico, calculado em lote, é a resposta. Se a análise é exploratória sobre muitos recortes, motores analíticos também têm HLL e fazem isso sem prender um servidor de coordenação.
+
+## Um bit por usuário: bitmaps e `BITFIELD`
+
+**O problema.** Perguntas de sim ou não sobre muitos usuários: este usuário entrou hoje? Quantos entraram? Quantos dos que entraram ontem voltaram hoje? Há quantos dias seguidos ele entra?
+
+**O comando.** Um bitmap não é um tipo à parte: é uma string tratada como um vetor de bits. [`SETBIT`](https://redis.io/docs/latest/commands/setbit/) e `GETBIT` custam O(1); `BITCOUNT` conta os bits ligados e `BITOP` combina bitmaps com E, OU e outros operadores, ambos O(N) no tamanho da string. O limite é 2^32 bits, 512 MB por chave. A [documentação de otimização de memória](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/memory-optimization/) dá o número que vende a estrutura: um bit por usuário, com 100 milhões de usuários, ocupa uns 12 MB (100 milhões ÷ 8 = 12,5 milhões de bytes).
+
+E aqui a resposta do comando volta a ser o árbitro. O `SETBIT` devolve o valor **antigo** do bit:
+
+```text
+SETBIT ativos:2026-12-11 4210337 1    # 0 → primeira visita do dia: conte, registre, premie
+SETBIT ativos:2026-12-11 4210337 1    # 1 → já tinha entrado hoje
+BITCOUNT ativos:2026-12-11            # usuários ativos no dia, exato
+BITOP AND voltaram ativos:2026-12-10 ativos:2026-12-11
+BITCOUNT voltaram                     # ativos ontem e hoje
+```
+
+Compare com o HLL: o bitmap é exato, responde por usuário e faz interseção. Em troca, exige que o usuário seja um inteiro pequeno e denso, porque a posição do bit é o ID.
+
+**O caso do r/place.** Em abril de 2017, o Reddit pôs no ar o r/place, uma tela de 1.000 × 1.000 pixels em que qualquer usuário podia pintar um pixel de tempos em tempos. Daniel Ellis, engenheiro do Reddit, contou na [palestra recapitulada pela Fastly](https://www.fastly.com/blog/reddit-on-building-scaling-rplace) que a tela inteira era uma chave no Redis: 16 cores, 4 bits por pixel, cerca de 500 KB. A primeira ideia, gravar os 4 bits com `SETBIT`, levava a cores misturadas quando duas pessoas pintavam o mesmo pixel, porque eram quatro comandos e os bits de uma intercalavam com os da outra. A solução foi o [`BITFIELD`](https://redis.io/docs/latest/commands/bitfield/), que lê e grava inteiros de qualquer largura dentro da string num comando: `BITFIELD tela SET u4 #25 15` grava o pixel 25. É a tese deste artigo num caso só: a lógica certa já existia como comando, e montá-la com comandos menores criou a corrida.
+
+O mesmo caso mostra o outro lado. Ler o quadro inteiro era um `GET` da chave de 500 KB, e o teste de carga mostrou que 10 leituras por segundo custavam umas 20 mil escritas por segundo. Pela minha leitura, é o thread único cobrando o preço: o tempo gasto entregando 500 KB é tempo em que nenhuma escrita roda. A solução não foi um Redis maior: foi cache em camadas, com a CDN (rede de servidores que guarda cópias da resposta perto de quem pede) guardando o quadro por um segundo, o que deixou o Redis com cerca de uma leitura por segundo.
+
+O `BITFIELD` também serve para contadores pequenos empacotados: um `u8` por usuário guarda até 255, e `OVERFLOW SAT` faz o contador parar no máximo em vez de voltar a zero (o padrão é `WRAP`, que dá a volta).
+
+**Como falha.**
+
+- **IDs esparsos.** O bitmap aloca até o maior bit usado. Se os IDs são UUIDs, não serve; se são inteiros que começam em 900 milhões, a chave nasce com mais de 100 MB de zeros. A primeira gravação num bit alto também aloca toda a memória do caminho de uma vez, e a documentação do `SETBIT` avisa que isso pode bloquear o servidor. Desde o Redis 8.12 existe uma representação comprimida (Roaring), desligada por padrão (`bitmap-default-roaring no`), que ajuda nesses casos; mas uma chave nessa forma deixa de ser string, então `GET` passa a dar erro, e a [documentação](https://redis.io/docs/latest/develop/data-types/strings/bitmaps/) pede para atualizar réplicas antes de ligar. Não encontrei equivalente no Valkey (o fork do Redis mantido pela Linux Foundation desde 2024) nem no ElastiCache, o Redis gerenciado da AWS.
+- **`BITOP` sobre muitos dias.** "Ativos em algum dia do mês" é um `BITOP OR` de 30 bitmaps de 12,5 MB: uns 375 MB varridos num comando, com todo mundo esperando. Pela minha leitura, nesse tamanho o certo é dividir o bitmap em várias chaves (a documentação sugere M bits por chave, com o número da chave calculado por divisão), agendar a agregação fora do pico, ou responder "ativos no mês" com HLL, se aproximado bastar.
+- **Retenção esquecida.** Um bitmap diário de 100 milhões de usuários por um ano são uns 4,6 GB. Ponha prazo de validade em cada chave diária.
+
+**Quando outra ferramenta é melhor.** Se o ID não é um inteiro denso e você não quer manter um mapeamento, um conjunto (exato) ou um HLL (aproximado) resolvem. Se as perguntas são muitas e mudam toda semana, um banco analítico com os eventos brutos responde sem que você precise prever cada bitmap.
+
+## Talvez sim, com certeza não: Bloom filter
+
+O Bloom filter é o caso mais distante da coordenação: não decide disputa nenhuma, é um índice aproximado que evita uma consulta cara quando a resposta mais comum é "não" (este nome de usuário já existe? este cliente já viu este anúncio?). "Não está" é certeza; "está" é provável, com a taxa de falso positivo que você escolher. Pela [documentação](https://redis.io/docs/latest/develop/data-types/probabilistic/bloom-filter/), `BF.ADD` e `BF.EXISTS` custam O(k), onde k é o número de funções de hash, e com 1% de falso positivo são 9,585 bits por item: um milhão de itens em cerca de 1,2 MB, contra uns 40 MB num conjunto de endereços IP, pela comparação da mesma página.
+
+```text
+BF.RESERVE usernames 0.01 1000000
+BF.EXISTS usernames "leoncio"     # 0 → certamente livre, nem consulte o banco
+                                   # 1 → talvez exista, confirme no banco
+```
+
+Três cuidados. Versão: no Redis 8 ele faz parte do núcleo (o [anúncio do Redis 8](https://redis.io/blog/agplv3/) incorporou os tipos probabilísticos), no Valkey vem do módulo `valkey-bloom`, e o ElastiCache só o [oferece desde julho de 2025](https://aws.amazon.com/about-aws/whats-new/2025/07/bloom-filter-amazon-elasticache), para Valkey 8.1 em diante. Capacidade: se a reservada estoura, o Redis empilha filtros novos e cada consulta passa a percorrer a pilha, mais lenta. Uso: tratar o "talvez" como "sim" (recusar um nome porque o filtro disse 1) rejeita por engano 1% dos nomes livres. O filtro também não remove itens; o Cuckoo, da mesma família, remove. Se o conjunto cabe num `SET` ou num índice do banco e a consulta não é cara, a resposta exata é mais simples de explicar e de depurar.
+
+## Como isso falha em produção
+
+Algumas falhas atravessam todas as estruturas, e é assim, juntas, que aparecem num incidente.
+
+- **Durabilidade e failover.** Toda decisão tomada por uma resposta do Redis é tão durável quanto a escrita que a produziu. Um failover pode desfazer um `INCR` (o número volta), um `SET NX` (a desduplicação some), um `SPOP` (o cupom volta ao conjunto e sai de novo para outro pedido). A pergunta de revisão é a mesma para todas: se esta decisão for desfeita sem aviso, quem percebe e quanto custa?
+- **Despejo de memória.** Com uma política `allkeys-*`, qualquer chave pode ser removida quando a memória acaba, inclusive o contador da promoção. O Reddit escolheu isso de propósito para os HLLs, porque tinha cópia; o problema é quando ninguém escolheu. Estruturas de coordenação e cache volumoso não deveriam dividir a mesma instância.
+- **Chave grande, comando O(N) e chave quente.** Já apareceram em cada seção; o transversal é que uma estrutura é uma chave, uma chave mora num primário, e o comando mais caro que a toca é tempo do único thread que executa comandos. O [primeiro artigo da série](/blog/redis-um-thread-so/) mostra como achar e conter esses comandos.
+- **Operações com várias chaves no cluster.** `BITOP`, `PFMERGE`, `PFCOUNT` com várias chaves e `ZUNIONSTORE` só funcionam se todas as chaves caem no mesmo slot. Os bitmaps diários de usuários ativos precisam de uma *hash tag* comum (um trecho entre chaves no nome, como `ativos:{2026-12}:11`, que faz o cluster calcular o slot só com esse trecho) para que o `BITOP` do mês funcione. O [artigo sobre atomicidade](/blog/redis-atomico-nao-e-transacional/) explica por que essa é uma decisão de modelagem, e não de código.
+
+## Do tamanho do seu problema
+
+Para comparar, um cenário hipotético: um aplicativo com 5 milhões de usuários (IDs inteiros sequenciais), 100 mil posts ativos, e a vontade de mostrar visitantes distintos por post, ativos por dia, um ranking semanal e uma promoção para os mil primeiros. Os preços são do ElastiCache da AWS na região us-east-1, sob demanda, da mesma [lista de preços oficial](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/us-east-1/index.json) de 10 de dezembro de 2026 usada nos artigos irmãos, com o mês de 730 horas. São ordem de grandeza, não orçamento.
+
+**O mais simples: o banco que você já tem.** Contadores com `UPDATE ... SET n = n + 1 ... RETURNING n`, cupons numa tabela com `SKIP LOCKED`, ranking com índice na coluna de pontos, visitantes distintos e ativos por dia calculados por um job a partir de uma tabela de eventos. Custo adicional de infraestrutura: zero. A conta que decide é a de escrita: uma linha quente (o contador da promoção, o total de um post viral) disputada por centenas de transações por segundo vira fila de locks no banco. Meça antes de presumir que o banco não aguenta.
+
+**O Redis que você já opera.** Se ele já existe, quase tudo deste artigo cabe no exemplo, com uma conta de memória a fazer no HLL. Um bitmap diário de 5 milhões de usuários ocupa uns 625 KB (5 milhões ÷ 8); noventa dias, uns 56 MB. Um HLL por post por dia, no pior caso todos densos, seriam 100 mil × 12 KB ≈ 1,2 GB por dia; na prática a maioria dos posts tem poucos visitantes e fica na forma esparsa, bem menor, mas guardar trinta dias de HLL por post sem prazo de validade é como a memória acaba. Para começar, um `cache.t4g.small` (1,37 GiB) com Valkey custa US$ 0,0256 por hora, uns US$ 19 por mês, sem réplica. Só que o ElastiCache [reserva por padrão 25% da memória](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/redis-memory-management.html) para o próprio serviço, então sobra cerca de 1 GiB útil, e o pior caso de HLL de um único dia (1,2 GB) já não cabe nele. Os bitmaps, o ranking e o contador cabem; os HLLs só cabem se a maioria dos posts ficar na forma esparsa, o que você confere com `MEMORY USAGE` numa amostra de posts reais antes de escolher o porte. Se a amostra mostrar muitos posts densos, o degrau seguinte é o `cache.r7g.large` (13,07 GiB, uns 9,8 GiB úteis com a mesma reserva), que comporta uns oito dias do pior caso (9,8 ÷ 1,2), com prazo de validade em cada HLL diário.
+
+**Uma instância dedicada à coordenação.** Quando as decisões começam a valer algo (a promoção, a cota de um cliente pagante), separe-as do cache, com `noeviction` e persistência pensada. O mesmo `cache.r7g.large` com Valkey sai por US$ 0,1752 por hora, uns US$ 128 por mês, ou uns US$ 256 com uma réplica para failover. O Bloom filter no ElastiCache exige Valkey 8.1 ou mais novo, e o bitmap comprimido do Redis 8.12 não está lá.
+
+Sinais de troca:
+
+- **Do banco para o Redis:** uma linha quente aparece nas métricas de espera por lock, ou o job que recalcula ranking e distintos atrasa mais do que o produto tolera.
+- **Do Redis compartilhado para o dedicado:** alguém responde "um cliente perde dinheiro" à pergunta "e se esta chave for despejada ou voltar atrás num failover?".
+- **Do Redis para um banco analítico:** as perguntas mudam toda semana (novos recortes, novos períodos) e cada uma vira um bitmap ou um HLL novo para manter. Estrutura pronta é ótima para pergunta fixa. Não precifiquei essa opção: o custo de um banco analítico depende do volume de eventos, do motor e de ser gerenciado ou não, e a estimativa só vale com os seus números.
+- **E o sinal para descer:** se a estrutura do Redis existe só porque "é mais rápido", e ninguém mostra a consulta do banco como problema medido, você está pagando a durabilidade do Redis sem receber o benefício.
+
+## Quando usar e quando evitar
+
+Use uma estrutura do Redis como primitiva de coordenação quando:
+
+- A pergunta do problema tem a forma de um comando: posição (`INCR`), primeiro (`SET NX`), um item para cada (`SPOP`, `ZPOPMIN`), próximo por hora ou prioridade (sorted set), distintos aproximados (HLL), sim ou não por ID inteiro (bitmap), "certamente não" barato (Bloom).
+- A decisão é tomada em milissegundos por muitos clientes ao mesmo tempo, e o custo de errar uma vez é baixo ou coberto por uma garantia em outro lugar.
+- A estrutura tem tamanho previsível, e você sabe qual comando O(N) pode tocá-la.
+
+Evite quando:
+
+- A decisão move dinheiro ou estoque e não há uma restrição no banco por trás. O Redis decide rápido; o banco decide de forma durável.
+- A pergunta precisa de exatidão e o candidato é probabilístico (HLL para cobrança, Bloom para rejeitar cadastro).
+- O conjunto cresce sem limite numa chave só, ou a consulta exige varrê-lo inteiro.
+- Duas regras precisam valer juntas e você está prestes a encadeá-las com dois comandos no cliente. É hora de um script, ou do banco.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho, eu começaria pela pergunta que dá nome a este artigo: **qual comando responde a pergunta do problema, e o código usa a resposta dele?** Quando o desenho traz um `GET` seguido de um `if` seguido de um `SET` na mesma chave, a corrida está ali, e a correção raramente é um lock. Quase sempre é trocar a sequência por um comando cuja resposta decide, ou, quando nenhum comando faz isso, por um script curto que faz.
+
+A segunda pergunta é sobre a promessa que a estrutura não faz. Cada uma das decisões deste artigo é rápida e atômica dentro de um primário, e nenhuma é durável por si. Eu pediria, para cada estrutura no desenho, uma linha escrita: "se esta chave sumir ou voltar atrás, acontece X, e quem nos avisa é Y". Um ranking que volta dez minutos é um incômodo; um contador de cupons que volta dez minutos é um custo; uma desduplicação de pagamento que some é um incidente. A linha escrita mostra onde falta uma garantia no banco.
+
+A terceira é sobre tamanho e temperatura. Para cada chave: quantos membros ela terá daqui a um ano, qual é o comando mais caro que a toca, e quantas escritas por segundo ela recebe no pico. Uma estrutura com a operação certa e o tamanho errado troca uma corrida por um travamento. O caso do r/place é o melhor exemplo que conheço: o `BITFIELD` resolveu a corrida, e a leitura da chave inteira quase derrubou as escritas até a CDN entrar na frente.
+
+Por último, desconfie da estrutura escolhida por ser elegante. HyperLogLog e Bloom filter impressionam em entrevista e em documento de desenho; num produto com dez mil usuários, um `COUNT(DISTINCT ...)` noturno e um índice único fazem o mesmo trabalho, com resposta exata e um componente a menos para operar às três da manhã. A estrutura certa é a que responde a pergunta do problema no volume que você tem, não no volume que você imagina.
+
+## Para aprofundar
+
+- [Sorted sets](https://redis.io/docs/latest/develop/data-types/sorted-sets/), [HyperLogLog](https://redis.io/docs/latest/develop/data-types/probabilistic/hyperloglogs/), [Bitmaps](https://redis.io/docs/latest/develop/data-types/strings/bitmaps/), [Bloom filter](https://redis.io/docs/latest/develop/data-types/probabilistic/bloom-filter/) e [Geospatial](https://redis.io/docs/latest/develop/data-types/geospatial/), documentação Redis. Complexidade, limites e casos de uso de cada estrutura.
+- [Memory optimization](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/memory-optimization/), Redis. As codificações compactas, seus limites e a conta do bitmap de 100 milhões de usuários.
+- [`INCR`](https://redis.io/docs/latest/commands/incr/), [`PFCOUNT`](https://redis.io/docs/latest/commands/pfcount/), [`SETBIT`](https://redis.io/docs/latest/commands/setbit/) e [`BITFIELD`](https://redis.io/docs/latest/commands/bitfield/), Redis. As páginas de comando trazem os padrões e as armadilhas que a página do tipo omite.
+- [Reddit on building and scaling r/place](https://www.fastly.com/blog/reddit-on-building-scaling-rplace), Fastly, 2017. A estrutura certa e o custo de ler uma chave inteira, no mesmo caso.
+- [View Counting at Reddit](https://www.redditinc.com/blog/view-counting-at-reddit/), Reddit, 2017, e a palestra [Counting is Hard](https://www.infoq.com/presentations/algorithms-counting-reddit), QCon.ai 2018. HyperLogLog em produção, com o Redis como curto prazo e o Cassandra como registro.
+- [`lib/sidekiq/scheduled.rb`](https://github.com/sidekiq/sidekiq/blob/main/lib/sidekiq/scheduled.rb), Sidekiq. Uma agenda em sorted set, com o script que tira um job vencido por vez.
+- Nesta série: [Por que um thread só é a vantagem](/blog/redis-um-thread-so/), [Atômico não é transacional](/blog/redis-atomico-nao-e-transacional/), [O buffer de IDs, parte 1](/blog/redis-buffer-de-ids/), [Filas no Redis](/blog/redis-filas/) e [Lock distribuído](/blog/redis-lock-distribuido/).

@@ -14,6 +14,7 @@ items:
   - title: Estruturas como primitivas de coordenação
     level: S
     summary: INCR, SPOP, sorted sets, HyperLogLog e bitmaps resolvendo problemas de sistema.
+    slug: redis-estruturas-como-primitivas
   - title: Filas no Redis
     level: S+
     summary: List, Stream ou Pub/Sub, e o que cada um perde ou duplica.

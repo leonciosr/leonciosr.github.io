@@ -1,0 +1,40 @@
+# Dossiê: Estruturas como primitivas de coordenação
+
+Artigo: `src/content/blog/redis-estruturas-como-primitivas.mdx` (série 14, nível S). Pesquisa feita em dezembro de 2026. Selos como no `00-referencias.md` (Lido, Abstract, Não lido).
+
+## Tese
+
+Cada estrutura do Redis traz operações que já são uma decisão de coordenação pronta (quem chegou primeiro, quem leva este item, quem é o próximo, quantos distintos). O valor está em escolher a estrutura cuja operação já é a pergunta do problema e em usar a **resposta** do comando como árbitro, em vez de ler, decidir no cliente e escrever.
+
+## Fontes
+
+| Tema | Fonte | O que diz | Selo |
+|---|---|---|---|
+| INCR | [INCR](https://redis.io/docs/latest/commands/incr/), Redis | O(1); inteiro de 64 bits com sinal; padrões de contador e de limitador; o padrão 2 de limitador tem corrida (`INCR` sem `EXPIRE` vaza a chave) e a doc mostra a correção com Lua. | Lido |
+| EXPIRE NX | [EXPIRE](https://redis.io/docs/latest/commands/expire/), Redis | Opções `NX`/`XX`/`GT`/`LT` desde 7.0; `INCR` não mexe no TTL; expiração centralizada no primário (réplica espera o `DEL`). | Lido |
+| SPOP | [SPOP](https://redis.io/docs/latest/commands/spop/), Redis | O(1) sem `count`, O(N) com; "not suitable when you need a guaranteed uniform distribution". | Lido |
+| SRANDMEMBER | [SRANDMEMBER](https://redis.io/docs/latest/commands/srandmember/), Redis | `count` positivo: distintos; negativo: pode repetir; ordem não é realmente aleatória com `count` positivo. | Lido |
+| Codificações compactas | [Memory optimization](https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/memory-optimization/), Redis | Até 10× menos memória (5× em média) abaixo dos limites; padrões `zset-max-listpack-entries 128`, `zset-max-listpack-value 64`, `set-max-intset-entries 512`, `set-max-listpack-entries 128` (7.2+). Bitmap de 100 milhões de usuários: 12 MB. | Lido |
+| Sorted sets | [Sorted sets](https://redis.io/docs/latest/develop/data-types/sorted-sets/) e [ZADD](https://redis.io/docs/latest/commands/zadd/), Redis | Skip list + hash table; O(log N) na maioria; `ZRANGE` O(log N + M); empate em ordem lexicográfica; score double, inteiros exatos até 2^53; `GT`/`LT` desde 6.2. | Lido |
+| ZPOPMIN | [ZPOPMIN](https://redis.io/docs/latest/commands/zpopmin/), Redis | O(log(N)·M), desde 5.0. | Lido |
+| Agenda do Sidekiq | [`lib/sidekiq/scheduled.rb`](https://github.com/sidekiq/sidekiq/blob/main/lib/sidekiq/scheduled.rb), Sidekiq | Conjuntos `schedule` e `retry`; script Lua com `ZRANGE ... BYSCORE LIMIT 0 1` + `ZREM`, um job por vez; comentário: score é a hora de processar. Wiki: polling a cada ~5 s, "not meant to be second-precise". | Lido (código e wiki, via ferramenta) |
+| HyperLogLog | [HyperLogLog](https://redis.io/docs/latest/develop/data-types/probabilistic/hyperloglogs/), [PFCOUNT](https://redis.io/docs/latest/commands/pfcount/), [PFADD](https://redis.io/docs/latest/commands/pfadd/), Redis | Até 12 KB, erro padrão 0,81%, até 2^64; PFADD O(1); PFCOUNT O(1) com uma chave e "order of magnitude of the millisecond" com várias; denso = 12.288 bytes; PFADD devolve 1 se algum registrador mudou. | Lido |
+| Reddit, contagem de views | [View Counting at Reddit](https://www.redditinc.com/blog/view-counting-at-reddit/), 2017-05-24 (URL de origem `redditblog.com/2017/05/24/...`); slides de Krishnan Chandra, ["Counting is Hard"](https://www.infoq.com/presentations/algorithms-counting-reddit), QCon.ai 2018 | Slides: exato ~1,5 mi usuários × 8 bytes = 12 MB contra 12 KB do HLL; HLL do Redis, erro 0,81%; Redis como armazenamento curto, Cassandra como longo, gravação no Cassandra limitada a cada 10 s; instâncias separadas, `allkeys-lru` nos HLLs e `volatile-ttl` no motor de regras. | Abstract (post original bloqueado para a ferramenta; li o texto dos slides por resumo) |
+| Bitmaps | [Bitmaps](https://redis.io/docs/latest/develop/data-types/strings/bitmaps/) e [SETBIT](https://redis.io/docs/latest/commands/setbit/), Redis | 2^32 bits (512 MB); SETBIT/GETBIT O(1); BITCOUNT/BITOP O(N); 4 bilhões de usuários em 512 MB; dividir em várias chaves; alocação ao setar bit alto pode bloquear; Roaring nativo desde 8.12 (`bitmap-default-roaring`, padrão `no`, não é string, atualizar réplicas antes). | Lido |
+| BITFIELD | [BITFIELD](https://redis.io/docs/latest/commands/bitfield/), Redis | O(1) por subcomando; `OVERFLOW WRAP|SAT|FAIL` (padrão WRAP); até i64/u63. | Lido |
+| r/place | [Reddit on building and scaling r/place](https://www.fastly.com/blog/reddit-on-building-scaling-rplace), Fastly, 2017-09-06 (palestra de Daniel Ellis, Altitude SF 2017) | Tela 1000×1000, 4 bits por pixel, ~500 KB; `BITFIELD ... SET u4 #25 15`; SETBIT em vários comandos misturava cores; leitura do quadro inteiro com GET; 10 leituras/s custavam ~20 mil escritas/s; CDN com `max-age=1` limitou o Redis a ~1 leitura/s. | Abstract (recapitulação da palestra, lida via ferramenta) |
+| Bloom filter | [Bloom filter](https://redis.io/docs/latest/develop/data-types/probabilistic/bloom-filter/), Redis | Parte do Redis Open Source; BF.ADD/EXISTS O(k); 1% = 9,585 bits/item; filtros empilhados deixam a consulta mais lenta; não remove (Cuckoo remove). | Lido |
+| Bloom no ElastiCache | [Announcing Bloom filter support in Amazon ElastiCache](https://aws.amazon.com/about-aws/whats-new/2025/07/bloom-filter-amazon-elasticache), AWS, 2025-07-24 | ElastiCache para Valkey 8.1+, baseado no módulo `valkey-bloom`. | Abstract (resumo da busca) |
+| Redis 8 integra módulos | [Redis is now available under the AGPLv3](https://redis.io/blog/agplv3/), Redis, 2025-05-01 | Redis 8 incorpora ao núcleo JSON, séries temporais, probabilísticos e busca. | Lido (já no 00-referencias) |
+| Geo | [GEOADD](https://redis.io/docs/latest/commands/geoadd/) e [Geospatial](https://redis.io/docs/latest/develop/data-types/geospatial/), Redis | Sorted set com geohash de 52 bits; latitude até ±85,05112878; Haversine com erro de até 0,5%; sem GEODEL, usa ZREM; GEOSEARCH O(N + log M). | Lido |
+| Memória reservada no ElastiCache | [Managing reserved memory](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/redis-memory-management.html), AWS | `reserved-memory-percent` padrão 25% (Valkey e Redis OSS 2.8.22+); não recomenda reduzir. | Abstract (resumo da busca) |
+| Set member TTL | [SEXPIRE](https://redis.io/docs/latest/commands/sexpire/), Redis | Prazo por membro de conjunto, desde 8.12; não há equivalente para sorted set. | Lido |
+| Rate limit ClassDojo | 00-referencias, seção 2 | Sorted set virou gargalo de CPU; só citar e apontar para o próximo artigo. | Abstract |
+
+## Análise crítica
+
+- A documentação oficial apresenta cada estrutura como "tipo de dado"; a leitura útil para sistemas distribuídos é outra: cada comando de escrita devolve uma resposta que decide uma disputa (`INCR` devolve o número, `SET NX` devolve OK ou nulo, `SADD`/`ZREM` devolvem 1 ou 0, `SETBIT` devolve o bit antigo). A maior parte das corridas que vejo descritas em blogs vem de ignorar essa resposta e decidir com uma leitura anterior (**análise própria**).
+- O caso do r/place é o melhor exemplo público da tese: `SETBIT` em quatro chamadas misturava cores; `BITFIELD` num comando resolveu. E o mesmo caso mostra o outro lado: ler a chave inteira (500 KB) num servidor de um thread custou escrita, e a solução foi cache na borda, não Redis maior.
+- HyperLogLog é aproximado de um jeito que engana: `PFADD` devolver 1 não significa "elemento novo", então não serve para desduplicar por elemento. O Reddit aceitou perder HLL por eviction porque tinha cópia no Cassandra: a estrutura é coordenação, o registro durável mora fora.
+- Faltou um caso público verificado de ranking com sorted set em produção (só material de fornecedor e posts pessoais). O artigo usa exemplo hipotético para ranking e o Sidekiq como caso real de agenda.
+- Versões: Roaring nativo é do Redis 8.12 e não existe no Valkey/ElastiCache até onde conferi (**não verificado** no Valkey). Bloom: núcleo no Redis 8; no ElastiCache só para Valkey 8.1+.
