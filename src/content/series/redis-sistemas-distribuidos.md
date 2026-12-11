@@ -17,6 +17,7 @@ items:
   - title: Filas no Redis
     level: S+
     summary: List, Stream ou Pub/Sub, e o que cada um perde ou duplica.
+    slug: redis-filas
   - title: Rate limiting de verdade
     level: S+
     summary: Token bucket, janela deslizante e GCRA, e o que fazer quando o limitador cai.

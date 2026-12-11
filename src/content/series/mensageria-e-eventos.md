@@ -22,6 +22,7 @@ items:
   - title: Semânticas de entrega e o mito do "exatamente uma vez"
     level: S+
     summary: No máximo uma, pelo menos uma e o que os fornecedores querem dizer com "exactly-once".
+    slug: semanticas-de-entrega
   - title: Idempotência e deduplicação
     level: S+
     summary: Chave de idempotência, tabela de processados e a janela que sempre sobra.

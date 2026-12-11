@@ -1,0 +1,382 @@
+---
+title: 'Filas no Redis: o que cada estrutura perde ou duplica'
+description: 'List com BRPOP, List com BLMOVE, Stream com grupo de consumidores e Pub/Sub respondem de forma diferente a uma pergunta só: onde a mensagem fica entre a entrega e a confirmação, e quem a devolve se o consumidor morrer. Com failover, memória cheia, BullMQ, Sidekiq, Celery, RQ e os casos do GitLab e da AppSignal.'
+date: 2026-12-11
+tags: ['Redis', 'Mensageria', 'Sistemas Distribuídos']
+series: redis-sistemas-distribuidos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um serviço de pagamentos de porte médio, num exemplo hipotético. Quando um pedido é aprovado, a API faz um `LPUSH` numa lista do Redis, e um *worker* (um processo que consome trabalho em segundo plano) fica parado num `BRPOP` esperando o próximo item. O worker cobra o cartão, emite a nota e manda o e-mail. É o exemplo de fila mais copiado da internet, roda há um ano e cabe em dez linhas.
+
+Numa sexta-feira, o Kubernetes mata alguns pods do worker por estourarem o limite de memória (o famoso *OOMKilled*). Ninguém percebe nada: os pods voltam, a fila esvazia, os gráficos ficam verdes. Na segunda, o suporte recebe reclamações de clientes cobrados sem nota fiscal. O time procura as mensagens desses pedidos no Redis e não acha nada, nem na fila, nem em lugar nenhum. Elas saíram da lista no instante em que o `BRPOP` as entregou, e morreram junto com o processo.
+
+Alguém troca o `BRPOP` pelo `BLMOVE` e cria um processo que devolve as mensagens paradas. Funciona, até o dia em que um worker lento, mas vivo, tem a mensagem devolvida e processada por outro, e o cliente é cobrado duas vezes. Alguém sugere Streams. Streams resolvem metade disso e trazem um corte por tamanho que apaga, sem erro, mensagens que ainda estavam sendo processadas.
+
+Nenhum desses é um bug do Redis. Cada comando fez exatamente o que a documentação diz. O que faltou foi responder antes a uma pergunta: **onde a mensagem mora entre o momento em que um consumidor a recebe e o momento em que ele confirma que terminou, e quem a devolve se ele morrer no meio?** No Redis, cada estrutura dá uma resposta diferente: em lugar nenhum (List com `BRPOP`, Pub/Sub), numa lista que você vigia (List com `BLMOVE`), numa lista de pendentes que o servidor guarda mas não reentrega sozinho (Stream). E todas moram em memória, numa instância com replicação assíncrona. A tese deste artigo é que o Redis é uma ótima fila para trabalho que pode ser refeito e cujo acúmulo cabe na RAM, e uma fila perigosa para qualquer mensagem que seja o único registro de algo que aconteceu.
+
+O artigo [Fila, tópico e log](/blog/fila-topico-e-log/), da série de mensageria, compara os três modelos em geral e já passa pelo Redis por cima. Aqui o foco é o Redis por dentro: os comandos, o que cada um guarda, como falham e o que as bibliotecas populares fazem por você (ou não).
+
+## Três janelas em que a mensagem pode sumir
+
+Quase toda discussão sobre fila no Redis olha só para o consumidor. Mas a mensagem atravessa três trechos, e cada um tem o seu jeito de falhar.
+
+**Do produtor ao Redis.** O produtor manda `LPUSH` ou `XADD` e recebe `OK`. Se a conexão cai antes da resposta, ele não sabe se a mensagem entrou. Se tentar de novo, pode duplicar; se não tentar, pode perder. E se o Redis estiver com a memória cheia, o comando é recusado, e o produtor precisa tratar esse erro (muita gente só descobre isso no primeiro incidente).
+
+**Dentro do Redis.** O `OK` quer dizer que a mensagem está na memória do primário (a instância que aceita escritas). Não quer dizer que ela está em disco nem na réplica. Um failover (a promoção de uma réplica quando o primário cai) pode desfazer escritas já confirmadas.
+
+**Do Redis ao fim do processamento.** É a janela que o `BRPOP`, o `BLMOVE` e o Stream tratam de formas diferentes, e é por onde começo.
+
+## List com `BRPOP`: no máximo uma vez
+
+O `BRPOP` remove o último elemento da lista e o devolve ao cliente, bloqueando até haver algo para entregar. Como o Redis executa um comando de cada vez (assunto do [artigo sobre o thread único](/blog/redis-um-thread-so/)), dois workers nunca recebem o mesmo item. Essa é a parte boa.
+
+A parte ruim é que remover e entregar são o mesmo instante. Depois do `BRPOP`, a única cópia da mensagem está na memória do worker. A [documentação do `LMOVE`](https://redis.io/docs/latest/commands/lmove/) diz isso sem rodeios: uma fila feita com `RPOP` ou `BRPOP` não é confiável, porque a mensagem se perde se houver um problema de rede ou se o consumidor cair logo depois de recebê-la. Repare no problema de rede: o comando pode ter rodado no servidor e a resposta nunca ter chegado ao cliente. O item saiu da lista e ninguém o recebeu.
+
+Em linguagem de mensageria, isso é entrega *at-most-once* (no máximo uma vez): cada mensagem é processada uma vez ou nenhuma, nunca duas. Para alguns trabalhos, é exatamente o que se quer. Gerar a miniatura de uma imagem que o próximo acesso regenera, recalcular um contador que o próximo evento recalcula, aquecer um cache. Se perder uma em mil não dói e repetir dói, o `BRPOP` é a escolha honesta e mais simples.
+
+O problema é que o `BRPOP` costuma estar por baixo de bibliotecas que muita gente usa sem saber disso. A [página de confiabilidade do Sidekiq](https://github.com/sidekiq/sidekiq/wiki/Reliability), uma das bibliotecas de jobs em segundo plano mais populares do mundo Ruby, explica que a versão aberta busca jobs com `BRPOP`, que tira o job do Redis no momento em que o entrega; se o processo do Sidekiq cair no meio do job, ele se perde para sempre. Num desligamento normal, o Sidekiq tenta devolver ao Redis os jobs inacabados, mas a própria página avisa que problemas de rede podem impedir isso. A diferença entre "desligou" e "caiu" é a diferença entre um `SIGTERM` respeitado e um `OOMKilled`, e o Kubernetes produz os dois com frequência.
+
+O Celery tem a mesma pegadinha por outro caminho. Por padrão, `task_acks_late` vem [desligado](https://docs.celeryq.dev/en/stable/userguide/configuration.html): a tarefa é confirmada logo antes de executar, não depois. Se o processo morre no meio, a tarefa já estava confirmada. Ligar `task_acks_late` ajuda, mas não basta sozinho, como mostra a tabela de bibliotecas mais adiante.
+
+## List com `BLMOVE`: o ack escrito à mão
+
+A mesma documentação do `LMOVE` propõe o remédio, com o nome de *reliable queue* (fila confiável). Em vez de tirar a mensagem da fila, o consumidor a **move** para uma lista "em processamento", num comando atômico. Quando termina, remove de lá com `LREM`. E um cliente adicional vigia essa lista e devolve à fila os itens que ficaram tempo demais nela. O `LMOVE` existe desde o Redis 6.2 e substitui o antigo `RPOPLPUSH`; o `BLMOVE` é a versão que bloqueia esperando.
+
+```text
+# produtor
+LPUSH pagamentos '{"pedido": 42}'
+
+# worker A: move para a sua lista de processamento, bloqueando até 5 s
+BLMOVE pagamentos processando:A RIGHT LEFT 5      # devolve '{"pedido": 42}'
+
+# ... processa ...
+
+# worker A terminou: tira da lista de processamento
+LREM processando:A 1 '{"pedido": 42}'
+```
+
+O que esse desenho compra é que, entre o recebimento e o fim, a mensagem existe em algum lugar que não é a memória do worker. Se o worker morre, ela continua em `processando:A`. Se a resposta do `BLMOVE` se perde na rede, ela também está lá. Sai o "no máximo uma vez" e entra o *at-least-once* (pelo menos uma vez): nenhuma mensagem se perde por queda do consumidor, mas algumas serão processadas duas vezes.
+
+A documentação descreve o padrão em poucas frases, mas a implementação tem cinco decisões que ela não toma por você.
+
+**Como saber que o worker morreu.** A lista não guarda quando cada item entrou nela. O vigia, que no mundo das filas costuma ser chamado de *reaper* (o ceifador, que recolhe o que ficou para trás), precisa de outro sinal. O mais comum é uma lista de processamento por worker, como no exemplo acima, mais uma chave de batimento (*heartbeat*) que o worker renova a cada poucos segundos com prazo de validade. Chave expirada, worker morto: o vigia devolve tudo o que está em `processando:A`. É, em essência, o que o `super_fetch` do Sidekiq Pro faz: os jobs em andamento ficam guardados no Redis e, quando um processo novo do Sidekiq inicia, ele procura os órfãos de processos cujo batimento expirou (o que leva cerca de 60 segundos). A [página de confiabilidade](https://github.com/sidekiq/sidekiq/wiki/Reliability) admite que isso pode levar 5 minutos ou 3 horas, sem garantia de prazo. E alguém vigia o vigia: se o processo que devolve as mensagens também morre, ninguém devolve nada, então ele precisa de substituto (com um lock ou eleição de líder) ou ser seguro de rodar em várias cópias ao mesmo tempo, o que o `LMOVE` item a item já garante.
+
+**Quanto esperar.** Prazo curto demais devolve a mensagem de um worker lento, mas vivo, e dois processam ao mesmo tempo. Prazo longo demais deixa mensagens paradas por minutos depois de uma queda. Não existe número certo; existe o tempo de processamento no pior caso, que você precisa medir, e a pergunta de quanto custa repetir.
+
+**Devolver também precisa ser atômico.** O vigia move de `processando:A` de volta para a fila com `LMOVE`, item a item, e não com "leia a lista, depois apague". O motivo é o mesmo do [buffer de IDs](/blog/redis-buffer-de-ids/): ler e depois remover em dois comandos abre uma janela em que outro processo entra.
+
+**A mensagem venenosa.** Uma mensagem que sempre derruba o worker (um JSON malformado, um pedido que dispara um bug) é devolvida, mata o próximo worker, é devolvida de novo. Sem contador de tentativas, ela vira um laço que derruba a frota em sequência. A lista não tem contador; você guarda um à parte, por mensagem. O Sidekiq Pro trata como venenoso o job recuperado três vezes em 72 horas e o manda para o conjunto de jobs mortos.
+
+**O custo do `LREM`.** Ele percorre a lista até achar o item, então é proporcional ao tamanho dela. Com uma lista de processamento por worker, ela tem poucos itens e isso não importa. Com uma lista de processamento compartilhada por cem workers, cada confirmação vira uma varredura.
+
+Há ainda uma restrição de cluster: `BLMOVE` toca duas chaves, e no Redis Cluster elas precisam estar no mesmo *slot* (a fatia do espaço de chaves que cada primário cuida). É por isso que bibliotecas de fila como o Bull [pedem um prefixo com *hash tag*](https://docs.bullmq.io/bull/patterns/redis-cluster), um trecho entre chaves que força o mesmo slot, como `{pagamentos}:fila` e `{pagamentos}:processando:A`. O [artigo sobre atomicidade](/blog/redis-atomico-nao-e-transacional/) explica o mecanismo. O Sidekiq vai no sentido oposto: a página de confiabilidade dele avisa que o agendador confiável do Pro não é seguro no Redis Cluster, e o mantenedor [já recomendou](https://github.com/sidekiq/sidekiq/issues/3811) não usar o modo Cluster. Conferir se a biblioteca suporta o seu modo de implantação é parte da escolha.
+
+E um detalhe que quase ninguém nota, e que volta na seção sobre memória. Os metadados da documentação marcam o [`BLMOVE`](https://redis.io/docs/latest/commands/blmove/) com a flag `denyoom`, a mesma de `LPUSH` e `XADD`: com a memória cheia, o Redis recusa o comando. O [`BRPOP`](https://redis.io/docs/latest/commands/brpop/) não tem essa flag. A consequência, pela minha leitura do código e dos metadados (não testei num Redis local): quando a instância enche e o Redis não consegue despejar nada (com `noeviction`, ou sem chave que a política permita apagar), a fila ingênua continua drenando e a fila confiável para, justamente quando mais precisava andar. O `LMOVE` que o vigia usa para devolver mensagens tem a mesma flag, então ele também para. Já `LREM`, `XACK`, `XAUTOCLAIM` e `XREADGROUP` não têm a flag: com Stream, os consumidores continuam drenando enquanto os produtores recebem erro.
+
+## Stream com grupo de consumidores: o servidor guarda, você reentrega
+
+Streams são o tipo de dado do Redis pensado para mensagens. Um stream é um log (uma sequência em que só se acrescenta no fim) com IDs crescentes, e um grupo de consumidores (*consumer group*) é o mecanismo que distribui as entradas entre vários leitores, uma para cada.
+
+```text
+XGROUP CREATE pagamentos cobranca $ MKSTREAM       # grupo que lê a partir de agora (crie antes de produzir)
+XADD pagamentos MAXLEN ~ 100000 * pedido 42        # acrescenta; mantém ~100 mil entradas
+
+XREADGROUP GROUP cobranca worker-a COUNT 10 BLOCK 5000 STREAMS pagamentos >
+# ... processa ...
+XACK pagamentos cobranca 1765400000000-0
+```
+
+A diferença para a lista está no que acontece na entrega. Ao ler com `XREADGROUP` e o ID especial `>`, que pede mensagens nunca entregues a ninguém do grupo, o Redis não apaga nada. A [documentação do `XREADGROUP`](https://redis.io/docs/latest/commands/xreadgroup/) explica que o servidor anota a mensagem numa estrutura do grupo chamada PEL (*Pending Entries List*, a lista de pendentes): os IDs entregues e ainda não confirmados, com o dono, a hora da última entrega e o número de entregas. O `XACK` tira a mensagem da PEL. A mensagem em si continua no stream, e outro grupo (por exemplo, o de antifraude) lê o mesmo stream com a sua própria PEL.
+
+Ou seja, o Stream faz por você a lista de processamento, o horário e o contador que a solução com `BLMOVE` exigia escrever à mão. Isso é muito.
+
+Um limite de escala que vale saber desde o começo, por dedução do que já vimos sobre slots: um stream é uma chave, uma chave mora num slot, e um slot mora num primário. Um stream não se espalha por vários shards do Cluster; para escalar além de um primário, você particiona em vários streams (por exemplo, `pagamentos:{0}` a `pagamentos:{7}`) e perde a ordem entre eles.
+
+O que ele **não** faz é reentregar sozinho. A [página de Streams](https://redis.io/docs/latest/develop/data-types/streams/) é explícita: se ninguém reivindicar as pendentes de um consumidor que morreu, o servidor as deixa pendentes para sempre, atribuídas ao consumidor antigo. Existem dois caminhos para recuperá-las.
+
+O primeiro é o próprio consumidor, ao voltar, ler a sua história antes das novidades: `XREADGROUP` com ID `0` em vez de `>` devolve as pendentes dele. Funciona se ele volta com o mesmo nome.
+
+O segundo é outro consumidor assumir. O [`XAUTOCLAIM`](https://redis.io/docs/latest/commands/xautoclaim/), do Redis 6.2 em diante, varre a PEL e transfere para quem chamou as mensagens ociosas há mais que um tempo mínimo, incrementando o contador de entregas. Esse contador é a base da fila de mensagens mortas (*dead letter queue*): a documentação sugere que, passado um número de entregas que você escolhe, a mensagem vá para outro stream e alguém seja avisado. No Redis 8.4, o `XREADGROUP` ganhou a opção `CLAIM`, que faz a mesma coisa na própria leitura; no 8.8, o [`XNACK`](https://redis.io/docs/latest/commands/xnack/) permite ao consumidor devolver uma mensagem ao grupo sem confirmar, por exemplo num desligamento ordenado. São recursos recentes: confira se a versão do seu Redis, e do serviço gerenciado que você usa, já os tem. A própria página do `XNACK` marca o Redis Software e o Redis Cloud como não suportados.
+
+Dois detalhes de operação do `XAUTOCLAIM`: cada chamada examina no máximo dez vezes o `COUNT` de entradas da PEL, então ele é feito para ser chamado em laço, como um cursor; e, mesmo quando a varredura termina (ele devolve `0-0`), vale continuar chamando de tempos em tempos, porque pendentes que ainda não estavam ociosas passam a estar. O tempo mínimo de ociosidade é o mesmo dilema do prazo do vigia, com outro nome. O Stream não o elimina; ele só dá um lugar padronizado para a decisão.
+
+### Nomes de consumidor num mundo de pods
+
+Aqui mora uma armadilha específica de Kubernetes. Se cada pod usa o próprio nome (aleatório) como nome de consumidor, cada reinício cria um consumidor novo no grupo, e o antigo fica lá, com as pendentes dele. O caminho do ID `0` nunca funciona, porque ninguém volta com o mesmo nome. A recuperação depende inteiramente do `XAUTOCLAIM`, e o grupo acumula consumidores mortos.
+
+A limpeza natural seria `XGROUP DELCONSUMER`, mas a [documentação](https://redis.io/docs/latest/commands/xgroup-delconsumer/) avisa: as pendentes de um consumidor apagado ficam impossíveis de reivindicar. Apagar antes de reivindicar é perder mensagem com um comando de manutenção. A ordem certa é `XAUTOCLAIM` (ou `XCLAIM`) primeiro, conferir no `XPENDING` que o consumidor ficou sem pendentes, e só então apagar. Nomes estáveis (o ordinal de um StatefulSet, por exemplo) evitam boa parte disso.
+
+### O corte que apaga pendentes
+
+Um stream em memória precisa ser cortado, ou cresce até a memória acabar. O jeito usual é `XADD ... MAXLEN ~ 100000`, que mantém mais ou menos as últimas 100 mil entradas (o `~` deixa o Redis cortar só blocos inteiros, bem mais barato), ou `MINID`, que corta tudo abaixo de um ID. Repare que não existe retenção automática por tempo: a documentação explica que um comando que mantivesse só as entradas mais novas que um período poderia bloquear o servidor por muito tempo para apagar o que envelheceu durante uma pausa. Dá para cortar por tempo com `MINID`, calculando você mesmo o ID (que começa com o horário em milissegundos), mas o planejamento do tamanho continua sendo seu.
+
+O ponto que pega times experientes: **o corte não olha para a PEL.** O [`XTRIM`](https://redis.io/docs/latest/commands/xtrim/) e o `XADD` com `MAXLEN` têm, desde o Redis 8.2, três modos, e o padrão é `KEEPREF`: apaga as entradas mais antigas pelo critério escolhido, estejam elas pendentes ou não, e mantém os IDs na PEL. O resultado, descrito na página do `XREADGROUP`, é uma pendente sem conteúdo: o ID continua lá, e ler a mensagem devolve nulo. E o `XAUTOCLAIM`, desde o 7.0, ao encontrar um ID que não existe mais no stream, não o reivindica: tira da PEL e devolve na terceira posição da resposta. Se o seu código ignora essa terceira lista, a mensagem some sem erro e sem log.
+
+Agora junte isso com a vida real. O grupo de cobrança fica parado por uma hora por um bug. Os produtores continuam escrevendo com `MAXLEN ~ 100000`. Com 100 mensagens por segundo, uma hora são 360 mil mensagens: o corte já passou por cima de tudo o que estava pendente e de tudo o que o grupo ainda nem tinha lido. Para o grupo atrasado, o `MAXLEN` é o tamanho máximo do atraso que ele pode ter sem perder dados, e quase nunca é dimensionado assim.
+
+O Redis 8.2 trouxe a opção que resolve o caso: `ACKED` só corta entradas lidas e confirmadas por todos os grupos. O preço é o oposto: um grupo parado impede o corte, e o stream cresce até a memória acabar. Não há almoço grátis; há a escolha entre perder dado e perder memória, e ela precisa ser consciente. Com `DELREF`, o corte também limpa as referências da PEL, o que evita pendentes fantasmas, mas não evita a perda.
+
+O `XDEL`, que apaga entradas pelo ID, tem um detalhe de memória: segundo a [documentação](https://redis.io/docs/latest/commands/xdel/), a entrada é só marcada como apagada, e a memória só volta quando todas as entradas do mesmo bloco interno (o macro nó) forem apagadas. Usar `XDEL` depois de cada `XACK` para "manter o stream limpo" fragmenta a memória e não a devolve como se espera. Para isso existe o `XACKDEL` do 8.2, ou o corte com `ACKED`.
+
+### Do lado do produtor
+
+O Redis 8.6 adicionou ao `XADD` as opções `IDMP` e `IDMPAUTO`, que deduplicam na entrada: o produtor manda um identificador junto, e se a mesma combinação de produtor e identificador chegar de novo dentro da janela configurada, o Redis devolve o ID da entrada original em vez de criar outra. Resolve a primeira janela do começo do artigo: o produtor que não sabe se o `XADD` entrou pode tentar de novo sem duplicar. Não resolve a reentrega ao consumidor. A página de Streams continua dizendo, no caso geral, que não dá para obter processamento exatamente uma vez.
+
+## Pub/Sub: quem não estava ouvindo, não ouviu
+
+O Pub/Sub do Redis não é fila e não finge ser. A [documentação](https://redis.io/docs/latest/develop/pubsub/) declara entrega *at-most-once* e diz que, se o assinante não consegue tratar a mensagem, por erro ou queda de rede, ela está perdida para sempre. Nada é guardado: o `PUBLISH` entrega a quem está conectado e esquece. O Pub/Sub nem tem relação com o keyspace (o conjunto de chaves): publicar no banco 10 chega a quem assinou no banco 1.
+
+Há uma forma menos óbvia de perder mensagem com o assinante conectado. O Redis mantém um buffer de saída por cliente e, para clientes de Pub/Sub, o [limite padrão](https://redis.io/docs/latest/develop/reference/clients/) é de 32 MB (rígido) ou 8 MB sustentados por 60 segundos. Um assinante lento, que não lê no ritmo da publicação, é desconectado quando estoura o limite. O que estava no buffer se perde, e o que foi publicado até ele reconectar também.
+
+No Redis Cluster, o `PUBLISH` clássico é espalhado para todos os nós. O sharded Pub/Sub, do 7.0 em diante (`SPUBLISH`, `SSUBSCRIBE`), restringe a propagação ao shard dono do canal, e é o que permite escalar Pub/Sub somando shards. Muda o custo, não a garantia.
+
+Onde ele serve: invalidar caches locais (o pior caso é um dado velho por alguns segundos), avisar telas abertas, sinais de presença. E um uso que acho subestimado: **campainha, não caixa de correio**. A mensagem de verdade vai para uma lista ou um stream; o Pub/Sub só avisa "tem coisa nova", para quem prefere não manter conexões bloqueadas. Se o aviso se perde, o consumidor acha a mensagem na próxima verificação periódica. A perda vira atraso, não sumiço.
+
+## O worker que morre no meio, nas três estruturas
+
+O diagrama acompanha o mesmo acidente nas três versões do worker: A recebe a mensagem 42, faz parte do trabalho (cobra o cartão) e morre antes de confirmar.
+
+<StepDiagram
+  caption="O mesmo worker morrendo no meio do processamento com List e BRPOP, List e BLMOVE com vigia, e Stream com grupo de consumidores. Na versão com BLMOVE, B também usaria a própria lista processando:B; o desenho a omite para simplificar."
+  steps={[
+    { title: 'A recebe a mensagem 42', text: 'Com BRPOP, a 42 sai da lista no mesmo comando que a entrega. Com BLMOVE, ela passa para a lista processando:A. No Stream, a entrada continua no stream e o grupo anota na PEL que ela foi entregue a A.' },
+    { title: 'A cobra o cartão e morre antes de confirmar', text: 'O pod de A é encerrado (falta de memória, deploy, nó perdido) depois de fazer parte do trabalho e antes do LREM ou do XACK. Com BRPOP, não sobrou registro da 42 em lugar nenhum. Nas outras duas versões, ela continua guardada em nome de A.' },
+    { title: 'Alguém precisa devolver', text: 'Com BRPOP, não há o que devolver. Com BLMOVE, o vigia (um processo seu) vê que o batimento de A expirou e move a 42 de volta para a fila. No Stream, B chama XAUTOCLAIM, que só assume pendentes ociosas há mais que o tempo mínimo, e a 42 passa para o nome de B.' },
+    { title: 'B processa a 42 de novo', text: 'Com BRPOP, a 42 se perdeu no meio: a cobrança aconteceu e o resto do trabalho, não. Com BLMOVE e com o Stream, B processa a 42 inteira e confirma, e o cartão é cobrado de novo, a menos que a cobrança seja idempotente. O Stream ao menos conta: a 42 aparece com duas entregas.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 660 380" role="img" aria-label="Três linhas mostram o worker A morrendo com a mensagem 42 em processamento. Na primeira, List com BRPOP: a 42 sai da lista ao ser entregue, A morre e a mensagem se perde, sem nada a devolver. Na segunda, List com BLMOVE e vigia: a 42 vai para a lista processando:A, A morre, o vigia a devolve à fila e o consumidor B a processa de novo, cobrando duas vezes. Na terceira, Stream com grupo: a 42 fica no stream e entra na PEL em nome de A, A morre, B a assume com XAUTOCLAIM depois do tempo mínimo, processa com duas entregas registradas e confirma com XACK.">
+    <defs>
+      <marker id="dg-arrow-rq" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    {[10, 135, 260].map((oy) => (
+      <g>
+        <rect class="dg-box" x="490" y={oy + 5} width="150" height="30" rx="6" />
+        <text class="dg-text" x="565" y={oy + 25} text-anchor="middle">Consumidor A</text>
+        <rect class="dg-box" x="490" y={oy + 50} width="150" height="30" rx="6" />
+        <text class="dg-text" x="565" y={oy + 70} text-anchor="middle">Consumidor B</text>
+        <path class="dg-line dg-line--thick" d={`M498 ${oy + 20} L632 ${oy + 20}`} data-from="2" />
+        <rect class="dg-box" x="130" y={oy + 5} width="130" height="50" rx="6" />
+      </g>
+    ))}
+
+    <text class="dg-text" x="10" y="35">List</text>
+    <text class="dg-text dg-text--soft" x="10" y="53">com BRPOP,</text>
+    <text class="dg-text dg-text--soft" x="10" y="69">sem confirmação</text>
+    <text class="dg-text dg-text--mono" x="138" y="25">pagamentos</text>
+    <g data-to="1">
+      <path class="dg-line" d="M260 30 L486 20" marker-end="url(#dg-arrow-rq)" />
+      <text class="dg-text dg-text--soft" x="130" y="110">BRPOP: a 42 saiu da lista no mesmo comando que a entregou</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text dg-text--soft" x="130" y="110">a 42 não existe em lugar nenhum além da memória de A</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text dg-text--soft" x="130" y="110">ninguém sabe que a 42 existiu: não há o que devolver</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--soft" x="130" y="110">perdida: cobrou, e o resto do trabalho nunca aconteceu</text>
+    </g>
+
+    <text class="dg-text" x="10" y="160">List</text>
+    <text class="dg-text dg-text--soft" x="10" y="178">com BLMOVE</text>
+    <text class="dg-text dg-text--soft" x="10" y="194">e vigia</text>
+    <text class="dg-text dg-text--mono" x="138" y="150">pagamentos</text>
+    <rect class="dg-box" x="300" y="140" width="130" height="50" rx="6" />
+    <text class="dg-text dg-text--mono" x="308" y="150">processando:A</text>
+    <g data-from="1" data-to="2">
+      <rect class="dg-box dg-box--solid" x="343" y="161" width="44" height="24" rx="4" />
+      <text class="dg-text dg-text--on" x="365" y="178" text-anchor="middle">42</text>
+    </g>
+    <g data-to="1">
+      <path class="dg-line" d="M260 165 L296 165" marker-end="url(#dg-arrow-rq)" />
+      <path class="dg-line" d="M430 155 L486 155" marker-end="url(#dg-arrow-rq)" />
+      <text class="dg-text dg-text--soft" x="130" y="235">BLMOVE: a 42 vai para processando:A no mesmo comando</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text dg-text--soft" x="130" y="235">a 42 segue em processando:A, esperando um LREM que não virá</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <rect class="dg-box dg-box--solid" x="173" y="161" width="44" height="24" rx="4" />
+      <text class="dg-text dg-text--on" x="195" y="178" text-anchor="middle">42</text>
+      <path class="dg-line dg-line--dashed" d="M300 175 L264 175" marker-end="url(#dg-arrow-rq)" />
+      <text class="dg-text dg-text--soft" x="130" y="235">o vigia vê o batimento de A expirado e devolve a 42 com LMOVE</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M195 190 L195 200 L486 200" marker-end="url(#dg-arrow-rq)" />
+      <text class="dg-text dg-text--mono" x="300" y="216">42 de novo</text>
+      <text class="dg-text dg-text--soft" x="130" y="235">reentregue: B processa a 42 inteira e cobra de novo</text>
+    </g>
+
+    <text class="dg-text" x="10" y="285">Stream</text>
+    <text class="dg-text dg-text--soft" x="10" y="303">grupo de</text>
+    <text class="dg-text dg-text--soft" x="10" y="319">consumidores</text>
+    <text class="dg-text dg-text--mono" x="138" y="275">stream</text>
+    <rect class="dg-box dg-box--solid" x="173" y="286" width="44" height="24" rx="4" />
+    <text class="dg-text dg-text--on" x="195" y="303" text-anchor="middle">42</text>
+    <rect class="dg-box" x="300" y="265" width="130" height="50" rx="6" />
+    <text class="dg-text dg-text--mono" x="308" y="275">PEL do grupo</text>
+    <g data-from="1" data-to="2">
+      <rect class="dg-box dg-box--solid" x="335" y="286" width="60" height="24" rx="4" />
+      <text class="dg-text dg-text--on" x="365" y="303" text-anchor="middle">42 · A</text>
+    </g>
+    <g data-to="1">
+      <path class="dg-line" d="M260 290 L296 290" marker-end="url(#dg-arrow-rq)" />
+      <path class="dg-line" d="M430 280 L486 280" marker-end="url(#dg-arrow-rq)" />
+      <text class="dg-text dg-text--soft" x="130" y="360">XREADGROUP: a 42 fica no stream e entra na PEL em nome de A</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text dg-text--soft" x="130" y="360">a 42 continua pendente para A, sem XACK</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <rect class="dg-box dg-box--solid" x="335" y="286" width="60" height="24" rx="4" />
+      <text class="dg-text dg-text--on" x="365" y="303" text-anchor="middle">42 · B</text>
+      <path class="dg-line dg-line--dashed" d="M430 300 L486 322" marker-end="url(#dg-arrow-rq)" />
+      <text class="dg-text dg-text--soft" x="130" y="360">XAUTOCLAIM: B assume a 42 depois do tempo mínimo ocioso</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--soft" x="130" y="360">reentregue com 2 entregas; B confirma com XACK e a PEL esvazia</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O passo 4 é o argumento do artigo inteiro. As duas versões "confiáveis" não evitam a repetição; elas **trocam perda por duplicata**. Isso é bom quando o trabalho pode ser repetido sem dano, ou quando você tornou o processamento idempotente (capaz de receber a mesma mensagem duas vezes sem efeito duplicado), por exemplo com uma chave de idempotência por pedido que o gateway de pagamento reconhece, ou uma restrição de unicidade no banco que barra a segunda nota. Sem isso, a fila confiável só mudou o tipo do incidente.
+
+## Abaixo do consumidor: quando o próprio Redis falha
+
+Tudo até aqui supôs que o Redis não perde nada. Ele perde, e em duas direções.
+
+A [replicação](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/) do Redis é assíncrona: o primário responde `OK` ao cliente e só depois envia a escrita às réplicas. Se ele cai nesse intervalo e uma réplica é promovida, as escritas confirmadas e não replicadas somem. Numa fila, isso tem dois efeitos opostos:
+
+- **Perda.** O produtor recebeu `OK` do `LPUSH` ou do `XADD`, o primário caiu antes de replicar, e a nova primária nunca viu a mensagem. O produtor acha que enfileirou; não enfileirou.
+- **Duplicata.** O worker fez `BLMOVE` e `LREM`, ou `XACK`, e recebeu `OK`; o primário caiu antes de replicar a confirmação. Na réplica promovida, a mensagem ainda está na fila, ou ainda está pendente, e vai ser entregue de novo.
+
+A página de Streams tem uma seção sobre isso que vale ler inteira. Ela lembra que o estado dos grupos (a PEL, o último ID entregue) é replicado e persistido como qualquer outro dado, e portanto com as mesmas limitações: AOF (o arquivo em que o Redis registra cada escrita) precisa de uma política forte de `fsync` (a chamada que obriga o sistema operacional a gravar de fato no disco) se a persistência das mensagens importa, a replicação assíncrona não garante que `XADD` e mudanças de grupo cheguem à réplica, e o `WAIT` torna a perda muito improvável, mas não impossível, porque o failover do Sentinel ou do Cluster só faz um esforço para escolher a réplica mais atualizada.
+
+O `WAIT numreplicas timeout` bloqueia o cliente até tantas réplicas confirmarem as escritas dele. O [`WAITAOF`](https://redis.io/docs/latest/commands/waitaof/), do Redis 7.2 em diante, vai além e espera o `fsync` no AOF local e das réplicas. Os dois dizem na própria documentação que não tornam o Redis um armazenamento fortemente consistente. E os dois custam latência em cada escrita, o que tira justamente a vantagem que levou alguém a pôr a fila no Redis.
+
+Sem failover, sobra o reinício. Com AOF em `appendfsync everysec`, a configuração padrão sugerida, a [documentação de persistência](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/) diz que se pode perder um segundo de dados num desastre. A 100 mensagens por segundo, são até umas 100 mensagens. Com só RDB (fotos periódicas), são minutos. Sem persistência nenhuma, a fila volta vazia.
+
+E o failover em si pode falhar. Em março de 2026, o GitHub contou que [um failover automático de um cluster Redis usado na orquestração de jobs do Actions](https://github.blog/news-insights/company-news/addressing-githubs-recent-availability-issues-2/) rodou como esperado, mas uma configuração latente deixou o cluster sem nenhum primário gravável. Com as escritas falhando e o failover indisponível como mitigação, a correção foi manual. A lição deles foi ensaiar failover em produção com mais rigor.
+
+A resposta que o criador do Sidekiq deu em 2018, quando alguém perguntou [o que acontece com os jobs num failover do ElastiCache](https://github.com/sidekiq/sidekiq/issues/3811), resume a postura honesta: o Sidekiq usa `MULTI` onde precisa para que as mudanças sejam atômicas, então o que se perder deve deixar o Redis num estado utilizável. Utilizável, não completo. Algumas mensagens podem ter ido embora.
+
+O detalhe completo de RDB, AOF, `WAIT` e failover é assunto do artigo "O que o Redis promete quando cai" (em breve). Para a fila, a conclusão prática já cabe aqui: **o `OK` do Redis não é um recibo de durabilidade.** Se a mensagem é o único registro de que algo precisa acontecer, ela precisa morar em outro lugar também.
+
+## A memória é o limite, e ela é de todo mundo
+
+Num broker com disco, uma fila que cresce ocupa disco, que é barato e vasto. No Redis, ocupa RAM, que é cara e pequena, e que a fila divide com tudo o mais que mora na instância. O cenário de falha mais provável de uma fila não é o worker morrer; é o worker ficar lento enquanto o produtor continua no mesmo ritmo.
+
+Faça a conta com um exemplo inventado: 100 mensagens por segundo, 2 KB cada. São 200 KB por segundo, 720 MB por hora de consumidor parado, só de conteúdo, antes da sobrecarga das estruturas internas. No ElastiCache, o menor nó das contas abaixo, um `cache.t4g.small`, tem 1,37 GiB, e o serviço [reserva por padrão 25% da memória](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/redis-memory-management.html) para buffers, fragmentação e a cópia feita durante os snapshots (a documentação recomenda subir para 30% em instâncias pequenas, o que tira mais uns minutos da conta). Sobra perto de 1 GiB: cerca de uma hora e meia de consumidor parado enche a instância, e menos que isso na prática, por causa da sobrecarga. Um consumidor fora do ar numa madrugada de sábado é exatamente isso.
+
+Quando enche, o que acontece depende da política de despejo (`maxmemory-policy`), e as duas opções são ruins de jeitos diferentes:
+
+- **Com uma política que despeja** (`allkeys-lru`, que apaga as chaves usadas há mais tempo, e parecidas), o Redis apaga chaves para abrir espaço, sem distinguir fila de cache. Uma lista de jobs pouco acessada pode ser a vítima. Perda silenciosa.
+- **Com `noeviction`**, o Redis [recusa comandos que guardam dado novo](https://redis.io/docs/latest/develop/reference/eviction/) e devolve erro. Os produtores passam a falhar ao enfileirar. Como visto acima, o `BLMOVE` também é recusado, e a fila confiável para de drenar. E se a instância é dividida com o cache, o cache também passa a falhar em toda escrita.
+
+As bibliotecas sérias escolhem a segunda. A documentação do BullMQ diz que é [muito importante configurar `noeviction`](https://docs.bullmq.io/guide/going-to-production), a única configuração que garante o comportamento correto das filas. O Celery avisa que o Redis pode despejar chaves e quebrar o transporte, e recomenda `noeviction` ou `allkeys-lru` (a segunda, para uma fila, eu não aceitaria). O Sidekiq recomenda separar a instância de cache da de jobs. A consequência é a mesma nas três: **fila e cache não moram na mesma instância.** Uma precisa de `noeviction`, a outra precisa poder despejar.
+
+Os casos públicos mostram o resto do roteiro.
+
+O do Slack, de 2017, está contado no [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/): uma lentidão no banco fez a fila de jobs crescer até o limite de memória, e sem memória não dava nem para enfileirar nem para desenfileirar. A correção foi pôr um Kafka na frente, como armazenamento durável do acúmulo.
+
+A AppSignal publicou o [postmortem de uma queda em abril de 2018](https://blog.appsignal.com/2018/04/20/post-mortem-april-19th-2018.html) que, pelos horários da própria linha do tempo (do primeiro alerta às 23:14 à normalização às 02:43), durou cerca de três horas e meia. Um processo ficou sem memória, os dados se acumularam, os jobs do Sidekiq não conseguiam ler o banco e as filas cresceram; os servidores Redis dos workers começaram a usar swap (a memória em disco, muito mais lenta), o Redis deixou de responder e o processo que ligava Kafka, Redis e Sidekiq caiu, levando parte dos dados. A conclusão deles foi direta: o Redis é uma ótima ferramenta, mas, por ser limitado pela memória, não é uma boa escolha como primeira camada de buffer de dados, e só no fim da cadeia de processamento eles deveriam depender de Redis e Sidekiq.
+
+O mais recente e mais didático é do GitLab. Em 12 de maio de 2026, um [incidente de severidade 1](https://gitlab.com/gitlab-com/gl-infra/production/-/issues/22108) derrubou um dos clusters Redis do Sidekiq do GitLab.com (o `catchall-b`). Jobs de eventos de auditoria tinham sido **adiados** como mitigação de um incidente anterior; adiados, eles se acumularam até passar de 12 milhões de jobs e consumir toda a memória disponível; vários nós caíram e o cluster perdeu o quórum (a maioria de nós que precisa estar de pé para ele funcionar). O impacto ao usuário durou 1 hora e 31 minutos, com erros 500, falhas de autenticação e, pela estimativa da revisão, mais de 10 mil pipelines de CI afetados. O [runbook do alerta de memória](https://runbooks.gitlab.com/redis-sidekiq/alerts/component_saturation_slo_out_of_bounds:redis_memory/) que o time mantém registra a lição de forma quase literal: adiar um worker mantém o acúmulo no Redis e não libera memória; descartar libera, mas os jobs descartados não podem ser recuperados.
+
+Esse caso ensina algo que nenhuma documentação de comando ensina. Num broker com disco, "pausar o consumidor" é uma mitigação neutra: o problema espera. Numa fila em memória, pausar o consumidor converte tempo em RAM, e a RAM acaba. Toda alavanca de mitigação de incidente que envolve uma fila no Redis precisa vir com a conta de quantos minutos ela aguenta.
+
+## O que as bibliotecas fazem por você
+
+Quase ninguém escreve `BLMOVE` à mão em produção; usa uma biblioteca. Vale saber em qual das três respostas ela se encaixa, porque o padrão de cada uma é diferente. Comportamento conferido na documentação de cada projeto em dezembro de 2026.
+
+| Biblioteca | Se o worker morre no meio | Recuperação | Detalhe que importa |
+|---|---|---|---|
+| BullMQ (Node) | O job fica com uma trava que o worker precisa renovar | Trava de 30 s (`lockDuration`); a cada 30 s (`stalledInterval`) jobs com trava vencida voltam à espera; depois de 1 recuperação (`maxStalledCount`), vão para os falhos | Exige `noeviction`; pelo menos uma vez |
+| Sidekiq (Ruby, versão aberta) | Perdido, se não foi desligamento ordenado | Nenhuma | `BRPOP` por baixo |
+| Sidekiq Pro | Continua no Redis, em estrutura do próprio `super_fetch` | `super_fetch` com `LMOVE`; os órfãos são procurados quando um processo novo inicia, depois que o batimento do antigo expira; sem prazo garantido (a página fala em "5 minutes or 3 hours") | Pago: US$ 99 por mês, por organização, na [tabela do próprio Sidekiq](https://sidekiq.org/wiki/Build-vs-Buy) (sincronizada em novembro de 2026; o Enterprise, mais caro, é cobrado por número de threads). O agendador confiável não é seguro no Redis Cluster |
+| Celery (Python, transporte Redis) | Perdido no padrão, porque confirma antes de executar | Com `task_acks_late`, volta depois do `visibility_timeout` (1 hora por padrão) se o worker inteiro morrer; se só o processo filho morrer, só volta com `task_reject_on_worker_lost`, que a própria documentação avisa poder gerar laços de mensagens (o `task_retry_on_worker_lost`, do 5.7, limita as tentativas) | Tarefa agendada para depois do `visibility_timeout` [executa repetidamente](https://docs.celeryq.dev/en/stable/getting-started/backends-and-brokers/redis.html) |
+| RQ (Python) | Fica no registro de jobs iniciados | Uma limpeza posterior move o job para o registro de falhos com `AbandonedJobError`; [não reexecuta sozinho](https://redis.io/docs/latest/integrate/rq/) | Nem perde nem duplica: espera você decidir |
+
+Repare na variedade. Duas bibliotecas populares perdem o job no padrão; uma devolve em 30 segundos; uma devolve depois de uma hora; uma deixa a decisão com você. Trocar de biblioteca, ou só mudar uma configuração, muda a garantia de entrega do sistema, e essa mudança raramente aparece num code review. O RQ, aliás, tem a postura que eu mais respeito: em vez de escolher por você entre perder e duplicar, ele mostra o job abandonado e espera uma decisão.
+
+A [página de stalled jobs do BullMQ](https://docs.bullmq.io/guide/workers/stalled-jobs) tem uma causa de travamento que pega times de Node: um processamento que segura o laço de eventos com CPU por mais que o prazo da trava impede a renovação, e o job é dado como travado e devolvido enquanto ainda está rodando. É o "prazo curto demais" do vigia, causado pelo próprio worker.
+
+## Quando usar e quando evitar
+
+**List com `BRPOP`** quando perder ocasionalmente é aceitável e repetir não: trabalho que se regenera sozinho, tarefas de otimização, aquecimento de cache. Evite para qualquer coisa que alguém vá cobrar, contar ou auditar.
+
+**List com `BLMOVE` e vigia** quando você quer pelo menos uma vez, já opera Redis, e a quantidade de mensagens em processamento é pequena por worker. Na prática, use por meio de uma biblioteca madura que já faz isso (BullMQ, Sidekiq Pro), não escrevendo à mão. Evite se ninguém no time vai manter o vigia, o contador de tentativas e o alerta de lista de processamento parada.
+
+**Stream com grupo** quando você precisa de pelo menos uma vez com o estado de entrega visível (`XPENDING` mostra quem está com o quê, há quanto tempo, com quantas entregas), mais de um grupo lendo as mesmas mensagens, ou releitura de um trecho recente. Evite se o volume retido entre o produtor mais rápido e o grupo mais lento não cabe com folga na memória, ou se ninguém vai tratar a terceira lista do `XAUTOCLAIM` e o corte com pendentes.
+
+**Pub/Sub** como campainha ou para mensagens efêmeras. Nunca como fila.
+
+**Nenhuma delas** quando a mensagem é o registro de algo que aconteceu (um pagamento confirmado, um pedido aceito) e não existe outra cópia. Nesse caso, o registro mora no banco, e o Redis, se entrar, carrega só o lembrete de que há trabalho a fazer. Se o lembrete se perder, um processo de varredura no banco o recria. É o raciocínio do *transactional outbox* (gravar a intenção de publicar na mesma transação que o dado), assunto de um artigo da série de mensageria.
+
+## Como falha em produção
+
+Boa parte já apareceu no caminho; aqui vai o mapa, com o sintoma que denuncia cada falha.
+
+- **Worker morto com `BRPOP`.** Sintoma: efeito parcial (cobrou sem nota) e nenhuma mensagem em lugar nenhum. Só se descobre pela reclamação ou por uma reconciliação com o banco.
+- **Prazo de devolução menor que o processamento.** Sintoma: duplicatas em regime, concentradas nos jobs mais lentos, e contador de entregas alto sem nenhum worker morto.
+- **Mensagem venenosa sem limite de tentativas.** Sintoma: workers reiniciando em sequência, sempre no mesmo job.
+- **Consumidores fantasmas no grupo.** Sintoma: `XINFO CONSUMERS` com centenas de nomes de pods antigos, e pendentes que só saem quando alguém roda `XAUTOCLAIM`. Se alguém roda `DELCONSUMER` primeiro, as pendentes viram perda.
+- **Corte por tamanho com grupo atrasado.** Sintoma: nenhum. Pendentes que devolvem nulo, IDs na terceira lista do `XAUTOCLAIM`, mensagens que o grupo nunca leu. O jeito de ver é medir o atraso (*lag*) de cada grupo, que o [`XINFO GROUPS`](https://redis.io/docs/latest/commands/xinfo-groups/) expõe, contra o tamanho do corte. Um detalhe ajuda: quando entradas que o grupo ainda não leu foram apagadas por corte ou `XDEL`, o campo `lag` passa a vir nulo. Lag nulo num grupo que você criou a partir do começo ou do fim do stream é um alarme, não um dado faltando (ele também fica nulo se o grupo foi criado ou ajustado com um ID arbitrário, mas aí volta sozinho quando o grupo alcança o fim).
+- **Assinante lento no Pub/Sub.** Sintoma: desconexões periódicas no log do Redis por limite de buffer, e buracos nos dados de quem assinava.
+- **Failover com confirmações não replicadas.** Sintoma: duplicatas e sumiços concentrados nos minutos ao redor do failover. Sem idempotência e sem reconciliação, ninguém liga os dois fatos.
+- **Fila que enche a memória.** Sintoma: erros de `OOM` nos produtores, fila confiável parada, cache falhando se for a mesma instância. E, como no GitLab, uma mitigação que adia o consumo piorando o problema.
+- **Chave em slot diferente no Cluster.** Sintoma: erro `CROSSSLOT` no primeiro deploy em cluster, se as chaves de fila e processamento não usam a mesma hash tag. Pelo menos esse avisa.
+
+Três alertas cobrem a maior parte: **idade da mensagem mais antiga** em cada fila e em cada grupo (não o tamanho; uma fila de 10 mil itens que anda é saudável, uma de 50 parada há uma hora não é), **memória usada contra o limite**, com a conta de quantos minutos de consumidor parado sobram, e **entregas por mensagem** acima de um limite, que denuncia venenosas e prazos curtos.
+
+## Do tamanho do seu problema
+
+Para comparar, o mesmo cenário hipotético do [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/): 100 mensagens por segundo, 2 KB cada, cerca de 259 milhões de mensagens num mês de 30 dias. Preços da AWS na região us-east-1, sob demanda, das tabelas de dezembro de 2026 usadas nos artigos irmãos ([ElastiCache](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/us-east-1/index.json), lista oficial publicada em 10 de dezembro de 2026, e [SQS](https://aws.amazon.com/sqs/pricing/)), com o mês de 730 horas. São ordens de grandeza, não orçamento.
+
+**O mais simples: uma tabela no banco que você já tem.** Uma tabela de jobs, workers que pegam lotes com `SELECT ... FOR UPDATE SKIP LOCKED` (que faz cada worker [pular as linhas já travadas](https://www.postgresql.org/docs/current/sql-select.html) por outro), e o job entra na mesma transação que o dado que o gerou. Custo de infraestrutura adicional: zero. Durabilidade: a do banco, com WAL (o log de escrita do PostgreSQL) e réplica, sem a janela de um segundo nem o failover assíncrono do Redis. Não é uma escolha exótica: o [Solid Queue](https://github.com/rails/solid_queue), que usa exatamente `SKIP LOCKED`, vem configurado por padrão em aplicações novas do Rails 8. O limite é a carga no banco e o inchaço da tabela com tantas linhas inseridas e apagadas; meça com a sua carga antes de presumir que ele não aguenta.
+
+**O Redis, se ele já existe e a mensagem pode ser refeita.** Uma instância **dedicada** à fila, com `noeviction`, AOF ligado e uma biblioteca madura. Um `cache.t4g.small` com Valkey custa US$ 0,0256 por hora, uns US$ 19 por mês; com uma réplica para failover, uns US$ 37. Mas lembre da conta de memória: ele aguenta menos de uma hora e meia de consumidor parado nesse cenário. Um `cache.r7g.large` (13,07 GiB) com Valkey sai por US$ 0,1752 por hora, uns US$ 128 por mês, ou uns US$ 256 com réplica, e compra umas 14 horas de acúmulo pela mesma conta. Você paga por horas de folga para o pior dia, não por mensagens. E se for usar os recursos novos de Streams, confira a versão: o ElastiCache roda Valkey ou Redis OSS, e comandos do Redis 8.x podem não estar lá.
+
+**A fila gerenciada: SQS.** Três requisições por mensagem (enviar, receber, apagar), a US$ 0,40 por milhão: cerca de **US$ 310 por mês** sem lote e **US$ 31** com lotes de 10. O acúmulo mora em disco, na conta da AWS, por [4 dias por padrão e até 14](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html). Um consumidor parado num fim de semana não derruba nada; só atrasa. O tempo de visibilidade faz o papel do vigia sem você escrever uma linha, e a fila de mensagens mortas é uma configuração. O que você perde é latência (uma ida ao SQS é mais lenta que uma ao Redis na mesma rede) e as estruturas do Redis (prioridade com *sorted set*, um conjunto ordenado por pontuação, e leitura por vários grupos).
+
+Repare que, nesse volume, a fila no Redis não é a mais barata se você já tem um banco, e não é a mais segura. Ela ganha quando a latência de milissegundos importa, quando o Redis já está lá e a mensagem é refazível, ou quando você quer primitivas que as outras não têm.
+
+Sinais para subir ou trocar de degrau:
+
+- **Da tabela para o Redis ou o SQS:** a fila disputa recursos com as consultas do produto, ou a manutenção da tabela (o `VACUUM`, que no PostgreSQL recupera o espaço das linhas apagadas) começa a pesar.
+- **Do Redis para o SQS (ou para um broker com disco):** o pior acúmulo plausível, em horas de consumidor parado, não cabe na memória com folga; ou alguém propôs "adiar o consumo" como mitigação; ou uma mensagem perdida passou a ter dono reclamando.
+- **Do SQS para um log como Kafka:** apareceram vários grupos lendo as mesmas mensagens e a necessidade de reprocessar o passado. Esse é o assunto do artigo de fila, tópico e log.
+- **E o sinal para descer:** se a fila no Redis existe só porque "Redis é rápido" e ninguém consegue mostrar a latência do SQS ou da tabela como problema medido, você está pagando o risco da memória sem receber o benefício.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho com fila no Redis, eu faria quatro perguntas, nesta ordem.
+
+**O que acontece com o negócio se esta mensagem sumir?** Se a resposta é "nada, a próxima resolve", `BRPOP` serve e todo o resto é custo. Se é "um cliente cobrado sem nota", a mensagem não pode ser o único registro, e a pergunta seguinte é onde mora a cópia que permite recriá-la.
+
+**E se ela rodar duas vezes?** Toda fila confiável, no Redis ou fora dele, entrega pelo menos uma vez. Se o consumidor não é idempotente, a escolha entre `BRPOP` e `BLMOVE` é só a escolha do tipo de incidente. Eu pediria para ver a chave de idempotência antes de discutir a estrutura.
+
+**Onde mora o acúmulo de uma noite ruim, e quanto ele cabe?** Escreva no documento de desenho: vazão de pico, tamanho médio da mensagem, memória livre da instância, e o resultado em horas de consumidor parado. Para Streams, o mesmo número decide o `MAXLEN`. Se o resultado é menor que o tempo que o time leva para acordar, entender e corrigir um consumidor quebrado, a fila não está no lugar certo. O caso do GitLab acrescenta uma linha à conta: quanto tempo aguenta se alguém adiar o consumo como mitigação?
+
+**Quem é o dono do vigia?** Na solução com `BLMOVE`, o vigia é código seu; no Stream, o `XAUTOCLAIM` precisa ser chamado por alguém; no Sidekiq Pro e no BullMQ, a biblioteca faz. Em qualquer caso, alguém precisa saber o prazo escolhido, por que ele é aquele, e o que acontece com a mensagem que esgota as tentativas. Se ninguém sabe responder, o sistema tem uma garantia de entrega que ninguém escolheu.
+
+A minha leitura, depois de tudo isso, é que o Redis como fila não é nem o atalho irresponsável que alguns pintam nem a solução universal que outros usam por hábito. Ele é excelente para trabalho derivado: o registro mora num lugar durável, e o Redis carrega rápido o lembrete de que algo precisa ser feito. Quando a mensagem deixa de ser um lembrete e vira o próprio fato, ela merece morar em disco.
+
+## Para aprofundar
+
+- [LMOVE](https://redis.io/docs/latest/commands/lmove/), Redis. O padrão de fila confiável em três frases, e por que o `BRPOP` sozinho perde mensagens.
+- [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/), Redis. Em especial as seções sobre recuperação de falhas permanentes, contador de entregas e "Persistence, replication and message safety".
+- [XREADGROUP](https://redis.io/docs/latest/commands/xreadgroup/), [XAUTOCLAIM](https://redis.io/docs/latest/commands/xautoclaim/), [XTRIM](https://redis.io/docs/latest/commands/xtrim/) e [XNACK](https://redis.io/docs/latest/commands/xnack/), Redis. A PEL, a reivindicação, o corte com `KEEPREF`, `DELREF` e `ACKED`, e a devolução explícita.
+- [Redis Pub/sub](https://redis.io/docs/latest/develop/pubsub/) e [Redis client handling](https://redis.io/docs/latest/develop/reference/clients/), Redis. A semântica no máximo uma vez e o limite de buffer que desconecta assinantes lentos.
+- [Reliability](https://github.com/sidekiq/sidekiq/wiki/Reliability), Sidekiq. O que se perde com `BRPOP` e o que o `super_fetch` recupera, escrito com franqueza por quem vende a solução.
+- [Going to production](https://docs.bullmq.io/guide/going-to-production) e [Stalled jobs](https://docs.bullmq.io/guide/workers/stalled-jobs), BullMQ. `noeviction`, AOF e o ciclo de trava e devolução.
+- [Post-mortem April 19th, 2018](https://blog.appsignal.com/2018/04/20/post-mortem-april-19th-2018.html), AppSignal. Filas do Sidekiq, Redis em swap e a conclusão sobre buffer em memória.
+- [Incident Review: Error rates violating SLO](https://gitlab.com/gitlab-com/gl-infra/production/-/issues/22108), GitLab, 2026. Doze milhões de jobs adiados derrubando o cluster Redis do Sidekiq, e o runbook que nasceu disso.
+- [Addressing GitHub's recent availability issues](https://github.blog/news-insights/company-news/addressing-githubs-recent-availability-issues-2/), GitHub, 2026. O failover que funcionou e deixou o cluster sem primário gravável.

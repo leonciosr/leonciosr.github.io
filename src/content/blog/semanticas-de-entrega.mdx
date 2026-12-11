@@ -1,0 +1,274 @@
+---
+title: 'Semânticas de entrega e o mito do "exatamente uma vez"'
+description: 'No máximo uma vez, pelo menos uma vez e o que Kafka, SQS, Google Pub/Sub, Azure Service Bus e RabbitMQ querem dizer com "exactly-once". A semântica é decidida pela ordem entre o efeito e a confirmação, e o "exatamente uma vez" só existe onde os dois são gravados juntos.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'System Design']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma carteira digital com programa de cashback. Quando um pagamento é aprovado, o serviço de Pagamentos publica uma mensagem; o serviço de Cashback consome, calcula 2% da compra e credita o valor na carteira do cliente. O consumidor recebe a mensagem, grava o crédito no banco e confirma ao broker (o servidor de mensageria) que terminou. O exemplo é hipotético; o que vem a seguir acontece em qualquer time que opera filas por tempo suficiente.
+
+Numa terça-feira, um deploy reinicia os consumidores no meio da tarde. Os consumidores trabalham em lotes: leem 100 mensagens, creditam uma a uma e só confirmam o lote no fim. Os processos mortos no meio de um lote deixam dezenas de créditos já gravados e sem confirmação. O broker, que não recebeu a confirmação, entrega as mesmas mensagens de novo a outro consumidor, e algumas centenas de clientes ganham o cashback em dobro. O financeiro percebe no fechamento do mês.
+
+A correção parece óbvia para quem está com pressa: confirmar a mensagem assim que ela chega, antes de creditar. "Se já confirmei, o broker não manda de novo." Os créditos em dobro param. Três meses depois, uma instância do consumidor é morta por falta de memória durante um pico, e o atendimento começa a receber reclamações de clientes que não receberam cashback nenhum. Não há erro no log, não há mensagem na fila de mensagens mortas, não há nada para reprocessar: o broker considera aquelas mensagens entregues, porque elas foram confirmadas, e o crédito nunca aconteceu.
+
+Na reunião do pós-incidente, alguém traz a solução definitiva: o broker X tem "exactly-once", exatamente uma vez. Basta migrar.
+
+Esse time passou pelos dois erros possíveis e está prestes a comprar uma promessa que não cobre o seu caso. **A semântica de entrega não é uma propriedade do broker. Ela é decidida pela ordem entre o efeito (o crédito) e a confirmação, e "exatamente uma vez" só existe quando os dois são gravados juntos, no mesmo sistema.** Quando o efeito mora fora do broker, como o crédito no banco do Cashback, nenhum produto resolve sozinho, e a escolha real é entre perder e repetir. Quase sempre a resposta certa é repetir e tornar a repetição inofensiva.
+
+## Onde a confirmação acontece
+
+Todo consumidor de mensagens faz três coisas: recebe a mensagem, produz o efeito (grava, chama outro serviço, manda um e-mail) e confirma ao broker que terminou. A confirmação tem nomes diferentes em cada produto: *ack* (de *acknowledgement*, reconhecimento) no RabbitMQ e no Google Pub/Sub, `DeleteMessage` no Amazon SQS, *commit* do *offset* (a posição de leitura) no Kafka. A ideia é a mesma: dizer ao broker "pode esquecer esta mensagem" ou "pode avançar a minha posição".
+
+O consumidor pode cair a qualquer momento entre esses passos. E a ordem em que ele faz o efeito e a confirmação define o que acontece com a mensagem quando ele cai.
+
+A [documentação de design do Kafka](https://kafka.apache.org/42/design/design/) descreve as duas ordens possíveis com uma clareza rara. Na primeira, o consumidor lê as mensagens, salva a posição e só então processa; se ele cair depois de salvar e antes de processar, a mensagem não será processada. A documentação chama isso de *at-most-once*, **no máximo uma vez**. Na segunda, ele lê, processa e só então salva a posição; se cair depois de processar e antes de salvar, quem assumir o trabalho vai processar de novo. É o *at-least-once*, **pelo menos uma vez**. E o próprio Kafka declara qual é o seu comportamento padrão: pelo menos uma vez.
+
+O resto é consequência dessas duas linhas.
+
+**No máximo uma vez** troca duplicata por perda. É a escolha certa quando perder uma mensagem custa pouco e repeti-la custa caro ou não faz sentido: a posição de um entregador no mapa (a próxima chega em dois segundos), uma métrica de uso que vai virar média, uma notificação de "digitando..." numa conversa. O [Pub/Sub do Redis](https://redis.io/docs/latest/develop/pubsub/), que vimos no [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/), é no máximo uma vez por construção.
+
+**Pelo menos uma vez** troca perda por duplicata. É o padrão de quase todo broker sério e a escolha certa para tudo que alguém vai contar, cobrar ou auditar. O preço é que o consumidor precisa aguentar receber a mesma mensagem duas vezes.
+
+**Exatamente uma vez** seria não perder nem repetir. Repare onde está o problema: o efeito e a confirmação são duas escritas, em geral em dois sistemas diferentes (o banco do Cashback e o broker). Não existe ordem entre duas escritas separadas que sobreviva a uma queda entre elas. Ou o efeito vem primeiro e pode repetir, ou a confirmação vem primeiro e o efeito pode se perder. A única saída é que as duas deixem de ser duas: o efeito e o registro de "já processei esta mensagem" gravados na mesma transação, no mesmo lugar.
+
+Guarde essa frase, porque ela vai explicar cada promessa de fornecedor deste artigo.
+
+## Duas linhas do tempo
+
+O diagrama mostra o mesmo consumidor de cashback em duas versões. Na de cima, ele confirma assim que recebe (a "correção" do time). Na de baixo, ele credita e depois confirma (a versão original). Nas duas, o processo cai entre o primeiro e o segundo passo.
+
+<StepDiagram
+  caption="O mesmo consumidor de cashback com a confirmação antes e depois do efeito. A queda acontece no mesmo ponto; o resultado é oposto."
+  steps={[
+    { title: 'A mensagem chega', text: 'Nas duas linhas, o consumidor recebe a mensagem 42: pagamento aprovado, creditar R$ 10 de cashback.' },
+    { title: 'O primeiro passo', text: 'Em cima, o consumidor confirma ao broker antes de creditar. Embaixo, ele grava o crédito no banco antes de confirmar.' },
+    { title: 'O consumidor cai', text: 'Um deploy ou uma falha de máquina mata o processo entre o primeiro e o segundo passo, nas duas linhas.' },
+    { title: 'O que o broker faz', text: 'Em cima, o broker já recebeu a confirmação e esquece a mensagem: o crédito nunca acontece, sem erro nem rastro. É no máximo uma vez. Embaixo, sem confirmação, a mensagem volta e outro consumidor credita de novo: R$ 20 em vez de R$ 10. É pelo menos uma vez.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 300" role="img" aria-label="Duas linhas do tempo de um consumidor de cashback. Na linha de cima, com confirmação antes do efeito, o consumidor recebe a mensagem 42, confirma ao broker e cai antes de creditar; o broker esquece a mensagem e o crédito é perdido. Na linha de baixo, com confirmação depois do efeito, o consumidor recebe a mensagem 42, credita R$ 10 e cai antes de confirmar; a mensagem volta e é creditada de novo, somando R$ 20.">
+    <defs>
+      <marker id="dg-arrow-sem" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <text class="dg-text" x="10" y="45">Ack antes</text>
+    <text class="dg-text dg-text--soft" x="10" y="63">do efeito</text>
+    <path class="dg-line" d="M150 70 L395 70" />
+
+    <text class="dg-text" x="10" y="185">Ack depois</text>
+    <text class="dg-text dg-text--soft" x="10" y="203">do efeito</text>
+    <path class="dg-line" d="M150 210 L395 210" />
+
+    <rect class="dg-box dg-box--solid" x="150" y="55" width="90" height="30" rx="4" />
+    <text class="dg-text dg-text--on" x="195" y="75" text-anchor="middle">recebe 42</text>
+    <rect class="dg-box dg-box--solid" x="150" y="195" width="90" height="30" rx="4" />
+    <text class="dg-text dg-text--on" x="195" y="215" text-anchor="middle">recebe 42</text>
+
+    <g data-from="2">
+      <rect class="dg-box" x="255" y="55" width="70" height="30" rx="4" />
+      <text class="dg-text dg-text--mono" x="290" y="75" text-anchor="middle">ack</text>
+      <rect class="dg-box" x="255" y="195" width="70" height="30" rx="4" />
+      <text class="dg-text dg-text--mono" x="290" y="215" text-anchor="middle">+R$ 10</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M345 58 L369 82 M369 58 L345 82" />
+      <text class="dg-text dg-text--soft" x="357" y="50" text-anchor="middle">cai</text>
+      <path class="dg-line dg-line--thick" d="M345 198 L369 222 M369 198 L345 222" />
+      <text class="dg-text dg-text--soft" x="357" y="190" text-anchor="middle">cai</text>
+    </g>
+
+    <g data-from="4">
+      <rect class="dg-box dg-box--ghost" x="400" y="50" width="270" height="40" rx="6" />
+      <text class="dg-text" x="535" y="75" text-anchor="middle">perdida: o crédito nunca sai</text>
+      <text class="dg-text dg-text--soft" x="150" y="130">o broker já recebeu o ack e ninguém tenta de novo</text>
+
+      <path class="dg-line dg-line--dashed" d="M380 232 Q 330 275 200 232" marker-end="url(#dg-arrow-sem)" />
+      <text class="dg-text dg-text--soft" x="150" y="285">sem ack, a 42 volta para outro consumidor</text>
+      <rect class="dg-box" x="400" y="190" width="270" height="40" rx="6" />
+      <text class="dg-text" x="535" y="215" text-anchor="middle">repetida: +R$ 10 de novo</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O ponto da queda é idêntico nas duas linhas, e nenhuma delas tem bug de código no sentido comum. Cada uma fez exatamente o que a ordem dos passos mandava. A linha de cima é mais perigosa do que parece, porque falha em silêncio: a mensagem perdida não gera erro, não vai para fila de mensagens mortas e não aparece em nenhum painel de atraso. A de baixo falha de forma barulhenta e corrigível: a duplicata deixa rastro (dois créditos com o mesmo identificador de pagamento), e dá para torná-la inofensiva. Essa assimetria é o motivo pelo qual quase todo sistema que lida com dinheiro escolhe a linha de baixo e investe em idempotência, a propriedade de uma operação que pode ser repetida sem efeito adicional.
+
+## Por que não dá para ter as duas coisas
+
+Daria para fechar a lacuna com mais uma confirmação? O consumidor credita, confirma, e o broker confirma que recebeu a confirmação? Esse é um problema antigo, e a resposta é não.
+
+O **problema dos dois generais** foi descrito por Akkoyunlu, Ekanadham e Huber em 1975 e ganhou esse nome com Jim Gray em 1978. Dois exércitos precisam atacar juntos e só se comunicam por mensageiros que podem ser capturados no caminho. O general A manda "atacamos ao amanhecer". Ele só ataca se souber que B recebeu, então B manda a confirmação. Mas B também só ataca se souber que A recebeu a confirmação, então A confirma a confirmação. E assim por diante: qualquer que seja a última mensagem, quem a enviou não sabe se ela chegou. Não existe uma quantidade finita de mensagens que dê certeza aos dois.
+
+Troque os generais pelo consumidor e pelo broker. Quando o consumidor manda o ack e a conexão cai, ele não sabe se o broker recebeu. Quando o broker não recebe o ack, ele não sabe se o consumidor caiu antes de creditar, depois de creditar, ou se o ack se perdeu no caminho. Tyler Treat resumiu isso em 2015, num texto que virou referência: quem espera uma confirmação não consegue distinguir mensagem perdida, confirmação perdida, destinatário que caiu e destinatário que só está lento.
+
+Essa última confusão tem um resultado formal próprio, conhecido pelas iniciais dos autores. O **FLP** (Fischer, Lynch e Paterson, 1985) mostra que, num sistema assíncrono (em que não há limite para quanto tempo uma resposta pode levar) e em que um único processo pode cair, nenhum algoritmo determinístico garante que os participantes cheguem a um acordo em tempo finito. A intuição, na [explicação de Henry Robinson](https://www.the-paper-trail.org/post/2008-08-13-a-brief-tour-of-flp-impossibility/): de fora, um processo que caiu e um processo muito lento são indistinguíveis. O broker que espera um ack há 30 segundos precisa escolher entre esperar mais (e talvez esperar para sempre) ou entregar a outro consumidor (e talvez duplicar). Os tempos de visibilidade, os prazos de ack e as sessões com tempo limite são todos a mesma decisão: um palpite sobre se o outro lado morreu.
+
+O argumento de Treat em [You Cannot Have Exactly-Once Delivery](https://bravenewgeek.com/you-cannot-have-exactly-once-delivery/) é que esses resultados "are not design complexities, they are *impossibility results*" (não são complexidades de projeto, são resultados de impossibilidade). Nenhum fornecedor vai resolver com engenharia melhor. O que dá para fazer, nas palavras dele, é fingir: entregar pelo menos uma vez e fazer com que a duplicata não tenha efeito.
+
+Vale um cuidado para não levar a teoria longe demais. Resultados de impossibilidade dizem que não existe garantia em *todas* as execuções possíveis; não dizem que o sistema falha sempre, nem com frequência. A maior parte das mensagens é entregue uma vez só. O problema é que "a maior parte" não serve para cobrança, e a fração que sobra aparece exatamente nos piores momentos: deploys, quedas de nó, picos, partições de rede.
+
+## O que os fornecedores querem dizer com "exactly-once"
+
+Se a entrega exatamente uma vez é impossível, como tanto produto anuncia o recurso? Lendo a documentação de cada um com atenção, aparece o padrão: todo fornecedor que promete também delimita. A promessa vale dentro de uma fronteira, e a fronteira está escrita, em geral alguns parágrafos abaixo do título.
+
+### Kafka: dentro do Kafka
+
+O Kafka chegou ao "exactly-once" na versão 0.11, em 2017, com duas peças descritas no [KIP-98](https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging) (KIP é a sigla das propostas de melhoria do Kafka).
+
+A primeira é o **produtor idempotente**. Cada produtor recebe um identificador, e cada lote que ele envia para uma partição leva um número de sequência. Se o produtor reenvia um lote porque não recebeu a resposta do broker (o mesmo problema dos generais, agora do lado de quem publica), o broker reconhece o número repetido e descarta a cópia. O [post de anúncio da Confluent](https://www.confluent.io/blog/exactly-once-semantics-are-possible-heres-how-apache-kafka-does-it/), de Neha Narkhede e Guozhang Wang, compara a ideia aos números de sequência do TCP. Desde o Kafka 3.0 ([KIP-679](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/165221843/KIP-679+Producer+will+enable+the+strongest+delivery+guarantee+by+default)), `enable.idempotence` é `true` por padrão; um bug fez o padrão não valer quando a opção não era configurada explicitamente nas versões 3.0.0 e 3.1.0, [corrigido em 3.0.1, 3.1.1 e 3.2.0](https://issues.apache.org/jira/browse/KAFKA-13598). Na 4.2, a [descrição da configuração](https://kafka.apache.org/42/configuration/producer-configs/) diz que o produtor garante que exatamente uma cópia de cada mensagem seja escrita. Repare no escopo: escrita no log, por partição. Se a sua aplicação chama `send` duas vezes com o mesmo conteúdo porque ela mesma repetiu, são duas mensagens.
+
+A segunda peça são as **transações**. O produtor pode escrever em várias partições de forma atômica e, no mesmo pacote, gravar os offsets do que consumiu. É isso que viabiliza o ciclo ler, processar e escrever (*read-process-write*): ler de um tópico, calcular, escrever o resultado em outro tópico e avançar a posição de leitura, tudo ou nada. Um `transactional.id` fixo, com um número de época que cresce a cada reinício, impede que uma instância antiga ("zumbi", que voltou de uma pausa achando que ainda está viva) escreva por cima da nova. Os consumidores que leem com `isolation.level=read_committed` só veem mensagens de transações confirmadas.
+
+Agora a fronteira, que o próprio post de anúncio traça para o Kafka Streams (a biblioteca do Kafka para ler tópicos, transformar os dados e escrever em outros tópicos): a semântica exatamente uma vez "is guaranteed within the scope of Kafka Streams' internal processing only" (é garantida apenas no escopo do processamento interno do Kafka Streams). Chamadas a serviços remotos e escritas em armazenamentos externos feitas durante o processamento não têm a mesma garantia. A [documentação de design](https://kafka.apache.org/42/design/design/) diz o mesmo de outro jeito: exatamente uma vez para outros sistemas de destino "generally requires cooperation with such systems" (em geral exige a cooperação desses sistemas).
+
+Volte à frase que pedi para guardar. Dentro do Kafka, o efeito (escrever no tópico de saída) e o registro de "já processei" (o offset) são escritos na mesma transação, no mesmo sistema. Por isso funciona. O cashback, porém, é um `INSERT` no banco do serviço. Se o consumidor credita no banco e a transação do Kafka aborta, o crédito fica e a mensagem será processada de novo. A transação do Kafka não alcança o seu banco.
+
+A saída que a documentação aponta inverte a direção: em vez de levar o efeito para dentro do Kafka, levar a posição para dentro do banco. O [Javadoc do consumidor](https://kafka.apache.org/42/javadoc/org/apache/kafka/clients/consumer/KafkaConsumer.html) diz que guardar o offset no mesmo banco que o resultado permite gravar os dois numa transação só e torna o consumo totalmente atômico, e acrescenta que isso "is not always possible" (nem sempre é possível). É a mesma ideia: efeito e registro juntos. A forma de implementar, com a tabela de mensagens processadas e a chave certa, é assunto do próximo artigo desta série, sobre idempotência e deduplicação.
+
+Existe uma proposta aceita para fechar a lacuna de outro jeito, o [KIP-939](https://cwiki.apache.org/confluence/display/KAFKA/KIP-939%3A+Support+Participation+in+2PC), que permite a uma transação do Kafka participar de um *two-phase commit* (confirmação em duas fases) coordenado por um sistema externo, como o Flink (um motor de processamento de fluxos), junto com um banco. A opção vem desligada por padrão e depende de um coordenador fora do Kafka; é ferramenta para plataformas de processamento de fluxo, não algo que um consumidor comum liga com uma linha. É a exceção que confirma a regra: efeito e confirmação só ficam atômicos quando alguém coordena os dois, e isso tem custo e um coordenador a mais para operar.
+
+Duas armadilhas de configuração, ambas nos padrões. A primeira: o consumidor lê com [`isolation.level=read_uncommitted` por padrão](https://kafka.apache.org/42/configuration/consumer-configs/), que devolve inclusive mensagens de transações abortadas. Um produtor transacional com consumidores na configuração padrão tem transações só no nome. A segunda: o commit automático de offset (ligado por padrão, a cada 5 segundos) só dá pelo menos uma vez se o consumidor terminar de processar tudo o que veio num `poll` (a chamada que busca o próximo lote de mensagens) antes de chamar o próximo. O Javadoc avisa que, fora disso, o offset confirmado pode passar à frente do que foi de fato processado, e registros se perdem. É o padrão clássico de quem entrega as mensagens a um pool de threads para "ganhar desempenho": sem perceber, transformou o consumidor em no máximo uma vez.
+
+E o custo. Os números publicados em 2017 no anúncio: o produtor transacional perdeu cerca de 3% de vazão em relação a um produtor com `acks=all` (o líder da partição só confirma depois que todas as réplicas sincronizadas gravaram) com mensagens de 1 KB e transações de 100 ms; no Kafka Streams com commit a cada 100 ms, a queda foi de 15% a 30%, conforme o tamanho da mensagem, e sumia, para mensagens de 1 KB ou mais, com commits a cada 30 segundos. São medições do fornecedor, de uma versão antiga; servem para saber que existe uma troca entre latência e vazão, não para planejar capacidade.
+
+### Amazon SQS FIFO: o envio, por cinco minutos
+
+A página da AWS se chama [Exactly-once processing in Amazon SQS](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/FIFO-queues-exactly-once-processing.html), processamento exatamente uma vez. O conteúdo é mais modesto que o título: se o produtor repetir o `SendMessage` dentro do intervalo de deduplicação de **5 minutos**, o SQS não introduz duplicatas na fila. A identidade da mensagem vem de um ID de deduplicação explícito ou de um hash SHA-256 do corpo (sem os atributos).
+
+Isso resolve a dúvida do produtor que não sabe se o envio deu certo. Não resolve o consumidor. Na [lógica de entrega das filas FIFO](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/FIFO-queues-understanding-logic.html), uma mensagem recebida e não apagada continua invisível até o fim do tempo de visibilidade e depois volta a ficar disponível. O consumidor de cashback que credita e cai antes do `DeleteMessage` vai receber a mensagem de novo, numa fila FIFO tanto quanto numa Standard. E o hash do corpo tem uma pegadinha: dois pagamentos legítimos e idênticos (mesmo cliente, mesmo valor, mesmo lojista) enviados com conteúdo igual dentro de cinco minutos viram um só se o corpo não levar um identificador único.
+
+### Google Pub/Sub: uma região, assinatura pull, com ack que responde
+
+O Pub/Sub tem o recurso mais ambicioso do grupo e a documentação mais honesta sobre os limites. Com [entrega exatamente uma vez](https://docs.cloud.google.com/pubsub/docs/exactly-once-delivery) ligada numa assinatura, o serviço promete que não há reentrega depois de um ack bem-sucedido nem enquanto a mensagem está com um consumidor dentro do prazo. A diferença em relação a uma assinatura comum é que o ack passa a ter resposta: se a confirmação deu certo, o cliente tem a garantia de não receber a mensagem de novo; se falhou, deve esperar a reentrega.
+
+As letras miúdas: vale só para assinaturas do tipo pull (assinaturas push e de exportação não têm o recurso), só quando o assinante se conecta na mesma região, com latência entre publicação e assinatura descrita como "significantly higher" (significativamente maior), e, se combinada com ordenação, vazão na casa de milhares de mensagens por segundo por cliente. A documentação também avisa que duplicatas vindas do lado da publicação continuam possíveis.
+
+E o trecho mais importante, para quem lê até o fim: a lista de responsabilidades do assinante inclui guardar o progresso do processamento de cada mensagem até o ack dar certo e usar essa informação para evitar trabalho duplicado quando o ack falha. Ou seja, o próprio fornecedor que oferece "exatamente uma vez" pede que o consumidor saiba o que já processou. O Pub/Sub garante que não vai mandar de novo o que foi confirmado; não tem como garantir que o seu crédito e o seu ack aconteçam juntos.
+
+### Azure Service Bus: deduplicação no envio, com janela
+
+A Microsoft não usa o termo "exactly-once" para o recurso, e o nome dele já é a definição: [detecção de mensagens duplicadas](https://learn.microsoft.com/en-us/azure/service-bus-messaging/duplicate-detection). A documentação começa pelo problema certo: a aplicação envia, cai, reinicia sem saber se o envio aconteceu e envia de novo; ou a mensagem entra na fila e a confirmação não volta ao cliente. Com a detecção ligada, o Service Bus guarda os `MessageId` recebidos durante uma janela (padrão de **10 minutos**, mínimo de 20 segundos, máximo de 7 dias, só nos níveis Standard e Premium) e descarta silenciosamente qualquer mensagem com um ID já visto, respondendo ao remetente que o envio deu certo.
+
+Dois conselhos da página valem para qualquer broker. O `MessageId` deve ser controlado pela aplicação e amarrado ao processo de negócio, para poder ser reconstruído depois de uma falha; o exemplo da documentação é `12345.2017/payment`, número do pedido mais o assunto da mensagem. Um GUID novo a cada tentativa anula a deduplicação. E janela maior custa vazão, porque cada mensagem nova é comparada com todos os IDs guardados.
+
+### RabbitMQ: confirmações nos dois lados, e o resto é com você
+
+O RabbitMQ não promete exatamente uma vez, e a página sobre [confirmações de consumidor e de publicador](https://www.rabbitmq.com/docs/confirms) nem usa os termos. Ela descreve as peças. Do lado do publicador, o *publisher confirm*: o broker confirma o recebimento quando a mensagem foi gravada em disco (mensagem persistente numa fila durável) ou aceita pela maioria das réplicas (numa *quorum queue*). Do lado do consumidor, o ack manual: mensagens não confirmadas voltam à fila quando o canal ou a conexão fecham, e chegam de novo com a marca `redeliver` igual a `true`.
+
+A página chama o modo de ack automático de "fire-and-forget" (dispare e esqueça) e diz que ele deve ser considerado inseguro: é o "ack antes do efeito" da linha de cima do diagrama, configurado com um parâmetro. E ela é direta sobre o que sobra: os consumidores precisam estar preparados para lidar com reentregas, inclusive de mensagens que antes foram para outro consumidor, e a recomendação é que o processamento seja idempotente.
+
+### O que cada produto promete de fato
+
+Conferido na documentação em dezembro de 2026. O comportamento de produto muda; confira de novo antes de decidir.
+
+| Produto e recurso | O que garante | Onde a garantia para | O que sobra para você |
+|---|---|---|---|
+| Kafka, produtor idempotente (padrão desde a 3.0) | Reenvio do mesmo lote pelo produtor não duplica no log | Por partição e por sessão do produtor; não cobre a aplicação que chama `send` duas vezes | Chave de negócio na mensagem |
+| Kafka, transações (KIP-98) e `exactly_once` no Streams | Ler, processar e escrever atômico, com o offset na mesma transação | Só quando a entrada e a saída são tópicos Kafka; efeito externo fica de fora; exige `read_committed` em quem lê | Consumidor idempotente em todo efeito fora do Kafka |
+| Kafka, consumidor padrão | Pelo menos uma vez | Commit automático com processamento em outra thread vira no máximo uma vez | Commit depois do efeito; offset no banco quando der |
+| Amazon SQS Standard | Pelo menos uma vez | Pode entregar mais de uma cópia, sem ordem garantida | Consumidor idempotente |
+| Amazon SQS FIFO | Reenvio com o mesmo ID de deduplicação não duplica a fila | Janela de 5 minutos, só no envio; mensagem não apagada volta após o tempo de visibilidade | Consumidor idempotente; ID de deduplicação com identidade de negócio |
+| Google Pub/Sub com exactly-once | Sem reentrega após ack bem-sucedido; ack com resultado | Só pull, só na mesma região; duplicatas de publicação continuam possíveis; mais latência | Guardar o progresso do processamento, como a própria documentação pede |
+| Azure Service Bus, detecção de duplicatas | `MessageId` repetido dentro da janela é descartado | Janela de 10 minutos por padrão (até 7 dias), só no envio, só Standard e Premium | `MessageId` amarrado ao negócio; consumidor idempotente |
+| RabbitMQ, publisher confirms e ack manual | Mensagem confirmada está em disco ou no quórum; não confirmada volta | Não promete nada sobre duplicatas; ack automático é inseguro | Consumidor preparado para reentregas, nas palavras da documentação |
+| Redis Pub/Sub | No máximo uma vez | Assinante desconectado perde a mensagem para sempre | Só para o que pode se perder |
+
+Leia a terceira coluna de cima a baixo. Cada linha é uma fronteira, e nenhuma delas inclui o banco do seu serviço. A quarta coluna repete a mesma palavra quase em toda linha, e ela é o assunto da próxima seção.
+
+## A briga de 2015 a 2017, e o acordo que sobrou
+
+O texto de Treat, de março de 2015, virou a referência de quem diz que exatamente uma vez é mito. Quando o Kafka 0.11 saiu, em junho de 2017, com "exactly-once" no anúncio, a discussão voltou com força. Jay Kreps, cocriador do Kafka, defendeu o recurso em [Exactly-once Support in Apache Kafka](https://medium.com/@jaykreps/55e1fdd0a35f) e voltou ao tema num segundo texto. Treat publicou uma [continuação](https://bravenewgeek.com/you-cannot-have-exactly-once-delivery-redux/), em 30 de junho de 2017, que resolve a briga melhor do que o primeiro: "'Delivery' is a transport semantic. 'Processing' is an application semantic." (Entrega é uma semântica de transporte; processamento é uma semântica de aplicação.) Para ele, o termo certo é processamento exatamente uma vez, e o Kafka consegue isso porque é um sistema fechado, em que a aplicação coordena as mudanças de estado com os offsets.
+
+Henry Robinson entrou na conversa com um texto cujo tuíte de resumo diz tudo: [as conclusões estão certas, os argumentos de impossibilidade não](https://www.the-paper-trail.org/post/2017-07-28-exactly-not-atomic-broadcast-still-impossible-kafka/). Ele elogia o recurso como poderoso e impressionantemente realizado, mas argumenta que difusão atômica (entregar as mesmas mensagens, na mesma ordem, a todos os participantes) equivale a consenso e que, se o Kafka se propõe a implementá-la, vai falhar em alguma execução; e ressalva que isso não significa que o sistema deixe de funcionar corretamente na imensa maioria delas.
+
+Tirando a parte teórica, Treat e Robinson concordam no que importa para quem constrói sistemas. Dentro de uma fronteira fechada, em que o efeito e a posição de leitura são gravados juntos, dá para ter processamento exatamente uma vez, e o Kafka entrega isso de verdade para pipelines que vão de tópico em tópico. Na borda, onde o efeito sai para um banco, uma API de pagamento ou um servidor de e-mail, ninguém garante nada por você. Na minha leitura, a palavra "delivery" no marketing é o que confunde: o leitor ouve "o broker entrega uma vez" quando a promessa real é "o broker não guarda duplicatas que ele mesmo criaria".
+
+## Efetivamente uma vez
+
+Um nome que se ouve para o que funciona na prática é *effectively-once*, efetivamente uma vez: **pelo menos uma vez na entrega, mais idempotência no efeito**. A mensagem pode chegar duas, três vezes; o crédito acontece uma vez só, porque a segunda tentativa encontra a marca da primeira e não faz nada.
+
+Note o que muda na pergunta. "Como garanto que a mensagem chegue uma vez só?" não tem resposta. "Como faço para que a segunda chegada não tenha efeito?" tem várias, todas com o mesmo formato: o efeito precisa carregar uma identidade estável (o ID do pagamento, não um ID gerado na hora do envio) e o lugar onde o efeito é gravado precisa recusar a segunda gravação com a mesma identidade, na mesma transação.
+
+A Stripe, que vive de não cobrar duas vezes, usa essa ideia nas duas pontas da sua API. Para quem chama, aceita uma [chave de idempotência](https://docs.stripe.com/api/idempotent_requests): se a conexão cair depois de um pedido de cobrança, o cliente repete com a mesma chave sem risco de criar uma segunda cobrança. Para quem recebe os seus [webhooks](https://docs.stripe.com/webhooks) (avisos HTTP que a Stripe envia ao seu sistema quando algo acontece), avisa que o mesmo evento pode chegar mais de uma vez e recomenda registrar os IDs de eventos já processados. Ela é o fornecedor que entrega pelo menos uma vez e pede ao cliente que seja idempotente, exatamente o desenho deste artigo.
+
+E a Stripe mostra o detalhe que transforma idempotência em engenharia, e não em slogan: na API v1, as chaves são removidas depois de pelo menos 24 horas, e uma chave reutilizada depois disso é tratada como pedido novo. Toda deduplicação tem uma janela: 5 minutos no SQS FIFO, 10 minutos por padrão no Service Bus, 24 horas na Stripe. A Segment contou em 2017 que, ao [deduplicar bilhões de mensagens](https://www.twilio.com/en-us/blog/insights/exactly-once-delivery), cerca de 0,6% das mensagens recebidas em quatro semanas eram duplicatas, causadas por retentativas de clientes, e que a janela nominal de quatro semanas podia encolher para menos de 24 horas sob carga, porque era limitada pelo espaço em disco. Qual janela escolher, onde guardar as marcas, o que fazer com a duplicata que chega depois da janela: é o assunto do próximo artigo da série. Aqui basta o porquê: sem idempotência no efeito, "pelo menos uma vez" significa "às vezes duas", e nenhuma escolha de broker muda isso.
+
+O [artigo sobre o Redis](/blog/redis-atomico-nao-e-transacional/) chegou à mesma conclusão por outro caminho: atomicidade não dá "exatamente uma vez" do ponto de vista do cliente; só a operação idempotente dá.
+
+## Quando usar cada semântica, e quando evitar
+
+**No máximo uma vez** quando a mensagem é substituída pela próxima ou vale só no instante em que é emitida: posição em tempo real, indicador de presença, métrica que vira agregado, invalidação de cache em que o pior caso é um dado velho por alguns segundos. É a semântica mais barata, sem estado e sem reentrega. Evite para qualquer coisa que alguém vá contar, cobrar, auditar ou reclamar se não chegar. E desconfie dela quando aparecer como correção de duplicata, como no exemplo do cashback: é trocar um defeito visível por um invisível.
+
+**Pelo menos uma vez** como padrão para todo o resto. É o que quase todo broker entrega de fábrica, desde que o consumidor confirme depois do efeito. Evite apenas a versão ingênua: pelo menos uma vez com efeitos não idempotentes é um gerador de duplicatas esperando o próximo deploy.
+
+**Exatamente uma vez de fornecedor** quando o fluxo inteiro vive dentro da fronteira dele. O caso claro é o pipeline do Kafka para o Kafka: ler um tópico, agregar, enriquecer, escrever em outro tópico, com transações ou com `processing.guarantee=exactly_once_v2` no Kafka Streams. Aí o recurso faz o que promete e poupa um trabalho difícil. Evite comprar o recurso para resolver um efeito que mora fora da fronteira: o e-mail, a cobrança, o `INSERT` no seu banco. Ali ele custa latência e configuração e não protege nada.
+
+**Deduplicação no envio** (ID de deduplicação no SQS FIFO, `MessageId` no Service Bus, produtor idempotente no Kafka) quase sempre, porque é barata e resolve um problema real: o produtor que não sabe se publicou. Mas trate como uma camada que reduz duplicatas, não como a que elimina.
+
+## Como falha em produção
+
+**O ack antes do efeito, como "correção".** O segundo incidente do exemplo de abertura. Alguém vê duplicatas, move a confirmação para cima e as duplicatas somem dos painéis. A perda que entra no lugar não aparece em métrica nenhuma; aparece no atendimento, semanas depois. No RabbitMQ, é o modo de ack automático; no Kafka, o commit antes do processamento; em qualquer lugar, é a linha de cima do diagrama.
+
+**O reinício que reenvia o que já saiu.** O Mailgun descreveu em 2013 um incidente em que [reinícios forçados de processos](https://www.mailgun.com/?p=4687), feitos para recuperar o envio durante uma sobrecarga, fizeram com que mensagens já enviadas, mas ainda não marcadas como entregues, fossem tentadas de novo, e alguns clientes tiveram e-mails duplicados. É a linha de baixo do diagrama, em produção: o efeito (o e-mail) aconteceu, o registro de "feito" não, e o sistema fez o que devia, repetiu. E-mail é o pior caso, porque não existe chamada para "desenviar".
+
+**A retentativa do lote inteiro.** Em julho de 2024, a LaunchNotes publicou um [relato](https://status.launchnotes.com/incidents/01J364YWJ9TXQVSV95FG1MSDE0/write-up) em que um job agendado (no Sidekiq, uma biblioteca de jobs em segundo plano para Ruby) falhou num caso raro, e a nova tentativa reenviou o e-mail para o lote inteiro de destinatários, sem filtrar quem já tinha recebido (no caso, só usuários internos do portal de gestão; nenhum assinante das páginas públicas recebeu duplicata). A unidade de retentativa era o lote; a unidade de efeito era o destinatário. Sempre que essas duas unidades são diferentes, a retentativa repete efeitos que já deram certo.
+
+**O consumidor lento que o broker dá por morto.** Não precisa haver queda. No Kafka, se o consumidor passa mais que [`max.poll.interval.ms`](https://kafka.apache.org/42/configuration/consumer-configs/) (5 minutos por padrão) sem chamar `poll`, ele é considerado falho e o grupo faz um rebalanceamento: redistribui as partições dele a outro membro, que recomeça do último offset confirmado. No SQS, o mesmo acontece quando o processamento passa do [tempo de visibilidade](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html) (30 segundos por padrão); no Pub/Sub, quando passa do prazo de confirmação (*acknowledgment deadline*). O trabalho já feito e ainda não confirmado se repete, e por um tempo há dois consumidores achando que a mensagem é deles. É a dúvida do FLP em produção: o broker não sabe se você morreu ou está lento, e escolhe entregar de novo.
+
+**O commit automático com processamento em outra thread.** O consumidor Kafka entrega as mensagens a um pool de workers e volta a chamar `poll`. O commit automático confirma offsets de mensagens que ainda estão na fila interna dos workers. O processo cai, e essas mensagens nunca são processadas. O time achava que tinha pelo menos uma vez porque não mexeu em nada.
+
+**Transações com leitores na configuração padrão.** O produtor usa transações, mas os consumidores leem com `read_uncommitted` e veem mensagens de transações que foram abortadas. O efeito de uma escrita desfeita chega aos serviços de baixo.
+
+**O efeito externo dentro do processamento "exactly-once".** Uma aplicação Kafka Streams com `exactly_once_v2` chama uma API de pagamento ou manda um e-mail dentro do processamento. Quando a transação aborta e o processamento recomeça, o estado no Kafka volta, a chamada externa não. É o limite que o próprio anúncio de 2017 descreve, e o mais fácil de esquecer, porque a configuração diz "exactly once".
+
+**A identidade gerada na hora do envio.** O produtor cria um UUID novo a cada tentativa de publicação. A deduplicação do broker, a do consumidor e a da API de destino passam a ver mensagens diferentes. A identidade precisa nascer do fato de negócio (o ID do pagamento), não da tentativa.
+
+**A janela menor que a retentativa.** A deduplicação do SQS FIFO cobre 5 minutos; a retentativa do produtor, com espera crescente entre tentativas (*backoff*) e uma queda de 20 minutos no meio, volta depois disso. A chave da Stripe dura pelo menos 24 horas; um job de reconciliação que roda uma vez por semana e repete cobranças "pendentes" passa por fora. Toda janela precisa ser comparada com o caminho de retentativa mais longo, inclusive o manual.
+
+**A duplicata de cobrança que vira chargeback.** O time de pagamentos da Shopify lembra, ao [descrever como torna seus pagamentos resilientes](https://shopify.engineering/building-resilient-payment-systems), que cobrar duas vezes não incomoda só o cliente: se o lojista não perceber e estornar, pode tomar um chargeback (a contestação da cobrança pelo cliente junto ao banco). Notícias de bancos cobrando duas vezes existem, mas quase nunca com a causa técnica publicada; os relatos públicos que explicam o mecanismo são, em grande maioria, de e-mail. Isso não quer dizer que o problema seja menor em dinheiro, quer dizer que ele é menos contado.
+
+## Do tamanho do seu problema
+
+Um cenário hipotético para ter números: a carteira do exemplo processa 5 milhões de pagamentos aprovados por dia, cerca de 58 mensagens por segundo em média, 150 milhões por mês. Preços da região us-east-1 (Norte da Virgínia), da [tabela pública do SQS](https://aws.amazon.com/sqs/pricing/) e da [do MSK](https://aws.amazon.com/msk/pricing/) conferida em dezembro de 2026, sem descontos de nível gratuito; ordem de grandeza, não orçamento.
+
+**O mais simples: pelo menos uma vez com o consumidor idempotente no banco que você já tem.** Qualquer fila (ou uma tabela no PostgreSQL, como no [artigo sobre síncrono e assíncrono](/blog/sincrono-ou-assincrono/)), confirmação depois do efeito, e o efeito gravado junto com a marca de "já processei este pagamento", na mesma transação. Custo de infraestrutura adicional: zero. Custo real: uma restrição de unicidade, uma tabela que cresce e precisa de limpeza, e disciplina para que a identidade venha do negócio. Resolve o cashback do começo por inteiro, inclusive as duplicatas que nenhum broker evitaria.
+
+**A fila com deduplicação no envio: SQS FIFO.** Cada mensagem custa três requisições (enviar, receber, apagar), 450 milhões por mês. Na Standard, a US$ 0,40 por milhão, cerca de **US$ 180 por mês**; na FIFO, a US$ 0,50, cerca de **US$ 225**, sem lotes nos dois casos. A diferença de US$ 45 por mês não é o que decide. O que decide é que a FIFO traz ordem por grupo de mensagens e [limites de vazão](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html) (no modo comum, 300 chamadas por segundo por ação em cada partição; no modo de alta vazão, até 70 mil por segundo no Norte da Virgínia e 4.500 em São Paulo), folgados para 58 mensagens por segundo em média, mas que um pico grande pode tocar. E que ela protege o envio por 5 minutos, não o consumidor. Vale quando a ordem por cliente é requisito; como proteção contra crédito em dobro, ela não substitui o primeiro degrau.
+
+**O fluxo dentro do Kafka, com transações.** Se o cálculo do cashback for um pipeline de tópico para tópico (pagamentos aprovados entram, créditos calculados saem para outro tópico, de onde um único serviço os aplica), o Kafka Streams com exatamente uma vez cuida do meio. Três brokers não é escolha arbitrária: a [configuração do Kafka Streams](https://kafka.apache.org/42/configuration/kafka-streams-configs/) avisa que o processamento exatamente uma vez exige, com os padrões recomendados para produção, um cluster de pelo menos três brokers. Num cluster gerenciado pequeno, três brokers `kafka.m7g.large` no MSK ficam perto de **US$ 450 por mês** só em máquinas (US$ 0,204 por hora cada) e uns **US$ 470 a US$ 485** com disco para sete dias de retenção, pela conta do [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/), antes de transferência entre zonas, e com o custo maior fora da fatura: gente que entende transações, `transactional.id`, `read_committed` e o que acontece quando o coordenador de transação demora. E repare: o último passo, aplicar o crédito no banco da carteira, continua fora da fronteira e continua precisando do primeiro degrau.
+
+**Os sinais de troca:**
+
+- **Do primeiro degrau para a deduplicação no broker:** os produtores repetem publicações com frequência (redes instáveis, timeouts curtos) e as duplicatas passam a custar processamento ou ruído, mesmo sendo inofensivas. A deduplicação no envio é barata e reduz o volume; a idempotência do consumidor continua.
+- **Para transações do Kafka:** o fluxo virou uma cadeia de transformações entre tópicos, com estado (agregações, janelas de tempo), e reconstruir idempotência à mão em cada etapa ficou mais caro e mais arriscado que operar transações.
+- **E o sinal para descer:** se o recurso exatamente uma vez está ligado e os consumidores leem com `read_uncommitted`, ou se o efeito que importa sai do Kafka, você está pagando latência por uma garantia que não está recebendo.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho com mensageria, eu faria três perguntas antes de discutir produto.
+
+**Onde mora o efeito?** Aponte no diagrama o lugar em que a mudança que importa é gravada: o saldo da carteira, a linha da fatura, o e-mail que sai. Se ele mora dentro do broker (um tópico de saída), o exatamente uma vez do fornecedor pode servir. Se mora fora, e quase sempre mora, a garantia que vale é a que você constrói ao lado do efeito. Essa pergunta sozinha desmonta a maioria dos pedidos de "migrar para um broker com exactly-once".
+
+**O que acontece se esta mensagem for processada duas vezes, e se ela não for processada nenhuma?** As duas respostas precisam estar escritas, por tipo de mensagem. Se a duplicata é inofensiva e a perda é inaceitável, pelo menos uma vez basta como está. Se as duas são inaceitáveis (dinheiro, estoque, comunicação com o cliente), é pelo menos uma vez com idempotência, e a idempotência é requisito, não melhoria. Se a perda é aceitável, no máximo uma vez é legítimo e mais barato, e não há vergonha nenhuma em escolhê-lo para a posição do entregador no mapa.
+
+**Qual é a identidade do efeito, e por quanto tempo ela precisa ser lembrada?** A identidade nasce do negócio (pagamento 9876, não a tentativa 3 do envio). O prazo é o caminho de retentativa mais longo que existe no sistema, incluindo o reprocessamento manual de um operador numa sexta à noite e o replay de um log de duas semanas atrás. Escreva o número. Se a janela de deduplicação for menor que esse prazo, você já sabe onde vai aparecer a próxima duplicata.
+
+O que quero que fique deste artigo é uma troca de pergunta. "Este broker garante exatamente uma vez?" é a pergunta de quem quer que o problema seja de outra pessoa. "O que acontece quando esta mensagem chegar de novo?" é a pergunta de quem é dono do efeito. A primeira tem resposta no site do fornecedor, com letras miúdas. A segunda tem resposta no seu código, e é lá que o cashback em dobro ou o cashback perdido são decididos. O próximo artigo da série trata exatamente de como respondê-la: chave de idempotência, tabela de processados e a janela que sempre sobra.
+
+## Para aprofundar
+
+- [You Cannot Have Exactly-Once Delivery](https://bravenewgeek.com/you-cannot-have-exactly-once-delivery/) (2015) e [You Cannot Have Exactly-Once Delivery Redux](https://bravenewgeek.com/you-cannot-have-exactly-once-delivery-redux/) (2017), Tyler Treat. O argumento clássico e a revisão depois do Kafka 0.11, com a distinção entre entrega e processamento.
+- [Exactly-once Semantics is Possible: Here's How Apache Kafka Does It](https://www.confluent.io/blog/exactly-once-semantics-are-possible-heres-how-apache-kafka-does-it/), Neha Narkhede e Guozhang Wang, Confluent, 2017. O anúncio, com o mecanismo, os números de custo e o limite dos efeitos externos escrito pelo próprio fornecedor.
+- [KIP-98: Exactly Once Delivery and Transactional Messaging](https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging), Apache Kafka. Identificador de produtor, números de sequência, épocas e marcadores de transação.
+- [Design do Kafka, seção de semântica de entrega](https://kafka.apache.org/42/design/design/), Apache Kafka. As duas ordens entre processar e salvar a posição, em poucos parágrafos.
+- [Exactly-once or not, atomic broadcast is still impossible in Kafka - or anywhere](https://www.the-paper-trail.org/post/2017-07-28-exactly-not-atomic-broadcast-still-impossible-kafka/), Henry Robinson, 2017. A visão de quem concorda com a conclusão e discorda da teoria.
+- [Exactly-once delivery](https://docs.cloud.google.com/pubsub/docs/exactly-once-delivery), Google Cloud. O exemplo mais honesto de recurso com escopo, incluindo o que continua sendo responsabilidade do assinante.
+- [Duplicate message detection](https://learn.microsoft.com/en-us/azure/service-bus-messaging/duplicate-detection), Microsoft. Janela, custo de vazão e o conselho de amarrar o ID ao processo de negócio.
+- [Consumer Acknowledgements and Publisher Confirms](https://www.rabbitmq.com/docs/confirms), RabbitMQ. Os dois lados da confirmação e o aviso sobre o ack automático.
+- [Delivering billions of messages exactly once](https://www.twilio.com/en-us/blog/insights/exactly-once-delivery), Segment, 2017. Deduplicação em escala e a janela que encolhe sob carga.
