@@ -82,6 +82,7 @@ items:
   - title: Quando não usar eventos
     level: Staff
     summary: O custo escondido da arquitetura orientada a eventos e os sinais de que ela não paga.
+    slug: quando-nao-usar-eventos
 ---
 
 Mensageria resolve problemas reais, como desacoplar serviços no tempo, absorver picos e permitir que vários sistemas reajam ao mesmo fato. Também cria outros: mensagens duplicadas, fora de ordem, perdidas, contratos que quebram consumidores e falhas que ninguém vê. Esta série vai do básico (fila, tópico e log) às decisões de staff (quando não usar eventos), com números, casos reais e a opção mais barata que resolve.
