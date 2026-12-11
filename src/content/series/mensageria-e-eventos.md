@@ -34,6 +34,7 @@ items:
   - title: 'Falhas: retry, backoff, DLQ e backpressure'
     level: S+
     summary: Mensagem venenosa, tempestade de retry e o que fazer com o que não dá para processar.
+    slug: falhas-retry-dlq-e-backpressure
   - title: 'Publicar sem perder: dual write, Outbox e CDC'
     level: Staff
     summary: Gravar no banco e publicar na fila sem perder nem inventar eventos.

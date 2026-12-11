@@ -1,0 +1,332 @@
+---
+title: 'Falhas: retry, backoff, DLQ e backpressure'
+description: 'Tentar de novo é carga extra apontada para quem já está mais fraco. Como classificar o erro antes de repetir, por que três camadas de retry viram 27 chamadas, o orçamento que põe teto no total, a DLQ como quarentena com dono e o que fazer quando o problema não é a mensagem, é a vazão.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'System Design']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma loja virtual grande, com picos de 100 pedidos pagos por segundo na Black Friday. Quando um pagamento é aprovado, o serviço de Pedidos publica `OrderPaid` (pedido pago) numa fila SQS, e o serviço Fiscal consome: chama a API de um provedor de emissão de nota fiscal eletrônica, grava o número da nota no próprio banco PostgreSQL e libera o pedido para separação. São oito réplicas do consumidor no Kubernetes, cada uma processando 20 mensagens em paralelo. O exemplo é hipotético, montado com peças comuns; os três incidentes a seguir são do tipo que acontece em muita empresa.
+
+Na noite da Black Friday, no pico, o provedor de notas fica sobrecarregado e passa a recusar quase todas as chamadas com `503` (serviço indisponível) em poucos milissegundos. O cliente HTTP do consumidor faz até três tentativas por chamada, porque essa era a configuração da biblioteca. O código do consumidor, escrito por outra pessoa, envolve a chamada num laço que também faz até três tentativas. E a SQS, quando o consumidor desiste e não apaga a mensagem, a entrega de novo, até o limite de três recebimentos (`maxReceiveCount`), antes de mandá-la para a fila de mensagens mortas. Ninguém decidiu que cada pedido podia gerar 27 chamadas ao provedor. Foi a soma de três decisões razoáveis, cada uma tomada sozinha. O provedor, que estava só sobrecarregado, cai de vez.
+
+Quarenta minutos depois ele volta. Todos os consumidores tinham agendado a próxima tentativa com o mesmo intervalo fixo de 30 segundos, e voltam juntos, com o acúmulo de 40 minutos de pedidos atrás. O provedor cai de novo. Na terceira volta, alguém do provedor bloqueia a loja por excesso de chamadas.
+
+Enquanto isso, o escalonador automático do Kubernetes, configurado para acompanhar o tamanho da fila, faz o que mandaram: sobe de 8 para 40 réplicas. Cada réplica abre um pool de 10 conexões com o PostgreSQL do Fiscal, configurado para 200. São 400 tentativas de conexão contra 200 vagas. O banco passa a recusar conexões, e agora até os pedidos cuja nota *foi* emitida falham ao gravar o número, voltam para a fila e pedem uma segunda nota ao provedor.
+
+Três dias depois, o atendimento recebe reclamações de clientes sem nota fiscal. A fila de mensagens mortas tem 230 mil mensagens. Umas 300 são pedidos com CPF inválido, que o provedor recusava desde a tarde com `400` (requisição inválida) e que nunca teriam dado certo. O resto são pedidos perfeitamente bons que esgotaram as três tentativas durante a queda. Não havia alarme na fila de mensagens mortas, e ela guardava mensagens por quatro dias, o padrão, contados desde o envio original: faltava um dia para tudo desaparecer.
+
+A tese deste artigo é que **retry não é tratamento de erro, é uma decisão de capacidade.** Cada nova tentativa é carga extra apontada exatamente para quem está mais fraco naquele momento. Sem classificar o erro antes de repetir, sem um orçamento que limite o total de repetições e sem um lugar com dono para o que não tem conserto, o retry transforma uma falha pequena numa queda. E a fila, que deveria proteger o sistema, esconde o problema até ser tarde. As quatro peças do título (retry, espera crescente, fila de mensagens mortas e controle de vazão) são respostas a perguntas diferentes, e a maior parte dos incidentes vem de usar uma para responder a pergunta da outra.
+
+O artigo parte de duas coisas já tratadas na série: a entrega é "pelo menos uma vez", como mostrou o [artigo sobre semânticas de entrega](/blog/semanticas-de-entrega/), e por isso toda retentativa reprocessa a mensagem e o consumidor precisa ser idempotente, assunto do [artigo sobre idempotência](/blog/idempotencia-e-deduplicacao/).
+
+## Antes de tentar de novo: que erro é esse?
+
+A pergunta que antecede qualquer retentativa é se a próxima tentativa tem chance de dar um resultado diferente. Parece óbvio. Na prática, o código mais comum num consumidor de fila é um `catch` genérico que relança a exceção, e o broker (o servidor que guarda e entrega as mensagens) trata qualquer exceção do mesmo jeito: entrega de novo. Todo erro vira retry por omissão.
+
+Vale separar quatro classes, mais uma zona cinzenta, porque cada uma pede uma resposta diferente.
+
+**Transitório.** A falha não tem a ver com a mensagem: um tempo esgotado na rede, uma conexão recusada, um `502`, `503` ou `504` do outro lado, um banco que trocou de primário. A mesma mensagem, daqui a pouco, deve passar. É a classe para a qual o retry foi inventado.
+
+**Sobrecarga (limitação de taxa).** O outro lado está de pé e diz que você está pedindo demais: `429` (muitas requisições), `ThrottlingException` na AWS. Vai passar, mas só se você pedir menos; repetir rápido é o pior que dá para fazer. Por isso os SDKs da AWS, na [versão de 2026 do comportamento de retry](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html), usam espera base de 50 ms para erro transitório e de 1.000 ms para limitação.
+
+**Permanente.** A mensagem nunca vai dar certo como está: o CPF é inválido, o produto foi excluído, falta permissão, o contrato mudou. Marc Brooker, engenheiro da AWS, resume no texto da [Builders' Library sobre retries](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter): erro de cliente não deve ser repetido com a mesma requisição, porque não vai dar certo depois. Repetir só gasta capacidade e atrasa o diagnóstico.
+
+**Mensagem venenosa (*poison message*).** É a que quebra o próprio consumidor: o corpo não desserializa, um campo nulo dispara um bug, um anexo gigante estoura a memória. Muitas vezes ela nem chega ao seu `catch`: se o processo morre, a mensagem volta para a fila sem que seu código decida nada, e derruba o próximo consumidor que a pegar. A Uber, no relato de 2018 sobre [reprocessamento e filas de mensagens mortas no Kafka](https://www.uber.com/blog/reliable-reprocessing/), é direta: exceções de ponteiro nulo e outros bugs de código devem ir direto para a fila de mensagens mortas; instabilidade de rede pode ser repetida.
+
+Duas zonas cinzentas pedem cuidado.
+
+A primeira é o **tempo esgotado numa operação com efeito**. Se a chamada ao provedor de notas estourou o tempo, você não sabe se a nota foi emitida. O erro é transitório, mas o retry só é seguro se a operação for idempotente, com uma chave que o provedor reconheça. Sem isso, a classe certa não é "transitório"; é "resultado desconhecido", e a resposta é consultar antes de repetir. Foi o que faltou no terceiro incidente da abertura: sem chave que o provedor reconheça, a mensagem reprocessada pediu uma segunda nota.
+
+A segunda é o **"não encontrado" que é só atraso**. O consumidor recebe `PaymentApproved` de um pedido que ainda não chegou à cópia local, porque o evento de criação está atrasado em outra fila. O `404` parece permanente e não é. Brooker nota exatamente isso: a consistência eventual borra a linha entre erro de cliente e erro de servidor. A resposta é tratar como transitório com poucas tentativas bem espaçadas e, esgotadas, mandar para a fila de mensagens mortas com o motivo.
+
+| Classe | Exemplo no Fiscal | O que fazer |
+|---|---|---|
+| Transitório | `503` rápido, conexão recusada, troca de primário no banco | Retry com espera crescente e sorteio, dentro de um orçamento |
+| Sobrecarga | `429` do provedor | Esperar mais (respeitar o `Retry-After` se vier) e reduzir a concorrência, não só repetir |
+| Permanente | `400` por CPF inválido | Não repetir. Separar com o motivo e avisar quem pode corrigir o dado |
+| Venenosa | JSON que não desserializa, bug com campo nulo | Não repetir. Separar na primeira ocorrência; se derruba o processo, contar entregas |
+| Resultado desconhecido | Tempo esgotado na emissão | Consultar pelo identificador ou repetir com chave de idempotência |
+
+Na minha leitura, a classificação é a decisão mais barata e mais negligenciada do assunto: uma função de vinte linhas que recebe o erro e devolve a classe, e uma métrica com a classe como dimensão. Para o erro que ninguém previu, o padrão deve ser conservador (poucas tentativas espaçadas e, depois, separar), nunca o implícito "tudo é transitório para sempre".
+
+## O que o erro permanente faz dentro da fila
+
+Quando um erro permanente entra no caminho de retry, o estrago, e o sintoma que você vai ver, depende do broker.
+
+**SQS Standard.** A mensagem que falha volta a ficar visível quando o prazo de invisibilidade (o *visibility timeout*) expira. Sem uma política de reenvio para a fila de mensagens mortas, ela circula até o fim da retenção (4 dias por padrão, até 14) e desaparece sem aviso. E há um detalhe pouco conhecido na [documentação das métricas](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-available-cloudwatch-metrics.html): uma mensagem recebida três ou mais vezes sem ser apagada vai para o fim da fila (a [página de DLQ](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html) descreve o caso com `maxReceiveCount` acima de 3), e mensagens venenosas ficam **fora** da métrica `ApproximateAgeOfOldestMessage`. O alarme de idade da mensagem mais antiga, conselho certo para acúmulo, não as enxerga. Sem DLQ, ou com um limite alto, elas gastam capacidade em silêncio.
+
+**SQS FIFO.** A fila que garante ordem não reordena: a mensagem que falha bloqueia o grupo dela até ser apagada, expirar ou ir para a fila de mensagens mortas.
+
+**RabbitMQ.** Um `nack` com `requeue=true` devolve a mensagem à posição original (em geral, a frente da fila) na hora: sem limite, é um laço quente que consome CPU do consumidor e do broker. As filas *quorum* (as replicadas, padrão recomendado hoje) têm um limite de entregas, que [desde a versão 4.0 vale 20 por padrão](https://www.rabbitmq.com/docs/quorum-queues); passado o limite, a mensagem vai para o destino de mensagens mortas, se houver, ou é **descartada**. E a 4.3 mudou a contagem: `basic.nack` com recolocação não conta mais para o limite, e quem dependia dele para separar mensagens venenosas precisa trocar para `basic.reject`, senão a entrega pode ser indefinida. Descarte silencioso e laço infinito, separados por uma atualização de versão.
+
+**Kafka com grupo de consumidores.** O consumidor não pode confirmar o *offset* (a posição de leitura) da mensagem que falha sem dizer que a processou, nem pular para a seguinte sem perder a anterior. Então ele para, e a partição inteira para com ele, com todas as chaves que moram nela. É o bloqueio na cabeça da fila (*head-of-line blocking*), que a Uber descreveu, no mesmo texto, como o lote entupido.
+
+As saídas para o caso com ordem (parar e chamar alguém, estacionar a chave, pular e deixar a versão cuidar) estão no [artigo sobre ordenação](/blog/ordenacao-particoes-e-chave/). O ponto aqui é anterior: o erro permanente só bloqueia alguma coisa porque foi classificado como transitório.
+
+## A conta da multiplicação
+
+O artigo sobre [síncrono e assíncrono](/blog/sincrono-ou-assincrono/) citou a conta de Brooker: cinco camadas, três tentativas cada, 243 vezes a carga no banco do fundo. Num consumidor de fila, as camadas são menos visíveis, porque metade delas não está no seu código. No Fiscal do começo, são três: a biblioteca HTTP, o laço escrito à mão e a reentrega do broker.
+
+<StepDiagram
+  caption="Três camadas de retry, cada uma razoável sozinha, multiplicam as chamadas ao provedor. O conserto é um ponto só de retentativa, com espera e orçamento."
+  steps={[
+    { title: 'Dia normal', text: 'Cada mensagem gera uma chamada ao provedor de notas. Com 100 pedidos por segundo, o provedor recebe 100 chamadas por segundo.' },
+    { title: 'O provedor fica sobrecarregado', text: 'Ele passa a responder 503 rapidamente. A biblioteca HTTP do consumidor tenta três vezes antes de desistir: três chamadas por mensagem.' },
+    { title: 'O seu código também tenta', text: 'Um laço de três tentativas em volta da chamada, escrito por quem não sabia da biblioteca. Três vezes três: nove chamadas por mensagem.' },
+    { title: 'A fila devolve a mensagem', text: 'O consumidor desiste, não apaga a mensagem, e a SQS a entrega de novo até o maxReceiveCount de 3. Vinte e sete chamadas por mensagem, contra um provedor que já estava caindo.' },
+    { title: 'Um ponto só, com orçamento', text: 'Biblioteca e laço sem retry; a fila é o único ponto de retentativa, com espera crescente e sorteio entre as entregas. No máximo três chamadas por mensagem, espalhadas em minutos, e um teto global para o total de retentativas.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 250" role="img" aria-label="Fila SQS, consumidor, cliente HTTP e provedor de notas em linha. Nos passos de falha, cada seta ganha um multiplicador de três, e as chamadas ao provedor por mensagem sobem de 1 para 3, 9 e 27. No passo final, só a fila repete, três vezes e com espera, e um orçamento limita o total.">
+    <defs>
+      <marker id="dg-arrow-retry" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="10" y="60" width="120" height="44" rx="6" />
+    <text class="dg-text" x="70" y="87" text-anchor="middle">Fila (SQS)</text>
+
+    <rect class="dg-box" x="190" y="60" width="120" height="44" rx="6" />
+    <text class="dg-text" x="250" y="78" text-anchor="middle">Consumidor</text>
+    <text class="dg-text dg-text--soft" x="250" y="96" text-anchor="middle">(seu código)</text>
+
+    <rect class="dg-box" x="370" y="60" width="120" height="44" rx="6" />
+    <text class="dg-text" x="430" y="78" text-anchor="middle">Cliente HTTP</text>
+    <text class="dg-text dg-text--soft" x="430" y="96" text-anchor="middle">(biblioteca)</text>
+
+    <rect class="dg-box dg-box--solid" x="550" y="60" width="120" height="44" rx="6" />
+    <text class="dg-text dg-text--on" x="610" y="78" text-anchor="middle">Provedor</text>
+    <text class="dg-text dg-text--on" x="610" y="96" text-anchor="middle">de notas</text>
+
+    <path class="dg-line" d="M130 82 L188 82" marker-end="url(#dg-arrow-retry)" />
+    <path class="dg-line" d="M310 82 L368 82" marker-end="url(#dg-arrow-retry)" />
+    <path class="dg-line" d="M490 82 L548 82" marker-end="url(#dg-arrow-retry)" />
+
+    <text class="dg-text dg-text--soft" x="610" y="126" text-anchor="middle" data-to="1">saudável</text>
+    <text class="dg-text dg-text--soft" x="610" y="126" text-anchor="middle" data-from="2" data-to="4">sobrecarregado</text>
+    <text class="dg-text dg-text--soft" x="610" y="126" text-anchor="middle" data-from="5">se recuperando</text>
+
+    <text class="dg-text dg-text--mono" x="520" y="48" text-anchor="middle" data-from="2" data-to="4">×3</text>
+    <text class="dg-text dg-text--mono" x="340" y="48" text-anchor="middle" data-from="3" data-to="4">×3</text>
+    <text class="dg-text dg-text--mono" x="160" y="48" text-anchor="middle" data-from="4" data-to="4">×3</text>
+
+    <text class="dg-text dg-text--mono" x="520" y="48" text-anchor="middle" data-from="5">×1</text>
+    <text class="dg-text dg-text--mono" x="340" y="48" text-anchor="middle" data-from="5">×1</text>
+    <text class="dg-text dg-text--mono" x="160" y="48" text-anchor="middle" data-from="5">×3 com espera</text>
+
+    <text class="dg-text" x="20" y="168">Chamadas ao provedor por mensagem:</text>
+    <text class="dg-text" x="300" y="168" data-to="1">1</text>
+    <text class="dg-text" x="300" y="168" data-from="2" data-to="2">3</text>
+    <text class="dg-text" x="300" y="168" data-from="3" data-to="3">9</text>
+    <text class="dg-text" x="300" y="168" data-from="4" data-to="4">27</text>
+    <text class="dg-text" x="300" y="168" data-from="5">até 3, espalhadas em minutos</text>
+
+    <g data-from="4" data-to="4">
+      <text class="dg-text dg-text--soft" x="20" y="204">100 mensagens por segundo viram até 2.700 chamadas por segundo,</text>
+      <text class="dg-text dg-text--soft" x="20" y="226">quase todas repetindo trabalho que já falhou</text>
+    </g>
+    <g data-from="5">
+      <text class="dg-text dg-text--soft" x="20" y="204">e um orçamento global: retentativas limitadas a uma fração</text>
+      <text class="dg-text dg-text--soft" x="20" y="226">das chamadas; acabou o orçamento, o consumo pausa</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Dois detalhes tornam a conta pior do que parece. O primeiro é que a falha rápida multiplica mais do que a lenta. Se o provedor demorasse cinco segundos para responder, as 160 mensagens em voo do exemplo limitariam o estrago a umas 30 chamadas por segundo. É quando ele recusa em milissegundos, justamente o que um serviço sobrecarregado bem feito faz, que as 160 linhas de execução viram metralhadoras: o teto da tempestade é a concorrência dividida pelo tempo de uma falha. O segundo é que retry ocupa o lugar de trabalho novo: cada linha presa repetindo uma mensagem condenada não está processando a próxima, e a fila cresce justamente quando a capacidade está sendo gasta com repetição.
+
+Brooker chama o retry de egoísta: cada tentativa usa mais capacidade do servidor para aumentar a chance de sucesso de um cliente. Com falhas raras, ninguém sente. Com o servidor sobrecarregado, a soma dos egoísmos é o que impede a recuperação. A recomendação dele é **tentar de novo em um ponto só da pilha**.
+
+Num consumidor de fila, eu escolheria a própria fila como esse ponto. A reentrega do broker é durável (se o consumidor morre, a tentativa não se perde), libera a linha de execução enquanto espera e aparece nas métricas do broker, enquanto o laço no código só aparece em log. A biblioteca HTTP fica com zero ou uma retentativa imediata, para o soluço de rede, e o laço à mão some. Sobra uma camada, com um número que dá para dizer em voz alta numa revisão de desenho.
+
+## Espalhar no tempo: espera crescente e sorteio
+
+Repetir num ponto só resolve a multiplicação. Não resolve o sincronismo, que foi o que derrubou o provedor pela segunda vez no exemplo: todos os consumidores falharam juntos, esperaram os mesmos 30 segundos e voltaram juntos.
+
+A **espera crescente** (*exponential backoff*) aumenta o intervalo a cada tentativa: 1 segundo, 2, 4, 8, até um teto. Sozinha não basta, porque clientes que falharam juntos continuam sincronizados: todos esperam 1, todos esperam 2.
+
+O **sorteio** (*jitter*) quebra o sincronismo. Em vez de esperar exatamente o intervalo calculado, cada cliente espera um valor aleatório até ele. A versão mais usada, chamada de *full jitter*, é a que os SDKs da AWS aplicam hoje, segundo a [documentação de 2026](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html):
+
+```text
+espera = aleatório(0, 1) × min(teto, base × 2^tentativa)
+```
+
+com base de 50 ms para erro transitório, 1.000 ms para limitação e teto de 20 segundos. Mil clientes que recebem `503` no mesmo instante passam a voltar espalhados pela janela inteira, e o servidor vê um fluxo contínuo em vez de picos. O texto original de Brooker, de 2015, é [Exponential Backoff And Jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/). E a regra vale além do retry: a tarefa agendada para meia-noite em todas as instâncias, ou o cache que expira para todo mundo no mesmo segundo, é uma tempestade marcada na agenda, e também pede sorteio.
+
+Em fila, a espera entre entregas depende do broker:
+
+- **SQS.** Não há espera crescente nativa por mensagem. O padrão é o consumidor ler o atributo `ApproximateReceiveCount` (quantas vezes a mensagem já foi recebida) e chamar `ChangeMessageVisibility` com um prazo de invisibilidade que cresce com essa contagem, com sorteio. O prazo máximo é de 12 horas contadas desde o primeiro recebimento, e a mensagem invisível conta como em voo: numa fila Standard o limite é de cerca de 120 mil mensagens em voo, e a 100 mensagens por segundo uma queda de 20 minutos já chega lá, momento em que a fila deixa de entregar mensagens novas. Espera longa pede DLQ ou fila de espera separada, não só invisibilidade.
+- **RabbitMQ.** Uma fila de espera sem consumidores, com tempo de vida por mensagem e destino de mensagens mortas apontando de volta para a principal: a mensagem expira na espera e volta. Várias filas de espera dão a escada de intervalos.
+- **Kafka.** Não há como adiar uma mensagem dentro da partição. A solução é a da Uber: tópicos de retry separados, cada um com atraso maior. O Spring Kafka empacota esse desenho no [`@RetryableTopic`](https://docs.spring.io/spring-kafka/reference/retrytopic.html).
+
+Há uma conta que quase ninguém faz e que decide o destino da fila de mensagens mortas: **a janela de retry precisa ser maior que a queda típica da dependência.** No Fiscal, com `maxReceiveCount` de 3 e prazo de invisibilidade de 30 segundos, uma mensagem desiste em cerca de um minuto e meio. Uma queda de 40 minutos do provedor manda para a fila de mensagens mortas praticamente *todo* o tráfego desses 40 minutos, que é a enchente do terceiro dia. Com cinco entregas e invisibilidade crescendo em 1, 2, 4 e 8 minutos, a janela máxima é de um quarto de hora. Com sorteio completo, a média fica em uns sete minutos e meio e o pior caso é bem menor; para a janela ser garantida, dimensione pelo pior caso ou use um piso (metade fixa, metade sorteada). Com mais degraus, chega a horas. Pergunte ao histórico da dependência qual é a queda típica, e escolha a janela a partir dela. A fila de mensagens mortas deveria receber o que não tem conserto, não o que só precisava de mais paciência.
+
+## Orçamento: um teto para o total
+
+O limite de tentativas por mensagem (três, cinco) controla o pior caso de uma mensagem. Não controla o total. Se metade das mensagens está falhando, três tentativas por mensagem ainda dobram a carga sobre quem está falhando: são 200 chamadas para cada 100 mensagens. O que falta é um teto agregado: um **orçamento de retry** (*retry budget*), que limita as retentativas a uma fração do tráfego total, ou as suspende quando a taxa de falha passa de um ponto.
+
+As implementações mais conhecidas mostram o mesmo desenho com números diferentes:
+
+- **gRPC.** A [proposta de retentativas do gRPC](https://github.com/grpc/proposal/blob/master/A6-client-retries.md) define `retryThrottling` com `maxTokens` (até 1.000) e `tokenRatio`: cada falha tira um token, cada sucesso devolve `tokenRatio`, e, na metade de `maxTokens` ou abaixo, o cliente para de repetir. As tentativas por chamada ficam limitadas a cinco.
+- **Envoy.** O proxy usado em malhas de serviço tem um orçamento opcional (`retry_budget`) que limita as retentativas simultâneas a uma porcentagem das requisições ativas e pendentes; se você o liga, os valores padrão são [20% e mínimo de 3](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/cluster/v3/circuit_breaker.proto).
+- **Finagle.** A biblioteca de RPC do Twitter usa, [por padrão, cerca de 20% das requisições mais 10 retentativas por segundo](https://twitter.github.io/finagle/guide/Clients.html).
+- **SDKs da AWS.** No [comportamento de 2026](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html) (que exige `AWS_NEW_RETRIES_2026=true` até virar padrão), um balde de 500 tokens por instância de cliente; cada retentativa por erro transitório custa 14, por limitação custa 5, e sucessos devolvem. Com três tentativas, o balde começa a esvaziar quando mais de cerca de 22% das requisições falham de forma sustentada por erro transitório.
+
+O balde de fichas (*token bucket*) já apareceu no artigo sobre [latência e vazão](/blog/latencia-e-vazao/); aqui só interessa o que ele faz com a retentativa: enche com sucessos, esvazia com retentativas e, vazio, nega a próxima. Brooker conta que a AWS pôs esse comportamento no SDK em 2016 e o prefere ao disjuntor (*circuit breaker*, o mecanismo que, depois de muitas falhas seguidas, corta todas as chamadas por um tempo e reabre aos poucos), porque o disjuntor tem comportamento modal: liga e desliga o tráfego inteiro, e pode atrasar a recuperação. O orçamento é gradual: corta o excesso e deixa passar a primeira tentativa.
+
+No Fiscal, eu começaria com um balde por dependência (o provedor de notas) que ganha uma ficha a cada sucesso e perde dez a cada retentativa, o que fixa o teto de retentativas em torno de 10% do tráfego. Só entram na conta os erros das classes transitório e sobrecarga. O valor de 10% é ilustrativo, um ponto de partida a rever com o histórico de falhas do provedor; o desenho é o do SDK da AWS com outros números.
+
+Aqui o mundo assíncrono tem uma vantagem que quase ninguém usa. Num cliente síncrono, orçamento esgotado significa devolver erro ao usuário. Num consumidor de fila, significa **pausar o consumo**: a mensagem está no broker, ninguém espera com a tela aberta. Quando o orçamento acaba, o consumidor do Fiscal deveria parar de buscar mensagens até a taxa de sucesso voltar. O que costuma acontecer é ele continuar consumindo e queimando cada mensagem até a fila de mensagens mortas, como no terceiro dia. A fila deixa você esperar barato, e o retry sem orçamento joga essa vantagem fora.
+
+Barato não é de graça, e pausar tem armadilhas. A primeira é que pausar é um disjuntor por outro caminho, com o comportamento modal que Brooker critica. Aqui ele faz sentido porque parar custa pouco (a mensagem espera no broker, não na tela de alguém), mas a retomada deve ser gradual: uma mensagem de sonda, depois a concorrência subindo em degraus. A segunda é o momento da pausa: no SQS, ela precisa acontecer antes do `ReceiveMessage`, porque a mensagem já recebida e devolvida continua somando no `ApproximateReceiveCount` e caminha para a DLQ. A terceira é o que gasta orçamento: só erro transitório e de sobrecarga; se o `400` do CPF inválido gastar, 300 mensagens ruins pausam 100 mil boas. A quarta é a escala: o balde de cada réplica não enxerga a frota, e com 40 réplicas o total de retentativas é 40 vezes o desenhado, a não ser que o sinal seja compartilhado (um contador no Redis, por exemplo) ou que o balde seja dimensionado por réplica. E a espera tem teto: nota fiscal tem prazo, e uma pausa maior que a retenção da fila perde mensagem.
+
+## Um caso real: a fila de retentativas que não deixava o EC2 voltar
+
+Em 19 e 20 de outubro de 2025, a região us-east-1 da AWS teve uma queda que durou boa parte de um dia. O [resumo publicado pela AWS](https://aws.amazon.com/message/101925/) conta o gatilho e, mais útil aqui, o que aconteceu depois que o gatilho sumiu. O gatilho foi uma condição de corrida no sistema que administra o DNS do DynamoDB, que deixou vazio o registro do endereço regional do serviço. O DynamoDB ficou inalcançável das 23h48 de 19 de outubro às 2h40 de 20 de outubro (horário do Pacífico).
+
+O EC2 tem um subsistema chamado DropletWorkflow Manager (DWFM), que mantém um contrato de posse (um *lease*, uma reserva com prazo de validade) com cada servidor físico que hospeda instâncias. Para renovar esses contratos, ele depende do DynamoDB. Durante a queda, os contratos foram expirando um a um. As instâncias em execução não foram afetadas, mas um servidor sem contrato válido não pode receber instâncias novas.
+
+Quando o DNS do DynamoDB voltou, por volta das 2h25, o DWFM começou a restabelecer os contratos. Eram tantos servidores que as tentativas estouravam o tempo antes de terminar, e, segundo o resumo, mais trabalho era enfileirado para tentar de novo estabelecer o contrato. Nas palavras da AWS, o DWFM entrou num estado de colapso por congestionamento (*congestive collapse*) e não conseguia avançar. Não havia procedimento de recuperação pronto para essa situação, e os engenheiros agiram com cautela. Às 4h14, depois de várias tentativas, eles **estrangularam o trabalho que entrava** e reiniciaram seletivamente máquinas do DWFM, o que esvaziou as filas e reduziu o tempo de processamento. Às 5h28 todos os contratos estavam de volta. O efeito em cascata (lançamento de instâncias limitado, atraso na propagação de rede) só terminou à tarde.
+
+Ninguém acrescentou máquinas: o conserto foi reduzir a entrada. E, entre as correções anunciadas, uma vai na mesma direção deste artigo: melhorar o mecanismo de estrangulamento dos sistemas de propagação do EC2 para limitar o trabalho que entra **com base no tamanho da fila de espera**.
+
+Duas lições servem para sistemas bem menores que o EC2.
+
+**O gatilho sumiu às 2h25, e o DWFM continuou sem avançar por mais três horas.** A literatura chama esse padrão de falha metaestável: Nathan Bronson e coautores, num [artigo de 2021](https://sigops.org/s/conferences/hotos/2021/papers/hotos21-s11-bronson.pdf), descrevem a combinação de um gatilho (pico de carga ou perda de capacidade) com um efeito de sustentação, um ciclo que mantém o sistema sobrecarregado depois que o gatilho vai embora, e apontam a retentativa como um dos efeitos de sustentação mais comuns. O resumo da AWS não usa o termo; a ligação é minha. A segunda queda do provedor de notas, no exemplo de abertura, é a mesma forma em miniatura.
+
+**A recuperação é um cenário de carga, e precisa ser testada como tal.** O DWFM funcionava no dia a dia; o que não tinha sido exercitado era restabelecer todos os contratos de uma região de uma vez, e a AWS anunciou testes de escala para esse caminho. Quantos sistemas testam o que acontece quando a dependência volta depois de uma hora fora?
+
+## DLQ: quarentena, não lixeira
+
+A fila de mensagens mortas (a DLQ, *dead-letter queue*) recebe a mensagem que esgotou as tentativas ou foi classificada como sem conserto. O limite de tentativas precisa existir (senão a venenosa circula para sempre), e, quando ele é atingido, a mensagem precisa ir para algum lugar que não seja o chão.
+
+O chão é o padrão em mais lugares do que parece. O EventBridge tenta entregar um evento [por até 24 horas e até 185 vezes](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-rule-retry-policy.html) e, sem DLQ, descarta. O SNS faz o mesmo ao esgotar a política de entrega, como mostrou o [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/). A fila quorum do RabbitMQ, como vimos, descarta depois de 20 entregas se não houver destino. Nesses três casos, configurar a DLQ não é boa prática: é a diferença entre perder e não perder.
+
+### O que cada broker oferece
+
+**SQS.** A DLQ é uma fila comum, apontada na política de reenvio (*redrive policy*) da fila de origem, com o `maxReceiveCount`. O *redrive* (devolver mensagens da DLQ para a origem ou outra fila) é nativo, pelo console ou pela API [`StartMessageMoveTask`](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-configure-dead-letter-queue-redrive.html), com velocidade configurável até 500 mensagens por segundo e até 36 horas por tarefa; a documentação recomenda começar devagar. Ele não filtra nem edita, e cada mensagem devolvida é nova, com outro `MessageId` e a retenção zerada: se a sua deduplicação usa o `MessageId` do SQS como chave, o redrive passa por cima dela.
+
+**RabbitMQ.** A mensagem morta é republicada numa *dead-letter exchange* (DLX), configurada de preferência por política (*policy*), não por argumento fixo na declaração da fila, como recomenda a [documentação](https://www.rabbitmq.com/docs/dlx). Duas armadilhas: se a exchange de destino não existir no momento, a mensagem é descartada em silêncio; e, nas filas clássicas, a republicação é "no máximo uma vez", sem confirmação. As filas quorum oferecem "pelo menos uma vez" com configuração explícita. Não há botão de redrive: devolver é trabalho de um *shovel* (o componente que move mensagens entre filas) ou de um script seu.
+
+**Kafka.** Não há DLQ no consumidor: o padrão é o dos tópicos de retry da Uber, descrito acima, com um tópico de mensagens mortas no fim e uma ferramenta para listar, descartar ou devolver o conteúdo dele ao primeiro tópico de retry, separado do tráfego novo. Há DLQ pronta em pontos específicos do ecossistema: nos conectores de destino do Kafka Connect (a ferramenta de integração do Kafka), com [`errors.tolerance` e `errors.deadletterqueue.topic.name`](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/80453065/KIP-298+Error+Handling+in+Connect), e, desde a [versão 4.2](https://kafka.apache.org/blog/2026/02/17/apache-kafka-4.2.0-release-announcement/), nos tratadores de erro do Kafka Streams (a biblioteca de processamento de fluxos).
+
+### A DLQ que ninguém olha
+
+O anti-padrão mais comum do assunto não é técnico: é a DLQ criada porque o template da infraestrutura tinha uma, sem dono, sem alarme e sem procedimento. Ela vira um porão, e um dia a retenção apaga o porão inteiro. No SQS Standard, a retenção da DLQ conta desde o envio original, como lembrou o [artigo sobre idempotência](/blog/idempotencia-e-deduplicacao/); 14 dias, o máximo, é a escolha segura.
+
+Uma DLQ funcional tem quatro coisas.
+
+**Um dono.** Um time, escrito, que recebe o alarme. Em geral, o dono do consumidor, porque é ele quem sabe o que a mensagem deveria ter feito.
+
+**Um alarme na profundidade.** Mais de zero mensagens visíveis na DLQ (`ApproximateNumberOfMessagesVisible`, a métrica que a AWS recomenda para DLQ) é um evento que alguém precisa ver. Como a métrica de idade não enxerga a venenosa na fila Standard, esse alarme não é redundante: com DLQ, é o que pega o caso.
+
+**O motivo junto da mensagem.** A mensagem na DLQ, sozinha, conta o que chegou, não por que falhou. O consumidor precisa registrar, no momento em que desiste, o identificador da mensagem, a classe do erro e a mensagem de erro, num lugar onde quem investiga encontre. No Kafka, cabeçalhos da mensagem republicada servem para isso. O SQS não registra o motivo da falha; quem quer o motivo dentro da DLQ publica ele mesmo a mensagem lá, em vez de deixar o `maxReceiveCount` mover.
+
+**Um procedimento de triagem.** O conteúdo de uma DLQ costuma cair em três pilhas, cada uma com um destino. *Bug no consumidor:* corrigir, publicar a correção e devolver as mensagens. *Dado ruim na origem:* corrigir no produtor ou no cadastro e devolver, ou descartar com registro e avisar quem é dono do dado (os 300 CPFs inválidos do exemplo precisam chegar a alguém do atendimento, não ao time de infraestrutura). *Dependência que ficou fora mais tempo que a janela de retry:* devolver quando ela voltar, devagar, e rever a janela.
+
+Devolver mensagens é um deploy, e merece o mesmo cuidado. Comece com um punhado, confira o resultado, aumente a velocidade. Garanta que o efeito é idempotente, porque parte daquelas mensagens pode ter tido efeito parcial. E não devolva 230 mil mensagens a 500 por segundo (quase oito minutos de pico) para um provedor que acabou de voltar: isso é a segunda queda do exemplo, agora causada por você.
+
+## Backpressure: quando o problema não é a mensagem, é a vazão
+
+Até aqui, o problema era uma mensagem que falha. O escalonador que derrubou o banco, na abertura, é de outra natureza: nenhuma mensagem estava errada; havia mais trabalho do que o sistema conseguia fazer.
+
+*Backpressure* (contrapressão), apresentada no artigo sobre [latência e vazão](/blog/latencia-e-vazao/), é o mecanismo pelo qual quem está sobrecarregado faz quem envia desacelerar. Uma fila quebra essa ligação de propósito: o produtor publica no próprio ritmo e a fila absorve o pico. O preço é que a contrapressão deixa de ser automática. O produtor não sente nada; a fila só cresce.
+
+### A recuperação demora mais que a queda
+
+David Yanacek, também da AWS, chama atenção, no texto [Avoiding insurmountable queue backlogs](https://builder.aws.com/content/3EuRcgkTP1MI0c7zM8W6HL3WIqA/avoiding-insurmountable-queue-backlogs), para o comportamento bimodal de um sistema com fila: sem acúmulo, tudo é rápido; com acúmulo, tudo atrasa, inclusive o trabalho novo, que entra no fim da fila. E sair do segundo modo custa capacidade extra que quase ninguém tem.
+
+A conta, com números do exemplo: chegam 100 pedidos por segundo; o consumidor, limitado pelo contrato com o provedor, processa no máximo 150. A folga é de 50 por segundo. Uma hora de provedor fora acumula 360 mil mensagens (100 × 3.600). Com a folga de 50, drenar leva 7.200 segundos: **duas horas de atraso depois que tudo voltou**, se nada mais der errado. Uma hora de queda virou três de notas atrasadas, e durante as duas últimas o painel mostra tudo verde. Se a folga fosse de 10%, seriam dez horas.
+
+Por isso a métrica principal de uma fila é a **idade da mensagem mais antiga**, e não o tamanho. O tamanho não diz se 360 mil mensagens são dez minutos ou dez horas de trabalho; a idade diz há quanto tempo alguém espera. No SQS é a `ApproximateAgeOfOldestMessage` (com o ponto cego da mensagem venenosa); no Kafka, o atraso do consumidor (*consumer lag*) medido em tempo, não em número de mensagens. O artigo "Observar sistemas assíncronos: lag, correlação e tracing", mais adiante nesta série, vai a fundo nisso.
+
+### As ferramentas, da mais simples à mais cara
+
+**Limitar a concorrência do consumidor ao que a dependência aguenta.** É o controle mais barato e o mais esquecido. No RabbitMQ, é o *prefetch* (quantas mensagens o broker entrega antes de receber confirmação): `0` significa sem limite, e a [documentação](https://www.rabbitmq.com/docs/confirms) diz que 100 a 300 costuma dar a melhor vazão. Na Lambda com SQS, é o `MaximumConcurrency`, de 2 a 1.000. No Kafka, é o tamanho do lote (`max.poll.records`) e `pause()` nas partições quando a dependência reclama, o mesmo gesto do orçamento esgotado.
+
+**Empurrar de volta para o produtor.** Quando a fila passa de uma idade combinada, a API que recebe o trabalho começa a responder `429` ou `503` com `Retry-After` (o desenho do limitador e a diferença entre os dois códigos estão no artigo sobre [rate limiting com Redis](/blog/redis-rate-limiting/)). Yanacek registra uma exceção importante: a Amazon não faz isso com pedidos, porque prefere aceitar e priorizar por dentro. Para um pedido pago, recusar é pior que atrasar; contrapressão até o usuário é decisão de produto.
+
+**Descartar o que envelheceu.** A posição do entregador de dez minutos atrás não vale nada; um tempo de vida na mensagem, ou uma verificação de idade no consumidor, troca processamento inútil por capacidade para o que ainda importa. Yanacek também descreve tirar o tráfego antigo para uma fila lateral, drenada só quando a principal está em dia. Para a nota fiscal, que tem prazo legal, nada disso vale.
+
+**Isolar quem faz barulho.** Uma fila por tipo de trabalho ou por cliente grande impede que o acúmulo de um atrase todos; quando não dá, há o *shuffle sharding* descrito por Yanacek e as [filas justas do SQS](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-fair-queues.html).
+
+### Escalar consumidores contra o gargalo errado
+
+O reflexo diante de uma fila crescendo é escalar consumidores, e há ferramentas que fazem isso sozinhas: o KEDA (o escalonador do Kubernetes guiado por eventos) escala pelo tamanho da fila ou pelo atraso do consumidor em mensagens; a Lambda com SQS [começa com cinco invocações simultâneas e sobe até 300 por minuto, chegando a 1.250](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-scaling.html) (o modo provisionado muda esses limites). Funciona quando o gargalo é o consumidor. Quase nunca é.
+
+No exemplo, o gargalo era o provedor, com um contrato de vazão, e o banco do Fiscal, com 200 conexões. Mais consumidores só aumentaram a disputa. Um PostgreSQL, cujo [padrão é tipicamente de 100 conexões](https://www.postgresql.org/docs/current/runtime-config-connection.html), não fica mais rápido com 400 clientes tentando entrar: fica mais lento e começa a recusar. Yanacek registra o mesmo risco: escalar consumidores para drenar um acúmulo pode sobrecarregar dependências e alongar a recuperação.
+
+A regra que eu usaria: **o número máximo de consumidores sai da capacidade do gargalo, não do tamanho da fila.** Se o banco aguenta 150 conexões úteis para o Fiscal e cada réplica usa 10, o teto do escalonador é 15 réplicas, escrito na configuração com um comentário dizendo de onde veio o número. Na Lambda, o `MaximumConcurrency` faz o mesmo papel.
+
+Um detalhe operacional, também de Yanacek: se o processamento fica lento e o prazo de invisibilidade não acompanha, a mensagem reaparece enquanto ainda está sendo processada, e outro consumidor a pega. O consumidor deve estender o prazo enquanto trabalha (um "batimento" com `ChangeMessageVisibility`) ou desistir quando ele expira.
+
+## Quando usar e quando evitar
+
+**Retry com espera crescente e sorteio:** para erros transitórios e de sobrecarga, num ponto só, dentro de um orçamento. Evite para erros permanentes, mensagens venenosas e operações com efeito que não são idempotentes, e evite camadas de retry que você não sabe que existem: leia o padrão da biblioteca HTTP, do SDK e do framework antes de escrever o seu laço.
+
+**DLQ:** em toda fila e assinatura com limite de tentativas, e obrigatoriamente onde o padrão é descartar. Com cuidado em fluxos com ordem estrita, onde a decisão entre parar, estacionar ou pular vem antes. Evite DLQ sem dono: ela dá a sensação de que o problema está guardado.
+
+**Contrapressão:** limitar concorrência e pausar, sempre, em consumidor que fala com banco ou API de terceiro. Evite recusar na entrada quando recusar é pior que atrasar (pedido pago), e evite escalar consumidores pelo acúmulo antes de saber por que a fila cresce.
+
+## Como falha em produção
+
+| Falha | Sintoma e métrica que denuncia |
+|---|---|
+| A multiplicação invisível | Chamadas à dependência por mensagem processada sobem muito acima de 1 durante um incidente |
+| O retorno sincronizado | A dependência volta e cai de novo em intervalos regulares; o gráfico de chamadas parece um pente |
+| O permanente tratado como transitório | As mesmas mensagens dezenas de vezes no log de erro; no Kafka, uma partição com atraso crescente e as outras zeradas |
+| A enchente na DLQ | Milhares de mensagens boas em minutos, escondendo as poucas com problema de verdade |
+| A DLQ como porão | Chega pelo atendimento, dias depois, quando as mensagens já expiraram ou estão para expirar |
+| O descarte silencioso por configuração | Nenhum: fila quorum sem destino, exchange inexistente, regra do EventBridge sem DLQ. É o pior tipo |
+| O redrive como segundo incidente | A dependência cai de novo durante a devolução, e quem deduplica pelo `MessageId` do broker sofre efeito em dobro |
+| O escalonador contra o gargalo | Conexões recusadas no banco; a vazão total cai enquanto o número de consumidores sobe |
+| A recuperação nunca ensaiada | O gatilho some e o sistema continua sem avançar, como o DWFM |
+
+## Do tamanho do seu problema
+
+Os preços abaixo são da região us-east-1, das tabelas públicas da AWS de dezembro de 2026 ([SQS](https://aws.amazon.com/sqs/pricing/), [CloudWatch](https://aws.amazon.com/cloudwatch/pricing/) e [MSK](https://aws.amazon.com/msk/pricing/)), os mesmos usados nos artigos anteriores desta série: SQS Standard a US$ 0,40 por milhão de requisições, com 1 milhão grátis por mês; alarme padrão a US$ 0,10 por métrica por mês, com 10 grátis. Ordem de grandeza, não orçamento.
+
+**O mais simples: SQS com DLQ, um ponto de retry e dois alarmes.** Uma loja hipotética com 10 mil pedidos por dia gera 300 mil mensagens por mês. Enviar, receber e apagar são três requisições por mensagem: 900 mil, dentro da cota gratuita (mais os recebimentos vazios da espera longa, até três por minuto num consumidor ocioso, uns 130 mil por mês; cada mensagem até 64 KB conta como uma). A DLQ quase não recebe nada, e os dois alarmes que importam (idade da mais antiga na origem, profundidade da DLQ) cabem nos dez gratuitos. Custo de infraestrutura: **praticamente zero**. O que custa é o desenho (classificação, espera crescente via `ChangeMessageVisibility`, teto de concorrência, 14 dias de retenção na DLQ) e meia hora por semana de alguém olhando o que caiu nela.
+
+Com 1 milhão de pedidos por dia, são 30 milhões de mensagens e 90 milhões de requisições por mês: cerca de **US$ 36**, ou perto de **US$ 14** recebendo e apagando em lotes de 10. Se 2% das mensagens falham e são recebidas mais duas vezes (o máximo com `maxReceiveCount` de 3), são 1,2 milhão de recebimentos a mais, menos de um dólar. O retry é barato na fatura do broker e caro na fatura de quem você está chamando.
+
+**A opção de escala: Kafka com tópicos de retry e DLQ**, quando o Kafka já está lá por outros motivos (vários consumidores, reprocessamento, volume). Num MSK (o Kafka gerenciado da AWS) com três brokers `kafka.m7g.large` a US$ 0,204 por hora, o cluster fica perto de US$ 450 por mês antes de disco, e os tópicos de retry consomem capacidade dele. O custo maior está fora da fatura: construir ou adotar a ferramenta de triagem e devolução que o SQS dá pronta, e decidir, fluxo a fluxo, o que acontece com a ordem quando uma mensagem sai da linha.
+
+Nos dois casos, o broker não decide nada: uma DLQ sem dono no SQS custa os mesmos centavos que uma com dono, mais três dias de notas fiscais.
+
+**Os sinais de troca:**
+
+- **De "retry padrão da biblioteca" para um ponto só com orçamento:** o primeiro incidente de dependência que dure mais que alguns minutos, ou a primeira vez que ninguém souber dizer quantas vezes, no total, o provedor é chamado por pedido.
+- **Da DLQ simples para triagem com motivo:** a DLQ recebe mais de um tipo de problema por semana, ou alguém já passou uma tarde abrindo mensagem por mensagem.
+- **Da concorrência fixa para escalonamento automático com teto:** a chegada varia muito ao longo do dia e as dependências têm folga medida (não suposta) nos picos.
+- **Do SQS para tópicos de retry no Kafka:** o fluxo já está no Kafka e precisa de vários leitores ou de reprocessamento. Não troque de broker por causa da DLQ.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de um consumidor, eu faria cinco perguntas.
+
+**Para cada dependência, qual a classe de cada erro que ela devolve?** A tabela no documento de desenho. Se a resposta é "a gente tenta de novo em qualquer erro", o desenho ainda não começou.
+
+**Quantas chamadas à dependência uma mensagem pode gerar, no pior caso?** Multiplique em voz alta: biblioteca, código, broker e o retry do produtor, se houver. Se ninguém sabe o padrão da biblioteca HTTP, alguém precisa ir ler antes da próxima reunião.
+
+**O que acontece quando a dependência fica fora por uma hora?** A janela de retry cobre a queda, ou o tráfego vai para a DLQ? O orçamento pausa o consumo, ou o consumidor queima mensagens? Quanto acumula, quanto tempo leva para drenar com a folga real, e a volta tem sorteio e velocidade controlada?
+
+**Quem é o dono da DLQ, qual é o alarme e qual é o procedimento de devolução?** Três respostas escritas. "A DLQ existe" não é resposta.
+
+**Qual é o gargalo real, e o escalonamento respeita o teto dele?** O número máximo de consumidores, com a conta de onde ele vem. Se a resposta é "o escalonador cuida", pergunte o que ele faz com o banco.
+
+Nas entrevistas de System Design que conduzo, um padrão frequente é o candidato desenhar o caminho feliz com cuidado e não se perguntar como saberia que a operação está saudável. No assíncrono, esse ponto cego aparece dias depois, pelo atendimento. As cinco perguntas acima são, no fundo, uma pergunta só, feita de cinco jeitos: **o que este sistema faz com o trabalho que não consegue fazer agora?** Tentar de novo, separar ou desacelerar são as três respostas possíveis. O desenho bom escolhe uma para cada classe de falha, antes do incidente, e mede se ela está funcionando.
+
+## Para aprofundar
+
+- [Timeouts, retries and backoff with jitter](https://builder.aws.com/content/3EumjoZascWd1oZiEgL8ORlv3qE/timeouts-retries-and-backoff-with-jitter), Marc Brooker (AWS Builders' Library), 2019. A multiplicação por camadas, o retry num ponto só, o balde de fichas e por que retry é egoísta.
+- [Avoiding insurmountable queue backlogs](https://builder.aws.com/content/3EuRcgkTP1MI0c7zM8W6HL3WIqA/avoiding-insurmountable-queue-backlogs), David Yanacek (AWS Builders' Library), 2019. O comportamento bimodal da fila, descarte do que envelheceu, filas laterais, shuffle sharding e o risco de escalar consumidores.
+- [Summary of the Amazon DynamoDB Service Disruption in US-EAST-1](https://aws.amazon.com/message/101925/), AWS, outubro de 2025. O colapso por congestionamento do DWFM e a correção por limite de entrada baseado no tamanho da fila.
+- [Building Reliable Reprocessing and Dead Letter Queues with Apache Kafka](https://www.uber.com/blog/reliable-reprocessing/), Ning Xia (Uber), 2018. Tópicos de retry, DLQ e a ferramenta de devolução, com a ressalva da ordem.
+- [Retry behavior](https://docs.aws.amazon.com/sdkref/latest/guide/feature-retry-behavior.html), AWS SDKs, 2026. Classificação de erro, full jitter e a cota de retentativas, com os números.
+- [Metastable Failures in Distributed Systems](https://sigops.org/s/conferences/hotos/2021/papers/hotos21-s11-bronson.pdf), Bronson, Aghayev, Charapko e Zhu, HotOS 2021. O vocabulário para a falha que continua depois que o gatilho vai embora.
+- [Quorum Queues](https://www.rabbitmq.com/docs/quorum-queues) e [Dead Letter Exchanges](https://www.rabbitmq.com/docs/dlx), RabbitMQ. O limite de entregas, as mudanças da 4.0 e da 4.3 e as armadilhas do descarte silencioso.
