@@ -42,6 +42,7 @@ items:
   - title: SQS, SNS e EventBridge
     level: S+
     summary: Os blocos da AWS, seus limites e as combinações que aparecem em produção.
+    slug: sqs-sns-e-eventbridge
   - title: 'RabbitMQ: exchanges, quorum queues e streams'
     level: S+
     summary: Roteamento flexível, as filas replicadas modernas e quando ele vira log.

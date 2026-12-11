@@ -1,0 +1,316 @@
+---
+title: 'SQS, SNS e EventBridge: guardar, espalhar e rotear'
+description: 'Os três blocos de mensageria da AWS vistos como produto: o que cada um faz, os limites que mordem (inclusive em São Paulo), o barramento novo de setembro de 2026, o relógio de retentativa de cada junção e quanto custa espalhar 100 eventos por segundo para três consumidores em cada desenho.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'Arquitetura', 'Custo']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma rede de farmácias com venda online. O serviço de Pedidos publica `OrderPlaced` (pedido feito) e três times consomem: Faturamento emite a nota, Estoque reserva os itens na loja mais próxima e Antifraude analisa os pedidos acima de R$ 1.000. O exemplo e os três incidentes a seguir são hipotéticos.
+
+O primeiro acontece numa sexta-feira de promoção. Notificações, um quarto consumidor adicionado às pressas, assinou o tópico do SNS com uma função Lambda direto, sem fila no meio. No pico, a conta bate no limite de execuções simultâneas, a Lambda passa a limitar as execuções (*throttling*), devolve os eventos a uma fila interna dela e tenta de novo. Quase ninguém olha essa fila: o CloudWatch mostra a idade do evento mais antigo e um contador de descartados, mas não quantos eventos estão esperando, não há botão de devolução, e ninguém tinha alarme em nenhuma das duas métricas. Na segunda-feira, uma parte dos clientes não recebeu a confirmação do pedido, e para saber quantos é preciso cruzar o contador de descartados com os logs.
+
+O segundo acontece depois de uma migração (em us-east-1, porque o barramento novo não está em São Paulo). O time de plataforma troca as regras do EventBridge pelo barramento novo, lançado em setembro de 2026, porque ele guarda os eventos e permite reler. Na configuração, ficam os valores padrão. Duas semanas depois, a API de Estoque fica fora do ar por 20 minutos. O barramento antigo teria tentado entregar por até 24 horas; o novo, no padrão, tenta por 5 minutos e manda para a fila de mensagens mortas (a DLQ, *dead-letter queue*) um registro do que falhou, não o evento. Quando alguém abre a DLQ, três dias depois, a retenção do barramento era de um dia. Os eventos não existem mais em lugar nenhum.
+
+O terceiro não é incidente, é fatura. Antifraude assinou o tópico sem filtro e descarta no código os 95% de pedidos abaixo de R$ 1.000. A fila dele custa vinte vezes o que precisava, e a função que lê dessa fila também.
+
+Nenhum dos três é defeito de produto: cada serviço fez o que a documentação diz. Os três moram na **junção**: entre o tópico e a função, entre o barramento e o alvo, entre a assinatura e a fila. A tese deste artigo é que, na AWS, a pergunta útil não é "qual serviço?", é "qual combinação?". **O SQS guarda, o SNS espalha e o EventBridge roteia pelo conteúdo** (e, desde setembro de 2026, também guarda, de um jeito diferente). Cada junção entre eles tem um limite, um relógio de retentativa e um custo próprios, e esses três números só aparecem em produção se ninguém os escrever antes no desenho.
+
+Não vou repetir a mecânica que a série já cobriu: fila, tópico e log ([artigo](/blog/fila-topico-e-log/)), entrega pelo menos uma vez ([semânticas](/blog/semanticas-de-entrega/)), deduplicação e retenção da DLQ ([idempotência](/blog/idempotencia-e-deduplicacao/)), grupos FIFO ([ordenação](/blog/ordenacao-particoes-e-chave/)) e *redrive* (devolver mensagens da DLQ para a fila), `maxReceiveCount` e Lambda com SQS ([falhas](/blog/falhas-retry-dlq-e-backpressure/)). Este é o mapa dos três serviços como produto.
+
+## Três verbos: guardar, espalhar, rotear
+
+Antes dos detalhes, o modelo que eu usaria para não se perder. O **SQS guarda**: a mensagem fica até alguém puxá-la e apagá-la, e quem dita o ritmo é o consumidor; por isso ele é o amortecedor (o *buffer*) de quase todo desenho na AWS, em que consumidor lento acumula atraso, não perde mensagem. O **SNS espalha**: empurra uma cópia para cada assinante na hora e não guarda nada para quem não estava lá. O **EventBridge roteia pelo conteúdo**: compara cada evento JSON com padrões que olham para dentro dele e empurra a quem casou; o clássico não guarda, o novo, de setembro de 2026, guarda por 1 a 365 dias, mas para reler, não para o consumidor puxar no ritmo dele.
+
+| | SQS | SNS | EventBridge |
+|---|---|---|---|
+| Verbo | Guardar | Espalhar | Rotear pelo conteúdo |
+| Quem dita o ritmo | O consumidor puxa | O SNS empurra | O EventBridge empurra |
+| Guarda o que foi entregue? | Até apagar (até 14 dias) | Não (FIFO pode arquivar) | Clássico: só com arquivo. Novo: 1 a 365 dias |
+| Ordem | FIFO por grupo de mensagem | FIFO por grupo, só para filas | Novo: FIFO por grupo de evento, por assinante |
+| Unidade de cobrança | Requisição (cada 64 KB) | Publicação (cada 64 KB) e entrega | Clássico: evento (cada 64 KB). Novo: GB que entra e GB que sai |
+
+A consequência prática é que quase todo desenho sério na AWS termina com uma fila SQS na frente de cada consumidor, porque nem o SNS nem o EventBridge deixam o consumidor ditar o ritmo. O que muda de um desenho para outro é o que fica antes dessa fila: quem espalha, quem filtra e onde fica a DLQ de cada trecho.
+
+## SQS: a fila que guarda
+
+A fila Standard entrega pelo menos uma vez, sem ordem garantida, com vazão que a própria AWS descreve como [quase ilimitada por ação](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html). A fila FIFO ordena dentro de cada grupo de mensagem e tem teto de vazão por região, que aparece na seção sobre cotas. Os detalhes de ordem, grupos e deduplicação estão nos artigos de [ordenação](/blog/ordenacao-particoes-e-chave/) e de [idempotência](/blog/idempotencia-e-deduplicacao/); aqui interessam os limites que mudam o desenho.
+
+**Tamanho: 1 MiB, mas cobrado em fatias de 64 KB.** O limite subiu de 256 KiB para [1 MiB](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html) em 2025, o que derruba a regra antiga de que "SQS é até 256 KB". A cobrança não mudou: [cada 64 KB conta como uma requisição](https://aws.amazon.com/sqs/pricing/), então 1 MiB custa 16. Acima disso, as bibliotecas de cliente estendido (*extended client*, para Java e Python, só com clientes síncronos) guardam o corpo no S3 e mandam na fila só a referência, até 2 GB: o padrão *claim check* (a fila leva o tíquete, o S3 guarda a mala), com chamadas ao S3 em cada envio e leitura e um objeto que alguém precisa apagar quando a mensagem morre.
+
+**Retenção.** Os 14 dias de retenção máxima, já discutidos no [artigo sobre idempotência](/blog/idempotencia-e-deduplicacao/), são o teto de quanto tempo um consumidor pode ficar parado sem perder nada, contando o tempo de alguém perceber.
+
+**Filas justas.** Desde julho de 2025, uma fila Standard com `MessageGroupId` vira uma [fila justa](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-fair-queues.html) (*fair queue*), assunto do [artigo sobre falhas](/blog/falhas-retry-dlq-e-backpressure/); o tópico Standard do SNS repassa o `MessageGroupId`, então ela funciona também atrás de um fan-out. O detalhe de produto é que isso tem preço. Na tabela de preços oficial da AWS publicada em 10 de dezembro de 2026, as requisições com grupo numa fila justa pagam [US$ 0,10 por milhão além da tarifa Standard](https://aws.amazon.com/sqs/pricing/), um quarto a mais.
+
+O resto da fatura do SQS é simples: US$ 0,40 por milhão de requisições na Standard e US$ 0,50 na FIFO (região us-east-1, com o primeiro milhão do mês grátis). O SQS raramente é a linha cara da conta; o que encarece é o desenho em volta dele, como vamos ver.
+
+## SNS: o tópico que espalha
+
+O SNS recebe uma publicação e entrega uma cópia a cada assinatura: filas SQS, funções Lambda, endpoints HTTP/S, e-mail, SMS, notificações de celular. Um tópico Standard aceita até [12,5 milhões de assinaturas](https://docs.aws.amazon.com/general/latest/gr/sns.html). O que importa para desenhar está em quatro detalhes.
+
+**O filtro mora na assinatura.** Cada assinatura pode ter uma política de filtro (*filter policy*) e só recebe o que casa com ela. A política olha, conforme o escopo escolhido, para os [atributos da mensagem ou para o corpo](https://docs.aws.amazon.com/sns/latest/dg/sns-message-filtering-scope.html) (o padrão são os atributos). A diferença aparece na fatura: [filtrar por atributo é de graça; filtrar pelo corpo custa US$ 0,09 por GB de corpo examinado](https://aws.amazon.com/sns/pricing/), por assinatura com filtro ativo, contando o que passou e o que foi barrado, com mínimo de 1 KB por mensagem. Há também teto: [200 políticas por tópico e 10 mil por conta](https://docs.aws.amazon.com/general/latest/gr/sns.html). Na prática, isso empurra o produtor a copiar para os atributos os dois ou três campos pelos quais alguém vai querer filtrar (tipo do evento, país, faixa de valor), em vez de deixar tudo no corpo.
+
+**Cada assinatura tem a sua política de entrega e a sua DLQ.** Os números estão no [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/) e na tabela de relógios mais abaixo. Esgotadas as tentativas, sem DLQ apontada **na assinatura** (não no tópico), a mensagem é descartada: um tópico com cinco assinaturas precisa de cinco configurações, e o modelo de infraestrutura que esquece uma cria um ponto de perda por consumidor.
+
+**Tamanho e envelope.** O tópico Standard aceita [256 KiB por padrão e até 1 MiB](https://docs.aws.amazon.com/general/latest/gr/sns.html) se você aumentar o atributo `MaximumMessageSize`; acima disso, há bibliotecas de cliente estendido com S3, como no SQS. Por padrão, o SNS embrulha a mensagem num envelope JSON com assinatura e metadados. A [entrega crua](https://docs.aws.amazon.com/sns/latest/dg/sns-large-payload-raw-message-delivery.html) (*raw message delivery*) manda só o corpo, o que simplifica o consumidor e encolhe a mensagem. Com uma pegadinha documentada: numa assinatura SQS com entrega crua, mensagem com mais de 10 atributos é tratada como erro do cliente e descartada.
+
+**SNS FIFO.** Ordena por grupo de mensagem e entrega só para filas SQS; [a Lambda não assina tópico FIFO](https://docs.aws.amazon.com/lambda/latest/dg/with-sns.html). Tetos: [100 assinaturas por tópico, 300 mensagens por segundo por grupo e 3.000 por tópico](https://docs.aws.amazon.com/general/latest/gr/sns.html) no modo padrão. Serve ao fan-out que precisa manter a ordem por entidade, como os eventos de uma conta bancária indo para três filas FIFO.
+
+### A cota de publicação que muda com a região
+
+Um detalhe que pega quem desenha para o Brasil. A cota de publicação do SNS é por conta e por região, e varia muito: [30 mil mensagens por segundo no Norte da Virgínia, 9 mil em Oregon e na Irlanda, 1.500 em várias regiões grandes e 300 nas demais](https://docs.aws.amazon.com/general/latest/gr/sns.html). São Paulo não aparece nas faixas nomeadas, então cai na de **300 mensagens por segundo** para tópicos Standard (3.000 para FIFO). É uma cota ajustável, mas é o padrão de uma conta nova, e 300 por segundo é um pico de promoção de um e-commerce médio. O EventBridge clássico tem a mesma assimetria: [10 mil requisições `PutEvents` por segundo no Norte da Virgínia, 600 em São Paulo](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-quota.html), cada requisição com até 10 eventos. E a fila FIFO de alta vazão vai a [70 mil transações por segundo no Norte da Virgínia e 4.500 em São Paulo](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html), conta já feita no [artigo sobre semânticas de entrega](/blog/semanticas-de-entrega/). O teste de carga feito em us-east-1 não diz nada sobre sa-east-1.
+
+### Por que não SNS direto na Lambda em carga alta
+
+Voltando ao primeiro incidente. O SNS invoca a Lambda de forma [assíncrona](https://docs.aws.amazon.com/lambda/latest/dg/with-sns.html): entrega o evento a uma fila interna da Lambda e considera o trabalho feito. Pelas regras da [invocação assíncrona](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-error-handling.html), um erro da função ganha mais duas tentativas; falta de concorrência faz a Lambda tentar de novo por até 6 horas; e, se a função não acompanha a chegada, eventos podem ser apagados da fila sem chegar à função. Sem DLQ ou destino de falha na função, somem, e o que sobra é a contagem em `AsyncEventsDropped`.
+
+Com uma fila SQS no meio, isso muda de dono. O consumo passa a ser um mapeamento de origem de eventos (*event source mapping*, o leitor que a Lambda mantém sobre a fila), com lote configurável, teto de concorrência (`MaximumConcurrency`) para proteger o banco do outro lado e a escala gradual que o [artigo sobre falhas](/blog/falhas-retry-dlq-e-backpressure/) descreveu. A Lambda assíncrona também tem alarme de idade ([`AsyncEventAge`](https://docs.aws.amazon.com/lambda/latest/dg/monitoring-metrics-types.html), ao lado de `AsyncEventsReceived` e `AsyncEventsDropped`), mas não mostra quantos eventos há na fila interna, não tem devolução e guarda no máximo 6 horas. Com a fila SQS, o acúmulo vira uma fila sua, com a idade da mensagem mais antiga como alarme, e o que falhar vai para uma DLQ sua, com *redrive* nativo. Você paga as requisições do SQS e uns milissegundos a mais. Para carga baixa e efeito descartável (limpar um cache, por exemplo), o SNS direto na Lambda é aceitável. Para qualquer coisa que alguém vá cobrar na segunda-feira, eu poria a fila.
+
+### A linha da fatura que ninguém espera
+
+A [página de preços do SNS](https://aws.amazon.com/sns/pricing/) tem uma frase que quase ninguém lê: o SNS não cobra por mensagem entregue a filas SQS e funções Lambda, mas cobra pelos dados transferidos até elas, **com a tarifa de transferência para a internet, mesmo dentro da mesma região**. Na tabela de dezembro de 2026, isso é US$ 0,09 por GB depois dos 100 GB mensais gratuitos (somados entre todos os serviços da conta). Com mensagens pequenas, é ruído. Com mensagens de alguns KB e muitas assinaturas, vira uma linha do tamanho da própria publicação, como a conta do fim do artigo mostra. A entrega crua, que tira o envelope, reduz essa linha também. Uma ressalva honesta: a página de preços do SQS diz que enviar para o SQS na mesma região não tem transferência cobrada, e as duas páginas não se reconciliam à primeira vista. Eu orço com a frase do SNS, que é a mais específica, e conferiria no Cost Explorer (o painel de custos da AWS) na primeira semana de uma carga real, antes de decidir qualquer coisa por causa dela.
+
+## EventBridge: o roteador por conteúdo
+
+Desde setembro de 2026, "EventBridge" nomeia duas coisas. A AWS [relançou os barramentos personalizados](https://aws.amazon.com/about-aws/whats-new/2026/09/eventbridge-relaunches-custom-event-buses/): o que todo mundo conhecia virou *Custom Event Bus - Classic*, sem mudanças, e o novo ficou com o nome *Custom Event Bus*. Vou chamar de **clássico** e **novo**.
+
+### O clássico: regras, alvos e um dia de paciência
+
+No clássico, o produtor chama `PutEvents` e o barramento compara cada evento com as regras. Uma regra é um padrão de evento (um JSON que diz, por exemplo, "tipo `OrderPlaced`, campo `total` maior que 1000") e até [cinco alvos](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-quota.html). É isso que o SNS não faz bem: rotear por qualquer campo do corpo, com regras escritas pelo time que consome, sem o produtor copiar campos para atributos.
+
+Os números que importam: [300 regras por barramento](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-quota.html) e as cotas regionais de publicação e de invocação já citadas (10 mil e 18.750 por segundo no Norte da Virgínia; 600 e 1.100 em São Paulo). A entrega é pelo menos uma vez, e a retentativa de 24 horas com descarte sem DLQ já foi tratada no [artigo sobre falhas](/blog/falhas-retry-dlq-e-backpressure/). A latência caiu bastante: a AWS mediu o tempo do recebimento até a primeira tentativa de entrega no percentil 99 (o limite abaixo do qual ficam 99% das entregas) em [2.235 ms em janeiro de 2023 e 129 ms em agosto de 2024](https://aws.amazon.com/about-aws/whats-new/2024/11/amazon-eventbridge-improvement-latency-event-buses/). Para quase todo fluxo assíncrono, 129 ms não importa. Numa cadeia de cinco saltos que alguém espera na tela, soma.
+
+O clássico vem com peças em volta, e duas delas mudam desenhos:
+
+- **Arquivo e *replay*** (reenvio). Um [arquivo](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-archive.html) guarda eventos e um *replay* os reenvia ao barramento, marcados com `replay-name`, **não necessariamente na ordem** (em blocos de um minuto), e convém esperar 10 minutos antes de reenviar. Custa US$ 0,10 por GB arquivado, US$ 0,023 por GB-mês, e o reenvio sai como evento publicado.
+- **Pipes.** O [Pipes](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-pipes.html) é integração ponto a ponto, não barramento: lê de uma origem (uma fila SQS, um stream), filtra, opcionalmente enriquece e entrega a um alvo, a US$ 0,40 por milhão de requisições, pagando só o que passou no filtro.
+
+O registro de esquemas (*schema registry*) descobre a forma dos eventos a partir do tráfego, mas não valida; o caso da Amazon Key, mais abaixo, teve de construir a validação.
+
+O preço do clássico é por evento: [US$ 1 por milhão de eventos publicados](https://aws.amazon.com/eventbridge/pricing/) (cada 64 KB conta como um), entrega a serviços da mesma conta sem custo, e eventos de serviços da AWS (uma mudança de estado de instância, um objeto criado no S3) recebidos de graça. Mandar para um barramento em outra conta custa de novo, como evento entregue a outro barramento.
+
+### O novo: um barramento que guarda, ordena e cobra por byte
+
+O [barramento novo](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-custom-bus-what-is.html) muda quatro coisas de uma vez.
+
+**Assinante em vez de regra.** O roteamento passa a ser o *subscriber* (assinante): filtro, transformação opcional, **um** alvo, retentativa e DLQ num recurso só (três destinos, três assinantes). O barramento é compartilhado com outras contas pelo AWS RAM (o serviço de compartilhar recursos entre contas), e cada conta cria os próprios assinantes, até 10 mil por barramento.
+
+**Retenção e posição de partida.** O barramento guarda cada evento por 1 a 365 dias, e cada assinante escolhe começar do agora ou de um instante no passado: é o *replay*, e é como um consumidor novo lê o mês passado. O EventBridge ganha a principal propriedade de um log, sem virar um: o assinante continua recebendo por empurrão, e no máximo [cinco por barramento](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-quota.html) relêem o passado ao mesmo tempo.
+
+**Ordem e deduplicação.** Um assinante pode ser `FIFO`: entrega na ordem de publicação dentro de um grupo de evento (`EventGroupId`), com teto de [1.500 por segundo por grupo, contando eventos mais KB](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-quota.html) (100 eventos de 5 KB num segundo somam 600). O produtor pode pedir [deduplicação na publicação](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-custom-bus-ordering.html), por conteúdo ou por uma chave sua, numa janela fixa de 5 minutos. A documentação chama o conjunto de "*exactly-once ingestion*", ingestão exatamente uma vez. É o mesmo "exatamente uma vez com escopo" do [artigo sobre semânticas de entrega](/blog/semanticas-de-entrega/): protege o envio repetido dentro da janela, não o consumidor que processa e cai antes de confirmar.
+
+**Preço por volume.** O novo [cobra pelos dados](https://aws.amazon.com/eventbridge/pricing/): US$ 0,18 por GB que entra (até 5 mil GB no mês; mais barato acima), US$ 0,05 por GB entregue a cada assinante, cada evento arredondado para cima até 1 KB, e US$ 0,08 por GB-mês guardado além da retenção incluída. Deduplicação por conteúdo e transformação são cobradas à parte, só quando configuradas.
+
+E duas restrições para quem está no Brasil e para quem migra. No lançamento, o novo saiu em [14 regiões](https://aws.amazon.com/about-aws/whats-new/2026/09/eventbridge-relaunches-custom-event-buses/), e São Paulo não estava na lista; confira a disponibilidade antes de desenhar em cima dele. E os padrões de retentativa mudaram, assunto da seção de falhas.
+
+### Uma leitura crítica do barramento único
+
+O barramento novo foi desenhado para um time operar e muitos times e contas usarem. Gregor Hohpe, em [Event-driven = Loosely coupled? Not so fast!](https://www.enterpriseintegrationpatterns.com/ramblings/eventdriven_coupling.html), lembra que as regras e alvos do EventBridge clássico funcionam como lista de destinatários: um elemento central que precisa mudar a cada consumidor novo. Na minha leitura, o barramento compartilhado só ajuda quando cada time é dono dos próprios assinantes, o que o novo permite; se um time central vira porteiro de toda regra, o gargalo deixou de ser técnico.
+
+## Onde fica o filtro, o amortecedor e a DLQ
+
+Com os três serviços na mesa, dá para ver por que os incidentes da abertura são da junção. O diagrama abaixo usa o exemplo das farmácias. A caixa do meio pode ser um tópico SNS ou um barramento EventBridge; o que muda entre os dois é o nome do filtro e o relógio de retentativa, não o lugar das peças.
+
+<StepDiagram
+  caption="O mesmo evento num fan-out na AWS: o filtro fica na junção (assinatura ou regra), o amortecedor é a fila de cada consumidor e há duas DLQs, uma para cada tipo de falha."
+  steps={[
+    { title: 'O evento sai uma vez', text: 'Pedidos publica OrderPlaced uma única vez. Quem faz as cópias é o SNS ou o EventBridge, uma para cada consumidor, cada uma com a sua fila SQS.' },
+    { title: 'O filtro fica na junção', text: 'Antifraude só quer pedidos acima de R$ 1.000. No SNS, é a política de filtro da assinatura (por atributo, de graça); no EventBridge, o padrão da regra ou do assinante. A fila de Antifraude recebe 5% do tráfego, e não 100% para descartar 95% no código.' },
+    { title: 'Sem fila no meio', text: 'Imagine que Antifraude assinou com uma Lambda direto, como Notificações fez na abertura. A Lambda guarda o excesso numa fila interna, tenta por até 6 horas na limitação e pode descartar o que não acompanhar. O acúmulo existe, mas não é seu: só a idade do evento mais antigo e o contador de descartados (AsyncEventAge e AsyncEventsDropped), sem profundidade, sem redrive, e o teto de concorrência da função só empurra mais eventos para essa fila interna.' },
+    { title: 'O amortecedor é a fila', text: 'Com a fila de volta, cada consumidor puxa no próprio ritmo. Se Estoque fica lento, só a fila de Estoque cresce, e a idade da mensagem mais antiga dessa fila diz há quanto tempo alguém espera.' },
+    { title: 'Duas DLQs, dois problemas', text: 'A DLQ da entrega, na assinatura do SNS ou no alvo do EventBridge, pega a falha da junção: permissão errada, fila apagada, criptografia negada. A DLQ de cada fila, pelo maxReceiveCount, pega a falha do consumidor. Sem a primeira, a perda vira só um número numa métrica.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 365" role="img" aria-label="Pedidos publica um evento para uma caixa central, SNS ou EventBridge, que faz três cópias para as filas de Faturamento, Estoque e Antifraude, cada fila lida pelo seu consumidor. Os filtros aparecem sobre as filas: todos, todos e total maior que 1000. Num passo intermediário, a fila de Antifraude é trocada por uma Lambda direta, sem fila. No estado final, cada fila tem a sua DLQ e a caixa central tem uma DLQ da entrega.">
+    <defs>
+      <marker id="dg-arrow-aws" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="10" y="135" width="100" height="50" rx="6" />
+    <text class="dg-text" x="60" y="157" text-anchor="middle">Pedidos</text>
+    <text class="dg-text dg-text--soft" x="60" y="175" text-anchor="middle">(produtor)</text>
+
+    <rect class="dg-box dg-box--solid" x="150" y="125" width="130" height="70" rx="6" />
+    <text class="dg-text dg-text--on" x="215" y="155" text-anchor="middle">SNS ou</text>
+    <text class="dg-text dg-text--on" x="215" y="175" text-anchor="middle">EventBridge</text>
+
+    <path class="dg-line" d="M110 160 L148 160" marker-end="url(#dg-arrow-aws)" />
+    <path class="dg-line" d="M280 160 L328 62" marker-end="url(#dg-arrow-aws)" />
+    <path class="dg-line" d="M280 160 L328 160" marker-end="url(#dg-arrow-aws)" />
+    <path class="dg-line" d="M280 160 L328 258" marker-end="url(#dg-arrow-aws)" />
+
+    <rect class="dg-box" x="330" y="40" width="140" height="40" rx="6" />
+    <text class="dg-text" x="400" y="65" text-anchor="middle">Fila Faturamento</text>
+    <rect class="dg-box" x="330" y="140" width="140" height="40" rx="6" />
+    <text class="dg-text" x="400" y="165" text-anchor="middle">Fila Estoque</text>
+    <rect class="dg-box" x="330" y="240" width="140" height="40" rx="6" />
+    <text class="dg-text" x="400" y="265" text-anchor="middle">Fila Antifraude</text>
+
+    <path class="dg-line" d="M470 60 L528 60" marker-end="url(#dg-arrow-aws)" />
+    <path class="dg-line" d="M470 160 L528 160" marker-end="url(#dg-arrow-aws)" />
+    <path class="dg-line" d="M470 260 L528 260" marker-end="url(#dg-arrow-aws)" />
+
+    <rect class="dg-box" x="530" y="40" width="140" height="40" rx="6" />
+    <text class="dg-text" x="600" y="65" text-anchor="middle">Faturamento</text>
+    <rect class="dg-box" x="530" y="140" width="140" height="40" rx="6" />
+    <text class="dg-text" x="600" y="165" text-anchor="middle">Estoque</text>
+    <rect class="dg-box" x="530" y="240" width="140" height="40" rx="6" />
+    <text class="dg-text" x="600" y="265" text-anchor="middle">Antifraude</text>
+
+    <g data-from="2">
+      <text class="dg-text dg-text--mono" x="400" y="32" text-anchor="middle">filtro: todos</text>
+      <text class="dg-text dg-text--mono" x="400" y="132" text-anchor="middle">filtro: todos</text>
+      <text class="dg-text dg-text--mono" x="400" y="232" text-anchor="middle">filtro: total &gt; 1000</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <rect class="dg-box dg-box--solid" x="330" y="240" width="140" height="40" rx="6" />
+      <text class="dg-text dg-text--on" x="400" y="265" text-anchor="middle">Lambda direto</text>
+      <text class="dg-text dg-text--soft" x="405" y="305" text-anchor="middle">fila interna da Lambda: até 6 h, sem profundidade nem redrive</text>
+    </g>
+
+    <g data-from="4">
+      <text class="dg-text dg-text--mono" x="499" y="52" text-anchor="middle">puxa</text>
+      <text class="dg-text dg-text--mono" x="499" y="152" text-anchor="middle">puxa</text>
+      <text class="dg-text dg-text--mono" x="499" y="252" text-anchor="middle">puxa</text>
+    </g>
+
+    <g data-from="5">
+      <rect class="dg-box dg-box--ghost" x="150" y="250" width="130" height="44" rx="6" />
+      <text class="dg-text" x="215" y="268" text-anchor="middle">DLQ da entrega</text>
+      <text class="dg-text dg-text--soft" x="215" y="286" text-anchor="middle">na junção</text>
+      <path class="dg-line dg-line--dashed" d="M215 195 L215 248" marker-end="url(#dg-arrow-aws)" />
+      <text class="dg-text dg-text--soft" x="400" y="98" text-anchor="middle">+ DLQ própria</text>
+      <text class="dg-text dg-text--soft" x="400" y="198" text-anchor="middle">+ DLQ própria</text>
+      <text class="dg-text dg-text--soft" x="400" y="298" text-anchor="middle">+ DLQ própria</text>
+    </g>
+
+    <text class="dg-text dg-text--soft" x="340" y="340" text-anchor="middle" data-to="1">uma publicação; uma cópia por consumidor</text>
+    <text class="dg-text dg-text--soft" x="340" y="340" text-anchor="middle" data-from="2" data-to="2">o filtro fica na assinatura (SNS) ou na regra (EventBridge)</text>
+    <text class="dg-text dg-text--soft" x="340" y="340" text-anchor="middle" data-from="4" data-to="4">cada consumidor puxa no próprio ritmo</text>
+    <g data-from="5">
+      <text class="dg-text dg-text--soft" x="340" y="332" text-anchor="middle">a DLQ da junção pega erro de configuração;</text>
+      <text class="dg-text dg-text--soft" x="340" y="352" text-anchor="middle">a DLQ da fila pega erro do consumidor</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O desenho é quase o mesmo nos dois casos, e essa é a lição: a escolha entre SNS e EventBridge na frente das filas é sobre **como você filtra e quem administra o roteamento**, não sobre durabilidade, que nos dois casos vem da fila. O SNS filtra por atributo de graça e faz o produtor pensar em quais campos expor. O EventBridge filtra por qualquer campo do corpo e deixa o consumidor escrever a regra sem pedir nada ao produtor. O resto (fila, DLQ da fila, alarme de idade) é igual.
+
+## Quando usar cada um, e as combinações que aparecem
+
+**Uma fila SQS só.** Um produtor, um tipo de trabalho, um consumidor (com quantas réplicas forem precisas): o caso mais comum e o mais subestimado, como no [artigo sobre síncrono e assíncrono](/blog/sincrono-ou-assincrono/). Não ponha um tópico na frente "para o futuro"; quando o segundo consumidor aparecer, a fila vira assinante de um tópico em uma tarde.
+
+**SNS na frente de várias filas SQS.** O fan-out clássico: vários consumidores do mesmo evento, cada um no seu ritmo, com filtro por atributo, entrega crua e DLQ em cada assinatura e em cada fila. Barato, aguenta muito volume e é o desenho que mais equipes sabem operar; com SNS FIFO e filas FIFO, mantém a ordem por grupo.
+
+**EventBridge na frente de filas SQS.** Quando o roteamento pelo conteúdo é o problema: muitos tipos de evento num lugar só, consumidores de vários times que querem escrever as próprias regras, eventos de serviços da AWS ou de parceiros de software como serviço (SaaS) entrando no mesmo fluxo, várias contas. O EventBridge entrega na fila; a fila continua sendo o amortecedor.
+
+**Pipes da fila para o alvo.** Um produtor, um consumidor e código de cola no meio (filtrar, buscar um dado, chamar o Step Functions): o Pipes substitui a Lambda que só repassava. Um stream do DynamoDB lido por um pipe e publicado num barramento também faz o *outbox* sem publicador escrito à mão, como no [artigo sobre Outbox e CDC](/blog/outbox-e-cdc/).
+
+E os anti-padrões que eu procuraria numa revisão de desenho:
+
+- **EventBridge como fila.** O barramento empurra; se o alvo é um serviço HTTP que aguenta 50 requisições por segundo e chegam 500, o resultado é limitação, retentativa e DLQ, não espera ordeira. Um alvo que não controla o próprio ritmo precisa de uma fila na frente. (O destino de API do EventBridge tem um teto de taxa, [300 por segundo por padrão](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-quota.html), mas teto de taxa não é amortecedor.)
+- **Assinatura ou alvo sem DLQ.** É o ponto de perda silenciosa por excelência, e é por junção: um tópico com cinco assinaturas tem cinco chances de esquecer.
+- **Filtro no consumidor em vez de na junção.** Paga a cópia, a fila, a função e a transferência de dados para jogar fora. E esconde do desenho quem depende de quê.
+- **Deduplicação por conteúdo com metadado variável.** No barramento novo, a deduplicação por conteúdo só considera iguais dois eventos com corpo **e** metadados idênticos; um carimbo de tempo por registro nos metadados faz [cada evento ser único e nada ser deduplicado](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-custom-bus-ordering.html). Se o produtor já tem uma chave de idempotência, use a chave.
+
+## Como falha em produção
+
+**O relógio de cada junção é diferente.** Esta é a tabela que eu colaria em todo documento de desenho com mensageria na AWS, porque o mesmo "a AWS tenta de novo" significa de cinco minutos a 23 dias:
+
+| Junção | Retentativa padrão | Esgotou, sem DLQ |
+|---|---|---|
+| SNS para fila SQS ou Lambda | [100.015 tentativas em 23 dias](https://docs.aws.amazon.com/sns/latest/dg/sns-message-delivery-retries.html) | Descarta |
+| SNS para HTTP/S | 3 tentativas com 20 s de intervalo (política própria vai até 1 hora no total) | Descarta |
+| Lambda assíncrona (inclui SNS para Lambda) | [2 retentativas no erro; até 6 h na limitação](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-error-handling.html) | Descarta |
+| EventBridge clássico para alvo | [24 h, até 185 tentativas](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-rule-retry-policy.html) | Descarta |
+| EventBridge novo para assinante | [5 tentativas ou 300 s](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-custom-bus-retry.html) (configurável até 185 e 24 h) | Descarta; só a métrica `EventsDropped` registra |
+| Fila SQS para consumidor | Até o `maxReceiveCount`, dentro da retenção (4 dias padrão, até 14) | Some ao fim da retenção |
+
+**A migração que encurtou o relógio.** O segundo incidente da abertura. A documentação do barramento novo avisa: quem migra contando com um dia de retentativa precisa configurar `MaxEventAgeInSeconds` para 86.400 explicitamente. E a DLQ guarda um **registro** da falha, não o evento; para devolver, cria-se um assinante temporário que relê o barramento a partir da falha, o que só funciona **dentro da retenção**. Regra: a retenção do barramento precisa ser maior que o tempo até alguém agir sobre a DLQ, fim de semana incluído.
+
+**O assinante FIFO que trava todo mundo.** No barramento novo, uma entrega que falha num assinante FIFO [segura os eventos de todos os grupos, não só do que falhou](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-custom-bus-ordering.html), porque uma chamada ao alvo leva eventos de vários grupos e, enquanto ela é repetida, o assinante não lê mais nada. Na fila SQS FIFO, o grupo travado trava só ele ([artigo sobre ordenação](/blog/ordenacao-particoes-e-chave/)). E com alvo Lambda assíncrono, a ordem vale só até a fila interna da Lambda; para processar em ordem, a invocação precisa ser síncrona.
+
+**A cota regional que ninguém testou.** As cotas de São Paulo vistas acima são ajustáveis, e são descobertas no primeiro pico se ninguém pediu o aumento antes (no EventBridge clássico, a de `PutEvents` é da conta na região: mais barramentos não aumentam o teto). O sintoma é `ThrottlingException` no produtor, e aí a pergunta do [artigo sobre falhas](/blog/falhas-retry-dlq-e-backpressure/) volta: o produtor tenta de novo com espera e sorteio, ou derruba o pedido do usuário?
+
+**A permissão que quebra a DLQ.** A DLQ do SNS e do EventBridge é uma fila SQS em que o serviço precisa poder escrever; sem a permissão, a falha também falha e o evento some. No barramento novo, a métrica `OnFailureDestinationFailed` conta esses registros perdidos, e um alarme nela é barato.
+
+**O corpo grande que multiplica a conta.** Todos cobram por fatias de 64 KB (o barramento novo, por GB). Um contrato que passa de 3 KB para 90 KB por evento dobra a conta do SQS e do SNS e multiplica por trinta a transferência do SNS: o esquema do evento também é decisão de custo.
+
+## Um caso de cada lado
+
+Dois relatos públicos mostram as duas forças que puxam essa escolha: recursos e custo.
+
+A **Betclic**, empresa francesa de apostas esportivas, publicou em 2022 uma [análise de migração do SNS com SQS para o EventBridge](https://dev.to/aws-builders/should-we-consider-migrate-to-amazon-eventbridge-from-amazon-sns-sqs--4dgi), escrita por Guillaume Lannebere, arquiteto da empresa. O desenho, de 2019: um tópico SNS por domínio, uma fila com filtro de atributos por consumidor e uma cópia no S3 para reenviar republicando no SNS. O volume: 550 milhões de eventos por mês, de 630 bytes em média. O EventBridge tinha nativamente tudo o que eles queriam (arquivo, reenvio, registro de esquemas), mas a estimativa saiu cerca de 80% mais cara (US$ 2.894 contra US$ 1.603 por mês, nos preços da época, com o EventBridge incluindo três meses de arquivo), e eles já tinham construído o que faltava. Ficaram no SNS com SQS. O que eu levo do texto é o método, não o número: a comparação foi feita com o volume real, item por item, contra o que já existia.
+
+A **Amazon Key**, o produto da Amazon de entrega dentro da garagem e controle de acesso a prédios, contou no blog de arquitetura da AWS em fevereiro de 2026 a [troca de um sistema acoplado por um barramento EventBridge](https://aws.amazon.com/blogs/architecture/mastering-millisecond-latency-and-millions-of-events-the-event-driven-architecture-behind-the-amazon-key-suite/). Antes, havia um sistema fortemente acoplado (os pares SNS e SQS entre serviços eram tentativas pontuais de reduzir o acoplamento, sem padrão) e um incidente em que a falha de um serviço provocou uma cascata de tempos esgotados e retentativas. O desenho novo é um barramento único com várias contas, regras geridas por um time central, e peças construídas por eles, entre elas um repositório de esquemas com validação no cliente, porque o EventBridge descobre esquemas, mas não valida. Os números que eles publicaram: 2 mil eventos por segundo com 99,99% de sucesso e 80 ms de latência no percentil 90 da ingestão até a invocação do alvo, e o tempo de integrar um caso novo caindo de cinco dias para um. Vale ler sabendo que é um texto da própria AWS sobre um time da Amazon: os números são do autor, e o custo não aparece.
+
+Lidos juntos, os dois casos dizem a mesma coisa por lados opostos. O EventBridge compra governança e roteamento quando há muitos times, muitos tipos de evento e várias contas. O SNS com SQS ganha quando o roteamento é simples, o volume é alto e o time já resolveu o resto.
+
+## Do tamanho do seu problema
+
+Para ter números, um cenário hipotético: 100 eventos por segundo em média, 2 KB cada, três consumidores que querem todos os eventos. Num mês de 30 dias são 259,2 milhões de eventos e 518,4 GB publicados. Preços da região us-east-1, do arquivo oficial de preços da AWS publicado entre 7 e 10 de dezembro de 2026 ([SQS](https://aws.amazon.com/sqs/pricing/), [SNS](https://aws.amazon.com/sns/pricing/), [EventBridge](https://aws.amazon.com/eventbridge/pricing/), [MSK](https://aws.amazon.com/msk/pricing/)); servem como ordem de grandeza, não como orçamento.
+
+**O lado das filas, igual em todos os desenhos com SQS.** Cada consumidor tem a sua fila, e cada cópia que entra nela é um envio. A página de preços do SNS diz, na linha das filas, que a entrega não tem cobrança do SNS e que [vale o preço padrão do SQS](https://aws.amazon.com/sns/pricing/), o que sugere que o envio conta; para o EventBridge, a AWS não diz, e só a fatura fecha a dúvida. Eu orço como se contasse, porque é o caso conservador. Se não contar, cada fila cai para uns US$ 21 (só receber e apagar), as três somam uns US$ 62, e a camada que espalha passa a ser a maior parte da conta. Com recebimento e exclusão em lotes de 10, são 1,2 requisição por mensagem por fila: cerca de **US$ 124 por fila por mês, US$ 373 para as três**. Sem lote, US$ 311 por fila e US$ 933 para as três. O lote no consumidor continua sendo a maior economia da conta inteira.
+
+**A camada que espalha, em cada desenho:**
+
+| Desenho | Camada que espalha | Filas (3, com lote no consumo) | Total aproximado |
+|---|---|---|---|
+| SNS e três filas | US$ 129 de publicação + US$ 131 de transferência de dados = **US$ 260** | US$ 373 | **cerca de US$ 630** |
+| EventBridge clássico, três regras para filas | 259,2 milhões a US$ 1 por milhão = **US$ 259** | US$ 373 | **cerca de US$ 630** |
+| EventBridge novo, três assinantes para filas | US$ 93 de entrada + US$ 78 de saída = **US$ 171** | US$ 373 | **cerca de US$ 540** |
+| Kafka no MSK (o Kafka gerenciado da AWS), sem filas | Três brokers `kafka.m7g.large` (cerca de US$ 447 num mês de 730 horas) + 7 dias de disco com 3 réplicas (US$ 36) | Consumidores leem do log | **cerca de US$ 480** + quem opera |
+
+A transferência do SNS sai de 3 × 518,4 GB entregues às filas, menos os 100 GB gratuitos, a US$ 0,09 por GB. A entrada do barramento novo é 518,4 GB a US$ 0,18, e a saída, os mesmos 518,4 GB por assinante a US$ 0,05. Com retenção de 7 dias em vez do dia incluído, some uns US$ 8 por mês. Ressalva: o assinante do barramento novo entrega em lotes; se entregar na fila em lotes de 10, a linha das filas desse desenho cairia perto de US$ 280. Não confirmei, então tratei os três como iguais.
+
+Repare também que, com três consumidores, o cluster do MSK já sai mais barato que qualquer desenho gerenciado da tabela. Refazendo a conta com a vazão como variável, o empate com SNS e filas (ou com o clássico) fica perto de 75 eventos por segundo de 2 KB, e com o barramento novo perto de 90; abaixo disso, o cluster de três brokers é um piso fixo que pesa, acima o fan-out cresce com o volume. Com um consumidor só, o MSK não ganha nesse volume (US$ 124 contra 480). O que segura a troca não é a fatura: o MSK cobra em operação, em gente que entenda partições, rebalanceamento e retenção, o que economiza na conta da AWS.
+
+Três coisas aparecem nessa tabela que não aparecem na comparação de preço por milhão.
+
+A primeira: **contando o envio nas filas, o roteador é a menor parte da conta**. Nos três desenhos com SQS, as filas custam mais que quem espalha. Discutir SNS contra EventBridge por US$ 90 por mês, num fluxo de 100 eventos por segundo, é discutir o arredondamento.
+
+A segunda: **o barramento novo cobra por byte, o clássico por evento**. Por milhão de eventos de *s* KB (mínimo 1) entregues a *k* assinantes, o novo custa cerca de 0,18 × *s* + 0,05 × *k* × *s* dólares; o clássico, US$ 1 (até 64 KB). Com três assinantes, o empate fica perto de 3 KB (menores favorecem o novo, maiores o clássico); com um, perto de 4 KB.
+
+A terceira: **o filtro na junção paga a si mesmo**. Se Antifraude quer só 5% dos pedidos, o filtro por atributo na assinatura do SNS custa zero e tira uns US$ 118 por mês da fila dele, mais uns US$ 44 de transferência. Filtrando pelo corpo, custa uns US$ 47 por mês (518,4 GB examinados a US$ 0,09) e ainda compensa. No EventBridge clássico, o filtro da regra é grátis, mas a publicação de todos os eventos é paga; no novo, a saída é cobrada só pelo entregue.
+
+**O mais simples que resolve.** Com um consumidor só, uma fila SQS: cerca de US$ 124 por mês nesse volume, menos se o produtor também enviar em lote. Com dois ou três consumidores e filtros simples, SNS com SQS. Os dois cabem numa tarde de infraestrutura como código e quase nenhuma operação.
+
+**A opção de escala.** O EventBridge quando o roteamento vira o problema (muitos tipos de evento, muitos times, várias contas, eventos da AWS e de SaaS, reler o passado). O Kafka no MSK quando a cópia por consumidor fica cara ou ordem por chave em alta vazão e reprocessamento de semanas são requisitos.
+
+**Os sinais de troca:**
+
+- **Da fila única para SNS com filas:** apareceu o segundo consumidor do mesmo evento. Não antes.
+- **Do SNS para o EventBridge:** as políticas de filtro começam a exigir que o produtor copie campos novos para os atributos toda semana; os consumidores são de times e contas diferentes; você precisa de reenvio e está montando à mão um pipeline para o S3 e um republicador.
+- **Do EventBridge clássico para o novo:** você precisa de ordem por entidade no próprio barramento, de reler semanas ou de dar a cada conta autonomia sobre os próprios assinantes, e a sua região tem o novo. Revise os padrões de retentativa na migração.
+- **Da AWS gerenciada para o Kafka:** com três consumidores e mais de uns 75 a 90 eventos por segundo de 2 KB, a conta da cópia por consumidor (filas, transferência, saída por assinante) já passa a de um cluster mínimo. Só troque se houver quem opere, ou se a retenção de semanas com releitura por vários consumidores virou rotina, não exceção.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho que usa esses serviços, eu faria cinco perguntas.
+
+**Qual é o verbo de cada caixa?** Guardar, espalhar ou rotear. Se uma caixa que empurra (SNS, EventBridge) está ligada direto a um consumidor que não controla o próprio ritmo, falta uma fila. Se uma fila está fazendo papel de tópico (um consumidor que lê e republica para outros), falta um tópico.
+
+**Qual é o relógio de cada junção, e cabe na pior queda?** Para cada seta, a retentativa padrão daquela junção, a retenção do que está do outro lado e a pior queda plausível do destino, somada ao tempo de alguém perceber. Se a queda de uma hora do Estoque cabe nos 23 dias do SNS para SQS mas não nos 5 minutos do barramento novo, a configuração precisa mudar antes, não depois.
+
+**Onde está cada DLQ, quem é o dono e qual alarme toca?** Uma por junção e uma por fila. Com a pergunta do barramento novo: a retenção cobre o tempo até alguém agir sobre a DLQ?
+
+**Onde fica o filtro?** Na junção, sempre que possível. Se o filtro está no código do consumidor, alguém está pagando para jogar fora, e o desenho não mostra quem depende de quê.
+
+**As cotas valem para a região onde isto vai rodar?** Publicação no SNS, `PutEvents`, a FIFO de alta vazão, o barramento novo disponível ou não. O pedido de aumento vai antes do lançamento, com o número do pico estimado ao lado.
+
+Numa entrevista de System Design, "SNS, SQS, Lambda" costuma ser a resposta certa; a fórmula não é o problema. O que eu procuro é saber o que cada seta faz quando dá errado. E uma falha que vejo com frequência nas entrevistas que conduzo, mesmo em candidatos sênior e staff, é não se perguntar como saber se a operação está saudável: aqui, isso é o alarme de idade em cada fila e a DLQ com dono em cada junção. O desenho bom na AWS não é o que usa o serviço mais novo, é o que sabe dizer, para cada junção, quanto tempo ela espera, para onde vai o que ela não consegue entregar e quanto custa cada cópia.
+
+## Para aprofundar
+
+- [What is the EventBridge Custom Event Bus?](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-custom-bus-what-is.html) e [Retry policies and dead-letter queues](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-custom-bus-retry.html), AWS, 2026. O barramento novo, a comparação com o clássico e a DLQ que guarda registros.
+- [Amazon EventBridge quotas](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-quota.html), [Amazon SNS endpoints and quotas](https://docs.aws.amazon.com/general/latest/gr/sns.html) e [Amazon SQS message quotas](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html), AWS. As tabelas por região que decidem o pico.
+- [How Lambda handles errors and retries with asynchronous invocation](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-error-handling.html), AWS. Por que o SNS direto na Lambda tira o acúmulo do seu controle.
+- [Should we consider migrating to Amazon EventBridge from Amazon SNS + SQS?](https://dev.to/aws-builders/should-we-consider-migrate-to-amazon-eventbridge-from-amazon-sns-sqs--4dgi), Guillaume Lannebere (Betclic), 2022. Uma comparação feita com o volume real.
+- [The event-driven architecture behind the Amazon Key Suite](https://aws.amazon.com/blogs/architecture/mastering-millisecond-latency-and-millions-of-events-the-event-driven-architecture-behind-the-amazon-key-suite/), AWS Architecture Blog, 2026. Barramento único com várias contas e o que precisou ser construído em volta.
+- [Event-driven = Loosely coupled? Not so fast!](https://www.enterpriseintegrationpatterns.com/ramblings/eventdriven_coupling.html), Gregor Hohpe, 2024. De onde vem o desacoplamento, e o roteador central como lista de destinatários.
