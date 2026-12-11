@@ -26,6 +26,7 @@ items:
   - title: Monolito primeiro, e como ele cresce
     level: S+
     summary: Do monolito ao monolito modular e aos serviços extraídos, só quando dói.
+    slug: monolito-primeiro
   - title: 'Gerenciado, autogerenciado ou serverless: a conta completa'
     level: Staff
     summary: Fatura, pessoas e plantão, camadas grátis e o penhasco de custo.
