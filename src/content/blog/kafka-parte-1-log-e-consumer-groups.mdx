@@ -1,0 +1,322 @@
+---
+title: 'Kafka, parte 1: o log e os consumer groups'
+description: 'O Kafka como produto, na versão 4.x: o que mora no disco, quem precisa ter gravado antes do produtor ouvir "sim", como os consumer groups dividem as partições e o que acontece quando o grupo muda. Por que ele não é uma fila, quantas partições pedir e quanto custa cada forma de rodar.'
+date: 2026-12-11
+tags: ['Mensageria', 'Sistemas Distribuídos', 'Arquitetura']
+series: mensageria-e-eventos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um varejista on-line na semana da Black Friday. O serviço de pedidos publica cada pedido num tópico do Kafka chamado `pedidos`, com 12 partições, e o serviço de antifraude lê esse tópico com 12 *pods* (as instâncias do serviço no Kubernetes). Funciona há dois anos. O exemplo é hipotético; cada peça dele é comportamento documentado do produto.
+
+Na quinta-feira à noite o volume sobe de uns 250 pedidos por segundo para 3.000. O autoescalonamento faz o que foi configurado para fazer: a CPU sobe, ele cria mais pods, e o antifraude chega a 24 instâncias. O atraso (o *lag*, quantas mensagens o grupo ainda não leu) não cai. Piora. Metade dos pods novos não recebe nenhuma partição, porque 12 partições não se dividem entre 24 leitores. E cada pod que entra no grupo dispara uma redistribuição das partições, durante a qual, na configuração padrão do cliente, **todos** os consumidores param de ler.
+
+Na sexta de manhã, um dos três servidores do Kafka (os *brokers*) cai por falha de hardware. O tópico tem três cópias de cada partição, então o time respira aliviado. Dias depois, a conciliação acha alguns pedidos (os que estavam em voo, ainda não copiados) que o serviço de pedidos registrou como publicados e que nunca chegaram a ninguém. O produtor estava configurado com `acks=1`, herança de um teste de desempenho de anos atrás: ele recebia "gravado" assim que o líder da partição escrevia, antes de qualquer cópia existir.
+
+Na revisão do incidente, alguém resume: "o Kafka não aguentou a Black Friday". A minha leitura é outra. **O Kafka é um log replicado que não sabe se você processou alguma coisa. Isso o torna barato de ler e caro de usar mal. A durabilidade é um acordo entre três números (réplicas, `acks` e `min.insync.replicas`); o paralelismo é o número de partições que você escolheu no primeiro dia; e o que conta como processado é a posição que o consumidor decide gravar. A queda de um broker e o rebalanceamento são os dois momentos em que essas três decisões cobram a conta, quase sempre no pior dia do ano.**
+
+Este artigo trata do Kafka como produto e operação, na série 4.x (a mais nova, quando escrevo, é a [4.4.0, de outubro de 2026](https://kafka.apache.org/community/downloads/); o Amazon MSK, o Kafka gerenciado da AWS, oferece até a [4.2](https://docs.aws.amazon.com/msk/latest/developerguide/supported-kafka-versions.html)). Modelo de log, escolha da chave e "exatamente uma vez" já têm artigos próprios nesta série, que eu linko quando o assunto encosta neles; retenção, compactação e *share groups* ficam para a parte 2.
+
+## O que mora no disco
+
+Uma partição do Kafka é, fisicamente, uma pasta no disco do broker. A [documentação de design](https://kafka.apache.org/42/design/design/) diz que o log é só um diretório de arquivos. Esses arquivos são **segmentos**: o broker escreve sempre no fim do segmento ativo e, quando ele chega a 1 GiB (o padrão de [`log.segment.bytes`](https://kafka.apache.org/42/configuration/broker-configs/)), fecha esse e abre outro. Cada segmento vem acompanhado de arquivos de índice.
+
+O índice é esparso: o broker não anota a posição de cada mensagem, só uma entrada a cada 4 KiB de dados escritos (`log.index.interval.bytes`). Para achar o offset 1.000.000, ele faz uma busca binária no índice do segmento certo, cai num ponto até 4 KiB antes da mensagem e lê dali em diante, em sequência. O índice cabe em memória, e a leitura do resto é linear. É isso que permite a um consumidor voltar para qualquer ponto do log sem que o broker mantenha estado por mensagem.
+
+### O page cache faz o trabalho pesado
+
+A seção mais famosa do documento de design tem o título "Don't fear the filesystem!" (não tenha medo do sistema de arquivos). O argumento: disco é lento para acesso aleatório e rápido para acesso sequencial. O número que a documentação cita é antigo (um arranjo de seis discos mecânicos fazia cerca de 600 MB/s em escrita linear e 100 kB/s em escrita aleatória), mas a ideia continua de pé: o Kafka só escreve no fim e quase sempre lê em sequência.
+
+E ele não guarda cópia própria dos dados em memória. Deixa o sistema operacional fazer isso: o *page cache* (a memória livre que o Linux usa como cache de disco) guarda as páginas recentes, e um consumidor que está em dia lê o que acabou de ser escrito direto dessa memória. Os dados vão do cache para a rede sem passar pela aplicação, com a chamada `sendfile` (cópia zero). A própria documentação faz a ressalva: com TLS (criptografia em trânsito, que quase todo mundo liga hoje), essa cópia zero não acontece, porque os bytes precisam ser cifrados no caminho.
+
+Duas consequências práticas, que raramente aparecem nos tutoriais.
+
+A primeira: **o Kafka não força gravação em disco a cada mensagem.** O padrão de `log.flush.interval.messages` é o maior número inteiro possível, ou seja, nunca por contagem; a documentação diz que os dados são escritos no sistema de arquivos sem necessariamente fazer *flush*. A durabilidade vem da replicação, não do `fsync` (a chamada que obriga o sistema operacional a gravar no disco físico). Uma mensagem confirmada existe na memória de várias máquinas, e o desenho aposta que elas não caem todas juntas. Isso torna a seção seguinte, sobre quem precisa ter gravado, mais importante do que parece.
+
+A segunda é a minha leitura do mecanismo, não algo que a documentação descreva com essas palavras: **quem relê o passado divide o cache com quem está em dia.** Um reprocessamento de dez dias lê segmentos frios do disco e empurra para fora do page cache as páginas recentes dos consumidores em tempo real, e a latência de todos sobe durante o replay. Se reprocessar vira rotina, faça fora do pico ou limite a vazão do consumidor de replay com cotas.
+
+### Offset é posição, e ninguém apaga nada
+
+Cada mensagem de uma partição tem um número crescente, o *offset*, e cada grupo de consumidores guarda por partição um único número: até onde já processou. Ninguém apaga o que leu; a mensagem sai do disco por prazo ou tamanho, e dez aplicações leem o mesmo dado gravado uma vez. O [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/) explora o que isso compra e o que custa.
+
+## Réplicas: quem precisa ter gravado antes do "sim"
+
+Cada partição tem um número de cópias, o fator de replicação. Uma delas é a **líder**: recebe todas as escritas e, por padrão, todas as leituras. As outras são **seguidoras**, que puxam do líder o que ele gravou. Até aqui, nada de novo. A parte que decide se você perde dados é o conjunto de réplicas **em sincronia**, o ISR (*in-sync replicas*).
+
+O ISR é a lista, mantida pelo líder, das réplicas que estão em dia. Segundo a [documentação de design](https://kafka.apache.org/42/design/design/), uma seguidora que não alcança o fim do log do líder dentro de `replica.lag.time.max.ms` (30 segundos por padrão) sai da lista. Uma mensagem é considerada **confirmada** (*committed*) quando todas as réplicas do ISR a gravaram, e só a partir daí os consumidores a enxergam. O ponto até onde tudo está confirmado se chama *high watermark* (a marca d'água).
+
+Repare na diferença para o Raft das quorum queues do [artigo sobre RabbitMQ](/blog/rabbitmq-exchanges-quorum-e-streams/): um protocolo de maioria precisa de 2f+1 cópias para tolerar f falhas; com o ISR, f+1 bastam, porque a lista encolhe junto com as falhas. A documentação defende a escolha pelo custo de disco e vazão. O preço está no encolhimento: até onde o ISR pode encolher antes que "confirmado" deixe de significar alguma coisa?
+
+### Três números que precisam combinar
+
+O produtor escolhe quanto esperar com `acks`:
+
+- `acks=0`: não espera resposta nenhuma.
+- `acks=1`: espera o líder gravar no próprio log.
+- `acks=all`: espera todas as réplicas do ISR gravarem. É o [padrão do cliente Java](https://kafka.apache.org/42/configuration/producer-configs/) desde a 3.0, junto com o produtor idempotente.
+
+E o tópico (ou o cluster) define o piso com `min.insync.replicas`: o número mínimo de réplicas no ISR, contando o líder, para que uma escrita com `acks=all` seja aceita. Se o ISR estiver menor que isso, o produtor recebe um erro em vez de um "sim". **O padrão desse piso é 1.** Isso quer dizer que, na configuração de fábrica, `acks=all` com o ISR reduzido ao líder vale exatamente o mesmo que `acks=1`.
+
+Essa armadilha tem história. Em setembro de 2013, Kyle Kingsbury testou a replicação do Kafka 0.8, ainda em desenvolvimento, na série [Jepsen](https://aphyr.com/posts/293-call-me-maybe-kafka). O cenário: o líder tira as seguidoras atrasadas do ISR, fica sozinho, continua confirmando escritas e, em seguida, perde o posto numa partição de rede. Uma réplica atrasada assume, e o que só o líder antigo tinha some. No teste, 520 das 987 escritas confirmadas se perderam. As recomendações do texto foram não deixar o ISR encolher abaixo de um mínimo e, se ele ficar vazio, bloquear e alarmar em vez de descartar dados em silêncio. O `min.insync.replicas` e, desde a 0.11, o padrão de não promover réplica atrasada tratam exatamente esse buraco.
+
+Promover réplica atrasada tem nome: **eleição não limpa** (*unclean leader election*). Quando todas as réplicas do ISR estão fora, há duas saídas, e a documentação as chama de troca simples entre disponibilidade e consistência: esperar uma réplica do ISR voltar (a partição fica indisponível até lá) ou aceitar a primeira réplica que voltar, mesmo atrasada (a partição volta já, e o que ela não tinha é perdido; o líder antigo, quando voltar, descarta o que só ele tinha). Desde a 0.11, o padrão é esperar (`unclean.leader.election.enable=false`).
+
+Juntando tudo, para um tópico com três réplicas:
+
+| Configuração | Um broker cai de repente | O que pode se perder |
+|---|---|---|
+| `acks=1` | O líder pode cair antes de as seguidoras copiarem | Mensagens que o produtor ouviu como gravadas. É o incidente da introdução |
+| `acks=all`, `min.insync.replicas=1` (padrão) | Normalmente nada; mas, se as seguidoras tiverem saído do ISR por atraso, o líder confirma sozinho | O mesmo que `acks=1`, justo nos dias ruins (rede lenta, disco lento) |
+| `acks=all`, `min.insync.replicas=2` | Duas cópias tinham cada mensagem confirmada; uma assume | Nada do que foi confirmado. Com dois brokers fora, as escritas falham com erro e as leituras do que existe continuam |
+| Qualquer `acks` com `unclean.leader.election.enable=true` | Se o ISR inteiro estiver fora, uma réplica atrasada vira líder | Tudo o que ela não tinha, mesmo confirmado, sem erro para ninguém |
+
+A [documentação de boas práticas do MSK](https://docs.aws.amazon.com/msk/latest/developerguide/bestpractices.html) recomenda a terceira linha: três zonas, fator de replicação 3 e `min.insync.replicas` igual a 2. E avisa que fator 2 pode perder dados e que `min.insync.replicas` igual ao número de réplicas impede escrever em qualquer manutenção, porque sempre há um broker reiniciando.
+
+Um refinamento muda um pouco a tabela. As [Eligible Leader Replicas](https://kafka.apache.org/44/operations/eligible-leader-replicas/) (ELR, réplicas elegíveis a líder) chegaram na 4.0, desligadas, e a 4.1 as ligou por padrão em clusters novos. Com elas, o controlador lembra quais réplicas fora do ISR têm garantidamente tudo até o high watermark e pode elegê-las sem perda; e o high watermark deixa de avançar enquanto o ISR estiver menor que `min.insync.replicas`. Pela regra, o que o líder aceitou com `acks=1` nesse intervalo fica invisível para os consumidores até o ISR se recompor (a documentação só diz que o high watermark não avança; a consequência é dedução minha). Em clusters criados antes da 4.1, confira se o ELR foi ligado.
+
+### Rack: espalhar as cópias, e ler da mais perto
+
+Três cópias na mesma zona de disponibilidade (um datacenter dentro da região da nuvem) não protegem contra a queda da zona. Com `broker.rack`, o Kafka espalha as réplicas por zonas diferentes; no MSK isso vem feito.
+
+A outra metade é sobre dinheiro. Por padrão, o consumidor lê do líder; com três zonas, dois terços das leituras cruzam zona, e isso é cobrado na AWS: US$ 0,01 por GB, de cada lado da transferência, na [lista de preços pública](https://aws.amazon.com/ec2/pricing/on-demand/) publicada em 10 de dezembro de 2026 (Norte da Virgínia). O [KIP-392](https://cwiki.apache.org/confluence/display/KAFKA/KIP-392%3A+Allow+consumers+to+fetch+from+closest+replica) (KIP é a sigla das propostas de melhoria do Kafka) deixa o consumidor ler da seguidora da própria zona, com `client.rack` no consumidor e o `RackAwareReplicaSelector` no broker; o MSK suporta desde a 2.4.1. A troca, descrita no próprio KIP: a seguidora só conhece o high watermark depois que o líder conta, então a leitura pode ter latência um pouco maior.
+
+## KRaft: quem sabe onde está cada coisa
+
+Alguém precisa saber quais brokers estão vivos, quem lidera cada partição e qual é o ISR de cada uma. Por mais de dez anos, foi o ZooKeeper, um sistema separado. O [Kafka 4.0](https://kafka.apache.org/blog/2025/03/18/apache-kafka-4.0.0-release-announcement/), de março de 2025, foi a primeira versão inteiramente sem ele. Hoje só existe o **KRaft**: um grupo de **controladores** que guarda os metadados num log próprio, replicado entre eles pelo Raft.
+
+Para os dados, o Kafka usa o ISR (f+1); para os metadados, maioria (2f+1). A [documentação do KRaft](https://kafka.apache.org/44/operations/kraft/) sugere 3 ou 5 controladores (toleram a perda de um ou de dois) e diz que o modo combinado, broker e controlador no mesmo servidor, deve ser evitado em ambientes críticos. Autogerenciado, são três máquinas pequenas a mais; no MSK, os controladores estão incluídos e você não os vê. O quórum pode ser estático ou dinâmico (KIP-853, que permite trocar controladores sem parar), escolha feita na formatação dos discos; em cluster novo, eu escolheria o dinâmico.
+
+O KRaft também tirou o teto antigo de partições: a recomendação de 2018 era de [até 200 mil por cluster](https://www.confluent.io/blog/apache-kafka-supports-200k-partitions-per-cluster/), por causa do controlador, e a documentação da Confluent cita um experimento de laboratório com [2 milhões](https://docs.confluent.io/platform/current/kafka-metadata/kraft.html). O gargalo saiu do controlador, mas não sumiu; a seção de dimensionamento trata de onde ele foi parar.
+
+## Consumer groups: como as partições são divididas
+
+Um *consumer group* (grupo de consumidores) é um conjunto de instâncias com o mesmo `group.id` que divide o trabalho de ler um tópico. A regra é uma só e explica metade dos incidentes com Kafka: **dentro de um grupo, cada partição é lida por no máximo um consumidor de cada vez.** Um consumidor pode ter várias partições; uma partição não pode ter dois consumidores do mesmo grupo.
+
+Daí sai o teto de paralelismo: com 12 partições, o 13º consumidor fica parado, sem erro e sem aviso. O autoescalonamento por CPU do antifraude não sabia disso, e cada pod novo foi um consumidor ocioso e, pior, um rebalanceamento a mais.
+
+Quem coordena o grupo é um broker, o **coordenador do grupo**. Ele sabe quem são os membros, se estão vivos (por batimentos periódicos, os *heartbeats*) e guarda os offsets confirmados.
+
+### Onde mora o offset
+
+Confirmar o offset (fazer *commit*) é escrever uma mensagem no tópico interno `__consumer_offsets`, com chave formada por grupo, tópico e partição ([50 partições e fator de replicação 3 por padrão](https://kafka.apache.org/42/configuration/broker-configs/)). É mais um log, e herda replicação, retenção e custo: cada combinação de grupo, tópico e partição é uma entrada, e a documentação do MSK avisa que partições demais vezes grupos demais (inclusive grupos vazios, esquecidos depois de um teste) chegam a fazer sumir métricas no CloudWatch e no Prometheus.
+
+O [Javadoc do consumidor](https://kafka.apache.org/44/javadoc/org/apache/kafka/clients/consumer/KafkaConsumer.html) separa dois números. A **posição** é o próximo offset a receber e anda sozinha a cada `poll` (a chamada que busca o próximo lote). A **posição confirmada** é a última gravada com segurança, de onde se recomeça depois de uma queda. Tudo entre as duas será, numa queda, feito de novo ou nunca feito, conforme a ordem entre processar e confirmar.
+
+### Commit automático, síncrono e assíncrono
+
+O cliente Java vem com `enable.auto.commit=true`, confirmando a cada 5 segundos dentro do `poll`. Isso só é seguro se tudo o que veio num `poll` for processado antes do próximo; o [artigo sobre semânticas de entrega](/blog/semanticas-de-entrega/) mostra o que acontece quando um pool de threads quebra essa regra. Fora do processamento em linha, o commit vira código seu, com duas chamadas:
+
+- `commitSync` bloqueia até o commit dar certo, até um erro sem recuperação ou até o tempo limite. Custa uma ida e volta ao coordenador a cada chamada.
+- `commitAsync` não bloqueia; erros vão para o callback, se houver, ou são descartados. O Javadoc garante que commits assíncronos sucessivos são enviados na ordem das chamadas.
+
+O arranjo comum em produção: `commitAsync` no laço normal, porque um commit que falhou é coberto pelo próximo, e `commitSync` em dois momentos em que não há próximo: no desligamento e quando o consumidor está prestes a perder partições num rebalanceamento. Para este último, o cliente oferece um gancho, o `ConsumerRebalanceListener`; o método `onPartitionsRevoked` é chamado antes de as partições irem para outro consumidor, e é ali que você confirma o que já terminou. Quem não faz isso entrega ao próximo dono tudo desde o último commit automático, e esse "tudo" vira duplicata (que o [artigo sobre idempotência](/blog/idempotencia-e-deduplicacao/) ensina a absorver).
+
+### Lag: a métrica que diz se você está vivo
+
+O *lag* de um grupo numa partição é a distância entre o fim do log e o offset confirmado do grupo, e é a métrica número um de quem opera Kafka. Duas sutilezas: ele só anda quando há commit, e lag em mensagens não diz nada sobre tempo (10 mil mensagens são um segundo num tópico de pedidos na Black Friday e uma semana num de cadastro). O alarme que importa ao negócio é em minutos de atraso, assunto do artigo de observabilidade desta série.
+
+A Cloudflare publicou em janeiro de 2023 [como usou o offset confirmado como sinal de saúde](https://blog.cloudflare.com/intelligent-automatic-restarts-for-unhealthy-kafka-consumers/) dos consumidores no Kubernetes. A verificação de vida (o *liveness probe*) antiga só testava a conexão com o broker, e um consumidor conectado não é um consumidor processando; pior, um problema na implementação deles sobre a Sarama (uma biblioteca de Kafka em Go) fazia o consumidor que não confirmava um rebalanceamento esperar para sempre mensagens de uma partição que já não era dele. O teste novo falha se o offset confirmado não andou desde a última checagem. A primeira versão causou falhas em cascata: o consumidor que perdia uma partição continuava com o offset dela num mapa em memória; como esse offset nunca mais andava, o teste o declarava doente, o pod reiniciava e o reinício disparava outro rebalanceamento. A correção foi ouvir o sinal de rebalanceamento da biblioteca e tirar do mapa as partições que saíam. A lição: num consumer group, toda automação que reinicia consumidores também dispara rebalanceamentos.
+
+## Rebalanceamento: quando o grupo muda
+
+O rebalanceamento é a redistribuição das partições entre os membros do grupo. Acontece quando um consumidor entra, sai, é dado como morto (sem batimento por mais de `session.timeout.ms`, 45 segundos por padrão, ou sem chamar `poll` por mais de `max.poll.interval.ms`, 5 minutos) ou quando o tópico ganha partições. Num deploy em sequência, cada saída e cada entrada pode disparar um; a Uber chamou isso de tempestade de rebalanceamentos, pior em serviços com centenas de instâncias, no [relato de 2021](https://www.uber.com/blog/kafka-async-queuing-with-consumer-proxy/).
+
+O que se perde em cada rebalanceamento depende do protocolo e do *assignor* (o algoritmo que decide quem lê qual partição), e há três arranjos em uso hoje.
+
+**Eager (ansioso, ou "para o mundo").** Todo membro devolve todas as partições, o grupo espera todos responderem, um membro líder calcula a nova divisão e só então cada um recebe as suas. Durante esse intervalo, ninguém lê nada.
+
+**Cooperativo** (`CooperativeStickyAssignor`). O cálculo tenta manter cada partição com o dono atual ("pegajoso", *sticky*), e só as partições que precisam mudar de dono são devolvidas; o resto continua sendo processado. Custa uma rodada a mais: na primeira, quem perde devolve; na segunda, quem ganha recebe.
+
+<StepDiagram
+  caption="Exemplo hipotético: um terceiro consumidor entra num grupo de dois que lê seis partições. No eager, todas param e três trocam de dono; no cooperativo, só duas param e só duas trocam."
+  steps={[
+    { title: 'Antes', text: 'C1 lê as partições P0, P1 e P2; C2 lê P3, P4 e P5. O mesmo estado nas duas linhas.' },
+    { title: 'C3 entra no grupo', text: 'No eager, C1 e C2 devolvem todas as partições e esperam: as seis param. No cooperativo, o cálculo decide que só P2 e P5 precisam mudar; C1 continua com P0 e P1, C2 com P3 e P4, e só P2 e P5 param.' },
+    { title: 'A nova divisão', text: 'No eager com o RangeAssignor (o padrão), a divisão é por faixas: P2 vai para C2, P4 e P5 para C3. Três partições trocam de dono; como as seis foram devolvidas, todas recomeçam do último offset confirmado (a menos que o dono tenha confirmado em onPartitionsRevoked). No cooperativo, C3 recebe P2 e P5 numa segunda rodada; só elas trocaram de dono.' },
+    { title: 'O protocolo novo', text: 'Com o protocolo do KIP-848, a divisão final é a do cooperativo, mas quem calcula é o coordenador no broker. Ele manda C1 soltar P2 e C2 soltar P5 e as entrega a C3 assim que forem soltas, sem uma barreira que espere o grupo todo. Os outros consumidores nem participam.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 300" role="img" aria-label="Duas linhas, eager em cima e cooperativo embaixo, cada uma com três consumidores. Antes, C1 lê P0, P1 e P2 e C2 lê P3, P4 e P5, e C3 está fora do grupo. Quando C3 entra, no eager as seis partições param; no cooperativo só P2 e P5 param. Depois, no eager C1 fica com P0 e P1, C2 com P2 e P3 e C3 com P4 e P5, três trocas; no cooperativo C1 fica com P0 e P1, C2 com P3 e P4 e C3 com P2 e P5, duas trocas.">
+    <text class="dg-text" x="10" y="84">Eager</text>
+    <text class="dg-text" x="10" y="214">Cooperativo</text>
+    <rect class="dg-box" x="110" y="40" width="160" height="80" rx="6" />
+    <rect class="dg-box" x="290" y="40" width="160" height="80" rx="6" />
+    <rect class="dg-box" x="110" y="170" width="160" height="80" rx="6" />
+    <rect class="dg-box" x="290" y="170" width="160" height="80" rx="6" />
+    <text class="dg-text" x="190" y="62" text-anchor="middle">C1</text>
+    <text class="dg-text" x="370" y="62" text-anchor="middle">C2</text>
+    <text class="dg-text" x="550" y="62" text-anchor="middle">C3</text>
+    <text class="dg-text" x="190" y="192" text-anchor="middle">C1</text>
+    <text class="dg-text" x="370" y="192" text-anchor="middle">C2</text>
+    <text class="dg-text" x="550" y="192" text-anchor="middle">C3</text>
+    <g data-to="1">
+      <rect class="dg-box dg-box--ghost" x="470" y="40" width="160" height="80" rx="6" />
+      <rect class="dg-box dg-box--ghost" x="470" y="170" width="160" height="80" rx="6" />
+      <text class="dg-text dg-text--mono" x="190" y="90" text-anchor="middle">P0 P1 P2</text>
+      <text class="dg-text dg-text--mono" x="370" y="90" text-anchor="middle">P3 P4 P5</text>
+      <text class="dg-text dg-text--soft" x="550" y="90" text-anchor="middle">fora do grupo</text>
+      <text class="dg-text dg-text--mono" x="190" y="220" text-anchor="middle">P0 P1 P2</text>
+      <text class="dg-text dg-text--mono" x="370" y="220" text-anchor="middle">P3 P4 P5</text>
+      <text class="dg-text dg-text--soft" x="550" y="220" text-anchor="middle">fora do grupo</text>
+    </g>
+    <g data-from="2">
+      <rect class="dg-box" x="470" y="40" width="160" height="80" rx="6" />
+      <rect class="dg-box" x="470" y="170" width="160" height="80" rx="6" />
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text dg-text--soft" x="190" y="90" text-anchor="middle">sem partições</text>
+      <text class="dg-text dg-text--soft" x="190" y="108" text-anchor="middle">devolveu as três</text>
+      <text class="dg-text dg-text--soft" x="370" y="90" text-anchor="middle">sem partições</text>
+      <text class="dg-text dg-text--soft" x="370" y="108" text-anchor="middle">devolveu as três</text>
+      <text class="dg-text dg-text--soft" x="550" y="90" text-anchor="middle">aguardando</text>
+      <text class="dg-text" x="110" y="140">As seis partições param.</text>
+      <text class="dg-text dg-text--mono" x="190" y="220" text-anchor="middle">P0 P1</text>
+      <text class="dg-text dg-text--soft" x="190" y="238" text-anchor="middle">devolve só P2</text>
+      <text class="dg-text dg-text--mono" x="370" y="220" text-anchor="middle">P3 P4</text>
+      <text class="dg-text dg-text--soft" x="370" y="238" text-anchor="middle">devolve só P5</text>
+      <text class="dg-text dg-text--soft" x="550" y="220" text-anchor="middle">aguardando</text>
+      <text class="dg-text" x="110" y="270">P0, P1, P3 e P4 seguem sendo lidas.</text>
+    </g>
+    <g data-from="3">
+      <text class="dg-text dg-text--mono" x="190" y="90" text-anchor="middle">P0 P1</text>
+      <text class="dg-text dg-text--mono" x="370" y="90" text-anchor="middle">P2 P3</text>
+      <text class="dg-text dg-text--soft" x="370" y="108" text-anchor="middle">P2 veio de C1</text>
+      <text class="dg-text dg-text--mono" x="550" y="90" text-anchor="middle">P4 P5</text>
+      <text class="dg-text dg-text--soft" x="550" y="108" text-anchor="middle">vieram de C2</text>
+      <text class="dg-text" x="110" y="140">Seis paradas, três trocam de dono.</text>
+      <text class="dg-text dg-text--mono" x="190" y="220" text-anchor="middle">P0 P1</text>
+      <text class="dg-text dg-text--mono" x="370" y="220" text-anchor="middle">P3 P4</text>
+      <text class="dg-text dg-text--mono" x="550" y="220" text-anchor="middle">P2 P5</text>
+      <text class="dg-text dg-text--soft" x="550" y="238" text-anchor="middle">uma de cada</text>
+      <text class="dg-text" x="110" y="270">Duas paradas, duas trocam de dono.</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--soft" x="110" y="292">KIP-848: o broker calcula e avisa só quem muda.</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Agora a armadilha. O padrão de [`partition.assignment.strategy`](https://kafka.apache.org/44/configuration/consumer-configs/) no cliente Java é a lista `RangeAssignor, CooperativeStickyAssignor`, e a documentação diz que, com ela, **o grupo usa o `RangeAssignor`**, que é eager; a segunda entrada existe para permitir migrar com um deploy em sequência que tire o `RangeAssignor` da lista. Quem nunca mexeu nisso tem, em 2026, o rebalanceamento que para o grupo inteiro. Foi o caso do antifraude: cada um dos 12 pods novos parou as 12 partições por alguns segundos, e, ao longo de minutos de autoescalonamento, os segundos somaram uma fração relevante do tempo em que o grupo deveria estar lendo.
+
+### Membros estáticos: reiniciar sem rebalancear
+
+O cooperativo reduz o estrago de cada rebalanceamento; o **membro estático** evita alguns deles. Com `group.instance.id` configurado (um nome fixo por instância, como o nome do pod num StatefulSet), o consumidor que reinicia volta com a mesma identidade. Segundo o [KIP-345](https://cwiki.apache.org/confluence/display/KAFKA/KIP-345%3A+Introduce+static+membership+protocol+to+reduce+consumer+rebalances), se ele voltar dentro do tempo de sessão, o coordenador devolve a mesma atribuição, sem rebalanceamento. O próprio KIP resume a troca: prioriza a persistência do estado acima da detecção de falha.
+
+E a troca é real. Para um deploy em sequência não disparar nada, a sessão precisa ser maior que o tempo de reinício do pod, digamos 2 minutos em vez de 45 segundos; só que o mesmo prazo vale para o pod que morreu de verdade, cujas partições ficam 2 minutos sem leitor. Membro estático compensa quando reinício é muito mais frequente que morte e o consumidor tem estado local caro de reconstruir, como no Kafka Streams; para um consumidor sem estado, que sobe em segundos, o cooperativo costuma bastar.
+
+### O protocolo novo: o broker decide (KIP-848)
+
+O problema de fundo dos dois protocolos acima é que o cálculo mora no cliente: um membro do grupo é eleito líder, recebe a lista de todos, calcula a divisão e a devolve ao coordenador, e há uma barreira de sincronização que espera todos os membros. Com centenas de consumidores, cada rodada é lenta, e um membro lento atrasa todos.
+
+O [KIP-848](https://kafka.apache.org/44/operations/consumer-rebalance-protocol/) inverte isso. O consumidor só declara o que assina, por batimentos contínuos; o coordenador, no broker, calcula a divisão-alvo e manda cada consumidor soltar ou pegar partições específicas, sem barreira global. Na tabela do [post de apresentação da Confluent](https://www.confluent.io/blog/kip-848-consumer-rebalance-protocol/) (junho de 2025): no eager, leitura e commit param para todos; no cooperativo, a leitura continua, mas o commit para e todos participam; no novo, leitura e commit continuam e só os envolvidos são afetados. O post não traz números de tempo, e não achei medição independente; trato o ganho como qualitativo.
+
+O estado em dezembro de 2026:
+
+- **No servidor, ligado.** O protocolo é GA (disponível para produção) desde a 4.0 e vem habilitado no broker. Os assignors ficam no servidor (`uniform`, o padrão, e `range`), e o tempo de sessão e o intervalo de batimento passam a ser configurados no broker, por grupo (45 e 5 segundos por padrão).
+- **No cliente, opcional.** Mesmo na 4.4, o padrão do consumidor Java é `group.protocol=classic`. Para usar o novo, `group.protocol=consumer`. A migração pode ser feita sem parar: o grupo se converte quando o primeiro consumidor novo entra, desde que o assignor atual não use metadados próprios. No protocolo novo, `session.timeout.ms`, `heartbeat.interval.ms` e `partition.assignment.strategy` do cliente deixam de valer.
+- **Limites.** Assignors escritos no cliente não são suportados, e a atribuição ciente de rack ainda não está completa.
+- **Para onde vai.** O cronograma do KIP-1274, que a documentação da 4.4 descreve como esperado, não definitivo: o padrão do cliente muda para o protocolo novo na 5.0, e o cliente deixa de falar o clássico na 6.0 (o broker continua aceitando, por compatibilidade).
+
+Minha recomendação, para quem está em 4.x: cooperativo hoje, se ainda não for (uma linha de configuração e um deploy); protocolo novo como projeto planejado, começando pelos grupos grandes e pelos que sofrem com deploy, testado com o cliente que vocês usam de fato, porque clientes fora do Java seguem calendários próprios.
+
+## Por que o Kafka não é uma fila
+
+Com o mecanismo à vista, a frase do título da série cabe num detalhe: **não existe confirmação por mensagem.** O commit é uma marca d'água: confirmar o offset 105 diz "terminei tudo antes do 105". Se a mensagem 100 está demorando e da 101 à 104 já terminaram (porque você paralelizou dentro do consumidor), você não pode confirmar nada além do 100 sem mentir. Numa fila, cada mensagem tem o seu ack, e a lenta não segura as rápidas.
+
+Daí saem as outras duas diferenças, que os artigos anteriores mostraram com números: a mensagem lenta ou venenosa segura a partição inteira, e o paralelismo do grupo tem teto no número de partições. O caso da Uber, com mil partições para mil eventos por segundo, está no [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/); o consumidor paralelo por chave, no de [ordenação](/blog/ordenacao-particoes-e-chave/); os tópicos de retentativa e a DLQ, no de [falhas](/blog/falhas-retry-dlq-e-backpressure/). A resposta do próprio Kafka são os *share groups* ([KIP-932](https://cwiki.apache.org/confluence/display/KAFKA/KIP-932%3A+Queues+for+Kafka)), prontos para produção desde a 4.2 e com DLQ própria na [4.4](https://kafka.apache.org/blog/2026/10/22/apache-kafka-4.4.0-release-announcement/): fila sobre o log, com ack por mensagem, ao custo da ordem e de mais CPU no broker (o MSK mede de 1,5 a 2 vezes a de um consumer group). São o assunto da parte 2.
+
+## Dimensionamento: partições, lotes e compressão
+
+### Quantas partições
+
+A fórmula clássica é de Jun Rao, um dos criadores do Kafka, num [texto de 2015](https://www.confluent.io/blog/how-choose-number-topics-partitions-kafka-cluster/): meça a vazão que um produtor consegue numa partição (*p*) e a que um consumidor consegue (*c*); para uma vazão-alvo *t*, use pelo menos o maior entre *t/p* e *t/c*. A parte que quase sempre decide é a segunda, porque o produtor escreve dezenas de MB/s numa partição e o consumidor faz trabalho de verdade com cada mensagem.
+
+Um exemplo hipotético, com o antifraude da introdução. No pico, 3.000 pedidos por segundo de 2 KB: 6 MB/s, folgado para uma partição só do lado do produtor. Mas cada pedido leva 40 ms de análise, num laço sequencial: um consumidor faz 25 por segundo. São 120 consumidores, portanto pelo menos 120 partições. O antifraude tinha 12, com teto perto de 300 por segundo, folgado para os 250 de sempre e dez vezes abaixo do pico. O incidente não foi o Kafka "não aguentar"; foi o desenho ter esse teto, e ninguém ter feito a conta.
+
+Duas observações. A conta também se resolve dentro do consumidor: com 8 linhas de execução por instância, paralelizando por chave, 15 instâncias e 15 partições fazem o mesmo trabalho. E Jun Rao recomenda superparticionar para a vazão de um ou dois anos à frente, porque aumentar partições depois quebra a ordem por chave: em vez de 120, talvez 240.
+
+Partição demais também custa: arquivos abertos, recuperação mais lenta quando um broker cai, latência de replicação e memória do produtor, que guarda um lote por partição. Com KRaft, o controlador deixou de ser o limite, mas o resto continua. O número para começar vem do seu fornecedor: o MSK recomenda até [1.000 partições por broker `kafka.m7g.large`, contando réplicas](https://docs.aws.amazon.com/msk/latest/developerguide/bestpractices.html). Com três brokers e fator 3, são **cerca de 1.000 partições no cluster inteiro**. As 240 do antifraude cabem; vinte times superparticionando "por garantia" no mesmo cluster pequeno, não.
+
+### Lote e compressão no produtor
+
+O produtor junta mensagens da mesma partição em lotes (`batch.size`, 16 KB por padrão) e espera `linger.ms` para enchê-los. Esse padrão era 0 até a 3.9 e passou a 5 ms na 4.0 ([KIP-1030](https://cwiki.apache.org/confluence/display/KAFKA/KIP-1030%3A+Change+constraints+and+default+values+for+various+configurations)), porque o 0 inundava o broker de pedidos pequenos sob volume: quem atualizou o cliente ganhou 5 ms de espera sem pedir. A compressão (`compression.type`, `none` por padrão; `lz4` e `zstd` são as escolhas comuns) é aplicada ao lote, fica comprimida no log e chega assim ao consumidor, então economiza a rede do produtor, o disco de cada réplica e a rede de cada grupo. Quanto, depende do seu dado: meça com o `kafka-producer-perf-test`, não com o número de outra pessoa.
+
+### Do lado do consumidor: a conta que dispara rebalanceamentos
+
+Uma conta de duas linhas evita um dos incidentes mais comuns. O consumidor recebe até `max.poll.records` mensagens por `poll` (500 por padrão) e precisa chamar `poll` de novo em menos de `max.poll.interval.ms` (5 minutos), senão é dado como morto e o grupo rebalanceia. Se cada mensagem leva 1 segundo (uma chamada lenta a outro serviço, por exemplo), 500 mensagens levam 500 segundos, mais que os 300 permitidos. O consumidor sai do grupo no meio do lote (o efeito que os artigos sobre [semânticas de entrega](/blog/semanticas-de-entrega/) e [ordenação](/blog/ordenacao-particoes-e-chave/) já descreveram), as partições vão para outro, que pega o mesmo lote, demora o mesmo tempo e sai também. O grupo entra num ciclo de rebalanceamento e reprocessamento, e o rastro no log é pouco: um commit que falha com `CommitFailedException`, que o Javadoc associa a um rebalanceamento concluído antes do commit, fácil de confundir com problema de rede. A regra: `max.poll.records` vezes o pior tempo plausível por mensagem, com folga, abaixo de `max.poll.interval.ms`. Quase sempre a correção certa é baixar `max.poll.records`, não subir o intervalo, que também é o tempo que o grupo leva para perceber um consumidor travado.
+
+## Quando usar e quando evitar
+
+**Use Kafka** quando vários consumidores independentes leem os mesmos fatos em volume alto, quando reprocessar o passado é rotina e não exceção, quando a ordem por chave importa em alta vazão, ou quando o ecossistema é o motivo: Kafka Connect e Debezium, ferramentas que leem o log do banco e publicam cada alteração como evento (o [artigo sobre outbox e CDC](/blog/outbox-e-cdc/)), Kafka Streams ou Flink para processamento de fluxo. Nesses casos, o log guardado uma vez e lido N vezes é a forma mais barata de servir a todos.
+
+**Evite Kafka** quando o que você tem é uma fila de tarefas com um ou dois consumidores e nenhum replay; quando o trabalho por mensagem é lento e desigual, o pior caso para a partição que segura tudo atrás da mensagem lenta; quando ninguém no time entende ISR, rebalanceamento e lag; e quando um cluster de três brokers seria o maior item da conta.
+
+## Como falha em produção
+
+A maior parte das falhas já apareceu no texto; aqui ficam o sintoma e o alarme de cada uma.
+
+- **Autoescalonamento contra o teto de partições:** pods novos com CPU baixa e lag que não cai. Escale pelo lag, com máximo igual ao número de partições.
+- **Rebalanceamento eager por padrão:** picos de lag em todas as partições a cada deploy ou mudança de escala.
+- **O ciclo de `max.poll.interval.ms`:** rebalanceamentos em sequência, duplicatas, lag parado e `CommitFailedException` no log.
+- **Automação de saúde que dispara rebalanceamentos:** reinícios em cascata depois de cada mudança no grupo, como no caso da Cloudflare.
+- **`acks=all` com `min.insync.replicas=1`:** para o usuário, nada até a conciliação. Para quem opera, `UnderReplicatedPartitions` e `UnderMinIsrPartitionCount` acima de zero e `IsrShrinksPerSec` subindo fora de manutenção; a [documentação de monitoração](https://kafka.apache.org/44/operations/monitoring/) dá zero como valor normal das três, e quase ninguém as alarma.
+- **Replay que derruba a latência dos outros:** latência de leitura subindo em todos os grupos durante o reprocessamento de um só.
+- **Offset que expira ou aponta para o vazio:** grupo parado mais de 7 dias ou consumidor parado mais que a retenção, detalhados no [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/).
+
+Dois casos merecem mais que uma linha. **Fator de replicação 2** parece meio caminho entre 1 e 3 e é o pior dos dois: com `min.insync.replicas=2`, qualquer manutenção para as escritas; com 1, uma queda durante a manutenção perde dados. E **partições e grupos demais**: tópicos criados com o padrão de outro time, grupos de teste esquecidos, superparticionamento "por garantia". A LinkedIn, que em 2019 operava [mais de 100 clusters, 4.000 brokers, 7 milhões de partições e 7 trilhões de mensagens por dia](https://www.linkedin.com/blog/engineering/open-source/apache-kafka-trillion-messages), contou que, em clusters com mais de 140 brokers e cerca de um milhão de réplicas, controladores lentos ou sem memória podiam causar falhas em cascata. Era a era do ZooKeeper, e você provavelmente não tem um milhão de réplicas; a lição que vale para qualquer tamanho é que o custo de cada partição é pequeno e multiplicado por tudo.
+
+## Do tamanho do seu problema
+
+Para comparar com os números dos artigos anteriores da série, o mesmo cenário hipotético do [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/): 100 mensagens por segundo de 2 KB em média, dois grupos consumidores, 7 dias de retenção. São cerca de 518 GB por mês e 17,3 GB por dia. Preços públicos de dezembro de 2026; servem como ordem de grandeza, não como orçamento.
+
+**O mais simples, que não é Kafka.** Uma fila SQS sai por US$ 124 a 310 por mês nesse volume; SNS com duas filas, entre US$ 463 e 835; o Kinesis sob demanda, perto de US$ 112. As contas estão nos artigos sobre [fila, tópico e log](/blog/fila-topico-e-log/) e [SQS, SNS e EventBridge](/blog/sqs-sns-e-eventbridge/), e nenhuma delas exige alguém que entenda rebalanceamento.
+
+**Kafka gerenciado com servidor: MSK provisionado.** Perto de **US$ 485 por mês** com três `kafka.m7g.large` e sete dias de disco com três réplicas, conta feita no [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/) com a [tabela do MSK](https://aws.amazon.com/msk/pricing/). Os controladores KRaft estão incluídos e a replicação entre brokers não é cobrada; some o tráfego dos clientes que cruza zona, entre US$ 10 e 20 nesse volume. Esse cluster comporta cerca de 1.000 partições e tem folga enorme para 200 KB/s.
+
+**Kafka "sem servidor" da AWS: MSK Serverless.** Na mesma página de preços, com o exemplo do leste dos EUA (Ohio): US$ 0,75 por hora de cluster, US$ 0,0015 por hora de partição, US$ 0,10 por GB de entrada, US$ 0,05 por GB de saída e US$ 0,10 por GB-mês guardado. Com 12 partições: US$ 547,50 de cluster, US$ 13 de partições, US$ 52 de entrada, US$ 52 de saída para os dois grupos e uns US$ 12 de armazenamento, cerca de **US$ 675 por mês**. Nesse volume, o "sem servidor" sai mais caro que o provisionado, porque a hora de cluster sozinha passa do preço dos três brokers. Ele compra não dimensionar brokers nem disco, não economia em volume baixo.
+
+**Kafka gerenciado fora da AWS: Confluent Cloud.** O tier Basic tem o [primeiro eCKU (a unidade de capacidade deles) grátis](https://www.confluent.io/confluent-cloud/pricing/), cobra US$ 0,05 por GB de entrada e de saída e US$ 0,08 por GB-mês guardado; a página não fixa a região e avisa que o preço varia. No cenário: US$ 26 de entrada, US$ 52 de saída e uns US$ 10 de armazenamento, perto de **US$ 90 por mês**. Os limites do Basic cabem com folga (5 MB/s de entrada e 30 partições por eCKU), mas o SLA (o compromisso de disponibilidade) é de [99,5%](https://docs.confluent.io/cloud/current/clusters/cluster-types.html); o Standard, com 99,9%, começa perto de US$ 385 por mês.
+
+**Compatível com Kafka, sobre object storage: WarpStream.** Comprado pela Confluent [em 2024](https://techcrunch.com/2024/09/09/confluent-acquires-streaming-data-startup-warpstream/), roda agentes sem estado na sua conta de nuvem, gravando direto no S3. A [tabela de preços](https://www.warpstream.com/pricing) cobra taxa de cluster por tier (US$ 100, 500 ou 1.500 por mês) e US$ 0,01 por GiB escrito e por GiB-mês guardado nas primeiras faixas; máquinas e requisições ao S3 ficam na sua fatura. A troca é latência: ponta a ponta mediana de cerca de 500 ms no perfil padrão. O Redpanda, outra alternativa compatível, não publica preço por unidade. Essas opções fazem sentido em volume alto, onde o tráfego entre zonas domina.
+
+**Autogerenciado.** Três `m7g.large` no EC2 custam perto de US$ 179 por mês (US$ 0,0816 por hora na lista de preços pública da AWS de 11 de dezembro de 2026, Norte da Virgínia), mais três controladores pequenos, discos e a replicação entre zonas, que aqui é sua (uns US$ 21 por mês no cenário). Mais barato que o MSK na fatura; a conta que fecha é a de pessoas: upgrades, redistribuição de partições entre brokers, troca de disco, alarmes de ISR. Poucos dias de um engenheiro por mês já apagam a diferença.
+
+**A conta que muda tudo em escala: tráfego entre zonas.** Suba o cenário para 100 MB/s, cerca de 259 mil GB por mês. Autogerenciado com três réplicas em três zonas, cada byte é copiado duas vezes entre zonas: 518 mil GB a US$ 0,02 (US$ 0,01 de cada lado) dão perto de **US$ 10.400 por mês só de replicação**. No MSK essa linha não existe, mas os clientes continuam pagando: com produtores e consumidores espalhados pelas três zonas, dois terços do tráfego de cada um cruzam zona, cerca de 173 mil GB por mês para a produção e outro tanto para cada grupo consumidor, entre US$ 1.700 e US$ 3.500 por mês para cada um, conforme a cobrança incida num lado ou nos dois. É aí que ler da réplica da própria zona (KIP-392) e os produtos sobre object storage passam a pagar a latência que cobram.
+
+**Os sinais de troca:**
+
+- **Da fila (SQS, RabbitMQ) para o Kafka:** o terceiro ou quarto consumidor independente do mesmo fluxo (o [artigo sobre SQS](/blog/sqs-sns-e-eventbridge/) calculou o empate de custo com SNS e filas perto de 75 eventos por segundo de 2 KB, com três consumidores); reprocessar semanas virou rotina; ordem por chave em alta vazão; ou o ecossistema (CDC, processamento de fluxo) passou a ser o motivo.
+- **Do Basic ou do Serverless para o provisionado:** o SLA importa, ou a vazão sustentada faz o preço por GB passar do preço fixo de brokers.
+- **Do provisionado para o object storage:** o tráfego entre zonas virou a maior linha da conta e o seu caso tolera centenas de milissegundos.
+- **E o sinal para descer:** ninguém relê o passado, o tópico tem um grupo só e o lag nunca passa de segundos. Você está pagando um log para ter uma fila.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho que tem Kafka, eu faria cinco perguntas, e esperaria um número escrito ao lado de cada resposta.
+
+**Quem precisa ter gravado antes do "sim"?** Fator de replicação, `acks` e `min.insync.replicas`, por tópico, e quem pode mudá-los. Se a resposta é "o padrão", o piso é 1 e a durabilidade é acaso. Para o que não pode se perder, 3, `all` e 2, e um teste que derruba um broker e prova que nada confirmado sumiu.
+
+**Quantas partições, para qual vazão, daqui a quanto tempo?** A conta *t/c* com o tempo de processamento medido, não estimado, e o teto que ela impõe ao autoescalonamento. Se o número é muito maior que o cluster comporta, a resposta é paralelizar dentro do consumidor, não comprar brokers.
+
+**Quando o offset anda?** Commit automático, síncrono, assíncrono, no `onPartitionsRevoked`, ou no banco junto com o efeito. Cada um é uma semântica de entrega diferente, e o time precisa saber qual escolheu. "Não mexemos nisso" é uma resposta, e ela quer dizer commit automático a cada 5 segundos.
+
+**O que acontece num deploy?** Qual protocolo de rebalanceamento o grupo usa de fato (não o que alguém acha que usa: o padrão é eager), se há membros estáticos e com qual sessão, e o que `max.poll.records` vezes o pior tempo por mensagem dá contra `max.poll.interval.ms`. Um deploy é o rebalanceamento mais previsível que existe; ele não deveria aparecer no gráfico de lag.
+
+**Quem opera isto às três da manhã?** Esta é a pergunta que mais pesa e a que menos aparece nos documentos de arquitetura. Um cluster de três brokers é um piso fixo de dinheiro e, pior, de atenção: só se paga quando o volume justifica ter gente que entenda ISR e rebalanceamento, como a seção de custos mostrou. O staff é quem pergunta se a organização está pronta para pagar a operação, não só se a tecnologia aguenta.
+
+Se as cinco respostas estão escritas, o Kafka é uma ferramenta excelente e previsível. Se não estão, ele vai responder por você, com os padrões de fábrica, no pior dia do ano.
+
+A parte 2 continua de onde esta para: retenção, compactação e share groups.
+
+## Para aprofundar
+
+- [Design](https://kafka.apache.org/42/design/design/), Apache Kafka. Persistência, page cache, replicação com ISR e a troca entre disponibilidade e consistência, na fonte.
+- [Consumer Rebalance Protocol](https://kafka.apache.org/44/operations/consumer-rebalance-protocol/) e [Eligible Leader Replicas](https://kafka.apache.org/44/operations/eligible-leader-replicas/), Apache Kafka 4.4. O protocolo novo de grupos, a migração e os limites; e o refinamento da eleição de líder.
+- [Introducing KIP-848](https://www.confluent.io/blog/kip-848-consumer-rebalance-protocol/), Confluent, 2025. A comparação entre eager, cooperativo e o protocolo novo numa tabela.
+- [Call me maybe: Kafka](https://aphyr.com/posts/293-call-me-maybe-kafka), Kyle Kingsbury, 2013. Como o ISR que encolhe perde escritas confirmadas, e por que existe `min.insync.replicas`.
+- [How to choose the number of topics/partitions in a Kafka cluster?](https://www.confluent.io/blog/how-choose-number-topics-partitions-kafka-cluster/), Jun Rao, 2015. A fórmula de partições e os custos de ter demais; os números são da era ZooKeeper.
+- [Best practices for Standard brokers](https://docs.aws.amazon.com/msk/latest/developerguide/bestpractices.html), Amazon MSK. Partições por broker, replicação, CPU e disco, com números.
+- [Intelligent, automatic restarts for unhealthy Kafka consumers](https://blog.cloudflare.com/intelligent-automatic-restarts-for-unhealthy-kafka-consumers/), Cloudflare, 2023. Saúde de consumidor pelo offset e o rebalanceamento em cascata que veio junto.
+- [Enabling Seamless Kafka Async Queuing with Consumer Proxy](https://www.uber.com/blog/kafka-async-queuing-with-consumer-proxy/), Uber, 2021. O teto de partições e as tempestades de rebalanceamento em escala.

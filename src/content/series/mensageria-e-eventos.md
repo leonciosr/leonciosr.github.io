@@ -50,6 +50,7 @@ items:
   - title: 'Kafka, parte 1: o log e os consumer groups'
     level: S+
     summary: Partições, offsets, rebalanceamento e por que o Kafka não é uma fila.
+    slug: kafka-parte-1-log-e-consumer-groups
   - title: 'Kafka, parte 2: retenção, compactação e share groups'
     level: S+
     summary: Guardar para reprocessar, tópicos compactados e o Kafka virando fila.
