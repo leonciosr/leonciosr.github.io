@@ -38,6 +38,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - Roteiro da série Mensageria: sai o item "Redis como fila", já coberto por "Filas no Redis" na série Redis.
 - `ui/StepDiagram`: título de passo que já termina em pontuação (ex.: pergunta) não ganha ponto extra.
 - "Síncrono ou assíncrono" e "A bazuca e o carro básico": ressalva de que o Solid Queue, por padrão, fica num banco separado (sem o mesmo `COMMIT` do dado), com link para "Fila no Postgres".
+- "A bazuca e o carro básico": situação do Kong aberto atualizada (ramo 3.9, correções até a 3.9.5); o artigo da série sobre gateway passa a se chamar "API Gateway: quando vale a pena", com o Kong como um exemplo entre vários.
 - `ui/StepDiagram`: elemento só com `data-to` passa a valer do passo 1 até o passo indicado (antes nunca sumia).
 - `ui/StepDiagram`: ao avançar ou voltar, o leitor de tela ouve o número e o texto do passo (antes só o contador era anunciado).
 - `ui/StepDiagram`: sem JavaScript, o desenho mostra só o estado final (grupos com `data-to` somem), em vez de sobrepor todos os passos.
