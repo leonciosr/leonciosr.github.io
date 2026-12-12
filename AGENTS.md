@@ -16,7 +16,7 @@ Node ≥ 22.
 
 - `src/content/blog/` e `src/content/series/`: um `.md`/`.mdx` por item. O nome do arquivo vira a URL (`/blog/<nome>/`, `/series/<nome>/`). Schema em `src/content.config.ts`.
 - `src/pages/`: rotas. `src/layouts/Base.astro`: layout único (tema, View Transitions, scripts globais).
-- `src/components/`: composições do site (Header, Footer, Hero, PostCard, ProjectCard). `src/lib/content.ts`: consultas, tags, tempo de leitura, datas. `src/lib/related.ts`: posts relacionados (testado). `src/lib/series.ts`: roteiro, progresso e navegação das séries (testado). `src/lib/nav.ts`: menu ("Séries" só aparece se existir série visível).
+- `src/components/`: composições do site (cabeçalho, rodapé, hero e cartões; veja a pasta) e `src/components/sim/`: simuladores interativos de artigos. `src/lib/content.ts`: consultas, tags, tempo de leitura, datas. `src/lib/related.ts`: posts relacionados (testado). `src/lib/series.ts`: roteiro, progresso e navegação das séries (testado). `src/lib/nav.ts`: menu ("Séries" só aparece se existir série visível).
 - `src/data/site.ts`: nome, menu e redes sociais.
 - `docs/`: `plano-editorial.md` (séries e artigos, com status) e `curadoria/` (dossiês de estudo com fontes verificadas e análise crítica). Não são publicados. Todo artigo novo parte de um dossiê; fontes levam selo Lido, Abstract ou Não lido.
 
