@@ -46,6 +46,7 @@ items:
   - title: 'Menos código, menos padrão: simplicidade, refatoração e dívida quando gerar é barato'
     level: S+
     summary: A IA empilha camadas e padrões de projeto que o problema não pede; gerar ficou barato, ler, manter e apagar continuam caros.
+    slug: menos-codigo-menos-padrao
   - title: 'Contexto apodrece: manutenção, conflito e precedência'
     level: S+
     summary: Arquivo completo contra arquivo atual, e regras que brigam entre si.
