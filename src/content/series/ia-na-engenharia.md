@@ -9,6 +9,7 @@ items:
   - title: 'Antes do prompt, o problema: o impacto que você gera e o que você recebe'
     level: S
     summary: Gerar ficou fácil; entender o que se resolve, quem sente a mudança e de quem ela depende continua sendo o trabalho.
+    slug: antes-do-prompt-o-problema
   - title: 'Contexto como produto: o que vai no AGENTS.md'
     level: S
     summary: Cada linha custa atenção em toda tarefa; só compensa o que o agente não descobre sozinho.
