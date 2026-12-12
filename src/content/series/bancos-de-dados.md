@@ -30,6 +30,7 @@ items:
   - title: 'Postgres com JSONB ou MongoDB, parte 1: o documento'
     level: S+
     summary: Modelagem, índices, validação de esquema e o custo de atualizar um documento.
+    slug: jsonb-ou-mongodb-parte-1
   - title: 'Postgres com JSONB ou MongoDB, parte 2: escala, operação e custo'
     level: Staff
     summary: Réplicas, sharding, transações, licença e a fatura de cada caminho.

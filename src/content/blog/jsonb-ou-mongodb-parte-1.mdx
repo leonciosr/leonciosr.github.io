@@ -1,0 +1,386 @@
+---
+title: 'Postgres com JSONB ou MongoDB, parte 1: o documento'
+description: 'Os dois guardam, indexam e validam documentos. A diferença que decide está em outro lugar: o que cada um reescreve quando um campo muda, o que o planejador sabe do que está lá dentro e onde o esquema mora. Modelagem, GIN e ESR, $jsonSchema e CHECK, TOAST e WiredTiger, com a conta de um pedido de 20 kB.'
+date: 2026-12-12
+tags: ['Bancos de Dados', 'Arquitetura', 'Performance']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético. Uma empresa de entregas vai reescrever o sistema de pedidos. Cada pedido tem cliente, endereço, de um a cinquenta itens e uma lista de eventos de rastreio que cresce durante a entrega: saiu do centro de distribuição, chegou ao bairro, tentativa de entrega, entregue. O aplicativo do cliente abre o pedido inteiro numa tela só. O painel da operação filtra por status, por cidade e por janela de entrega. Um pedido comum, já com o rastreio, ocupa uns 20 kB depois da compressão que o banco aplica (o JSON puro é maior).
+
+Na reunião, duas propostas. A primeira: "o pedido é um documento, a tela lê o documento inteiro, vamos de MongoDB". A segunda: "a gente já tem Postgres, o Postgres tem `jsonb`, põe o pedido numa coluna e pronto". As duas estão certas no que dizem e as duas esqueceram a mesma pergunta: **o que acontece no disco quando o status desse pedido muda pela quinta vez**, e o que acontece quando o painel filtra por um campo que mora dentro do documento.
+
+O primeiro artigo desta comparação, [SQL ou NoSQL: a pergunta errada](/blog/sql-ou-nosql-a-pergunta-errada/), já desmontou os rótulos ("MongoDB é sem esquema", "Postgres não guarda documento") e contou o caso do Guardian. Este vai um nível abaixo, no mecanismo. A tese:
+
+**Postgres com `jsonb` e MongoDB guardam, indexam e validam documentos bem; o que separa os dois é a unidade de escrita e o que o planejador enxerga. O Postgres reescreve a linha (e o valor do documento inteiro) a cada update e planeja às cegas dentro do JSON; o MongoDB guarda só a diferença no cache, em casos estreitos, e manda para o log de replicação (o oplog) uma entrada que descreve a mudança; junta as mudanças até o checkpoint (o momento em que o banco grava no arquivo as páginas alteradas) e escolhe o plano por tentativa. Por isso a decisão não é "documento ou tabela", e sim qual é a unidade que muda junto: documento do tamanho dessa unidade funciona nos dois, e documento grande que muda campo a campo dói nos dois, em moedas diferentes.**
+
+Este é o sétimo artigo da série "Bancos de Dados para Quem Decide". A parte 2 trata de escala, operação e custo: sharding, transação em produção, licença e a fatura de cada caminho. Aqui o assunto é o documento numa máquina só. A convenção da série vale aqui: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O que cada um chama de documento
+
+No **Postgres** há dois tipos. O `json` guarda uma cópia exata do texto e o reprocessa a cada uso; o `jsonb` guarda um formato binário já decomposto, um pouco mais lento para gravar e, segundo a [documentação](https://www.postgresql.org/docs/current/datatype-json.html), bem mais rápido para processar. O `jsonb` não preserva espaços, nem a ordem das chaves, nem chaves duplicadas (fica a última). A recomendação da própria documentação é usar `jsonb`, salvo necessidade muito específica, como um sistema legado que depende da ordem das chaves. Daqui em diante, "documento no Postgres" quer dizer uma coluna `jsonb`.
+
+O mesmo trecho da documentação traz duas frases que quase ninguém lê e que definem o assunto deste artigo. A primeira: qualquer update adquire um lock (uma trava) na linha inteira, então vale limitar o documento a um tamanho manejável para não fazer transações disputarem a mesma linha. A segunda: o ideal é que cada documento represente um dado atômico, que as regras do negócio não deixam dividir em pedaços que mudam de forma independente. Guarde essa segunda frase; ela volta no fim.
+
+No **MongoDB**, o documento é BSON (JSON binário com tipos a mais, como data e decimal), com [limite de 16 MiB e até 100 níveis de aninhamento](https://www.mongodb.com/docs/manual/reference/limits/). O motivo do limite, segundo o manual, é impedir que um documento sozinho ocupe memória ou banda demais; para arquivos maiores existe o GridFS (a API do MongoDB que guarda arquivos em pedaços). Um valor `jsonb` pode chegar a 1 GB, mas isso não é vantagem: um documento de 1 GB numa linha é uma linha de 1 GB travada a cada update.
+
+Uma diferença que pesa no resto do texto: no MongoDB, o documento é a unidade do banco. A coleção, os índices, a atomicidade e a replicação giram em torno dele. No Postgres, o documento é o valor de uma coluna numa linha, e a linha continua sendo a unidade: é ela que ganha versão nova no MVCC (o controle de concorrência por versões, explicado em [Por dentro: B-tree, LSM e o preço de cada escrita](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/)), é ela que trava, é ela que os índices apontam.
+
+## Modelar: embutir, referenciar e a coluna híbrida
+
+### No MongoDB, a pergunta é o que embutir
+
+O guia de modelagem do MongoDB tem uma [tabela de quando embutir e quando referenciar](https://www.mongodb.com/docs/manual/data-modeling/concepts/embedding-vs-references/) que é a melhor regra curta sobre o assunto, em qualquer banco. Embutir (o filho dentro do pai) quando a relação é de "contém", quando as partes são consultadas juntas, atualizadas juntas e arquivadas juntas. Referenciar (o filho em outra coleção, com o identificador do pai) quando o filho tem cardinalidade alta, quando ele cresce sem limite, quando é escrito em momentos diferentes numa carga de escrita pesada, ou quando existe sozinho, sem o pai.
+
+Aplique ao pedido. Os itens: contidos no pedido, lidos junto, quase nunca mudam depois da compra, quantidade limitada. Embutir. O endereço de entrega: uma cópia do endereço no momento da compra, que não deve mudar se o cliente editar o cadastro depois. Embutir, e aqui a duplicação é desejada, não um efeito colateral. O rastreio: cresce durante a entrega, é escrito em momentos diferentes, por outro sistema (o da transportadora), e numa entrega problemática pode ter centenas de eventos. Pela tabela do próprio MongoDB, é candidato a coleção separada, ou a um resumo embutido (os últimos cinco eventos) com o histórico completo em outra coleção. O cliente: existe sem o pedido. Referenciar, embutindo no máximo o nome para a tela.
+
+O mesmo guia diz que duplicar dado evita junção na leitura e que, se o dado duplicado muda com frequência, referenciar costuma ser melhor. É a troca central do modelo de documento: você paga a leitura rápida com a responsabilidade de manter as cópias, e o banco não faz isso por você.
+
+### No Postgres, a pergunta é o que vira coluna
+
+No Postgres a mesma análise produz um desenho diferente, porque a tabela relacional já resolve bem o que o MongoDB resolve embutindo. O desenho que eu defenderia para o pedido:
+
+```sql
+CREATE TABLE pedidos (
+  id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  cliente_id    bigint      NOT NULL REFERENCES clientes (id),
+  status        text        NOT NULL,
+  cidade        text        NOT NULL,
+  janela_inicio timestamptz NOT NULL,
+  criado_em     timestamptz NOT NULL DEFAULT now(),
+  entrega       jsonb       NOT NULL,  -- endereço e instruções, cópia do momento da compra
+  itens         jsonb       NOT NULL,  -- lidos sempre juntos, quase nunca mudam
+  extras        jsonb       NOT NULL DEFAULT '{}'  -- o que varia por tipo de produto
+);
+
+CREATE TABLE rastreio (
+  pedido_id bigint      NOT NULL REFERENCES pedidos (id),
+  ocorrido  timestamptz NOT NULL,
+  evento    text        NOT NULL,
+  detalhe   jsonb,
+  PRIMARY KEY (pedido_id, ocorrido, evento)
+);
+```
+
+A regra por trás: **coluna para o que toda linha tem, o que é filtrado sempre e o que muda com frequência; `jsonb` para o que é lido junto, muda pouco e varia de forma; tabela à parte para o que cresce sem limite.** É o meio-termo que [Postgres para quase tudo](/blog/postgres-para-quase-tudo/) usou nos atributos de anúncio, aplicado a um agregado inteiro. O status é a peça que decide: ele muda cinco vezes na vida do pedido e é o filtro mais comum do painel. Dentro do documento, cada mudança dele reescreve o documento inteiro, e cada filtro por ele vira uma aposta do planejador. As próximas seções mostram as duas contas.
+
+### "Põe tudo no documento" tem uma versão razoável
+
+Seria desonesto parar aqui. O desenho "uma coluna `jsonb` com o pedido inteiro" funciona quando o documento é pequeno, muda inteiro de uma vez (a aplicação grava o pedido completo, não um campo) e não é filtrado por dentro em consulta quente. Um cadastro de configuração por cliente, um retrato de um formulário enviado, a resposta de uma API externa guardada para auditoria: nesses casos, o documento inteiro é de fato o "dado atômico" da documentação, e a coluna única é o desenho certo. O erro é usar o mesmo desenho para um agregado que muda campo a campo e é consultado por dentro.
+
+## Índices dentro do documento
+
+### Postgres: GIN para "o que contém", B-tree de expressão para "este campo"
+
+O Postgres indexa dentro do `jsonb` de dois jeitos, e confundi-los é a origem de muito índice inútil.
+
+O **GIN** (índice invertido: para cada chave ou valor, a lista de linhas que o contêm) atende perguntas de contenção e de existência sobre o documento inteiro. Ele tem duas classes de operadores, com diferenças que a [documentação](https://www.postgresql.org/docs/current/datatype-json.html) descreve assim:
+
+| | `jsonb_ops` (padrão) | `jsonb_path_ops` |
+|---|---|---|
+| O que indexa | Um item para cada chave e cada valor | Um hash do caminho inteiro até cada valor |
+| Operadores | `?`, `?\|`, `?&` (existência de chave), `@>` (contenção), `@?` e `@@` (jsonpath) | Só `@>`, `@?` e `@@` |
+| Tamanho | Maior | Em geral bem menor, e mais seletivo quando as chaves se repetem muito |
+| Ponto cego | Chave muito comum gera lista enorme | Não acha estruturas sem valor, como `{"a": {}}`, sem varrer o índice inteiro |
+
+Na prática, para documento de negócio consultado por contenção (`extras @> '{"refrigerado": true}'`), o `jsonb_path_ops` costuma ser a escolha. Dois detalhes que pegam: o operador `?` só olha o nível de cima do documento (perguntar se existe a chave `bar` em `{"foo": {"bar": 1}}` responde falso), e o GIN só é usado se o operador for aplicado à coluna indexada. Uma consulta `WHERE extras -> 'tags' ? 'fragil'` não usa um GIN em `extras`, porque o operador está aplicado a `extras -> 'tags'`, e não a `extras`.
+
+O **índice de expressão** com B-tree atende "este campo, com igualdade, faixa ou ordem":
+
+```sql
+CREATE INDEX pedidos_extras_lote_idx ON pedidos ((extras ->> 'lote'));
+
+SELECT id FROM pedidos WHERE extras ->> 'lote' = 'L-2026-1187';
+```
+
+A documentação diz que índices de expressão dirigidos tendem a ser menores e mais rápidos de buscar que um GIN no documento inteiro. O preço é a rigidez: a consulta precisa repetir a expressão exatamente como está no índice, com o mesmo operador (`->>` devolve texto, `->` devolve `jsonb`, e um índice em um não serve para o outro).
+
+A terceira opção é a **coluna gerada**, uma coluna calculada pelo banco a partir de outra. Desde o Postgres 18, segundo as [notas da versão](https://www.postgresql.org/docs/release/18.0/), a [coluna gerada](https://www.postgresql.org/docs/current/ddl-generated-columns.html) é virtual por padrão (calculada na leitura, sem ocupar espaço); a `STORED` é calculada na escrita e ocupa espaço como uma coluna normal. Para indexar, a `STORED` é a que se comporta como coluna (no 19, a virtual também aceita `CREATE STATISTICS`):
+
+```sql
+ALTER TABLE pedidos
+  ADD COLUMN lote text GENERATED ALWAYS AS (extras ->> 'lote') STORED;
+CREATE INDEX pedidos_lote_idx ON pedidos (lote);
+```
+
+O ganho sobre o índice de expressão é de legibilidade (a consulta escreve `WHERE lote = ...`, o ORM enxerga um campo, a expressão mora num lugar só) e, pela regra do HOT que aparece na seção do update, também de escrita. O índice de expressão em `(extras ->> 'lote')` faz a coluna `extras` inteira contar como indexada, e qualquer update que mude `extras` perde o HOT. Com a coluna gerada, quem está no índice é `lote`; um update que muda outro campo de `extras` sem mexer em `lote` continua elegível ao HOT. Isso é uma inferência pela regra da documentação, que não fala de coluna gerada; confira na sua tabela com `n_tup_hot_upd` antes de contar com ela. O preço: segundo a [documentação do `ALTER TABLE`](https://www.postgresql.org/docs/current/sql-altertable.html), acrescentar uma coluna gerada `STORED` reescreve a tabela inteira e os seus índices (a virtual não reescreve), então numa tabela grande isso é uma operação planejada.
+
+Os detalhes de custo do GIN na escrita (a lista pendente do `fastupdate`, a inserção ocasional bem mais lenta) estão em [Índices de verdade e o plano de execução](/blog/indices-e-o-plano-de-execucao/). O que importa aqui é outra coisa, e aparece na seção do update: qualquer índice sobre a coluna `jsonb` (GIN ou de expressão) faz todo update dessa coluna perder o HOT (a coluna gerada, acima, é a saída para o campo que precisa de índice).
+
+### MongoDB: índice no caminho, ESR e o multikey
+
+No MongoDB, indexar um campo aninhado é o caso comum, não uma técnica: `createIndex({ "entrega.cidade": 1, status: 1 })` funciona como um índice em colunas. Três regras do manual fazem a diferença entre um índice bom e um que só ocupa memória.
+
+A primeira é a [regra ESR](https://www.mongodb.com/docs/manual/tutorial/equality-sort-range-guideline/) (*Equality, Sort, Range*: igualdade, ordenação, faixa) para índices compostos. Campos com igualdade primeiro; depois os de ordenação, para evitar ordenar em memória; por último os de faixa. Se a faixa for muito seletiva, o manual admite inverter (ERS), aceitando a ordenação em memória para ler menos. E um detalhe que engana: `$ne`, `$nin` e `$regex` contam como faixa, não como igualdade. Para o painel ("pedidos em aberto desta cidade, ordenados pela janela, nas próximas 4 horas"), o índice seria `{ "entrega.cidade": 1, status: 1, janela_inicio: 1 }`, com cidade e status por igualdade e a janela servindo à ordenação e à faixa ao mesmo tempo. A regra é a mesma que vale para a B-tree composta do Postgres; o MongoDB só a escreveu com nome.
+
+A segunda é o [índice multikey](https://www.mongodb.com/docs/manual/core/indexes/index-types/index-multikey/): indexar um campo que é array cria uma entrada por valor distinto do array, todas apontando para o mesmo documento. É o que deixa buscar pedidos por SKU de item sem tabela à parte. O limite: num índice composto, cada documento pode ter no máximo um dos campos indexados como array. E o custo: um pedido com cinquenta itens gera cinquenta entradas nesse índice, a cada inserção.
+
+A terceira é um aviso sobre o [índice curinga](https://www.mongodb.com/docs/manual/core/indexes/index-types/index-wildcard/) (*wildcard*, `{ "$**": 1 }`), que indexa todos os campos. O manual é direto: use só quando os nomes dos campos forem desconhecidos ou mudarem, porque ele não tem o desempenho de um índice dirigido, e, se a coleção tem nomes de campo arbitrários, considere remodelar para nomes consistentes. Ele é o equivalente do GIN `jsonb_ops` sobre o documento inteiro: resolve a consulta que você não previu e cobra de todas as escritas.
+
+### A comparação que interessa
+
+Lado a lado, os dois indexam o que importa. A diferença está no padrão: no MongoDB, índice em campo aninhado é a ferramenta principal e o curinga é a exceção; no Postgres, muita gente começa pelo GIN no documento inteiro, porque é uma linha de SQL, quando a consulta quente pedia uma B-tree de expressão ou uma coluna. Se o painel filtra por três campos fixos, o GIN no documento inteiro é o índice errado nos dois bancos.
+
+## O que o planejador sabe do documento
+
+Ter o índice não basta; o banco precisa escolher usá-lo. Aqui os dois falham de jeitos opostos.
+
+O **Postgres** escolhe o plano por custo estimado, e a estimativa vem das estatísticas que o `ANALYZE` coleta por coluna. Dentro de um `jsonb` não há estatística por chave: para um filtro como `extras @> '{"refrigerado": true}'`, o planejador usa uma seletividade fixa. A Heap mediu o tamanho do estrago em 2016 ([o relato](https://www.heap.io/blog/when-to-avoid-jsonb-in-a-postgresql-schema) está resumido em [SQL ou NoSQL](/blog/sql-ou-nosql-a-pergunta-errada/)): com três filtros dentro do JSON, o planejador estimou cerca de uma linha, havia umas 125 mil, e a consulta levou 584 segundos contra uns 300 milissegundos com os mesmos campos em colunas. O Postgres 19, lançado em novembro de 2026, não mudou isso: as [notas da versão](https://www.postgresql.org/docs/19/release-19.html) trazem novidades de jsonpath e de estatística estendida, nenhuma de estatística por chave de `jsonb`.
+
+Há três saídas, da mais barata para a mais estrutural:
+
+- **Estatística na expressão, sem índice.** O [`CREATE STATISTICS`](https://www.postgresql.org/docs/current/sql-createstatistics.html) aceita uma expressão e coleta estatística dela, com benefício parecido ao de um índice de expressão e sem o custo de manter índice. `CREATE STATISTICS pedidos_lote_st ON (extras ->> 'lote') FROM pedidos;` seguido de `ANALYZE` dá ao planejador a distribuição de `lote`. Só vale para consultas que usam exatamente essa expressão.
+- **Índice de expressão.** Além de servir à busca, o índice de expressão também ganha estatística no `ANALYZE`.
+- **Coluna de verdade (ou gerada).** Estatística própria, histograma, valores mais comuns, e a consulta fica legível. Para campo filtrado em quase toda consulta, é a resposta.
+
+O **MongoDB** não depende de estatística da mesma forma. O planejador clássico, segundo o [manual](https://www.mongodb.com/docs/manual/core/query-plans/), roda os planos candidatos por um período curto de teste e escolhe o que devolveu mais resultados com menos trabalho; o vencedor vai para um cache, associado à "forma" da consulta (os campos e operadores, sem os valores). Desde a 8.3, há um ranqueador por custo como reserva, que o próprio manual diz ser acionado para uma pequena parte das consultas.
+
+A corrida resolve o problema do Postgres (não há aposta cega: o plano é testado nos dados reais) e cria outro: o plano vencedor foi testado com os valores da primeira consulta daquela forma. Se o painel pergunta por uma cidade pequena e depois por São Paulo, a mesma forma reutiliza o plano escolhido para a cidade pequena até o cache perceber que o desempenho piorou. É o mesmo tipo de problema do *plan cache* de outros bancos, e se investiga comparando duas coisas: o estágio `$planCacheStats` mostra o plano em uso para aquela forma, e o `explain` mostra o que o banco escolheria agora, porque, segundo o manual, ele ignora o cache. A diferença entre os dois é o sinal.
+
+Resumo da seção, que vale para a reunião: **no Postgres, campo filtrado sempre não pode morar só dentro do `jsonb`; no MongoDB, consulta cuja seletividade varia muito com o valor merece um olhar no plano em cache.**
+
+## Onde o esquema mora
+
+"MongoDB é sem esquema" está errado há anos, como [SQL ou NoSQL](/blog/sql-ou-nosql-a-pergunta-errada/) já mostrou. O que vale a pena saber é como cada um valida e quais botões deixam o dado inválido passar.
+
+No **MongoDB**, a coleção recebe um validador `$jsonSchema`. Dois parâmetros decidem quão sério ele é. O [nível de validação](https://www.mongodb.com/docs/manual/core/schema-validation/specify-validation-level/): `strict` (o padrão) valida toda inserção e todo update; `moderate` valida inserções e updates de documentos que já eram válidos, e deixa os antigos inválidos em paz; e `constraint`, novo na 9.0, garante que todo documento da coleção satisfaz a regra, varrendo os existentes ao ser ligado e proibindo o *bypass* (a opção de pular a validação numa operação). O `constraint` exige a ação `error` ou `errorAndLog`, congela o validador (para mudá-lo, rebaixe para `strict`, altere e suba de novo) e se liga em duas etapas, com um `collMod` de preparação. A [ação de validação](https://www.mongodb.com/docs/manual/core/schema-validation/handle-invalid-documents/): `error` (o padrão) rejeita; `warn` deixa passar e registra no log; `errorAndLog`, desde a 8.1, rejeita e registra.
+
+Um detalhe que pega: ao ligar ou endurecer o validador com `strict`, o MongoDB não confere retroativamente os documentos que já estão lá. Eles só falham quando alguém tenta atualizá-los. Antes da 9.0, um esquema no banco garantia o futuro, não o passado; com `constraint`, passou a garantir os dois, ao preço de uma varredura na hora de ligar.
+
+```js
+db.runCommand({
+  collMod: "pedidos",
+  validator: { $jsonSchema: {
+    bsonType: "object",
+    required: ["cliente_id", "status", "itens"],
+    properties: {
+      status: { enum: ["criado", "pago", "separado", "enviado", "entregue", "cancelado"] },
+      itens:  { bsonType: "array", minItems: 1, maxItems: 200 }
+    }
+  }},
+  validationLevel: "strict",
+  validationAction: "error"
+})
+```
+
+Repare no `maxItems`: é a forma de transformar "o array não cresce sem limite" de intenção em regra.
+
+No **Postgres**, o que é coluna já tem tipo, `NOT NULL`, `REFERENCES` e `CHECK`. Para o que mora no `jsonb`, há duas camadas. A primeira, sem extensão nenhuma, é `CHECK` com funções de `jsonb`:
+
+```sql
+ALTER TABLE pedidos ADD CONSTRAINT itens_validos CHECK (
+  jsonb_typeof(itens) = 'array'
+  AND jsonb_array_length(itens) BETWEEN 1 AND 200
+);
+
+ALTER TABLE pedidos ADD CONSTRAINT entrega_tem_cep CHECK (
+  entrega ? 'cep' AND jsonb_typeof(entrega -> 'cep') = 'string'
+);
+```
+
+Funciona em qualquer Postgres gerenciado e cobre as regras que importam. Fica verboso para um esquema grande. A segunda camada é validar contra um JSON Schema completo com a extensão [`pg_jsonschema`](https://github.com/supabase/pg_jsonschema), da Supabase, que expõe `jsonb_matches_schema(schema, documento)` para usar dentro de um `CHECK`. O cuidado é a disponibilidade: ela vem na Supabase, mas não aparece na [lista de extensões do Amazon RDS for PostgreSQL](https://docs.aws.amazon.com/AmazonRDS/latest/PostgreSQLReleaseNotes/postgresql-extensions.html) para as versões 16 a 19. Escolher a extensão é escolher onde o banco pode rodar.
+
+Uma diferença de comportamento que vale registrar: ao criar um `CHECK` normal, o Postgres confere todas as linhas existentes (ou, com `NOT VALID`, adia a checagem das antigas e valida depois com `VALIDATE CONSTRAINT`). É o mesmo dilema do `strict` contra o `constraint` do MongoDB, com nomes diferentes.
+
+A conclusão não é que um valida melhor que o outro; em 2026 os dois validam bem. É que **o esquema existe de qualquer jeito**. Se não estiver no banco, está espalhado pelo código de cada serviço que escreve na coleção, e um documento escrito por um script de correção às pressas não passa por esse código. Esquema no banco é o que protege do escritor que você não previu.
+
+## O custo de atualizar um campo
+
+Esta é a seção que muda decisões. Volte ao pedido de 20 kB. A transportadora avisa que ele saiu para entrega, e a aplicação muda um campo: `status` passa de `separado` para `enviado`. O que cada banco grava?
+
+<StepDiagram
+  caption="Mudar o status de um pedido de 20 kB guardado como documento: o Postgres grava uma versão nova da linha e do valor inteiro, e o WAL leva o valor inteiro; o MongoDB guarda só a diferença no cache e uma entrada pequena no oplog, mas reescreve a página inteira no checkpoint."
+  steps={[
+    { title: 'O pedido', text: 'O mesmo pedido de 20 kB (tamanho depois da compressão) nos dois bancos. No Postgres, a coluna jsonb passou do limite de cerca de 2 kB por linha e foi para o TOAST, uma tabela auxiliar onde o valor é guardado em pedaços; a linha guarda só um ponteiro. No MongoDB, o documento BSON mora numa página da árvore de dados do WiredTiger.' },
+    { title: 'A escrita', text: 'No Postgres, o UPDATE cria uma versão nova da linha e, como o valor do jsonb mudou, um valor TOAST novo e inteiro, de 20 kB, cujo conteúdo também vai inteiro para o WAL (o log de escrita do Postgres, onde toda mudança é gravada antes de chegar ao arquivo de dados). Se houver índice sobre a coluna jsonb, o update não é HOT e todos os índices da tabela ganham entrada nova. No MongoDB, o documento é alterado no cache; para documento grande com poucas mudanças, o cache guarda só a diferença. Num replica set, a coleção de dados não tem log próprio: o que vai para o journal é a entrada do oplog, pequena num $set simples.' },
+    { title: 'Depois', text: 'No Postgres, a versão velha da linha e os 20 kB do valor antigo viram lixo, que o VACUUM (a rotina que recolhe as versões mortas) precisa limpar. No MongoDB, o WiredTiger nunca sobrescreve um bloco: no checkpoint (quando as páginas alteradas vão para o arquivo), a cada 60 segundos, ou quando a página sai do cache, a página inteira, com o documento completo, é gravada num lugar novo do arquivo. Várias mudanças no mesmo documento dentro desse intervalo saem numa gravação só.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Duas colunas. À esquerda, o Postgres com jsonb: a linha do pedido aponta para um valor de 20 kB no TOAST. Ao mudar o status, surgem uma versão nova da linha, um valor TOAST novo de 20 kB e cerca de 20 kB no WAL; com índice na coluna jsonb, o update não é HOT e todos os índices ganham entrada; depois, a versão velha vira lixo para o VACUUM. À direita, o MongoDB com WiredTiger: o documento BSON de 20 kB numa página. Ao mudar o status, o cache guarda o documento e só a diferença, e o journal recebe só a entrada do oplog; os índices apontam para o RecordId, que não muda; depois, no checkpoint a cada 60 segundos, a página inteira é gravada num lugar novo, uma vez por intervalo e não uma vez por update.">
+    <defs>
+      <marker id="dg-arrow-jsonb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text" x="180" y="22" text-anchor="middle">Postgres (jsonb)</text>
+    <text class="dg-text" x="540" y="22" text-anchor="middle">MongoDB (WiredTiger)</text>
+    <path class="dg-line dg-line--dashed" d="M360 36 L360 372" />
+
+    <rect class="dg-box" x="40" y="44" width="280" height="36" rx="6" />
+    <text class="dg-text" x="180" y="67" text-anchor="middle">linha do pedido (heap)</text>
+    <rect class="dg-box" x="40" y="96" width="280" height="36" rx="6" />
+    <text class="dg-text" x="180" y="119" text-anchor="middle">valor jsonb no TOAST: 20 kB</text>
+
+    <rect class="dg-box" x="400" y="44" width="280" height="36" rx="6" />
+    <text class="dg-text" x="540" y="67" text-anchor="middle">documento BSON: 20 kB</text>
+    <rect class="dg-box" x="400" y="96" width="280" height="36" rx="6" />
+    <text class="dg-text" x="540" y="119" text-anchor="middle">página da árvore no disco</text>
+
+    <g data-from="2">
+      <path class="dg-line" d="M180 132 L180 156" marker-end="url(#dg-arrow-jsonb)" />
+      <rect class="dg-box dg-box--solid" x="40" y="160" width="280" height="32" rx="6" />
+      <text class="dg-text dg-text--on" x="180" y="181" text-anchor="middle">versão nova da linha</text>
+      <rect class="dg-box dg-box--solid" x="40" y="200" width="280" height="32" rx="6" />
+      <text class="dg-text dg-text--on" x="180" y="221" text-anchor="middle">valor TOAST novo: 20 kB</text>
+      <rect class="dg-box" x="40" y="240" width="280" height="32" rx="6" />
+      <text class="dg-text dg-text--mono" x="180" y="261" text-anchor="middle">WAL: ~20 kB por update</text>
+      <text class="dg-text dg-text--soft" x="180" y="294" text-anchor="middle">índice na coluna jsonb: sem HOT,</text>
+      <text class="dg-text dg-text--soft" x="180" y="312" text-anchor="middle">todo índice ganha entrada nova</text>
+
+      <path class="dg-line" d="M540 132 L540 156" marker-end="url(#dg-arrow-jsonb)" />
+      <rect class="dg-box dg-box--solid" x="400" y="160" width="280" height="32" rx="6" />
+      <text class="dg-text dg-text--on" x="540" y="181" text-anchor="middle">cache: documento + diferença</text>
+      <rect class="dg-box" x="400" y="200" width="280" height="32" rx="6" />
+      <text class="dg-text dg-text--mono" x="540" y="221" text-anchor="middle">oplog: entrada pequena</text>
+      <text class="dg-text dg-text--soft" x="540" y="254" text-anchor="middle">índices apontam o RecordId,</text>
+      <text class="dg-text dg-text--soft" x="540" y="272" text-anchor="middle">que não muda no update</text>
+    </g>
+
+    <g data-from="3">
+      <text class="dg-text dg-text--soft" x="180" y="342" text-anchor="middle">versão velha (20 kB) vira</text>
+      <text class="dg-text dg-text--soft" x="180" y="360" text-anchor="middle">lixo para o VACUUM</text>
+
+      <rect class="dg-box" x="400" y="292" width="280" height="32" rx="6" />
+      <text class="dg-text" x="540" y="313" text-anchor="middle">checkpoint: página inteira</text>
+      <text class="dg-text dg-text--soft" x="540" y="346" text-anchor="middle">em lugar novo, uma vez por</text>
+      <text class="dg-text dg-text--soft" x="540" y="364" text-anchor="middle">intervalo, não por update</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### No Postgres: a linha nova e o valor inteiro
+
+O mecanismo tem três peças, e todas estão na documentação.
+
+**MVCC.** Todo `UPDATE` no Postgres grava uma versão nova da linha e deixa a antiga para o VACUUM (a rotina que recolhe as versões mortas), como mostrou [o artigo sobre B-tree e LSM](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/). Com o documento dentro da linha (abaixo de uns 2 kB), a linha nova carrega o documento inteiro.
+
+**TOAST.** Quando a linha passa de [cerca de 2 kB](https://www.postgresql.org/docs/current/storage-toast.html), o Postgres comprime os valores grandes e, se não bastar, move-os para uma tabela auxiliar, em pedaços de uns 2.000 bytes, deixando um ponteiro na linha. (Desde o 19, a compressão padrão é a lz4, segundo as [notas da versão](https://www.postgresql.org/docs/19/release-19.html).) A documentação traz a boa notícia: um update que não muda o valor fora da linha não paga nada de TOAST; o ponteiro é copiado. A má notícia é o complemento lógico: se o valor mudou, ainda que um campo de um documento de 20 kB, o valor inteiro é gravado de novo. O TOAST não conhece a estrutura do `jsonb`; para ele, o documento é um bloco opaco. O [pganalyze resumiu](https://pganalyze.com/blog/5mins-postgres-jsonb-toast), a partir de uma palestra de Oleg Bartunov e Nikita Glukhov (PGConf NYC 2021): a atualização duplica o valor inteiro, e essa cópia vai também para o WAL.
+
+**HOT.** O update HOT (*heap-only tuple*, que não toca os índices) só acontece quando [nenhuma coluna referenciada por índice muda](https://www.postgresql.org/docs/current/storage-hot.html) e há espaço na página. Um índice GIN em `extras`, ou um índice de expressão em `(extras ->> 'lote')`, referencia a coluna `extras`. Logo, qualquer update que mude `extras`, mesmo num campo que nenhum índice usa, deixa de ser HOT, e **todos** os índices da tabela ganham entrada nova, inclusive o GIN, que insere de novo um item para cada chave e valor do documento (ou para cada caminho, no `jsonb_path_ops`). Essa consequência não está escrita numa frase da documentação; ela sai da regra do HOT, e vale conferir na sua tabela comparando `n_tup_hot_upd` com `n_tup_upd` em `pg_stat_user_tables`.
+
+Somando as três: no desenho "pedido inteiro numa coluna, com GIN", mudar o status grava uma linha nova, 20 kB de valor novo no TOAST, os mesmos 20 kB no WAL, uma entrada em cada índice B-tree da tabela e as entradas do GIN. No desenho com `status` em coluna própria, o mesmo evento grava uma linha de algumas centenas de bytes, e o valor TOAST é só um ponteiro copiado. Como o painel filtra por status, a coluna terá índice (e um índice parcial com `status` no predicado também conta, porque referencia a coluna), então o update não será HOT e cada índice da tabela ganha uma entrada nova, inclusive um GIN em `extras`, que continua intacto. São dezenas de bytes por índice, não 20 kB: é o preço do filtro, e é pequeno perto do outro.
+
+A [mesma página](https://www.postgresql.org/docs/current/datatype-json.html) que recomenda o `jsonb` lembra o outro custo: o lock é da linha inteira. Se a transportadora atualiza o rastreio e o atendimento edita as instruções de entrega do mesmo pedido ao mesmo tempo, as duas transações disputam a mesma linha, mesmo mexendo em campos que não têm nada a ver. Com o rastreio em tabela própria, não disputam.
+
+### No MongoDB: a diferença no cache, a página no checkpoint
+
+No MongoDB, a [operação sobre um documento é atômica](https://www.mongodb.com/docs/manual/core/transactions/), e o `$set` de um campo é a forma natural de escrever. O que acontece por baixo depende do WiredTiger, o motor de armazenamento padrão, e aqui é preciso separar três camadas, porque o mito "o MongoDB atualiza no lugar" mistura as três.
+
+**No cache, pode ser só a diferença; no log, vai a entrada do oplog.** O código do MongoDB, no [`wiredtiger_record_store.cpp`](https://github.com/mongodb/mongo/blob/master/src/mongo/db/storage/wiredtiger/wiredtiger_record_store.cpp), decide entre gravar o documento inteiro ou só as mudanças. O comentário no código diz que ele procura diferenças em documentos maiores que 1 KB, com até 16 mudanças que somem até 10% do tamanho; fora disso, grava o documento inteiro. Quando a condição se cumpre, a diferença entra na cadeia de atualizações do cache, e não o documento de 20 kB. O mesmo código pula esse caminho se a tabela tiver log do WiredTiger ligado, e é o que acontece num MongoDB sem replicação (*standalone*): ali o journal (o log de escrita do WiredTiger, o equivalente ao WAL) recebe o documento inteiro. Em produção, porém, o MongoDB roda em *replica set* (um grupo de réplicas), e a função [`useTableLogging`](https://github.com/mongodb/mongo/blob/master/src/mongo/db/storage/wiredtiger/wiredtiger_util.cpp) é explícita: as coleções replicadas não têm log; só o oplog e o banco `local` têm. A durabilidade da mudança vem da entrada do oplog, que vai para o journal e para as réplicas. Para um `$set` simples, essa entrada descreve a mudança, não o documento; não achei página do manual que documente o formato, então trate como comportamento observado. A documentação oficial também não descreve o caminho da diferença; ele está no código, e por isso trate os limites como detalhe de implementação, que pode mudar. O oplog é a escrita extra do MongoDB, a contrapartida do WAL que o Postgres manda às réplicas, e o tamanho dele é assunto da parte 2.
+
+**Na concorrência, o documento é a unidade.** O [WiredTiger](https://www.mongodb.com/docs/manual/core/wiredtiger/) controla concorrência por documento e de forma otimista: duas escritas no mesmo documento geram um conflito, e o MongoDB repete uma delas de forma transparente. É o mesmo problema do lock na linha inteira do Postgres, com outra mecânica: os dois serializam escritas no mesmo documento. Documento que concentra escritas de vários sistemas é ponto de disputa nos dois bancos.
+
+**No arquivo de dados, a página inteira é reescrita.** O gerenciador de blocos do WiredTiger [nunca sobrescreve um bloco](https://source.wiredtiger.com/11.3.1/arch-block.html): uma página alterada, ao ser gravada, vai para um lugar novo do arquivo, inteira, com o documento completo dentro. Isso acontece no checkpoint, que o MongoDB faz [a cada 60 segundos](https://www.mongodb.com/docs/manual/core/wiredtiger/), ou quando a página é expulsa do cache. A vantagem real está no intervalo: cinco mudanças no mesmo pedido dentro de um minuto saem numa gravação de página só.
+
+E os índices? Segundo [Franck Pachot, do MongoDB](https://dev.to/mongodb/mongodb-internals-how-collections-and-indexes-are-stored-in-wiredtiger-2ed), todos os índices apontam para o documento por um identificador interno, o RecordId, e não pela posição física. Num update comum o RecordId não muda, então os índices cujos campos não mudaram não têm o que atualizar. Essa conclusão é minha, a partir do desenho; não achei uma frase do manual que a afirme. Mas ela é coerente com o mesmo raciocínio que vale para o InnoDB, cujos índices secundários apontam para a chave primária.
+
+### A conta de um pedido de 20 kB
+
+Uma conta de guardanapo, com hipóteses explícitas, para pôr ordem de grandeza na conversa. Suponha 200 mudanças de status por segundo no pico, em pedidos de 20 kB (o tamanho gravado, depois da compressão).
+
+- **Postgres, pedido inteiro no `jsonb`:** 200 × 20 kB = 4 MB/s de valor TOAST novo, e o mesmo volume no WAL. Em um dia de pico contínuo, 4 MB × 86.400 s ≈ 346 GB de WAL, antes das imagens de página inteira e sem contar índices. Esse volume vai para cada réplica, para o arquivo de WAL do backup e para quem consome CDC (a captura de mudanças, que copia o banco para outros sistemas). E 346 GB de versões mortas por dia passam pelo VACUUM.
+- **Postgres, status em coluna:** uma linha de umas 300 bytes por mudança dá uns 60 kB/s, uns 5 GB por dia. Dezenas de vezes menos, pela mesma informação de negócio; a razão exata cai com as entradas de índice e as imagens de página inteira, que nenhuma das duas contas inclui. É ordem de grandeza, não medida.
+- **MongoDB, pedido inteiro no documento:** o cache guarda a diferença e o journal recebe a entrada do oplog (dezenas de bytes por mudança num `$set` simples; fora desse caso, o oplog leva o que for preciso para repetir a operação). O arquivo de dados recebe a página inteira por checkpoint: se as 200 mudanças por segundo caem em pedidos diferentes, são 12 mil documentos por minuto, uns 240 MB por checkpoint, a mesma ordem de grandeza dos 4 MB/s do Postgres. Os 240 MB são um teto: o bloco vai comprimido para o disco. Se as mudanças se concentram em poucos pedidos quentes, o MongoDB junta e grava bem menos.
+
+Nenhuma dessas contas é benchmark; não há benchmark público que eu conheça comparando os dois nesse ponto, e os números reais dependem da compressão, do tamanho de página, da forma da carga e dos índices. O que a conta mostra é **onde** cada banco cobra. No arquivo de dados, documento grande que muda é caro nos dois. A diferença está no log e no lixo: o Postgres paga o documento inteiro no WAL e no VACUUM a cada mudança; o MongoDB paga uma entrada pequena no oplog por mudança e o documento inteiro (a página) no checkpoint, por intervalo. E nos dois, tirar o campo que muda do documento grande derruba a conta mais do que trocar de banco.
+
+### E a transação com vários documentos?
+
+O MongoDB tem transação com vários documentos desde a 4.0, e ela funciona. Mas o [manual](https://www.mongodb.com/docs/manual/core/transactions/) é explícito: na maioria dos casos ela custa mais que escrever um documento, não deve substituir uma boa modelagem, e para muitos cenários o modelo desnormalizado (documentos e arrays embutidos) continua sendo o melhor. Ou seja, o modelo de documento do MongoDB foi desenhado para que a fronteira da atomicidade seja o documento. Se o pedido e o estoque precisam mudar juntos sempre, ou você os modela juntos, ou paga a transação. No Postgres, a transação com várias linhas é o caso comum e não tem esse aviso. O custo e os limites da transação do MongoDB em produção, com réplicas e fatias, ficam para a parte 2.
+
+## Consultar o documento: SQL/JSON e agregação
+
+Uma nota curta, porque a sintaxe raramente decide. O Postgres implementou no 17 as funções do padrão SQL/JSON, entre elas o `JSON_TABLE`, que transforma um array dentro do documento em linhas, segundo as [notas da versão](https://www.postgresql.org/docs/17/release-17.html):
+
+```sql
+SELECT p.id, i.sku, i.qtd
+FROM pedidos p,
+     JSON_TABLE(p.itens, '$[*]' COLUMNS (sku text PATH '$.sku', qtd int PATH '$.qtd')) AS i
+WHERE p.criado_em >= now() - interval '1 day';
+```
+
+O equivalente no MongoDB é um `$unwind` num pipeline de agregação. Os dois resolvem o relatório; a diferença é que, no Postgres, o resultado se junta a qualquer outra tabela com um `JOIN` comum, e no MongoDB a junção entre coleções é o `$lookup`, que funciona, mas é o ponto onde modelos de documento mal recortados começam a pagar. O caso da Infisical, mais abaixo, é sobre isso.
+
+## Quando usar e quando evitar
+
+| Desenho | Quando cabe | Quando evitar |
+|---|---|---|
+| Postgres com colunas + `jsonb` para o esparso | O agregado tem campos fixos filtrados sempre e uma parte que varia por tipo; há relações com outras entidades; o time já opera Postgres | O documento inteiro é a unidade e muda campo a campo em alta frequência |
+| Postgres com o documento inteiro numa coluna `jsonb` | O documento é pequeno, muda inteiro de uma vez e é lido pelo identificador (configuração, retrato de formulário, payload de auditoria) | Campo filtrado em consulta quente dentro dele; documento grande com campo que muda sempre |
+| MongoDB com documento embutido | O agregado é claro, lido e escrito junto, de tamanho limitado; a escrita cabe num documento; o time sabe modelar pelo acesso | Telas que cruzam várias coleções; dado compartilhado e duplicado que muda com frequência; arrays sem limite |
+| MongoDB com referência entre coleções | Filhos de cardinalidade alta ou que existem sozinhos | Quando quase toda leitura precisa de `$lookup`: é um modelo relacional pagando caro |
+
+## Como falha em produção
+
+**O documento que cresce sem limite.** O rastreio embutido no pedido, o histórico de alterações embutido no cadastro, os comentários embutidos no post. No MongoDB, o fim da linha é o limite de 16 MiB, mas a dor chega muito antes: cada checkpoint reescreve a página de um documento cada vez maior (o próprio `$push` pode entrar no cache como uma diferença pequena, mas o documento inteiro é gravado quando a página sai), a leitura da tela traz tudo, e o índice multikey sobre o array cresce junto. No Postgres, o mesmo array dentro do `jsonb` vira um valor TOAST que é inteiro reescrito a cada evento novo, com o volume de WAL calculado acima, crescendo junto com o array. O sintoma, nos dois, é a latência de escrita que piora com a idade do registro. A prevenção é a tabela do guia do MongoDB: o que cresce sem limite vira coleção ou tabela própria, e o validador (`maxItems` ou `CHECK`) transforma isso em regra.
+
+**O GIN no documento inteiro que ninguém usa.** Alguém cria um GIN `jsonb_ops` em `extras` "para garantir". As consultas usam `->>` com igualdade, que o GIN não atende. O índice só cobra: cada update da coluna perde o HOT, cada inserção gera dezenas de entradas. Confira em `pg_stat_user_indexes` se o índice é usado antes de culpar o `jsonb`.
+
+**O filtro quente dentro do JSON.** É o caso da Heap, e o sintoma é um plano que estima uma linha e lê centenas de milhares. A correção é a coluna (ou a coluna gerada), e a prevenção é uma regra de revisão: campo que aparece em `WHERE` de consulta quente não mora só dentro do `jsonb`.
+
+**O validador em `warn` esquecido.** Na migração, alguém liga o `$jsonSchema` com `validationAction: "warn"` para não quebrar nada, e a mudança para `error` nunca acontece. O log enche de avisos que ninguém lê, e o banco continua aceitando documento inválido. O equivalente no Postgres é o `CHECK ... NOT VALID` que ninguém valida. Os dois são aceitáveis como etapa de migração com prazo, e um risco como estado permanente.
+
+**O curinga no lugar da modelagem.** O índice `{ "$**": 1 }` resolve a consulta de hoje e de amanhã, e cobra cada escrita sobre todos os campos. O manual diz o que fazer quando os nomes de campo são arbitrários: remodelar. Um documento com campos como `atributo_cor`, `atributo_tamanho`, `atributo_voltagem` vira um array de pares `{ nome, valor }` com um índice composto, e o curinga sai.
+
+**O esquema em cinco versões no código.** Sem validação no banco, cada versão da aplicação escreveu o documento de um jeito: `endereco.cep` como texto, depois como número, depois dentro de `entrega`. O código de leitura acumula `if` para cada forma, e um relatório novo descobre três formatos de CEP. A migração de forma de documento (o *expand/contract*, ampliar e depois contrair) fica para a série de migração; aqui basta dizer que ela é obrigatória nos dois bancos, e que esquema no banco a torna visível.
+
+**O plano em cache errado no MongoDB.** A mesma forma de consulta serve a uma cidade com dez pedidos e a uma com dez mil; o plano escolhido para a primeira continua sendo usado para a segunda. O sintoma é uma consulta que fica lenta só para alguns valores. O diagnóstico compara o plano em uso (`$planCacheStats`) com o que o `explain` escolhe agora. Isso é o mecanismo descrito no manual aplicado a um caso que eu esperaria; não conheço relato público medido.
+
+**A troca de banco que não precisava.** O time sai do Postgres para o MongoDB porque "o JSONB é lento", e o problema era o status dentro do documento com um GIN em cima. Ou sai do MongoDB para o Postgres porque "o MongoDB é lento", e o problema era o array de rastreio sem limite. O documento mal recortado viaja junto na migração e dói do mesmo jeito do outro lado.
+
+## Dois casos públicos, e o viés de ambos
+
+**Infisical: do MongoDB para o Postgres, por dado relacional e por quem hospeda.** A Infisical, que faz um gerenciador de segredos de código aberto, [contou em março de 2024](https://infisical.com/blog/postgresql-migration-technical) por que migrou. Os motivos, nas palavras do post, não são desempenho de documento: muitos clientes hospedavam o produto por conta própria, e a transação do MongoDB exigia rodar em cluster, um *replica set* (um grupo de réplicas), o que complicava instalações simples; faltava exclusão em cascata, e a lógica feita à mão deixava recursos órfãos; e, depois da mudança de licença do MongoDB, provedores de nuvem ofereciam versões antigas, difíceis de suportar. O post fala de três a quatro meses de trabalho e de uma janela de até seis horas só de leitura, planejada. O resultado relatado, sem números de desempenho nem base de comparação: junções nativas no lugar dos `$lookup`, ganhos de desempenho atribuídos às junções, a conta do banco 50% menor e a validação feita no banco. O que o caso ensina: o dado deles era relacional (segredos, projetos, permissões, com exclusão em cascata), e o modelo de documento estava fazendo o papel de tabelas com `$lookup`.
+
+**The Guardian: do MongoDB para o Postgres, por operação.** O caso já está em [SQL ou NoSQL](/blog/sql-ou-nosql-a-pergunta-errada/): o jornal saiu de um MongoDB que operava por conta própria por causa de quedas e do peso de operar, e foi para Postgres no RDS escolhido pela maturidade e pelo `jsonb`, que, segundo o [resumo da InfoQ](https://www.infoq.com/news/2019/01/guardian-mongodb-postgresql), permite indexar campos dentro do JSON. Para este artigo, o ponto é que o `jsonb` deixou o jornal manter os documentos como documentos: a troca foi de operação, não de modelo.
+
+O viés, dito com clareza: os dois casos vão na mesma direção, e nenhum dos dois saiu do MongoDB por um problema do modelo de documento em si. Não conheço caso público recente e verificável de alguém que tenha saído do Postgres com `jsonb` para o MongoDB por causa do documento, o que não prova que não existam: só se publica o que deu certo e o que rende post. E do outro lado há quem fique, e bem: a Stripe escolheu o MongoDB em 2011 e construiu sobre ele, numa escala que a parte 2 discute.
+
+## Do tamanho do seu problema
+
+**O número que decide: bytes gravados por mudança de negócio.** Antes de comparar bancos, meça quanto o desenho atual grava para cada evento que o negócio considera "uma mudança". No Postgres, a diferença de `pg_current_wal_lsn()` (com `pg_wal_lsn_diff`) num intervalo, dividida pelo número de updates do período, mais a razão `n_tup_hot_upd / n_tup_upd` da tabela. No MongoDB, o tamanho médio dos documentos (`avgObjSize` em `collStats`), o ritmo de escrita no oplog (quantos bytes por hora ele cresce, que o `rs.printReplicationInfo()` ajuda a estimar pela janela de tempo que o oplog cobre) e o volume gravado em disco, que o `serverStatus` expõe na seção do WiredTiger. Se esse número é dez vezes o tamanho do que mudou, o problema é o recorte do documento, e ele viaja com você para qualquer banco.
+
+**A opção mais simples e barata: o Postgres que você já tem, com o recorte certo.** Colunas para o que é fixo, filtrado e muda; `jsonb` para o que é esparso e lido junto; tabela à parte para o que cresce sem limite; `CHECK` nas regras que importam; índice de expressão ou coluna gerada para o campo do documento que aparece em filtro. O custo adicional é zero em fatura: para a empresa de entregas do começo, o banco já existe. Para referência, um RDS PostgreSQL `db.r7g.large` (2 vCPU, 16 GiB) Multi-AZ em us-east-1 sai por uns US$ 372 por mês: US$ 0,478 por hora em 730 horas, mais 100 GB de disco gp3 Multi-AZ a US$ 0,23 por GB-mês, na [lista oficial de preços](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.json) consultada em 11 de dezembro de 2026, e esse banco serve os pedidos e o resto do sistema.
+
+**A opção de escala, no eixo do documento: o MongoDB, quando o agregado é de fato o documento.** O sinal é forte quando a maior parte das escritas muda um agregado grande e bem delimitado, campo a campo, em alta frequência, e quase toda leitura é "traga o agregado". Aí a entrada pequena no oplog e a escrita por intervalo do WiredTiger valem dinheiro. O custo de entrada é baixo: na [tabela do MongoDB Atlas](https://www.mongodb.com/pricing) consultada em 11 de dezembro de 2026, o plano Flex custa US$ 0,011 por hora (uns US$ 8 por mês, pela conta de 730 horas) até o teto de US$ 30, e o dedicado mais barato começa em US$ 0,08 por hora, US$ 56,94 por mês. A página não diz a qual nível nem a qual região esse preço corresponde, e avisa que os valores variam um pouco por nuvem e região. O custo real é outro banco para operar, monitorar, fazer backup e ensinar ao time, e uma fronteira de dados entre os dois. A comparação de fatura em configurações equivalentes, com réplica e backup, é assunto da parte 2.
+
+**Os sinais de troca** (os cortes são meus, não publicados; ajuste ao seu caso):
+
+- o WAL por update de uma tabela com `jsonb` passa de dez vezes o tamanho do que muda, **depois** de tirar do documento os campos que mudam sempre;
+- o campo que muda é inseparável do documento grande (a regra de negócio exige ler e gravar o agregado inteiro de forma atômica) e a frequência de mudança é alta;
+- as consultas quentes são quase todas "traga o agregado pelo identificador" e quase nenhuma cruza entidades;
+- do lado contrário, para sair do MongoDB: mais de uma tela em cada três precisa de `$lookup`, ou a aplicação implementa exclusão em cascata e consistência entre coleções à mão (o sinal da Infisical).
+
+## Como decidir (visão staff)
+
+O sênior sabe que o Postgres tem `jsonb` e que o MongoDB tem `$jsonSchema`. O staff garante que a decisão saia do recorte do documento, e não do nome do banco, e que o time veja o custo do recorte antes de pagá-lo.
+
+**Pergunte o que muda junto, não o que é lido junto.** "O aplicativo lê o pedido inteiro" é argumento para o documento, mas a leitura é a parte fácil: os dois bancos montam o pedido numa ida, com documento ou com `JOIN`. A pergunta que separa os desenhos é qual pedaço muda, com que frequência e quem o escreve. A frase da documentação do Postgres sobre o "dado atômico" é o teste: se as regras do negócio deixam dividir o documento em pedaços que mudam de forma independente, ele é grande demais, em qualquer banco.
+
+**Peça a conta de bytes por mudança no documento de desenho.** Para cada agregado com documento, três números: tamanho típico e máximo, frequência de mudança por campo, e quanto o banco grava por mudança (estimado agora, medido no protótipo). É a mesma régua de [B-tree e LSM](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/), aplicada ao documento. Ela troca "o Postgres é lento com JSON" e "o MongoDB é melhor para documento" por um número que alguém pode contestar.
+
+**Exija esquema no banco, com data para endurecer.** `$jsonSchema` com `error` (ou `constraint`, na 9.0) no MongoDB; colunas, `CHECK` e, onde houver, `pg_jsonschema` no Postgres. Validação em modo de aviso só com prazo e dono. O esquema protege do escritor que você não previu, e esse escritor sempre aparece.
+
+**Trate campo filtrado como coluna, nos dois sentidos.** No Postgres, campo em `WHERE` quente sai do `jsonb` ou ganha estatística de expressão. No MongoDB, índice composto segue a ESR, e curinga é exceção documentada, não padrão. Em revisão de código, um GIN novo ou um `$**` novo merecem a mesma pergunta: qual consulta ele atende, e quanto cobra de cada escrita.
+
+**Não migre para consertar um recorte.** A maior parte das dores atribuídas ao `jsonb` ou ao MongoDB é documento grande demais, com campos que mudam demais, consultado por dentro sem índice ou sem estatística. Isso se conserta no lugar, em dias. Trocar de banco leva meses (a Infisical relata de três a quatro) e leva o recorte junto se ninguém mexer nele.
+
+Voltando à reunião do começo: o pedido de entregas não precisava escolher entre "documento" e "tabela". Precisava separar o rastreio, que cresce e é escrito por outro sistema; tirar o status do documento, porque ele muda e é filtrado; e deixar itens, entrega e extras como documento, porque são lidos juntos e quase nunca mudam. Com esse recorte, o Postgres que a empresa já tinha resolve, e o MongoDB também resolveria. Sem ele, os dois doem, cada um na sua moeda.
+
+## O que fica para a parte 2
+
+A parte 2 trata do que acontece quando o documento não cabe numa máquina, ou quando o time não quer operar o banco: sharding nativo do MongoDB contra as opções do Postgres (Citus, Aurora Limitless, fatiar na aplicação), a transação com vários documentos em produção e o seu limite de vida, a leitura e a escrita padrão de cada um, a licença SSPL como risco de saída, o caminho "MongoDB sobre Postgres" do DocumentDB e a fatura comparada em configurações equivalentes.
+
+## Para aprofundar
+
+- PostgreSQL 19: [JSON Types](https://www.postgresql.org/docs/current/datatype-json.html) (inclui a seção de indexação com GIN), [TOAST](https://www.postgresql.org/docs/current/storage-toast.html), [Heap-Only Tuples](https://www.postgresql.org/docs/current/storage-hot.html), [Generated Columns](https://www.postgresql.org/docs/current/ddl-generated-columns.html) e [CREATE STATISTICS](https://www.postgresql.org/docs/current/sql-createstatistics.html).
+- [5mins of Postgres E3: Postgres performance cliffs with large JSONB values and TOAST](https://pganalyze.com/blog/5mins-postgres-jsonb-toast), Lukas Fittl, pganalyze, 2022, com o link para a palestra de Bartunov e Glukhov.
+- [When To Avoid JSONB In A PostgreSQL Schema](https://www.heap.io/blog/when-to-avoid-jsonb-in-a-postgresql-schema), Dan Robinson, Heap, 2016.
+- MongoDB 9.0: [Embedding vs. References](https://www.mongodb.com/docs/manual/data-modeling/concepts/embedding-vs-references/), [ESR Guideline](https://www.mongodb.com/docs/manual/tutorial/equality-sort-range-guideline/), [Multikey Indexes](https://www.mongodb.com/docs/manual/core/indexes/index-types/index-multikey/), [Wildcard Indexes](https://www.mongodb.com/docs/manual/core/indexes/index-types/index-wildcard/), [Schema Validation](https://www.mongodb.com/docs/manual/core/schema-validation/specify-validation-level/), [Query Plans](https://www.mongodb.com/docs/manual/core/query-plans/) e [WiredTiger Storage Engine](https://www.mongodb.com/docs/manual/core/wiredtiger/).
+- [WiredTiger Architecture Guide: Block Manager](https://source.wiredtiger.com/11.3.1/arch-block.html), para o desenho sem sobrescrita.
+- [pg_jsonschema](https://github.com/supabase/pg_jsonschema), Supabase.
+- Casos: [Infisical, migração do MongoDB para o PostgreSQL](https://infisical.com/blog/postgresql-migration-technical), 2024, e o [resumo da InfoQ](https://www.infoq.com/news/2019/01/guardian-mongodb-postgresql) do caso Guardian, 2019.
+- Nesta casa: [SQL ou NoSQL: a pergunta errada](/blog/sql-ou-nosql-a-pergunta-errada/) (os rótulos e os casos), [Por dentro: B-tree, LSM e o preço de cada escrita](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) (MVCC e HOT), [Índices de verdade e o plano de execução](/blog/indices-e-o-plano-de-execucao/) (GIN e estatística) e [Postgres para quase tudo](/blog/postgres-para-quase-tudo/) (o lado de ficar no `jsonb`).
