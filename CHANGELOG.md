@@ -40,6 +40,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - `AGENTS.md` e `CLAUDE.md` com o contexto do projeto para agentes de IA.
 
 ### Changed
+- `AGENTS.md`: o `build` também roda os testes, e o `StepDiagram` entra na lista de primitivos (desgastes achados ao escrever o artigo Contexto como produto).
 - Texto dos posts justificado, estilo livro, com hifenização em pt-BR (links e código não são hifenizados; a legenda dos diagramas em passos fica à esquerda, porque nomes técnicos longos abririam buracos); no celular fica alinhado à esquerda, porque a coluna estreita abriria buracos entre as palavras.
 - Roteiro da série Mensageria: sai o item "Redis como fila", já coberto por "Filas no Redis" na série Redis.
 - Roteiro da série Trabalhando com IA na Engenharia ampliado para 17 itens, sem tom de oráculo: entram "Não existe oráculo", "Antes do prompt, o problema" (impacto gerado e recebido), "O caminho triste" (cenários de exceção), "Revisor com contexto limpo", "Menos código, menos padrão" (padrões de projeto em excesso), "Revisão de PR na era da IA" em duas partes (volume e revisão por risco), "Com calma e atenção" (foco contra sessões em paralelo e pressão por produtividade) e "Um jeito de trabalhar, examinado" (regras reais avaliadas como exemplo, não modelo); "Especificar antes de gerar" passa a tratar requisitos, regras e critérios de aceite. A introdução liga a série a Engenharia Staff+ Hoje e a Arquitetura do Tamanho Certo.
