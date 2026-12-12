@@ -6,6 +6,7 @@ items:
   - title: 'Não existe oráculo: o seu contexto decide'
     level: S
     summary: Por que a receita de quem ensina IA na rede social não se transfere, e o que vale em qualquer contexto.
+    slug: nao-existe-oraculo
   - title: 'Antes do prompt, o problema: o impacto que você gera e o que você recebe'
     level: S
     summary: Gerar ficou fácil; entender o que se resolve, quem sente a mudança e de quem ela depende continua sendo o trabalho.
