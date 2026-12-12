@@ -45,7 +45,7 @@ O FDE é um papel novo na engenharia ou um nome novo para trabalho que já exist
 - Outras vagas da Palantir (resultados de busca, Abstract) falam em "We pioneered this unique position" e, numa vaga OTAN, viagem de 70–90%.
 
 **[Palantir, vaga "Deployment Strategist" (Londres)](https://jobs.lever.co/palantir/79c3f906-622b-4261-8fc6-8af0028caa27), consultada em 11/12/2026. Oficial (vaga). Lido.**
-- Rótulo de time: "Echo". Ir ao cliente, entender as perguntas críticas dos analistas, trabalhar "with Forward Deployed Engineers" para montar pipelines de dados estáveis, treinar usuários, apresentar resultados até o C-level. Viagem: "25 – 75% required".
+- Rótulo "Echo" na página da vaga (ao lado da localização; não fica claro se é nome de time). Ir ao cliente, entender as perguntas críticas dos analistas, trabalhar "with Forward Deployed Engineers" para montar pipelines de dados estáveis, treinar usuários, apresentar resultados até o C-level. Viagem: "25 – 75% required".
 - Confirma, por fonte oficial, que hoje "Delta" é o FDSE e "Echo" é o Deployment Strategist (par de negócio e relação com o cliente). Desde quando o nome "Echo" existe: **não confirmado** por nenhuma fonte lida.
 
 **[Nabeel S. Qureshi, "Reflections on Palantir"](https://nabeelqu.substack.com/p/reflections-on-palantir), 15/10/2024. Relato (oito anos na Palantir, entrou em 2015 como FDE). Lido.**
@@ -119,7 +119,7 @@ O FDE é um papel novo na engenharia ou um nome novo para trabalho que já exist
 | 0% das vagas com cota de vendas; mediana base US$ 173.816; 70% citam equity | 2025, ~1.000 vagas | Bloomberry | KDnuggets | Abstract |
 | Mais de 10x em vagas | 2025 vs. 2024 | Indeed, via Wall Street Journal | [Pragmatic Engineer, mar. 2026](https://newsletter.pragmaticengineer.com/p/is-the-fde-role-becoming-less-desirable) | Abstract (WSJ não localizado) |
 | Transcrições de empresas abertas citando o papel: de 8 para 50 | não informada | AlphaSense, via WSJ | Pragmatic Engineer | Abstract |
-| 5.330 vagas em abr. 2026 vs. 643 em abr. 2025 (+729%) | abr./abr. | Indeed, via Business Insider | KDnuggets e resultados de busca | Abstract |
+| 5.330 vagas em abr. 2026 vs. 643 em abr. 2025 (+729%) | abr./abr. | Indeed, via Business Insider | só resultados de busca: **a página do KDnuggets não traz esta conta** (revisão de 11/12/2026); não usar | Abstract |
 | +350% | 1º tri 2025 → 1º tri 2026 | Paraform (recrutadora) | KDnuggets | Abstract |
 | +1.000% (e +4.600% vs. 2023); tecnologia em geral +13% | jan.–ago. 2026 vs. 2025 | Lightcast | [Fortune, 03/09/2026](https://www.fortune.com/2026/09/03/forward-deployed-engineers-fast-growing-six-figure-silicon-valley-job-integrate-ai-with-customers-tech-careers-palantir/) | Lido (Fortune); dado Lightcast Abstract |
 | Índia: ~19x | jun. 2025 → jun. 2026 | Indeed | [Analytics India Mag](https://analyticsindiamag.com/ai-news/forward-deployed-engineer-job-postings-in-india-grew-nearly-19x-in-a-year-report) e outros | Abstract |
@@ -167,7 +167,7 @@ Medianas de mercado: Fortune/Lightcast dá mediana anunciada acima de US$ 188K c
 - Condição: o fundador fez trabalho embutido com 3 a 5 clientes pagantes antes da primeira contratação dedicada.
 
 **[First Round Review, "So You Want to Hire a Forward Deployed Engineer"](https://review.firstround.com/so-you-want-to-hire-a-forward-deployed-engineer/), 24/02/2026. Opinião com relatos (ex-FDE e recrutadora da Palantir, fundadores de Serval, Genera/Ironclad, Looker). Lido.**
-- FDE constrói a "última milha" do produto em produção; só implantação ou configuração "is not forward deployed engineering" (Shilpa Balaji, ex-FDE da Palantir).
+- FDE constrói a "última milha" do produto em produção; só implantação ou configuração: "...that's not forward deployed engineering" (Shilpa Balaji, ex-FDE da Palantir; texto literal conferido em 11/12/2026).
 - Três pré-requisitos: movimento de clientes grandes ("definitionally an upmarket motion"), visão de produto não prescritiva, clientes heterogêneos.
 - Tiffany Siu (ex-recrutadora da Palantir): pedidos de "FDE" às vezes são vagas de implantação ou pós-venda; "they probably want someone closer to sales, not an FDE". FDEs da Palantir passavam pelo mesmo processo técnico que engenheiros de software.
 - James Honsa: "Forward deployed engineering is being framed as a panacea right now." Risco: iteração sem teto e sem ganho de software.
@@ -206,7 +206,7 @@ Síntese das fontes lidas (Pragmatic Engineer, First Round, KDnuggets, Distrito,
 
 **Cobra:**
 - Troca de contexto e esgotamento: CRV lista burnout e saída como uma das três falhas estruturais.
-- Risco de virar faz-tudo de engajamento: relato no Pragmatic Engineer (mar. 2026) de um desenvolvedor que saiu em quatro semanas: "The company wanted to use me more on the engagement lead side, and nothing on software development." Recrutador citado pelo WSJ (via Pragmatic): "Everyone wants them and there's only maybe 10% of the market that wants that role." (Abstract para o WSJ.)
+- Risco de virar faz-tudo de engajamento: relato no Pragmatic Engineer (mar. 2026) de um desenvolvedor que saiu em quatro semanas: "The company wanted to use me more on the engagement lead side, and nothing on software development." Recrutador citado pelo WSJ (via Pragmatic), Patrick Kellenberger, da Betts Recruiting; "10% of the market" se refere à parcela de engenheiros que querem o papel: "Everyone wants them and there's only maybe 10% of the market that wants that role." (Abstract para o WSJ.)
 - Prestígio: historicamente visto como menos prestigioso que engenharia de produto (Pragmatic Engineer, mar. 2026; a16z, Hollands, diz que soluções e integração eram "lower-status roles").
 - Escopo sem teto: First Round (Honsa) e CRV.
 
