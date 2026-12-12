@@ -26,6 +26,7 @@ items:
   - title: 'Da prosa à máquina: regras que se conferem sozinhas'
     level: S+
     summary: Da regra escrita ao lint, ao hook e à CI, com um caso real deste site.
+    slug: da-prosa-a-maquina
   - title: Testes como rede de segurança e como sinal para o agente
     level: S+
     summary: Verificador rápido e determinístico, o teste visto falhando e quantas rodadas antes de chamar um humano.
