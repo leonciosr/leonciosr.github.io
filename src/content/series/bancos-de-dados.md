@@ -14,6 +14,7 @@ items:
   - title: 'Por dentro: B-tree, LSM e o preço de cada escrita'
     level: S+
     summary: Amplificação de escrita, leitura e espaço, e por que isso decide o banco.
+    slug: b-tree-lsm-e-o-preco-de-cada-escrita
   - title: Índices de verdade e o plano de execução
     level: S+
     summary: Compostos, parciais e de cobertura, o EXPLAIN e o índice que piora tudo.

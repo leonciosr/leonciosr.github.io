@@ -1,0 +1,421 @@
+---
+title: 'Por dentro: B-tree, LSM e o preço de cada escrita'
+description: 'Toda escrita lógica vira várias escritas físicas, leituras e espaço a mais. Como a B-tree do Postgres e do InnoDB e o LSM do RocksDB e do Cassandra cobram esse preço, quando cobram, como isso aparece em bloat, VACUUM, compactação e p99, e como decidir com números.'
+date: 2026-12-11
+tags: ['Bancos de Dados', 'Performance', 'Arquitetura']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético. Um sistema de pedidos roda num Postgres gerenciado. A tabela `pedidos` tem oito índices, porque cada tela nova pediu o seu, e cada pedido muda de status umas cinco vezes na vida: criado, pago, separado, enviado, entregue. O volume não assusta ninguém, umas mil atualizações por segundo no pico. Mesmo assim, em seis meses, a tabela ocupa o dobro do que deveria, o WAL (o log de escrita do banco) gera mais gigabytes por dia do que o próprio dado, a réplica atrasa nos picos e a latência dos 1% de consultas mais lentas (o p99) piora toda semana sem mudança de código.
+
+Na reunião, alguém tem a resposta pronta: "Postgres é ruim para escrita. Precisamos de um banco LSM, tipo Cassandra, que é feito para isso." A frase tem um pedaço de verdade e um erro grande. O pedaço de verdade: a estrutura de armazenamento decide quanto cada escrita custa de verdade. O erro: o problema dessa tabela não é "escrita". É que cada mudança de status, numa coluna indexada, obriga o banco a escrever uma linha nova inteira e uma entrada nova em cada um dos oito índices, e deixa para trás lixo que alguém precisa limpar. Trocar de banco por isso é trocar uma conta que dá para reduzir com duas linhas de configuração por outra conta, que chega em outra moeda.
+
+A tese deste artigo:
+
+**B-tree e LSM não diferem em quanto cobram por escrita, e sim em quando e em que moeda cobram. A B-tree cobra na hora e no lugar: lê a página, regrava a página inteira, atualiza os índices, e depois alguém varre o lixo. O LSM cobra depois e em lote: aceita a escrita na memória e a reescreve várias vezes em segundo plano, na compactação. Quem decide precisa saber qual das três contas (escrita, leitura ou espaço) a carga dele pode pagar, medir quanto já está pagando, e lembrar que, na maioria dos casos, a forma da carga muda a conta mais do que o motor.**
+
+Este é o terceiro artigo da série "Bancos de Dados para Quem Decide". O [primeiro](/blog/o-que-um-banco-promete-quando-a-energia-cai/) explicou o WAL e o caminho de um commit até o disco; aqui o assunto é o que acontece com o dado depois disso. A convenção da série vale aqui: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## Três números que descrevem qualquer motor
+
+Antes de abrir as estruturas, vale fixar o vocabulário, porque é nele que a comparação fica honesta. O [guia de ajuste do RocksDB](https://github.com/facebook/rocksdb/wiki/RocksDB-Tuning-Guide) define os três números assim:
+
+- **Amplificação de escrita:** bytes gravados no armazenamento divididos pelos bytes escritos no banco. Se a aplicação escreve 10 MB/s e o disco registra 30 MB/s, a amplificação é 3.
+- **Amplificação de leitura:** quantas leituras de disco uma consulta precisa. Se buscar uma linha exige ler 5 páginas, ela é 5.
+- **Amplificação de espaço:** tamanho dos arquivos no disco dividido pelo tamanho do dado. Guardar 10 MB em 100 MB de arquivos é amplificação 10.
+
+O ideal seria 1 nos três: ler só o que se quer, gravar só o que mudou, ocupar só o tamanho do dado. Em 2016, um grupo de Harvard, IBM, EPFL e Facebook (entre os autores, Mark Callaghan, então no Facebook) deu nome à impossibilidade disso. Em [Designing Access Methods: The RUM Conjecture](https://stratos.seas.harvard.edu/publications/designing-access-methods-rum-conjecture), publicado no EDBT 2016, eles propõem que uma estrutura de acesso que fixa um teto para dois dos três custos (leitura, atualização e memória, daí o RUM, de *read, update, memory*) fixa um piso para o terceiro. Os exemplos do próprio artigo ajudam: para atualizar com custo mínimo, você só acrescenta num log, e a leitura e o espaço crescem sem limite; para ler com custo mínimo, você guarda cada valor num endereço próprio (o valor é o endereço), o que deixa o espaço sem limite e faz cada troca de valor mexer em dois blocos; para ocupar o mínimo de espaço, você guarda tudo denso e sem índice, e toda leitura vira varredura.
+
+Dois cuidados. O primeiro: é uma **conjectura**, não um teorema. É um artigo de visão, não um resultado formal: os autores deixam a prova para trabalho futuro. Na minha leitura, uma estrutura bem engenheirada fica longe dos extremos de qualquer canto, mas cada ganho tem preço. O próprio artigo põe a compressão no canto do espaço: ela reduz o espaço e encarece a escrita; e o filtro de Bloom, que aparece adiante, gasta memória para economizar leitura. O segundo: ela é a melhor vacina contra o benchmark que mostra um banco "mais rápido em tudo". Quando um motor parece ganhar nos três eixos, a pergunta certa é em qual eixo, e em qual carga, o custo foi escondido.
+
+Com isso na mão, B-tree e LSM são duas respostas diferentes à mesma pergunta: em qual dos três eixos aceitar pagar mais.
+
+## A B-tree: arrumar a casa na hora
+
+### Páginas, uma árvore larga e baixa
+
+A B-tree (na prática, quase sempre a variante B+tree) guarda os dados em páginas de tamanho fixo, organizadas numa árvore ordenada pela chave. O Postgres usa páginas de 8 KB; o InnoDB, motor padrão do MySQL, [16 KB por padrão](https://planetscale.com/blog/btrees-and-database-indexes). As páginas de cima (a raiz e as internas) só guardam chaves e ponteiros para as de baixo; as folhas guardam as entradas.
+
+O que faz a B-tree ser boa de leitura é a largura. Em cada página cabem centenas de chaves, então a árvore é muito larga e muito baixa. Na conta de Ben Dicken, da PlanetScale, com páginas de 16 KB e chaves, valores e ponteiros de 8 bytes, [cada página guarda 682 pares, e uma árvore de três níveis passa de 300 milhões](https://planetscale.com/blog/btrees-and-database-indexes). Buscar uma chave entre centenas de milhões de linhas é ler três ou quatro páginas, e as de cima quase sempre já estão na memória. Ler uma faixa (os pedidos de ontem, em ordem) é achar a primeira folha e seguir as vizinhas.
+
+Escrever é o outro lado da moeda. A B-tree atualiza no lugar: para mudar uma linha, o banco desce até a folha certa, carrega a página na memória (no *buffer pool*, a área de memória onde o banco guarda páginas), altera e, mais tarde, no *checkpoint* (o momento em que o banco descarrega as páginas alteradas para o disco), grava a página inteira. Mudou um campo de 4 bytes? A página de 8 ou 16 KB volta para o disco do mesmo jeito. Se a página encheu, ela se divide em duas (o *page split*), e as duas ficam pela metade.
+
+Essa é a origem da amplificação de escrita da B-tree: escrever uma página inteira por uma mudança pequena, em posições espalhadas pelo disco. Quando muitas mudanças caem na mesma página entre dois checkpoints, o custo se dilui. Quando as mudanças são aleatórias sobre um volume de dados muito maior que a memória, cada uma tende a cair numa página diferente, e aí a conta explode. Guarde essa frase, porque ela explica o caso do Facebook mais adiante.
+
+### O lugar da linha: Postgres e InnoDB não são a mesma B-tree
+
+Os dois bancos relacionais mais usados guardam a tabela de jeitos diferentes, e isso muda o preço de cada escrita.
+
+No **InnoDB**, a tabela é a própria B-tree da chave primária (o índice agrupado, *clustered index*): as linhas moram nas folhas, em ordem de chave primária. Os índices secundários são outras B-trees que, em vez do endereço físico da linha, [guardam o valor da chave primária](https://www.uber.com/blog/postgres-to-mysql-migration/). Buscar por um índice secundário custa duas descidas (uma no secundário, outra na primária), mas mover a linha de lugar não obriga a mexer nos secundários.
+
+No **Postgres**, a tabela é um *heap* (um monte de páginas sem ordem) e todos os índices, inclusive o da chave primária, apontam para o endereço físico da linha, o `ctid`. Junte isso ao modelo de concorrência e aparece a característica mais importante deste artigo.
+
+### MVCC: no Postgres, todo UPDATE é um INSERT disfarçado
+
+Os dois bancos usam MVCC (*multiversion concurrency control*, controle de concorrência por múltiplas versões): quem está lendo vê uma versão consistente do dado enquanto outra transação escreve, sem bloqueio entre leitor e escritor. A diferença está em onde mora a versão antiga.
+
+No InnoDB, a linha é alterada no lugar, e a versão antiga vai para o [*undo log*](https://dev.mysql.com/doc/refman/8.4/en/innodb-multi-versioning.html), de onde é reconstruída para quem precisar dela; uma rotina de fundo, o *purge*, descarta o undo quando nenhuma transação aberta precisa mais dele. Nos índices secundários do InnoDB, a mesma página diz que a entrada nunca é alterada no lugar: quando uma coluna de índice secundário muda, a entrada velha é marcada como apagada, uma nova é inserida, e o purge remove a velha depois.
+
+No Postgres, todo `UPDATE` grava uma versão nova da linha em outro lugar do heap, e a [documentação da B-tree](https://www.postgresql.org/docs/current/btree.html) é direta sobre a consequência: mudar uma única coluna coberta por um único índice num `UPDATE` sempre exige um conjunto novo de entradas de índice, uma para cada um dos índices da tabela.
+
+É o mecanismo que a Uber descreveu em 2016, no post sobre a [troca do Postgres pelo MySQL](https://www.uber.com/blog/postgres-to-mysql-migration/): numa tabela com 12 índices, mudar um campo coberto por um só obrigava a atualizar os 12, e o WAL inchado virava também replicação inchada. O caso completo, com as respostas que ele recebeu, está em [SQL ou NoSQL: a pergunta errada](/blog/sql-ou-nosql-a-pergunta-errada/).
+
+### HOT e fillfactor: a saída que quase ninguém configura
+
+O Postgres tem uma otimização para o caso comum, o HOT (*heap-only tuple*, tupla só no heap). Segundo a [documentação](https://www.postgresql.org/docs/current/storage-hot.html), ela vale quando duas condições se cumprem:
+
+1. o `UPDATE` não muda nenhuma coluna usada por índice da tabela (com exceção dos índices de resumo, como o BRIN, que guarda só um resumo por bloco de páginas);
+2. há espaço livre na **mesma página** da linha antiga para a versão nova.
+
+Quando dá, nenhum índice é tocado: a versão nova fica na mesma página, encadeada à antiga, e as versões intermediárias podem ser limpas durante operações normais, até num `SELECT`, sem esperar o VACUUM (a rotina de limpeza do Postgres, assunto de uma seção adiante). Uma atualização HOT custa uma tupla nova e um registro de WAL. Uma não-HOT, na tabela de oito índices do começo, custa uma tupla nova e oito entradas de índice, cada uma num lugar diferente do disco. Os índices B-tree do Postgres têm uma defesa parcial, a [*bottom-up index deletion*](https://www.postgresql.org/docs/current/btree.html): quando uma página de índice vai se dividir por causa dessas versões repetidas, o banco tenta antes apagar as entradas que já não servem a ninguém. Ela limita o inchaço dos índices que o `UPDATE` não alterou logicamente; não evita a escrita.
+
+A primeira condição é de desenho: índice em coluna que muda muito tira essas atualizações do HOT. A segunda é de configuração, e é aí que entra o `fillfactor`. Por padrão, o Postgres enche as páginas da tabela até [100%](https://www.postgresql.org/docs/current/sql-createtable.html). Com um `fillfactor` menor, o `INSERT` para de encher a página no percentual indicado e o resto fica reservado para as atualizações daquelas linhas. Para tabela que nunca é atualizada, encher tudo continua sendo o certo. Os índices B-tree, por sua vez, já vêm com [`fillfactor` 90](https://www.postgresql.org/docs/current/sql-createindex.html).
+
+O caso público mais didático é da Adyen. Em [maio de 2022](https://www.adyen.com/knowledge-hub/postgresql-hot-updates), dois administradores de banco da empresa contaram o que aconteceu quando baixaram o `fillfactor` de uma tabela particionada por mês, com cerca de nove atualizações para cada inserção, de 100 para 85, na partição de fevereiro:
+
+| Métrica | Janeiro (`fillfactor` 100) | Fevereiro (`fillfactor` 85) |
+|---|---|---|
+| Atualizações HOT | 63,9% | 92,2% |
+| Pico de linhas mortas | ~70 milhões | ~40 milhões |
+| Tabela com índices, fim da primeira semana | 30 GB | 24 GB |
+| WAL do cluster inteiro por dia (efeito de duas tabelas) | 3,15 TB | 2,80 TB |
+
+A queda do WAL, segundo o post, veio do `fillfactor` reduzido em duas tabelas, não só nesta. Os próprios autores fazem as ressalvas: é a comparação de um mês com outro, não um experimento controlado, e a carga de fevereiro foi um pouco maior. Mesmo assim, a direção é inequívoca, e o custo da mudança foi um parâmetro numa partição nova. Repare na troca, que é a RUM em miniatura: reservar 15% de cada página é aceitar um pouco mais de espaço no começo para pagar muito menos escrita e limpeza depois. Os autores contam que a tabela cresceu mais depressa no início do mês e terminou quase 20% menor.
+
+### A chave aleatória
+
+Há um último fator na B-tree: a ordem em que as chaves chegam. Com chave crescente (um `bigint` sequencial, um carimbo de tempo), toda inserção vai para a folha mais à direita, cujo caminho está sempre na memória. Com um UUID versão 4, que é praticamente aleatório, [cada inserção cai numa folha imprevisível](https://planetscale.com/blog/btrees-and-database-indexes): a página certa pode não estar na memória, os *splits* se espalham pela árvore e as páginas ficam pela metade. No InnoDB, em que a tabela inteira é a árvore da chave primária, isso pesa na tabela; no Postgres, pesa no índice da chave.
+
+O Postgres 18, de setembro de 2025, trouxe a função [`uuidv7()`](https://www.postgresql.org/docs/release/18.0/), que gera UUIDs ordenáveis pelo tempo. Ela mantém a vantagem de gerar o identificador sem coordenação e devolve à B-tree a inserção pela direita. Na minha leitura, em 2026, UUIDv4 como chave primária de tabela grande e muito inserida pede uma justificativa (por exemplo, não querer que o identificador revele a ordem de criação), não o contrário.
+
+## O LSM: aceitar agora, arrumar depois
+
+### Memtable, SSTable e níveis
+
+O LSM (*log-structured merge-tree*, árvore de mesclagem estruturada em log) foi proposto por Patrick O'Neil e coautores em [1996](https://dsf.berkeley.edu/cs286/papers/lsm-acta1996.pdf) e virou o motor de RocksDB, LevelDB, Cassandra, ScyllaDB (compatível com o Cassandra), HBase e muitos outros. A ideia é nunca alterar nada no lugar.
+
+Uma escrita vai para o WAL, para durabilidade, e para a **memtable**, uma estrutura ordenada em memória. Pronto: a escrita terminou, sem ler nada do disco. Quando a memtable enche (64 MB por padrão no RocksDB, segundo o [código-fonte das opções](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/options.h)), ela é despejada no disco como um arquivo ordenado e **imutável**, uma SSTable (*sorted string table*). Um `UPDATE` não procura a versão antiga: escreve uma versão nova, mais recente. Um `DELETE` não apaga: escreve uma lápide (*tombstone*), uma marca dizendo "esta chave foi apagada".
+
+Se fosse só isso, a leitura pioraria para sempre: cada busca teria de olhar todos os arquivos, do mais novo para o mais velho. Por isso existe a **compactação**, o processo de fundo que junta arquivos, descarta versões velhas e lápides que já podem sumir, e grava arquivos novos.
+
+Na compactação por níveis (*leveled*), o padrão do RocksDB, a [wiki do projeto](https://github.com/facebook/rocksdb/wiki/Leveled-Compaction) descreve a organização assim: o nível 0 recebe os arquivos despejados da memtable, com faixas de chave que se sobrepõem; cada nível seguinte é uma única sequência ordenada, partida em arquivos sem sobreposição. Quando o nível 0 junta arquivos demais (o gatilho padrão é 4, segundo o [código-fonte das opções](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/options.h)), eles são mesclados ao nível 1; quando o nível 1 passa do tamanho-alvo, um pedaço dele é mesclado com a faixa correspondente do nível 2, e assim por diante. Cada nível é [10 vezes maior que o anterior por padrão](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/advanced_options.h), e o guia de ajuste recomenda não mexer nisso.
+
+### Onde o LSM cobra: a compactação
+
+Repare no que acontece com um byte escrito. Ele entra no WAL, sai da memtable para o nível 0, é regravado no nível 1, de novo no 2, no 3, até chegar ao último. E cada descida não regrava só ele: mesclar um arquivo do nível de cima exige reescrever o pedaço do nível de baixo com que ele se sobrepõe, que é até 10 vezes maior. A wiki do RocksDB diz que a amplificação de escrita da compactação por níveis [costuma passar de 10](https://github.com/facebook/rocksdb/wiki/Leveled-Compaction); o exemplo do [guia de ajuste](https://github.com/facebook/rocksdb/wiki/RocksDB-Tuning-Guide) chega a cerca de 33 (1 da gravação no nível 0, 2 da mescla do nível 0 com o 1, e uns 10 em cada uma das três mesclas seguintes; o WAL fica fora dessa conta).
+
+À primeira vista, 33 parece muito pior que a B-tree. Não é tão simples, e é aqui que mora o ponto do artigo. O LSM grava em sequência, em arquivos grandes, com compressão; a B-tree grava páginas inteiras em posições aleatórias. Os 33 do LSM são bytes do dado regravados em lote; a amplificação da B-tree, numa carga de atualizações aleatórias sobre um volume maior que a memória, é o tamanho da página dividido pelo tamanho da mudança, por mudança. Uma linha de 100 bytes numa página de 16 KB é uma razão de cerca de 160, antes do *doublewrite* do InnoDB (que [grava a página duas vezes](/blog/o-que-um-banco-promete-quando-a-energia-cai/)).
+
+### Onde o LSM ganha: espaço
+
+Do lado do espaço, a conta favorece o LSM. Em [Optimizing Space Amplification in RocksDB](https://cidrdb.org/cidr2017/papers/p82-dong-cidr17.pdf) (CIDR 2017), Siying Dong e coautores do Facebook mediram que as páginas das B-trees em produção ficavam entre metade e dois terços cheias, o que deixa a amplificação de espaço acima de 1,5. No LSM por níveis, se cada nível tem um décimo do tamanho do seguinte, todos os níveis acima do último somam só 11% dele: a amplificação de espaço fica perto de 1,11, no pior caso. Como os arquivos são imutáveis e grandes, eles também comprimem melhor que páginas fixas.
+
+Para manter esse 1,11, o RocksDB ajusta os tamanhos-alvo dos níveis ao tamanho real do dado (`level_compaction_dynamic_level_bytes`, [padrão desde a versão 8.4](https://github.com/facebook/rocksdb/wiki/Leveled-Compaction)), garantindo que 90% dos dados fiquem no último nível.
+
+### Onde o LSM cobra de novo: leitura
+
+Uma busca por chave no LSM procura na memtable, depois em cada arquivo do nível 0 (que se sobrepõem) e depois em um arquivo por nível. O que salva a leitura pontual é o **filtro de Bloom**, um resumo probabilístico guardado com cada arquivo que responde "esta chave com certeza não está aqui" ou "talvez esteja". Com 10 bits por chave (o valor que o [guia de ajuste](https://github.com/facebook/rocksdb/wiki/RocksDB-Tuning-Guide) usa), a taxa de falso positivo fica em torno de 1%: na maior parte dos arquivos, o banco nem abre o arquivo. Atenção: no RocksDB o filtro não vem ligado por padrão; confira se o seu banco, ou a sua configuração, o habilita.
+
+O filtro não salva a leitura por faixa ("os pedidos deste cliente no último mês"), que precisa abrir e mesclar todos os arquivos que se sobrepõem a ela, nem a leitura que atravessa lápides.
+
+### Variações: por níveis, por tamanho, por tempo
+
+Nem todo LSM compacta do mesmo jeito, e a escolha da estratégia é uma decisão de RUM explícita. No Cassandra 5.0, a [documentação de compactação](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/compaction/overview.html) lista quatro:
+
+- **STCS** (*size-tiered*, por tamanho): o padrão; junta arquivos de tamanho parecido. Escreve menos, lê mais e precisa de mais espaço livre.
+- **LCS** (*leveled*, por níveis): a mesma ideia do RocksDB, indicada para cargas de muita leitura ou de muitas atualizações e exclusões. Escreve mais, lê menos.
+- **TWCS** (*time window*, janela de tempo): para série temporal quase imutável, com TTL (tempo de vida do dado); arquivos agrupados por janela, que somem inteiros quando expiram.
+- **UCS** (*unified*): ajustável entre os extremos; a documentação diz que é uma boa escolha para a maioria das cargas e a recomendada para cargas novas.
+
+O detalhe que importa para quem decide: a mesma família de banco pode ser configurada para pagar em escrita ou em leitura. "Cassandra é bom para escrita" é verdade com STCS; com LCS, o Cassandra paga bastante escrita para ler melhor.
+
+## Uma escrita nos dois motores, passo a passo
+
+Use os botões para seguir a mesma atualização (o status de um pedido) numa B-tree e num LSM, e ver em que momento cada um cobra.
+
+<StepDiagram
+  caption="A mesma escrita na B-tree (Postgres, InnoDB) e no LSM (RocksDB, Cassandra): a B-tree paga na hora e no lugar; o LSM paga depois, na compactação."
+  steps={[
+    { title: 'A escrita chega', text: 'Um UPDATE muda o status de um pedido. Nos dois motores, a primeira gravação é a mesma: um registro no WAL, o log sequencial que garante a durabilidade. O que muda é o que vem depois.' },
+    { title: 'Onde a mudança mora', text: 'Na B-tree, o banco desce da raiz até a folha certa, lendo de 3 a 4 páginas, e altera a página na memória. No Postgres, isso é uma versão nova da linha e, se o UPDATE não for HOT, uma entrada nova em cada índice. No LSM, a escrita vai para a memtable, em memória, e termina ali: nada foi lido do disco.' },
+    { title: 'A ida para o disco', text: 'A B-tree grava a página alterada inteira (8 KB no Postgres, 16 KB no InnoDB) no checkpoint, mesmo que só alguns bytes tenham mudado, em posições espalhadas pelo disco. O LSM despeja a memtable cheia num arquivo novo e imutável, uma SSTable, no nível 0, numa gravação sequencial.' },
+    { title: 'A conta que chega depois', text: 'Na B-tree, a versão antiga vira lixo que o VACUUM (Postgres) ou o purge (InnoDB) precisa limpar. No LSM, a compactação mescla o nível 0 com o 1, depois o 1 com o 2, e assim por diante: o byte é regravado a cada nível, junto com o pedaço do nível de baixo que se sobrepõe a ele, e cada nível é 10 vezes maior que o anterior.' },
+    { title: 'E a leitura', text: 'A B-tree lê o mesmo caminho da raiz à folha, sempre o mesmo número de páginas. O LSM procura na memtable, em cada arquivo do nível 0 e em um arquivo por nível. O filtro de Bloom evita abrir a maioria desses arquivos na busca por chave, mas não ajuda na leitura por faixa.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Duas colunas. À esquerda, a B-tree: WAL, uma árvore com raiz, duas páginas internas e três folhas; a escrita desce da raiz até uma folha, que fica suja e é regravada inteira no disco, e depois o VACUUM ou o purge limpa a versão antiga; a leitura percorre o mesmo caminho. À direita, o LSM: WAL e memtable em memória, onde a escrita termina; a memtable vira arquivos SST no nível 0, que a compactação mescla no nível 1 e depois no nível 2, cada um 10 vezes maior; a leitura consulta a memtable, o nível 0 e um arquivo por nível, com ajuda do filtro de Bloom.">
+    <defs>
+      <marker id="dg-arrow-lsm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text" x="180" y="22" text-anchor="middle">B-tree (Postgres, InnoDB)</text>
+    <text class="dg-text" x="540" y="22" text-anchor="middle">LSM (RocksDB, Cassandra)</text>
+    <path class="dg-line dg-line--dashed" d="M360 36 L360 344" />
+
+    <rect class="dg-box" x="210" y="44" width="100" height="36" rx="6" />
+    <text class="dg-text" x="260" y="67" text-anchor="middle">raiz</text>
+    <path class="dg-line" d="M260 80 L210 108" />
+    <path class="dg-line" d="M260 80 L310 108" />
+    <rect class="dg-box" x="170" y="108" width="80" height="32" rx="6" />
+    <text class="dg-text" x="210" y="129" text-anchor="middle">interna</text>
+    <rect class="dg-box" x="270" y="108" width="80" height="32" rx="6" />
+    <text class="dg-text" x="310" y="129" text-anchor="middle">interna</text>
+    <path class="dg-line" d="M210 140 L178 170" />
+    <path class="dg-line" d="M210 140 L246 170" />
+    <path class="dg-line" d="M310 140 L318 170" />
+    <rect class="dg-box" x="150" y="170" width="56" height="32" rx="6" />
+    <text class="dg-text" x="178" y="191" text-anchor="middle">folha</text>
+    <rect class="dg-box" x="218" y="170" width="56" height="32" rx="6" />
+    <text class="dg-text" x="246" y="191" text-anchor="middle">folha</text>
+    <rect class="dg-box" x="290" y="170" width="56" height="32" rx="6" />
+    <text class="dg-text" x="318" y="191" text-anchor="middle">folha</text>
+
+    <rect class="dg-box" x="520" y="44" width="180" height="36" rx="6" />
+    <text class="dg-text" x="610" y="67" text-anchor="middle">memtable (RAM)</text>
+    <text class="dg-text" x="505" y="227" text-anchor="end">L1</text>
+    <rect class="dg-box" x="520" y="208" width="180" height="28" rx="6" />
+    <text class="dg-text" x="610" y="227" text-anchor="middle">SSTs ordenadas</text>
+    <text class="dg-text" x="505" y="277" text-anchor="end">L2</text>
+    <rect class="dg-box" x="520" y="258" width="180" height="28" rx="6" />
+    <text class="dg-text" x="610" y="277" text-anchor="middle">10× maior que L1</text>
+
+    <g data-from="1">
+      <rect class="dg-box dg-box--solid" x="16" y="44" width="96" height="36" rx="6" />
+      <text class="dg-text dg-text--on" x="64" y="67" text-anchor="middle">WAL</text>
+      <text class="dg-text dg-text--soft" x="64" y="98" text-anchor="middle">sequencial</text>
+      <rect class="dg-box dg-box--solid" x="376" y="44" width="96" height="36" rx="6" />
+      <text class="dg-text dg-text--on" x="424" y="67" text-anchor="middle">WAL</text>
+      <text class="dg-text dg-text--soft" x="424" y="98" text-anchor="middle">sequencial</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line dg-line--thick" d="M260 80 L210 108" />
+      <path class="dg-line dg-line--thick" d="M210 140 L246 170" />
+      <rect class="dg-box dg-box--solid" x="218" y="170" width="56" height="32" rx="6" />
+      <text class="dg-text dg-text--on" x="246" y="191" text-anchor="middle">suja</text>
+      <text class="dg-text dg-text--soft" x="16" y="140">desce 3 a 4</text>
+      <text class="dg-text dg-text--soft" x="16" y="158">páginas</text>
+      <rect class="dg-box dg-box--solid" x="520" y="44" width="180" height="36" rx="6" />
+      <text class="dg-text dg-text--on" x="610" y="67" text-anchor="middle">memtable (RAM)</text>
+      <text class="dg-text dg-text--soft" x="376" y="130">escrita termina</text>
+      <text class="dg-text dg-text--soft" x="376" y="148">na memória</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M246 202 L246 268" marker-end="url(#dg-arrow-lsm)" />
+      <rect class="dg-box" x="150" y="270" width="196" height="36" rx="6" />
+      <text class="dg-text" x="248" y="293" text-anchor="middle">grava a página toda</text>
+      <text class="dg-text dg-text--soft" x="248" y="326" text-anchor="middle">8 KB (PG) ou 16 KB (InnoDB)</text>
+      <path class="dg-line" d="M610 80 L610 148" marker-end="url(#dg-arrow-lsm)" />
+      <text class="dg-text dg-text--mono" x="620" y="118">flush</text>
+      <text class="dg-text" x="505" y="169" text-anchor="end">L0</text>
+      <rect class="dg-box" x="520" y="150" width="50" height="28" rx="6" />
+      <text class="dg-text dg-text--mono" x="545" y="169" text-anchor="middle">SST</text>
+      <rect class="dg-box" x="580" y="150" width="50" height="28" rx="6" />
+      <text class="dg-text dg-text--mono" x="605" y="169" text-anchor="middle">SST</text>
+      <rect class="dg-box" x="640" y="150" width="50" height="28" rx="6" />
+      <text class="dg-text dg-text--mono" x="665" y="169" text-anchor="middle">SST</text>
+    </g>
+
+    <g data-from="4">
+      <text class="dg-text dg-text--soft" x="16" y="250">depois:</text>
+      <text class="dg-text dg-text--soft" x="16" y="268">VACUUM ou purge</text>
+      <path class="dg-line dg-line--thick" d="M545 178 L545 206" marker-end="url(#dg-arrow-lsm)" />
+      <path class="dg-line dg-line--thick" d="M545 236 L545 256" marker-end="url(#dg-arrow-lsm)" />
+      <text class="dg-text dg-text--soft" x="376" y="230">compactação:</text>
+      <text class="dg-text dg-text--soft" x="376" y="248">regrava cada</text>
+      <text class="dg-text dg-text--soft" x="376" y="266">byte por nível</text>
+    </g>
+
+    <g data-from="5">
+      <text class="dg-text dg-text--soft" x="16" y="196">leitura: o</text>
+      <text class="dg-text dg-text--soft" x="16" y="214">mesmo caminho</text>
+      <text class="dg-text dg-text--soft" x="376" y="310">leitura: memtable,</text>
+      <text class="dg-text dg-text--soft" x="376" y="328">L0 e 1 arquivo por</text>
+      <text class="dg-text dg-text--soft" x="376" y="346">nível (Bloom ajuda)</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O diagrama simplifica duas coisas. Na B-tree, várias mudanças na mesma página entre dois checkpoints dividem a mesma gravação, por isso um conjunto quente que cabe na memória custa bem menos que "uma página por mudança". No LSM, o que a aplicação sente não é o custo médio da compactação, e sim o momento em que ela fica para trás.
+
+## Lado a lado, com números de quem mediu
+
+O resumo do que cada estrutura cobra, em ordem de grandeza:
+
+| | B-tree (Postgres, InnoDB) | LSM por níveis (RocksDB, Cassandra com LCS) |
+|---|---|---|
+| Escrita | Página inteira por mudança, em posição aleatória; no Postgres, mais uma entrada por índice se não for HOT | Sequencial; cada byte regravado por nível, amplificação de 10 a 30 em ordem de grandeza |
+| Leitura por chave | 3 a 4 páginas, previsível | memtable, nível 0 e um arquivo por nível; filtro de Bloom evita a maioria |
+| Leitura por faixa | Ótima: folhas vizinhas em ordem | Mescla todos os arquivos que cobrem a faixa; lápides atrapalham |
+| Espaço | Páginas meio cheias: acima de 1,5 no estudo do Facebook | Perto de 1,11, e comprime melhor |
+| Limpeza | VACUUM (Postgres) ou purge (InnoDB), por linha | Compactação, por arquivo |
+| Quando cobra | Na hora da escrita, e depois na limpeza | Depois, em lote, em segundo plano |
+
+O número público mais citado da comparação vem do Facebook, que trocou boa parte do MySQL com InnoDB por MySQL com MyRocks (o RocksDB como motor do MySQL). No [artigo do CIDR 2017](https://cidrdb.org/cidr2017/papers/p82-dong-cidr17.pdf), a revisão de várias instalações de produção mostrou que o RocksDB ocupava cerca de 50% menos espaço que o InnoDB comprimido, **gravava entre 10% e 15% do que o InnoDB gravava**, e lia de 10% a 20% mais. Em [2016](https://engineering.fb.com/2016/08/31/core-infra/myrocks-a-space-and-write-optimized-mysql-database/), Yoshinori Matsunobu relatou que a migração do UDB, o banco que guarda o grafo social, usou 50% menos armazenamento numa região, e listou os motivos: páginas comprimidas de tamanho fixo desperdiçando espaço, páginas sujas gravadas duas vezes, desfragmentação, e o desgaste do flash (o SSD tem um número limitado de gravações na vida útil).
+
+Antes de usar esse número como argumento, leia o contexto que o próprio artigo dá. O motivo da troca era espaço: os SSDs passavam o pico bem abaixo da capacidade, com CPU abaixo de 40%, porque o dado precisava ser espalhado por muitas máquinas só para caber. Guardar o dobro por SSD era precisar de muito menos máquinas. É a carga em que o LSM brilha: volume de dados muito maior que a memória, atualizações espalhadas, gargalo em disco, e uma equipe que mantém o próprio motor. O mesmo post de 2016 lista o que o MyRocks não tinha na época (chaves estrangeiras, DDL online, detecção automática de deadlock, entre outros) e diz que a maioria das outras camadas críticas ficaria no InnoDB. O número é verdadeiro e é da carga deles. Na minha leitura, é o exemplo perfeito de por que a decisão de motor sai da forma da carga, não da fama do motor.
+
+## Onde o preço aparece: limpeza, compactação e o p99
+
+As duas estruturas adiam parte da conta. O jeito como cada uma cobra o atrasado é o que derruba sistemas.
+
+### No Postgres: linhas mortas, bloat e VACUUM
+
+Quando a versão antiga de uma linha deixa de interessar a qualquer transação, o `VACUUM` libera o espaço dela para novas linhas ([documentação de manutenção](https://www.postgresql.org/docs/current/routine-vacuuming.html)). O autovacuum, processo que roda o VACUUM sozinho, dispara numa tabela quando as linhas mortas passam de [50 mais 20% das linhas da tabela](https://www.postgresql.org/docs/current/runtime-config-vacuum.html), com um teto de 100 milhões, e roda por padrão com até 3 processos para o banco inteiro.
+
+Três detalhes dessa faxina explicam quase todo incidente de bloat (inchaço: a tabela e os índices ocupando muito mais que o dado vivo):
+
+1. **O VACUUM comum não devolve espaço ao sistema operacional.** Ele marca o espaço como reutilizável dentro da tabela; só devolve as páginas do fim do arquivo, se estiverem vazias. Uma tabela que inchou fica do tamanho inchado.
+2. **Linha morta só pode ser removida quando nenhuma transação aberta ainda puder enxergá-la.** Uma transação esquecida aberta por horas (um relatório longo, uma sessão `idle in transaction`, uma réplica com `hot_standby_feedback` ligado, opção que faz o primário preservar as versões que as consultas da réplica ainda leem) segura a limpeza do banco inteiro. O autovacuum roda, trabalha e não consegue remover nada.
+3. **O gatilho é proporcional.** Numa tabela de 10 milhões de linhas, o autovacuum só começa com cerca de 2 milhões de linhas mortas; numa de 500 milhões, com 100 milhões (o teto).
+
+Para recuperar o espaço de uma tabela inchada, a saída clássica é reescrevê-la. O `VACUUM FULL` faz isso, mas [exige um bloqueio exclusivo](https://www.postgresql.org/docs/current/routine-vacuuming.html) e a tabela fica inacessível enquanto ele roda, além de precisar de espaço livre para a cópia nova inteira. Por anos, a resposta de produção foi a extensão [`pg_repack`](https://github.com/reorg/pg_repack). O Postgres 19, lançado em 19 de novembro de 2026, trouxe o [`REPACK`](https://www.postgresql.org/docs/current/sql-repack.html), e com `REPACK (CONCURRENTLY)` o bloqueio exclusivo fica só no momento de trocar os arquivos. Há condições: a tabela precisa de chave primária (ou de identidade de réplica por índice), não pode ser particionada (rode partição por partição) nem `UNLOGGED`, e o comando usa um slot de replicação; a documentação avisa ainda que ele não é seguro para transações com snapshot anterior ao início e que falha se mais de uns 104 milhões de linhas mudarem enquanto roda. O espaço extra para a cópia continua sendo necessário, e é o detalhe que derruba a operação num disco 85% cheio. Serviços gerenciados costumam demorar a oferecer a versão nova; confira a do seu.
+
+O InnoDB tem a versão dele: a [documentação do MySQL](https://dev.mysql.com/doc/refman/8.4/en/innodb-multi-versioning.html) avisa que o purge pode ficar para trás e a tabela crescer com linhas mortas, e que transações longas, mesmo só de leitura, impedem o descarte do undo.
+
+O caso extremo de "a faxina não acompanhou" no Postgres é o *wraparound* do identificador de transação, que tirou do ar a [Sentry](https://blog.sentry.io/transaction-id-wraparound-in-postgres/) em 2015 e o [Mandrill](https://mailchimp.com/what-we-learned-from-the-recent-mandrill-outage/) em 2019. Ele fica para "Escalar o relacional", porque é mais sobre operação do que sobre estrutura.
+
+### No LSM: compactação que fica para trás e o freio de escrita
+
+O LSM aceita escrita na velocidade da memória e paga em segundo plano. Funciona enquanto a compactação acompanha. Quando não acompanha, o banco tem duas saídas ruins: deixar os arquivos acumularem (e a leitura piora, porque cada busca consulta mais arquivos) ou frear a escrita.
+
+O RocksDB escolhe frear, de propósito, e documenta os gatilhos na página de [*write stalls*](https://github.com/facebook/rocksdb/wiki/Write-Stalls) (paradas de escrita). A ideia, segundo a wiki, é reduzir a escrita à velocidade que o banco consegue absorver, em vez de deixá-lo degradar sem controle. Os padrões, lidos no [código-fonte das opções](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/advanced_options.h) em dezembro de 2026:
+
+| Gatilho | Desacelera a escrita em | Para a escrita em |
+|---|---|---|
+| Arquivos no nível 0 | 20 | 36 |
+| Bytes estimados esperando compactação | 64 GB | 256 GB |
+| Memtables esperando despejo | quando só resta a última memtable livre (e o limite passa de 3) | o limite (`max_write_buffer_number`, padrão 2) |
+
+Na desaceleração, a vazão cai para a taxa configurada (16 MB/s se nada for configurado); na parada, a escrita fica bloqueada sem prazo. E os gatilhos são por família de colunas, mas o freio vale para o banco inteiro.
+
+Para a aplicação, isso é um p99 que salta sem mudança de carga perceptível. O sintoma clássico é a "tempestade de compactação": uma carga em massa (uma importação, um backfill) despeja arquivos mais depressa do que a compactação mescla, o nível 0 enche, a escrita é freada e as leituras pioram, tudo ao mesmo tempo.
+
+O caso público mais claro é do Discord. No [post de março de 2023](https://discord.com/blog/how-discord-stores-trillions-of-messages) sobre a saída do Cassandra (177 nós no começo de 2022) para o ScyllaDB (72 nós), Bo Ingram conta que o cluster tendia a ficar para trás na compactação, o que deixava as leituras mais lentas, e que a equipe criou uma rotina manual, apelidada de "gossip dance", para tirar um nó do tráfego, deixá-lo compactar em paz e devolvê-lo. Na migração, o migrador travou nas últimas faixas de chave por causa de faixas gigantes de lápides que nunca tinham sido compactadas; compactar aquela faixa resolveu. Depois da troca, o p99 de leitura de mensagens antigas foi de 40 a 125 ms para 15 ms, e o de inserção, de 5 a 70 ms para 5 ms.
+
+Leia o caso com cuidado: ele não diz "LSM é ruim", porque o ScyllaDB também é LSM. Entre os motivos da escolha, a equipe cita a ausência do coletor de lixo da JVM (o ScyllaDB é escrito em C++), que no Cassandra causava picos de latência, e a arquitetura de um núcleo de processador por fatia de dados. A lição para quem decide é que, no LSM, o p99 depende da compactação **e** da implementação que a executa, e que dois bancos com a mesma estrutura podem ter caudas de latência muito diferentes.
+
+### Lápides: a exclusão que custa leitura
+
+No LSM, apagar é escrever: cada `DELETE` grava uma lápide, que sobrevive até a compactação (no Cassandra, ainda espera o `gc_grace_seconds`, 10 dias por padrão, assunto de "Cassandra e ScyllaDB"). Enquanto isso, toda leitura por faixa atravessa as lápides. Carga de fila num LSM é o exemplo de manual.
+
+## Quando cada estrutura ganha, e quando evitar
+
+| Estrutura | Ganha quando | Evite quando |
+|---|---|---|
+| B-tree (Postgres, MySQL) | O conjunto quente cabe na memória; leituras dominam; há consultas por faixa e índices secundários variados; você quer latência previsível sem tarefa de fundo pesada; o time é pequeno. | A escrita é aleatória sobre um volume muito maior que a memória e o disco virou o gargalo; ou a carga é de inserção em massa contínua (eventos, métricas, mensagens) que não cabe numa máquina. |
+| LSM (RocksDB, Cassandra, ScyllaDB) | A escrita domina e é contínua; o dado é muito maior que a memória; o espaço em disco é o custo principal; a leitura é por chave ou por faixa curta dentro de uma partição; dado com TTL que expira em blocos. | A carga apaga e regrava muito (lápides); as consultas são por faixa longa ou por vários índices secundários; ninguém vai acompanhar a compactação; o p99 de escrita precisa ser estável durante cargas em massa. |
+
+Duas observações. A tabela do começo do artigo não tinha carga pesada; tinha amplificação evitável. E a B-tree com inserção sequencial é um concorrente sério para eventos: chave crescente, partição por tempo e dado velho saindo por `DROP` de partição em vez de `DELETE` não geram linha morta nem VACUUM pesado. Muita carga "de série temporal" cabe aí antes de pedir outro banco.
+
+## Como falha em produção
+
+Os mecanismos já apareceram acima; o que serve no dia a dia é o sinal que chega antes do incidente e a correção conhecida.
+
+| Falha | Sinal que aparece antes | Correção |
+|---|---|---|
+| Atualizações saem do HOT (índice novo em coluna que muda, ou `fillfactor` 100 em tabela muito atualizada) | A razão `n_tup_hot_upd / n_tup_upd` cai depois de um deploy; `n_tup_newpage_upd` (Postgres 16 ou mais) alto | Questionar o índice (um parcial às vezes basta) ou tirar a coluna quente para uma tabela estreita; `fillfactor` de 80 a 90, que vale para páginas novas (a tabela inteira só muda depois de uma reescrita) |
+| A limpeza não acompanha (transação esquecida aberta, ou autovacuum a 20% em tabela grande) | Idade da transação mais velha em `pg_stat_activity`; `n_dead_tup` que não cai e `last_autovacuum` antigo | `idle_in_transaction_session_timeout`; `autovacuum_vacuum_scale_factor` de 0,01 a 0,05 por tabela nas grandes e quentes; mais orçamento de I/O para o autovacuum |
+| A reescrita enche o disco (`VACUUM FULL`, `REPACK` ou `pg_repack` numa tabela de 400 GB com 300 GB livres) | Espaço livre menor que a tabela com índices | Conferir antes; reescrever partição por partição |
+| UUIDv4 como chave primária no InnoDB | Tabela e índices bem maiores que o dado; leitura de disco subindo com a taxa de inserção | Chave sequencial ou UUIDv7 |
+| Tempestade de compactação num LSM | `rocksdb.estimate-pending-compaction-bytes` e arquivos no nível 0 subindo; tarefas pendentes em `nodetool compactionstats` | Limitar a taxa da carga em massa; dimensionar o disco pela escrita física, não pela lógica; ensaiar a carga em massa antes |
+| Estratégia de compactação errada, ou fila num LSM (lápides) | No `nodetool tablehistograms`, a primeira coluna mostra quantas SSTables cada leitura consultou; [número muito alto indica estratégia mal escolhida](https://cassandra.apache.org/doc/4.1/cassandra/troubleshooting/use_nodetool.html) | LCS ou UCS para carga de atualização; janela de tempo com TTL (TWCS) para dado que expira; ferramenta feita para fila em vez de LSM |
+
+## Como medir o preço que você já paga
+
+Antes de discutir motor, meça. As consultas abaixo cabem numa revisão de desenho.
+
+No Postgres, a razão de atualizações HOT e as linhas mortas por tabela:
+
+```sql
+SELECT relname,
+       n_tup_upd,
+       round(100.0 * n_tup_hot_upd / nullif(n_tup_upd, 0), 1) AS pct_hot,
+       n_tup_newpage_upd,  -- Postgres 16 ou mais; remova em versões antigas
+       n_live_tup,
+       n_dead_tup,
+       last_autovacuum
+FROM pg_stat_user_tables
+ORDER BY n_tup_upd DESC
+LIMIT 20;
+```
+
+E o WAL que o banco gera, que é a amplificação de escrita que vai para o disco, para as réplicas e para o backup contínuo. A view [`pg_stat_wal`](https://www.postgresql.org/docs/current/monitoring-stats.html) mostra o total em bytes e quantas imagens de página inteira foram gravadas (`wal_fpi`: as cópias da página gravadas na primeira mudança depois de cada checkpoint, explicadas no [primeiro artigo da série](/blog/o-que-um-banco-promete-quando-a-energia-cai/)). A consulta abaixo funciona do Postgres 14 em diante; no 19 existe também a coluna `wal_fpi_bytes`, com os bytes dessas imagens, e vale acrescentar `pg_size_pretty(wal_fpi_bytes)`:
+
+```sql
+SELECT wal_records, wal_fpi, pg_size_pretty(wal_bytes) AS wal, stats_reset
+FROM pg_stat_wal;
+```
+
+Rode duas vezes, com uma hora de intervalo, e divida a diferença de `wal_bytes` pelas linhas alteradas no período: são os bytes de WAL por mudança lógica. Para o bloat real de uma tabela, a extensão `pgstattuple`, que vem com o Postgres, mede espaço vivo, morto e livre; ela lê a tabela inteira, então rode numa réplica ou fora do pico.
+
+No RocksDB (e nos bancos que o usam por baixo), as propriedades `rocksdb.stats`, `rocksdb.estimate-pending-compaction-bytes`, `rocksdb.num-files-at-level<N>` e `rocksdb.is-write-stopped`, [documentadas no código](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/db.h), mostram a amplificação por nível e a distância até o freio. No Cassandra, `nodetool compactionstats` e `nodetool tablehistograms`.
+
+## Do tamanho do seu problema
+
+**O número que decide: bytes físicos por mudança lógica, e a tendência dele**, medido como na seção anterior. Sem ele, a conversa sobre trocar de motor está adiantada.
+
+**A opção mais simples: ficar na B-tree e consertar a forma da carga.** Para a tabela de pedidos do começo, a lista é curta. Apagar os índices que nenhuma consulta usa (o Postgres conta o uso de cada um em `pg_stat_user_indexes`). Tirar o índice da coluna que muda a toda hora, ou trocá-lo por um parcial. `fillfactor` 85 a 90 nas tabelas quentes. Autovacuum por tabela, com fator de escala menor nas grandes. Prazo para transação ociosa. Se as imagens de página inteira pesam no WAL, ligar o [`wal_compression`](https://www.postgresql.org/docs/current/runtime-config-wal.html) (desligado por padrão, comprime justamente essas imagens) e espaçar os checkpoints, que a própria documentação cita como forma de reduzir o custo delas. Uma reescrita com `REPACK (CONCURRENTLY)`, no Postgres 19, ou `pg_repack`, para devolver o espaço que já inchou. Separar o que é inserção pura (histórico de status, eventos) numa tabela particionada por tempo, só de inserção. O custo é horas de engenharia, não fatura.
+
+O custo de **não** fazer aparece na fatura de um jeito indireto, e vale fazer a conta. Preços do RDS PostgreSQL em us-east-1, sob demanda, Multi-AZ (com uma réplica de espera síncrona em outra zona), da [lista oficial de preços](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.csv) consultada em 11 de dezembro de 2026 (vigência a partir de 1º de dezembro), mês de 730 horas, com 100 GB de gp3 (o disco SSD de uso geral da AWS) a US$ 0,23 por GB-mês:
+
+| Instância | Memória | Preço por hora | Por mês, com 100 GB |
+|---|---|---|---|
+| `db.r7g.large` | 16 GiB | US$ 0,478 | ~US$ 372 |
+| `db.r7g.xlarge` | 32 GiB | US$ 0,956 | ~US$ 721 |
+| `db.r7g.2xlarge` | 64 GiB | US$ 1,913 | ~US$ 1.420 |
+
+Imagine que o conjunto quente da tabela de pedidos (dados e índices lidos com frequência) ocupe 8 GB e caiba com folga na memória da `r7g.large` (16 GiB, que também servem às conexões e ao resto do banco). Com o bloat dobrando esse volume para 16 GB, ele deixa de caber, as leituras vão ao disco e o p99 sobe. A correção mais rápida que alguém propõe é a instância de cima: mais US$ 349 por mês, uns US$ 4.190 por ano, para pagar com memória o que um `fillfactor` e um autovacuum ajustado resolvem. O disco extra do bloat, por outro lado, quase não aparece: 8 GB a mais custam menos de US$ 2 por mês. **O bloat não custa em disco; custa em memória, em I/O e em latência.**
+
+**A opção de escala: um motor LSM, quando a carga é de escrita de verdade.** O sinal é outro: inserção contínua e em volume, dado muito maior que a memória, disco como gargalo. Aí a conta de amplificação muda de lugar, e há dois jeitos de pagá-la.
+
+Operando você mesmo (Cassandra, ScyllaDB, um RocksDB embutido), a amplificação vai para o disco. Uma conta de guardanapo: 10 mil escritas por segundo de 1 KB são uns 10 MB/s lógicos. Com a amplificação de 10 a 30 da compactação por níveis (a por tamanho escreve menos e lê mais), o disco de cada nó que recebe essa carga grava de 100 a 300 MB/s; em cluster, divida pelos nós e multiplique pelo fator de replicação. O volume gp3 da AWS inclui [125 MB/s de vazão de base](https://aws.amazon.com/ebs/pricing/); a partir daí, vazão é provisionada e paga à parte. O disco que sobrava pela conta lógica vira o gargalo pela física. Dimensione pela escrita física, com folga para a compactação alcançar depois de um pico, e confira a resistência do SSD (quantas vezes por dia ele aguenta ser regravado por inteiro) se o hardware for seu. O custo desse caminho é instâncias, disco e gente para operar, e não fiz essa conta aqui; ela entra no documento de desenho com os números do seu cluster.
+
+Num serviço gerenciado compatível com o Cassandra, como o Amazon Keyspaces, o custo físico da escrita some da sua conta e vira preço por unidade de escrita. O Keyspaces cobra por unidade de escrita, [uma por linha de até 1 KB](https://docs.aws.amazon.com/keyspaces/latest/devguide/ReadWriteCapacityMode.OnDemand.html), a US$ 0,625 por milhão no modo sob demanda e US$ 0,00065 por hora por unidade provisionada, em us-east-1, segundo a [lista oficial de preços](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonMCS/current/us-east-1/index.json) consultada em 11 de dezembro de 2026 (a AWS não publica qual motor roda por baixo, e aqui isso não importa). Com escrita constante de 1 KB:
+
+| Escritas por segundo | Sob demanda | Provisionado, mirando 70% de uso |
+|---|---|---|
+| 1.000 | ~US$ 1.643 por mês | ~US$ 678 por mês |
+| 10.000 | ~US$ 16.425 por mês | ~US$ 6.779 por mês |
+
+As contas: 1.000 escritas por segundo em 730 horas são 2,628 bilhões por mês, que a US$ 0,625 por milhão dão US$ 1.642,50; mirando 70% de uso, são umas 1.429 unidades provisionadas a US$ 0,00065 por hora, US$ 678 por mês. Armazenamento (US$ 0,25 por GB-mês) e leitura vêm por fora. Com escrita alta e constante, a cobrança por escrita passa rápido do preço de uma instância do RDS. Isso não prova que o Postgres aguenta essa carga (meça); diz que o caminho LSM tem um preço que entra no documento de desenho com número.
+
+**Os sinais de troca, com número** (os cortes são meus, não publicados; ajuste ao seu caso):
+
+- a razão HOT de uma tabela muito atualizada fica abaixo de uns 70% depois de ajustar `fillfactor` e índices (a Adyen saiu de 64% para 92% com um parâmetro);
+- o WAL por linha alterada cresce de um trimestre para outro sem mudança de esquema;
+- o conjunto quente passa de uns 70% da memória da instância por causa de bloat, não de dado novo;
+- no LSM, os bytes esperando compactação passam de metade do gatilho de desaceleração (32 GB no padrão do RocksDB) no pico, ou o freio de escrita aparece fora de carga em massa;
+- a escrita contínua passa do que uma máquina grava com folga, mesmo depois de consertada a amplificação evitável: aí o assunto vira "Escalar o relacional", "Sharding" ou um motor LSM, e a comparação de custo acima entra na mesa.
+
+## Como decidir (visão staff)
+
+O sênior sabe explicar B-tree e LSM. O staff garante que a decisão de motor seja tomada pela carga medida, não pela frase "esse banco é bom para escrita", e que o time veja o preço antes de pagá-lo.
+
+**Peça a amplificação, não o adjetivo.** "O Postgres é ruim para escrita" e "o Cassandra escala escrita" não são argumentos. Na revisão de desenho, troque o adjetivo pelos números da seção "Como medir", da carga real ou do protótipo. Na maioria das vezes, a conversa termina num índice a menos e num `fillfactor`; quando não termina, você tem o número que justifica um motor diferente.
+
+**Diga em que moeda o sistema pode pagar.** A RUM não deixa escapar: alguém paga em escrita, em leitura ou em espaço. Um sistema de mensagens com dado muito maior que a memória pode pagar em compactação de fundo; um sistema de pedidos com relatórios por faixa e cinco índices secundários, não. Escreva no documento de desenho qual dos três custos a carga aceita, e por quê.
+
+**Trate a limpeza como parte do produto.** VACUUM, purge e compactação são o "depois" de cada escrita e precisam de dono, alarme e orçamento de I/O. E revise os padrões que ninguém escolheu (`fillfactor` 100, autovacuum a 20%, UUIDv4 na chave, STCS no Cassandra): razoáveis para a média, quase nunca para a sua tabela mais quente. Uma revisão por trimestre das cinco tabelas que mais mudam vale mais que a migração que ela evita.
+
+**Desconfie do número de quem tem outra carga.** Os números do MyRocks valem para dado maior que a memória e gargalo em flash; o p99 do Discord, depois de trocar também o coletor de lixo. Eles mostram a direção, não a sua fatura. O benchmark que decide é o da sua carga, com o seu tamanho de linha, os seus índices e o seu padrão de exclusão.
+
+Voltando à reunião do começo: a tabela de pedidos não precisava de outro motor. Precisava de alguém perguntando quantos índices cada mudança de status atualiza, quanto espaço livre havia em cada página e quem estava segurando o VACUUM. Com essas respostas, "o Postgres é ruim para escrita" vira uma lista de tarefas para a semana; e, se um dia a escrita em massa for real, a decisão por um LSM chega com o número que a justifica.
+
+## Para aprofundar
+
+- [Designing Access Methods: The RUM Conjecture](https://stratos.seas.harvard.edu/publications/designing-access-methods-rum-conjecture), Athanassoulis e coautores, EDBT 2016. Curto e a melhor moldura para qualquer comparação de motor.
+- [Optimizing Space Amplification in RocksDB](https://cidrdb.org/cidr2017/papers/p82-dong-cidr17.pdf), Dong e coautores, CIDR 2017, e [MyRocks: a space- and write-optimized MySQL database](https://engineering.fb.com/2016/08/31/core-infra/myrocks-a-space-and-write-optimized-mysql-database/), Yoshinori Matsunobu, 2016. Os números do Facebook, com o contexto.
+- Wiki do RocksDB: [Leveled Compaction](https://github.com/facebook/rocksdb/wiki/Leveled-Compaction), [Tuning Guide](https://github.com/facebook/rocksdb/wiki/RocksDB-Tuning-Guide) e [Write Stalls](https://github.com/facebook/rocksdb/wiki/Write-Stalls).
+- PostgreSQL: [Heap-Only Tuples](https://www.postgresql.org/docs/current/storage-hot.html), [Routine Vacuuming](https://www.postgresql.org/docs/current/routine-vacuuming.html) e [B-Tree Indexes](https://www.postgresql.org/docs/current/btree.html).
+- [Fighting PostgreSQL write amplification with HOT updates](https://www.adyen.com/knowledge-hub/postgresql-hot-updates), Derk van Veen e Dave Pitts, Adyen, 2022.
+- [InnoDB Multi-Versioning](https://dev.mysql.com/doc/refman/8.4/en/innodb-multi-versioning.html), MySQL 8.4, para o undo, o purge e os índices secundários.
+- [B-trees and database indexes](https://planetscale.com/blog/btrees-and-database-indexes), Ben Dicken, PlanetScale, 2024. Visualização interativa da árvore e do efeito da chave aleatória.
+- [How Discord Stores Trillions of Messages](https://discord.com/blog/how-discord-stores-trillions-of-messages), Bo Ingram, 2023. Compactação e lápides vistas de dentro.
+- [Compaction overview](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/compaction/overview.html), Cassandra 5.0.
+- Nesta casa: [O que um banco promete quando a energia cai](/blog/o-que-um-banco-promete-quando-a-energia-cai/) (o WAL e a página inteira no log) e [SQL ou NoSQL: a pergunta errada](/blog/sql-ou-nosql-a-pergunta-errada/) (o caso Uber completo).
