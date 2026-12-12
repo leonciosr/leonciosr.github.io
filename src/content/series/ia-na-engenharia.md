@@ -36,6 +36,7 @@ items:
   - title: 'Revisão de PR na era da IA, parte 2: revisão por risco'
     level: Staff
     summary: O que os guardrails garantem, o que nenhuma especificação cobre (o que o código faz além do pedido) e onde o humano ainda lê o código, como dinheiro, dado sensível e mudança irreversível.
+    slug: revisao-de-pr-na-era-da-ia-parte-2
   - title: 'Menos código, menos padrão: simplicidade, refatoração e dívida quando gerar é barato'
     level: S+
     summary: A IA empilha camadas e padrões de projeto que o problema não pede; gerar ficou barato, ler, manter e apagar continuam caros.
