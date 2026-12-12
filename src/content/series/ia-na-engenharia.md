@@ -45,6 +45,9 @@ items:
   - title: Quando não usar IA
     level: S+
     summary: Velocidade percebida contra medida, e a tarefa em que verificar custa mais que fazer.
+  - title: 'Com calma e atenção: foco, sessões em paralelo e a pressão por produtividade'
+    level: S+
+    summary: Gerar mais rápido é bom; trocar de contexto entre várias sessões e conversar com a IA pela metade custa profundidade. Paralelizar a execução, não o julgamento.
   - title: 'Um jeito de trabalhar, examinado: o que funciona, o que não e o que eu mudaria'
     level: Staff
     summary: Um conjunto real de regras de trabalho com IA e o processo deste site, avaliados com evidência; exemplo, não modelo.
