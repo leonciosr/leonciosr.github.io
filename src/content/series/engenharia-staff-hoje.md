@@ -56,6 +56,9 @@ items:
   - title: Multiplicar o time
     level: Staff
     summary: Mentoria, padrões e compartilhar conhecimento sem medo de perder espaço.
+  - title: 'FDE, o engenheiro que mora no problema: papel novo ou nome novo?'
+    level: S+
+    summary: De onde vem o Forward Deployed Engineer, por que as empresas de IA passaram a contratá-lo e o que o papel exige, promete e cobra.
   - title: Carreira Staff+ e Principal
     level: Staff
     summary: Escopo, arquétipos, patrocínio e como o papel muda.
