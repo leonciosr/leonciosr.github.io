@@ -31,6 +31,7 @@ items:
   - title: 'Revisão de PR na era da IA, parte 1: o volume quebrou o modelo antigo'
     level: S+
     summary: PR pequeno e revisão linha a linha nasceram para o ritmo humano; com agentes abrindo dezenas por dia, a atenção humana sobe para a especificação, os cenários e as regras que a máquina confere.
+    slug: revisao-de-pr-na-era-da-ia-parte-1
   - title: 'Revisão de PR na era da IA, parte 2: revisão por risco'
     level: Staff
     summary: O que os guardrails garantem, o que nenhuma especificação cobre (o que o código faz além do pedido) e onde o humano ainda lê o código, como dinheiro, dado sensível e mudança irreversível.
