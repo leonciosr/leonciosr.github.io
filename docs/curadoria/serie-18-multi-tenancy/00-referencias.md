@@ -442,6 +442,15 @@ Só entram casos com fonte primária. Classificação: vazamento entre clientes,
 
 **Descartados ou com ressalva:** Asana MCP (junho de 2025): só imprensa ([The Register](https://theregister.com/2025/06/18/asana_mcp_server_bug/)), sem aviso nem postmortem da Asana; os "~1.000 clientes" vêm de blog de terceiro. Citar só com ressalva ou descartar. Mezmo 2020 (link não abriu) e Replicate (não verificado): fora.
 
+## Caso do autor (confirmado por ele em 2026-12-11)
+
+Única experiência em primeira pessoa disponível para a série. Usar só nos artigos 2 (silo, pool ou ponte) e 4 (schema, banco ou cluster por tenant), curto e sem nomear a empresa:
+
+- Trabalhou numa empresa com isolamento por tenant em modelo silo de dados: a mesma aplicação para todos os clientes, mas cada cliente com o seu próprio banco de dados e configurações específicas.
+- Não se lembra se as instâncias da aplicação também eram separadas por cliente. Sabe que há empresas que isolam até a aplicação (um ambiente inteiro por tenant).
+
+Não acrescentar números, quantidade de clientes, incidentes nem detalhes que ele não deu.
+
 ## Casos de arquitetura verificados (resumo)
 
 | Caso | Fonte | Fato central | Selo | Artigos |

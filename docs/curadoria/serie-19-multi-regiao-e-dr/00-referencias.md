@@ -358,6 +358,10 @@ Fontes: seção "Casos reais verificados".
 
 ---
 
+## Caso do autor
+
+O autor confirmou em 2026-12-11 que não passou por recuperação de desastre nem por troca de região. A série não tem caso em primeira pessoa: os artigos usam só postmortems públicos e cenários marcados como hipotéticos.
+
 ## Casos reais verificados
 
 Selo da fonte primária. Datas no fuso da fonte.
