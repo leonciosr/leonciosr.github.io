@@ -27,9 +27,12 @@ items:
   - title: 'Revisor com contexto limpo: o segundo agente que não leu o rascunho'
     level: S+
     summary: O que um revisor sem o histórico pega, o que ele não pega e por que ele também erra.
-  - title: 'Revisar código gerado: o gargalo mudou de lugar'
+  - title: 'Revisão de PR na era da IA, parte 1: o volume quebrou o modelo antigo'
     level: S+
-    summary: Velocidade de geração contra capacidade de revisão.
+    summary: PR pequeno e dois aprovadores nasceram para o ritmo humano; o que muda quando um agente abre dezenas por dia, e o que continua valendo.
+  - title: 'Revisão de PR na era da IA, parte 2: revisão por risco'
+    level: Staff
+    summary: O que a máquina confere, o que um revisor de IA aprova e onde o humano continua obrigatório, como dinheiro, dado sensível e mudança irreversível.
   - title: 'Menos código, menos padrão: simplicidade, refatoração e dívida quando gerar é barato'
     level: S+
     summary: A IA empilha camadas e padrões de projeto que o problema não pede; gerar ficou barato, ler, manter e apagar continuam caros.
@@ -42,9 +45,9 @@ items:
   - title: Quando não usar IA
     level: S+
     summary: Velocidade percebida contra medida, e a tarefa em que verificar custa mais que fazer.
-  - title: 'Um caso de ponta a ponta: como as séries deste site são escritas'
+  - title: 'Um jeito de trabalhar, examinado: o que funciona, o que não e o que eu mudaria'
     level: Staff
-    summary: Redator, revisor com contexto limpo, notas e correções, com os erros que cada etapa pegou e os que passaram.
+    summary: Um conjunto real de regras de trabalho com IA e o processo deste site, avaliados com evidência; exemplo, não modelo.
   - title: 'Política para times: contexto compartilhado como ativo'
     level: Staff
     summary: Padronizar regras e verificação sem matar a autonomia de cada time.
