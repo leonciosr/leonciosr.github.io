@@ -20,6 +20,7 @@ items:
   - title: 'O caminho triste: os cenários de exceção que a IA não pergunta'
     level: S+
     summary: O agente resolve o caso principal; falha, concorrência, dado inválido e volta atrás são trabalho seu.
+    slug: o-caminho-triste
   - title: 'Da prosa à máquina: regras que se conferem sozinhas'
     level: S+
     summary: Da regra escrita ao lint, ao hook e à CI, com um caso real deste site.
