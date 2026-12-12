@@ -22,6 +22,7 @@ items:
   - title: 'Isolamento e anomalias: o que a transação não protege'
     level: S+
     summary: Read committed, snapshot e serializable, lost update e write skew no Postgres e no MySQL.
+    slug: isolamento-e-anomalias
   - title: 'Escalar o relacional: réplicas, conexões e particionamento'
     level: S+
     summary: Pool de conexões, réplica atrasada, partição por tempo, o VACUUM que derruba e o limite de uma máquina.

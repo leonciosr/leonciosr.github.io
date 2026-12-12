@@ -1,0 +1,368 @@
+---
+title: 'Isolamento e anomalias: o que a transação não protege'
+description: 'O padrão do Postgres é Read Committed; o do MySQL é um Repeatable Read que deixa passar lost update. O que cada nível deixa acontecer (lost update, write skew, fantasma), como fechar cada anomalia com escrita atômica, restrição, trava, versão ou SERIALIZABLE com retry, quanto custa cada defesa e o que muda com réplica e ORM.'
+date: 2026-12-12
+tags: ['Bancos de Dados', 'Concorrência', 'Arquitetura']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético. Uma loja on-line vende um tênis de edição limitada: 20 pares. O código de checkout é o que qualquer pessoa escreveria, e está dentro de uma transação:
+
+```sql
+BEGIN;
+SELECT estoque FROM produtos WHERE id = 42;          -- no último par, lê 1
+-- a aplicação confere: 1 > 0, pode vender
+UPDATE produtos SET estoque = 0 WHERE id = 42;        -- grava 1 - 1
+INSERT INTO pedidos (produto_id, cliente_id) VALUES (42, 7);
+COMMIT;
+```
+
+Em homologação, com um usuário por vez, funciona. No lançamento, com milhares de pessoas apertando o botão no mesmo segundo, a loja confirma 37 pedidos para 20 pares. O estoque no banco termina em zero, certinho; os pedidos, não. A conta fecha: só 20 decrementos tiveram efeito, e 17 vendas gravaram por cima de outra que leu o mesmo número. Na reunião do dia seguinte, alguém diz a frase que dá nome a este artigo: "Mas estava tudo dentro de uma transação."
+
+Estava. E a transação fez exatamente o que promete: cada checkout gravou tudo ou nada. O que ela não prometeu é que duas transações ao mesmo tempo não iam ler o mesmo "1" e decidir, cada uma, que podiam vender. Isso é outra letra do ACID, o I de isolamento, e ela vem com um ajuste de fábrica que quase ninguém lê.
+
+A tese deste artigo:
+
+**A transação garante tudo ou nada; o que ela deixa as outras transações verem e escreverem no meio do caminho é decidido pelo nível de isolamento, e o padrão dos dois relacionais de código aberto mais usados deixa passar anomalias que quebram regra de negócio. A saída barata não é subir o nível do banco inteiro: é dar a cada regra (cada invariante, a condição que nunca pode ser violada) o mecanismo certo, seja uma escrita atômica, uma restrição, uma trava ou uma versão, e reservar o SERIALIZABLE, sempre com retry (repetir a transação quando o banco a recusar), para as regras que não cabem nesses mecanismos.**
+
+Este é o quinto artigo da série "Bancos de Dados para Quem Decide". O [terceiro](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) mostrou o MVCC (o controle de concorrência por múltiplas versões, em que quem lê vê uma versão consistente enquanto outro escreve) como custo de escrita; aqui ele aparece como o motivo pelo qual duas transações podem olhar fotografias diferentes do mesmo banco. A convenção da série vale aqui: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O que o I de ACID promete, e por que os nomes enganam
+
+Isolamento perfeito tem nome: **serializável**. O resultado de qualquer conjunto de transações concorrentes é igual ao de alguma execução em fila, uma de cada vez. Se o checkout fosse serializável, o segundo comprador do último par ou veria estoque zero ou teria a transação recusada; nunca os dois venderiam.
+
+Serializável custa coordenação, então o padrão SQL de 1992 definiu níveis mais fracos, descritos por três fenômenos que cada nível proíbe: leitura suja (ver o que outra transação ainda não confirmou), leitura não repetível (ler a mesma linha duas vezes e ver valores diferentes) e leitura fantasma (refazer uma consulta e aparecerem linhas novas). Read Committed proíbe a primeira; Repeatable Read, as duas primeiras; Serializable, as três.
+
+O problema é que essa régua nunca descreveu bem os bancos reais. Em 1995, Hal Berenson, Phil Bernstein, Jim Gray e outros três autores publicaram [A Critique of ANSI SQL Isolation Levels](https://arxiv.org/abs/cs/0701157), mostrando que os três fenômenos não caracterizam os níveis implementados de verdade, nem os baseados em trava. No mesmo artigo eles definiram o **snapshot isolation** (isolamento por fotografia): cada transação trabalha sobre uma fotografia do banco tirada no começo, e duas transações não podem confirmar escritas na mesma linha. É o que a maioria dos bancos com MVCC entrega, e não se encaixa direito em nenhum degrau do padrão.
+
+O resultado prático é que o nome do nível diz pouco. "Repeatable Read" no Postgres é snapshot isolation; no MySQL, é outra coisa, mais fraca. Para saber o que cada banco faz, a referência não é o padrão: são os testes. O [Hermitage](https://github.com/ept/hermitage), de Martin Kleppmann, roda as mesmas sequências de duas transações em vários bancos e anota quais anomalias cada nível impede. O [Jepsen](https://jepsen.io/analyses), de Kyle Kingsbury, faz o mesmo em escala, com milhares de transações aleatórias e um verificador que procura ciclos impossíveis numa execução em fila.
+
+## Os padrões de fábrica: dois bancos, duas fotografias
+
+Os dois relacionais de código aberto mais usados vêm com padrões diferentes, e isso já muda o que o mesmo código faz.
+
+**Postgres: Read Committed.** Segundo a [documentação](https://www.postgresql.org/docs/18/transaction-iso.html), é o padrão. Cada **comando** vê uma fotografia nova, tirada no início dele. Dois `SELECT` na mesma transação podem ver dados diferentes, se outra transação confirmou algo entre eles. Para escrita, há uma regra importante: se um `UPDATE`, `DELETE` ou `SELECT ... FOR UPDATE` encontra uma linha que outra transação está alterando, ele espera essa transação terminar; se ela confirmar, o comando **reavalia o `WHERE` na versão nova da linha** e aplica a mudança sobre ela.
+
+**MySQL com InnoDB: Repeatable Read.** Também padrão, segundo a [documentação do MySQL 8.4](https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html). As leituras comuns da transação usam a fotografia tirada na **primeira leitura**, então dois `SELECT` iguais devolvem o mesmo resultado. Mas `UPDATE`, `DELETE` e as leituras com trava (`SELECT ... FOR UPDATE` ou `FOR SHARE`) não leem a fotografia: leem o estado mais recente do banco e travam o que tocam. A mesma transação, portanto, enxerga dois mundos: o `SELECT` vê o passado, o `UPDATE` vê o presente. A própria documentação não recomenda misturar comandos com trava e `SELECT` sem trava numa transação Repeatable Read.
+
+Guarde essa última frase, porque ela explica o resultado mais incômodo do assunto. Em 2023, o Jepsen testou o [MySQL 8.0.34](https://jepsen.io/analyses/mysql-8.0.34) num nó único, sem falha nenhuma, e achou, numa única execução do teste, 198 casos de lost update (atualização perdida) envolvendo 446 de 9.048 transações confirmadas, além de transações que liam o mesmo campo duas vezes e viam valores diferentes (126 de 9.048). A carga é sintética e disputa poucas chaves de propósito: o número prova que acontece, não diz com que frequência vai acontecer no seu sistema. A frase do relatório é direta: transações Repeatable Read do MySQL não conseguem, com segurança, ler um valor e depois escrevê-lo. O padrão que eles citam como vítima é o do ORM (a biblioteca que mapeia objetos da aplicação para tabelas): abrir transação, carregar o objeto, mudar, salvar, confirmar.
+
+A tabela abaixo resume o que cada nível deixa passar nos dois bancos, a partir do Hermitage, do Jepsen e das documentações. "Passa" quer dizer que a anomalia pode acontecer com o banco saudável; as definições vêm na próxima seção.
+
+| Nível | Lost update (ler, calcular, gravar) | Write skew (duas linhas, uma regra) | Fantasma (decidir pela ausência) |
+|---|---|---|---|
+| Postgres Read Committed (padrão) | Passa | Passa | Passa |
+| Postgres Repeatable Read (snapshot isolation) | Barrado: a segunda falha com erro 40001 | Passa | Passa na forma de write skew (a leitura repetida não vê linhas novas, mas a decisão também não) |
+| Postgres Serializable | Barrado (40001) | Barrado (40001) | Barrado (40001) |
+| MySQL Read Committed | Passa | Passa | Passa (sem *gap lock*, a trava do intervalo entre linhas) |
+| MySQL Repeatable Read (padrão) | **Passa** (Jepsen, Hermitage) | Passa | A leitura simples não vê a linha nova; `FOR UPDATE` trava o intervalo e bloqueia a inserção |
+| MySQL Serializable | Barrado, por trava (espera ou *deadlock*, o impasse entre duas travas, erro 1213) | Barrado, por trava | Barrado, por trava |
+
+Duas leituras dessa tabela. Nenhum padrão de fábrica dos dois bancos impede as três anomalias. E o mesmo nome, Repeatable Read, barra o lost update num banco e não no outro: um sistema que migra de Postgres para MySQL, ou o contrário, sem mexer no código, muda de garantia em silêncio.
+
+## As três anomalias que quebram regra de negócio
+
+O catálogo formal tem mais nomes (o [Hermitage](https://github.com/ept/hermitage) lista dez, na nomenclatura de Atul Adya). Para quem decide, três explicam quase todo incidente.
+
+### Lost update: ler, calcular na aplicação, gravar
+
+É o checkout do começo. Duas transações leem o mesmo valor, cada uma calcula o novo na aplicação e grava; a segunda gravação apaga a primeira sem saber que ela existiu. Estoque, saldo, contador de usos de cupom, qualquer "ler e gravar de volta".
+
+O que cada banco faz com o código do começo:
+
+- **Postgres Read Committed:** passa. O `SELECT` lê 1 nas duas; os dois `UPDATE ... SET estoque = 0` gravam 0; o segundo espera o primeiro e grava 0 de novo, que é o mesmo valor. Dois pedidos, um par.
+- **Postgres Repeatable Read:** a segunda transação recebe `could not serialize access due to concurrent update` (SQLSTATE 40001; o SQLSTATE é o código padronizado de erro do SQL) no `UPDATE`, porque a linha mudou depois da fotografia dela. O banco recusa; a aplicação precisa repetir a transação inteira.
+- **MySQL Repeatable Read:** passa. O `SELECT` lê da fotografia, o `UPDATE` grava por cima do presente. É o caso do Jepsen.
+
+A correção mais barata, e a que eu começaria procurando no código, é **não calcular na aplicação**:
+
+```sql
+UPDATE produtos SET estoque = estoque - 1
+WHERE id = 42 AND estoque >= 1;
+-- 1 linha afetada: vendeu. 0 linhas: esgotou.
+```
+
+No Postgres Read Committed, a segunda transação espera a primeira, reavalia o `WHERE` contra a versão nova da linha (estoque 0) e não afeta nenhuma linha. No MySQL, o `UPDATE` lê o estado mais recente e trava a linha, com o mesmo efeito. O teste da condição e a escrita viram uma operação só, decidida pelo banco. O Django documenta exatamente isso como forma de [evitar a condição de corrida com `F()`](https://docs.djangoproject.com/en/5.2/ref/models/expressions/): o banco faz a conta no momento da gravação, não a partir do valor que a aplicação leu antes.
+
+Repare num detalhe que surpreende: no Postgres em Repeatable Read, até esse `UPDATE` atômico falha com 40001 se outra transação mexeu na mesma linha depois da fotografia. Subir o nível transforma um código correto em código que precisa de retry. É o primeiro exemplo de que nível mais alto não é "mais seguro de graça".
+
+### Write skew: duas linhas, uma regra
+
+Agora um caso que nenhuma das defesas acima pega. É o exemplo que Martin Kleppmann popularizou no capítulo sobre transações de *Designing Data-Intensive Applications* (o capítulo 7 da primeira edição); aqui, numa versão hipotética.
+
+Um hospital tem uma regra: em cada turno, pelo menos um médico fica de sobreaviso. A tabela `plantao` tem uma linha por médico e turno, com a coluna `sobreaviso`. Ana e Bruno estão de sobreaviso no turno da noite, e os dois, ao mesmo tempo, pedem para sair pelo aplicativo. O código confere a regra antes de liberar:
+
+```sql
+BEGIN;
+SELECT count(*) FROM plantao
+WHERE turno_id = 9 AND sobreaviso;                    -- 2: pode sair
+UPDATE plantao SET sobreaviso = false
+WHERE turno_id = 9 AND medico_id = :eu;
+COMMIT;
+```
+
+Cada transação lê 2, conclui que pode sair, e altera **a sua própria linha**. Não há disputa por linha nenhuma: Ana mexe na dela, Bruno na dele. O snapshot isolation só barra duas escritas na mesma linha, então deixa as duas confirmarem. O turno fica sem ninguém. Isso é *write skew* (algo como "escrita enviesada"): duas transações leem o mesmo conjunto, cada uma escreve num pedaço diferente dele, e a combinação viola uma regra que cada uma, sozinha, respeitou.
+
+Use os botões para seguir as duas transações no tempo.
+
+<StepDiagram
+  caption="Write skew no plantão: cada transação lê 2 médicos de sobreaviso, cada uma altera só a própria linha, e as duas confirmam. A regra (pelo menos um) quebra sem que nenhuma linha tenha sido disputada."
+  steps={[
+    { title: 'A regra e o estado', text: 'O turno 9 tem dois médicos de sobreaviso, Ana e Bruno. A regra de negócio exige pelo menos um. Ela não está declarada no banco: mora no código, no SELECT que confere antes de liberar.' },
+    { title: 'As duas leem', text: 'Ana e Bruno pedem para sair quase no mesmo instante. Cada transação conta os médicos de sobreaviso e vê 2. Em Read Committed, Repeatable Read (Postgres ou MySQL) e snapshot isolation, nenhuma vê o que a outra vai fazer, porque nada foi escrito ainda.' },
+    { title: 'Cada uma escreve a sua linha', text: 'A transação de Ana tira Ana; a de Bruno tira Bruno. São linhas diferentes: não há trava disputada, não há erro 40001. Do ponto de vista do banco, as duas escritas não conflitam.' },
+    { title: 'As duas confirmam', text: 'Os dois COMMIT passam. O turno fica com zero médicos de sobreaviso. Em fila, uma depois da outra, a segunda teria lido 1 e recusado. Só o SERIALIZABLE, uma trava na linha certa ou um contador do turno numa linha única (com CHECK) impedem esse resultado.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 720 360" role="img" aria-label="Linha do tempo com duas transações e o banco. No banco, o turno começa com dois médicos de sobreaviso, e a regra exige pelo menos um. A transação de Ana e a de Bruno leem 2 da mesma fotografia. Depois, Ana tira a própria linha e Bruno tira a dele, sem conflito. As duas confirmam, e o banco termina com zero médicos de sobreaviso: regra violada.">
+    <defs>
+      <marker id="dg-arrow-iso" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <path class="dg-line" d="M150 40 L700 40" marker-end="url(#dg-arrow-iso)" />
+    <text class="dg-text dg-text--soft" x="150" y="30">tempo</text>
+
+    <text class="dg-text" x="16" y="95">T1 (Ana)</text>
+    <text class="dg-text" x="16" y="195">T2 (Bruno)</text>
+    <text class="dg-text" x="16" y="307">banco</text>
+    <path class="dg-line dg-line--dashed" d="M140 90 L704 90" />
+    <path class="dg-line dg-line--dashed" d="M140 190 L704 190" />
+
+    <rect class="dg-box" x="150" y="282" width="180" height="40" rx="6" />
+    <text class="dg-text" x="240" y="307" text-anchor="middle">sobreaviso: 2</text>
+    <text class="dg-text dg-text--soft" x="150" y="346">regra: pelo menos 1</text>
+
+    <g data-from="2">
+      <rect class="dg-box" x="160" y="72" width="110" height="36" rx="6" />
+      <text class="dg-text" x="215" y="95" text-anchor="middle">lê: 2</text>
+      <rect class="dg-box" x="200" y="172" width="110" height="36" rx="6" />
+      <text class="dg-text" x="255" y="195" text-anchor="middle">lê: 2</text>
+      <path class="dg-line" d="M180 282 L180 110" marker-end="url(#dg-arrow-iso)" />
+      <path class="dg-line" d="M290 282 L290 210" marker-end="url(#dg-arrow-iso)" />
+      <text class="dg-text dg-text--soft" x="310" y="252">o mesmo estado</text>
+    </g>
+
+    <g data-from="3">
+      <rect class="dg-box" x="320" y="72" width="110" height="36" rx="6" />
+      <text class="dg-text" x="375" y="95" text-anchor="middle">Ana sai</text>
+      <rect class="dg-box" x="360" y="172" width="110" height="36" rx="6" />
+      <text class="dg-text" x="415" y="195" text-anchor="middle">Bruno sai</text>
+      <text class="dg-text dg-text--soft" x="200" y="144">cada uma muda uma linha diferente</text>
+    </g>
+
+    <g data-from="4">
+      <rect class="dg-box dg-box--solid" x="470" y="72" width="100" height="36" rx="6" />
+      <text class="dg-text dg-text--on" x="520" y="95" text-anchor="middle">COMMIT</text>
+      <rect class="dg-box dg-box--solid" x="600" y="172" width="100" height="36" rx="6" />
+      <text class="dg-text dg-text--on" x="650" y="195" text-anchor="middle">COMMIT</text>
+      <path class="dg-line" d="M490 108 L490 280" marker-end="url(#dg-arrow-iso)" />
+      <path class="dg-line" d="M650 208 L650 280" marker-end="url(#dg-arrow-iso)" />
+      <rect class="dg-box dg-box--solid" x="480" y="282" width="220" height="40" rx="6" />
+      <text class="dg-text dg-text--on" x="590" y="307" text-anchor="middle">sobreaviso: 0</text>
+      <text class="dg-text" x="700" y="346" text-anchor="end">regra violada</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O que torna o write skew perigoso é que ele não deixa rastro. Não há erro, não há trava esperando, não há linha sobrescrita. Os logs mostram duas transações corretas. E o mesmo desenho aparece em muito lugar fora de hospital: o limite de crédito somado entre duas contas (o exemplo de [proteção contra saque a descoberto da wiki do Postgres](https://wiki.postgresql.org/wiki/SSI): duas contas de 500, dois saques simultâneos de 900, cada um vendo um total de 1.000), o "no máximo três sessões ativas por usuário", o "um responsável por chamado".
+
+### Fantasma: decidir pela ausência
+
+A terceira anomalia é a irmã do write skew em que a regra depende de algo **não existir**. Reservar uma sala das 14h às 15h: a transação procura reservas que se sobreponham, não acha nenhuma e insere a sua. Duas transações ao mesmo tempo não acham nada, e as duas inserem. É a leitura fantasma, mas o dano não está na leitura repetida, está na decisão.
+
+Aqui os bancos divergem de um jeito que importa para a defesa. Não dá para travar com `FOR UPDATE` uma linha que não existe. No Postgres, `SELECT ... FOR UPDATE` sobre "nenhuma reserva nesse horário" não trava nada, e a anomalia passa em Read Committed e em Repeatable Read. No MySQL em Repeatable Read, uma leitura com trava sobre uma faixa de um índice pega o que a documentação chama de [*gap lock* e *next-key lock*](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking.html): trava também o intervalo entre as linhas, e uma inserção nele espera. Parece resolver, e tem uma pegadinha descrita na mesma página: gap locks de transações diferentes **coexistem**, porque a única função deles é impedir inserção. As duas transações travam o mesmo intervalo vazio, as duas tentam inserir, cada uma espera a outra, e o InnoDB escolhe uma vítima e a desfaz com erro 1213, *deadlock* (impasse). A regra foi preservada à custa de um erro que a aplicação precisa tratar, e só funciona se a consulta usar um índice que cubra a faixa.
+
+## As defesas, do mais barato ao mais caro
+
+A tese do artigo é que cada invariante merece o mecanismo mais barato que a protege. São cinco, em ordem de custo crescente.
+
+### 1. A escrita atômica condicional
+
+Quando a regra cabe numa linha, a conta vai para o `UPDATE`, como no estoque acima. Funciona no nível padrão dos dois bancos, não precisa de retry e não trava nada além do que um `UPDATE` já trava. Junte uma restrição `CHECK (estoque >= 0)` e o banco recusa o estoque negativo mesmo se alguém, um dia, escrever o código errado.
+
+**Não resolve, sozinha:** regra entre linhas (write skew) e regra sobre a ausência (fantasma). A saída, quando dá, é materializar a regra numa linha. No plantão da próxima seção, um contador `qtd_sobreaviso` na linha do turno, com `CHECK (qtd_sobreaviso >= 1)`, decrementado por `UPDATE turnos SET qtd_sobreaviso = qtd_sobreaviso - 1 WHERE id = 9 AND qtd_sobreaviso > 1`, fecha o write skew em qualquer nível, sem retry e sem travar as linhas dos médicos. O preço é manter duas verdades andando juntas: o contador e as linhas precisam mudar na mesma transação, sempre.
+
+### 2. A restrição declarada
+
+Quando a regra pode ser escrita como restrição, ela deve ser. `UNIQUE` impede duas linhas com a mesma chave: um cupom de uso único vira uma tabela `usos_cupom` com `UNIQUE (cupom_id)`, e o segundo uso falha na inserção. No Postgres, a restrição de exclusão (`EXCLUDE USING gist`) impede sobreposição: `EXCLUDE USING gist (sala_id WITH =, horario WITH &&)` recusa duas reservas da mesma sala com horários que se cruzam. Para isso rodar, `horario` é um `tstzrange` (um intervalo de data e hora) e é preciso `CREATE EXTENSION btree_gist`, porque a igualdade num inteiro dentro de um índice GiST vem da extensão [`btree_gist`](https://www.postgresql.org/docs/18/btree-gist.html), distribuída com o Postgres; em serviço gerenciado, confira se ela está liberada. O fantasma da sala some.
+
+A restrição tem duas vantagens que nenhuma outra defesa tem. É verificada a cada escrita, por qualquer código, de qualquer serviço, em qualquer nível de isolamento. E não depende de ninguém lembrar de usá-la. É o mesmo raciocínio de [Consistência por operação, não por banco](/blog/consistencia-por-operacao/), que usa a restrição de exclusão na agenda de uma clínica, e de [Idempotência e dinheiro](/blog/redis-idempotencia-e-dinheiro/), que guarda a chave no mesmo commit do débito e usa o índice único como prova de que o dinheiro saiu uma vez só.
+
+Um cuidado da [documentação do Postgres](https://www.postgresql.org/docs/18/mvcc-serialization-failure-handling.html): o erro de unicidade (`23505`) ou de exclusão (`23P01`) às vezes é, na prática, um conflito de concorrência, quando a aplicação escolheu a chave depois de ler as existentes. A aplicação precisa decidir se repete ou se devolve "já existe" ao usuário. Na maioria dos casos de negócio, é a segunda.
+
+**Não resolve:** o write skew do plantão. "Pelo menos um de sobreaviso" é uma regra sobre a contagem de um conjunto, e nenhuma restrição comum do Postgres ou do MySQL expressa isso. Um gatilho (*trigger*) que confere a contagem sofre do mesmo write skew: a [wiki do SSI](https://wiki.postgresql.org/wiki/SSI) mostra que ele só é seguro sob SERIALIZABLE ou com travas explícitas. A saída barata é o contador materializado da defesa 1.
+
+### 3. A trava pessimista: `SELECT ... FOR UPDATE`
+
+A trava pessimista diz ao banco: eu vou mexer nisso, ninguém mais mexe até eu terminar. No plantão, em vez de contar sem trava, a transação trava as linhas que sustentam a regra:
+
+```sql
+BEGIN;
+SELECT medico_id FROM plantao
+WHERE turno_id = 9 AND sobreaviso
+FOR UPDATE;                    -- trava Ana e Bruno; a aplicação conta as linhas
+-- se a contagem for 1 ou menos, ROLLBACK e recusa
+UPDATE plantao SET sobreaviso = false
+WHERE turno_id = 9 AND medico_id = :eu;
+COMMIT;
+```
+
+(O Postgres não aceita `FOR UPDATE` junto com `count(*)`, por isso a consulta devolve as linhas e a aplicação conta.) A segunda transação espera a primeira terminar. No Postgres Read Committed, ao ser liberada, ela reavalia o `WHERE` na versão nova: a linha de Ana já não está de sobreaviso, a consulta devolve só Bruno, a contagem dá 1 e o pedido é recusado. No MySQL, a leitura com trava lê o estado mais recente, com o mesmo efeito. No Postgres em Repeatable Read, a segunda recebe o erro 40001 e repete. Essa sequência é dedução da documentação dos dois bancos; confirme com um teste de dois terminais antes de confiar nela.
+
+Para o fantasma, em que não há linha para travar, o truque é **materializar o conflito**: travar uma linha que sempre existe e que representa o recurso. Para reservar a sala, `SELECT ... FROM salas WHERE id = :sala FOR UPDATE` no começo da transação; todas as reservas daquela sala passam a fazer fila por ela. Funciona em qualquer banco e em qualquer nível, ao preço de serializar o acesso àquele recurso.
+
+O custo da trava é a fila. Uma linha travada atende uma transação por vez, então o teto de vazão dessa linha é, grosso modo, um dividido pelo tempo que a trava fica presa (análise minha). Uma transação que trava a linha e segura a trava por 5 ms passa de 200 por segundo naquele recurso só com fila; se dentro dela houver uma chamada HTTP de 300 ms a um gateway de pagamento, o teto cai para umas três por segundo. Por isso a regra mais importante da trava pessimista é **nada lento dentro da transação**. As outras: travar sempre na mesma ordem (por id, por exemplo), para não criar deadlock, e usar `lock_timeout` no Postgres ou `innodb_lock_wait_timeout` no MySQL para que a espera tenha prazo. Para filas de trabalho, as variantes `NOWAIT` (falha na hora se a linha estiver travada) e `SKIP LOCKED` (pula as travadas) existem nos dois bancos; a [documentação do MySQL](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html) avisa que `SKIP LOCKED` devolve uma visão inconsistente do dado e serve para fila, não para regra de negócio.
+
+### 4. A versão otimista
+
+A trava otimista aposta que o conflito é raro e confere só na hora de gravar. A tabela ganha uma coluna `versao`; a leitura guarda o valor; a gravação exige que ele não tenha mudado:
+
+```sql
+UPDATE pedidos SET status = 'pago', versao = versao + 1
+WHERE id = 1001 AND versao = 7;
+-- 0 linhas afetadas: alguém mudou o pedido no meio; recarregue e decida de novo
+```
+
+O Rails faz isso sozinho quando a tabela tem a coluna [`lock_version`](https://api.rubyonrails.org/classes/ActiveRecord/Locking/Optimistic.html) e lança `ActiveRecord::StaleObjectError` no conflito; o JPA tem a anotação `@Version` com a mesma ideia. A grande vantagem sobre a trava pessimista é que a versão atravessa requisições: o formulário de edição carrega a versão, o usuário demora dez minutos, e a gravação ainda detecta que outro alterou o registro no meio (a documentação do Rails sugere justamente um campo oculto no formulário). Nenhuma trava de banco deveria ficar dez minutos aberta: a fila atrás dela e a limpeza de versões antigas retida cobram caro.
+
+O custo é o conflito, que vira trabalho da aplicação: repetir, mesclar ou mostrar "este registro mudou" ao usuário. Em registro disputado (um contador global, o estoque do tênis no lançamento), a versão otimista vira uma tempestade de repetições.
+
+**Não resolve sozinha:** o write skew. A versão protege a linha que você grava, não as que você leu. No plantão, Ana grava a linha dela com a versão certa, e Bruno a dele.
+
+### 5. SERIALIZABLE, com retry
+
+Quando a regra é complexa demais para restrição, envolve várias linhas lidas e você não quer espalhar travas à mão, o nível serializável é a ferramenta. Os dois bancos o implementam de jeitos opostos.
+
+**No Postgres, por detecção.** Desde a versão 9.1, de 2011, o SERIALIZABLE do Postgres é o SSI (*serializable snapshot isolation*), proposto por Michael Cahill, Uwe Röhm e Alan Fekete no SIGMOD 2008. A transação roda como no snapshot isolation, sem bloquear leitores, e o banco registra o que cada uma leu (as travas de predicado, que não bloqueiam ninguém, só anotam). Quando as dependências entre leituras e escritas formam um padrão que não teria resultado possível em fila, o banco aborta uma das transações com `could not serialize access due to read/write dependencies among transactions`, SQLSTATE 40001. No plantão, Bruno recebe esse erro e, ao repetir, lê 1 e é recusado. Dan Ports e Kevin Grittner, que fizeram a implementação, relataram no [PVLDB 2012](https://arxiv.org/abs/1208.4179) um desempenho só um pouco abaixo do snapshot isolation nos testes deles.
+
+**No MySQL, por trava.** O SERIALIZABLE do InnoDB [é o Repeatable Read com todo `SELECT` comum convertido em `SELECT ... FOR SHARE`](https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html) quando o autocommit está desligado. Leitor passa a bloquear escritor. No plantão, as duas transações pegam trava compartilhada nas mesmas linhas, cada uma tenta escrever, cada uma espera a outra, e uma vira vítima de deadlock com o erro 1213, que usa o mesmo SQLSTATE 40001. O Jepsen não achou violação de serializabilidade no MySQL nesse nível. O custo é bloqueio e deadlock em vez de aborto por detecção.
+
+Nos dois casos, **SERIALIZABLE sem retry é bug**. A [documentação do Postgres](https://www.postgresql.org/docs/18/mvcc-serialization-failure-handling.html) é clara em três pontos: repita o erro 40001 sempre, e é aconselhável repetir também o deadlock (40P01); repita a transação **completa**, incluindo a lógica que decidiu qual SQL rodar e com quais valores, não só o comando que falhou; e saiba que, sob disputa alta, pode levar várias tentativas. O Postgres não repete sozinho, porque não tem como saber se isso é seguro. Na prática, isso significa um laço de retry com limite e espera crescente em volta da função que abre a transação, e nada com efeito fora do banco dentro dela: um e-mail enviado ou uma cobrança feita numa tentativa abortada não volta com o `ROLLBACK`.
+
+A documentação do Postgres traz mais cuidados que valem como lista de revisão: declare `READ ONLY` quando a transação só lê, controle o número de conexões, não ponha na transação mais do que a integridade exige, não deixe conexões `idle in transaction` (abertas e paradas no meio de uma transação), e lembre que uma varredura sequencial trava, para efeito de detecção, a tabela inteira, aumentando os falsos conflitos. Um índice que cubra o `WHERE` da transação serializável reduz abortos.
+
+Duas ressalvas de quem decide. A primeira: a documentação formula a garantia sobre "qualquer conjunto de transações Serializable confirmadas" e não trata a mistura de níveis, mas o [README do código do SSI](https://github.com/postgres/postgres/blob/master/src/backend/storage/lmgr/README-SSI) é explícito: transação em outro nível não é afetada pelo SSI, e, para impor regra de negócio por ele, todas as transações devem rodar em SERIALIZABLE. Ligar SERIALIZABLE só no serviço novo, enquanto o antigo escreve na mesma tabela em Read Committed, não protege a regra. A segunda: mesmo a implementação mais respeitada teve bug. O Jepsen achou, em 2020, anomalias proibidas no SERIALIZABLE do [Postgres 12.3](https://jepsen.io/analyses/postgresql-12.3), num nó saudável, num código praticamente intocado desde 2011; a correção saiu na versão menor de 13 de agosto de 2020. O caso completo está em [Consistência por operação, não por banco](/blog/consistencia-por-operacao/). É mais um argumento para pôr na restrição tudo o que cabe nela.
+
+### As cinco lado a lado
+
+| Defesa | Fecha | Não fecha | Custo | Quando usar |
+|---|---|---|---|---|
+| Escrita atômica condicional | Lost update numa linha; write skew, se a regra for materializada num contador | Write skew e fantasma, a menos que a regra seja materializada numa linha | Quase nenhum (manter o contador, se houver) | Contador, estoque, saldo de uma linha |
+| Restrição (`UNIQUE`, `CHECK`, `EXCLUDE`) | Duplicidade, sobreposição, limite numa linha | Regra sobre contagem ou soma de várias linhas | Escrita um pouco mais cara (índice); erro a tratar | Sempre que a regra couber nela |
+| `SELECT ... FOR UPDATE` | Lost update, write skew (travando as linhas lidas), fantasma (travando a linha que representa o recurso) | Nada, se travar a coisa certa; erra fácil se travar a errada | Fila por linha, deadlock, transação lenta vira gargalo | Regra entre poucas linhas, transação curta |
+| Versão otimista | Lost update, inclusive entre requisições | Write skew | Retry ou conflito na tela | Edição por formulário, conflito raro |
+| SERIALIZABLE com retry | Tudo, entre transações Serializable | Transações em nível menor; efeitos fora do banco | Abortos (Postgres) ou bloqueio e deadlock (MySQL), código de retry | Regra complexa, várias leituras, disputa moderada |
+
+## O que muda em réplicas e no ORM
+
+### Réplica: a transação que atravessa dois servidores
+
+Mandar leitura para réplica é a primeira coisa que se faz para aliviar um primário (assunto do próximo artigo da série, "Escalar o relacional"). Para isolamento, ela traz três problemas.
+
+O primeiro é o mais comum, e não é do banco: **ler na réplica e escrever no primário**. Se a aplicação confere o estoque numa réplica atrasada e grava no primário, não existe transação nenhuma envolvendo as duas operações. Nenhum nível de isolamento protege isso. Toda leitura que sustenta uma decisão de escrita vai ao primário, na mesma transação da escrita; ou a escrita carrega a condição, como no `UPDATE ... WHERE estoque >= 1`.
+
+O segundo: no Postgres, o SERIALIZABLE [não está disponível numa réplica](https://www.postgresql.org/docs/18/hot-standby.html) em modo *hot standby* (réplica que aceita consultas); pedir esse nível lá gera erro. Uma réplica também é, nas palavras da mesma página, eventualmente consistente com o primário.
+
+O terceiro: o serviço gerenciado pode entregar menos que o motor. Em 2025, o Jepsen testou o [Amazon RDS for PostgreSQL](https://jepsen.io/analyses/amazon-rds-for-postgresql-17.4) na configuração Multi-AZ cluster (primário com réplicas que aceitam leitura) e achou, com o cluster saudável, uma anomalia chamada *long fork* (dois leitores veem duas escritas independentes em ordens opostas), que viola o snapshot isolation prometido pelo Repeatable Read, em todas as versões testadas, de 13.15 a 17.4. A causa, segundo a atualização do relatório: o primário decide a ordem de visibilidade por uma trava em memória, as réplicas pela ordem do WAL (o registro de escritas do banco, explicado no [primeiro artigo](/blog/o-que-um-banco-promete-quando-a-energia-cai/)), e as duas ordens podem divergir. O Postgres comum, num nó só, não mostrou isso. No MySQL, o mesmo relatório do Jepsen de 2023 achou o RDS Multi-AZ cluster violando o SERIALIZABLE, e apontou como suspeito o parâmetro `slave_preserve_commit_order`, que o RDS deixava desligado (o padrão do MySQL é ligado desde a 8.0.27). O Jepsen sugere, sem tê-lo verificado, que usar só o endereço de escrita (o primário) pode recuperar o snapshot isolation, e que toda transação crítica inclua ao menos uma escrita. É o que eu faria nas transações que sustentam invariantes.
+
+### ORM: o escopo da transação é o bug mais comum
+
+O estudo mais útil sobre anomalias em aplicação real é o [ACIDRain](https://static.aminer.org/pdf/20170130/pdfs/sigmod/aw7mzkroxdfsqbiab0mhpkt4zoepg3cd.pdf), de Todd Warszawski e Peter Bailis, apresentado no SIGMOD 2017. Eles analisaram 12 plataformas de e-commerce de código aberto, usadas por mais de 2 milhões de sites, e confirmaram 22 vulnerabilidades exploráveis só com requisições simultâneas à API pública: 9 de estoque, 8 de vale-presente usado mais vezes do que devia e 5 de carrinho (pagar por um carrinho e levar outro). O número que importa para a tese: **só 5 das 22 vinham do nível de isolamento** (4 lost updates e 1 fantasma). As outras 17 vinham de transação mal delimitada: leitura e escrita em transações diferentes, ou sem transação nenhuma. Subir o banco para SERIALIZABLE não teria fechado essas 17.
+
+Dois detalhes do estudo ensinam mais que o número. Os autores observam que muitas transações pareciam geradas pelo ORM, não escritas pelo programador, o que torna difícil saber o que era intencional. E o caso do Magento: o código usava `SELECT ... FOR UPDATE` para travar o estoque antes de gravar, mas a leitura que conferia o estoque acontecia **fora** da transação. A trava estava lá e não protegia nada. O Spree, ao contrário, usou `FOR UPDATE` do jeito certo e foi a única das 12 sem nenhuma das três vulnerabilidades.
+
+O estudo também cita o caso da Flexcoin, pela própria declaração da empresa. Em 2 de março de 2014, a corretora de bitcoin sofreu um ataque desse tipo: o atacante mandou milhares de transferências simultâneas entre contas e conseguiu "mover" moedas até o saldo de origem ficar negativo, antes de os saldos serem atualizados, repetiu o processo em várias contas e sacou. A corretora disse que o ataque esvaziou a carteira quente, a que fica on-line para os saques (896 BTC, uns US$ 600 mil na cotação da época, segundo a [Computerworld](https://www.computerworld.com/article/1611360/bitcoin-bank-flexcoin-shuts-down-after-massive-theft.html)), e anunciou o fechamento. O ACIDRain resume o desfecho como perda de todos os bitcoins; as notícias da época, como a do [The Register](https://www.theregister.com/2014/03/04/bitcoin_bank_flexcoin_shuts_down_after_hackers_strike/), falam só da carteira quente, com as moedas em armazenamento off-line fora do alcance.
+
+O que conferir no ORM do seu time:
+
+- **Onde a transação começa e termina.** O Django, por exemplo, roda em [autocommit por padrão](https://docs.djangoproject.com/en/5.2/topics/db/transactions/): cada consulta é confirmada na hora, a menos que haja uma transação ativa. `ATOMIC_REQUESTS` envolve a requisição inteira numa transação, e a própria documentação avisa que isso fica ineficiente com tráfego alto. Escolha o escopo pela regra de negócio, não pela conveniência.
+- **O padrão carregar, mudar, salvar.** É o lost update do Jepsen. Nos casos de contador e saldo, troque por escrita atômica (`F()` no Django, `update_counters` ou SQL direto no Rails); nos de edição, use a versão otimista.
+- **Travas explícitas.** `select_for_update()` no Django, `lock` no Rails, `LockModeType.PESSIMISTIC_WRITE` no JPA. Confira no log de SQL que a leitura travada e a escrita saem na mesma transação.
+- **Retry.** Se algum fluxo usa SERIALIZABLE, o retry precisa envolver a função inteira, e a sessão do ORM precisa ser descartada entre tentativas, porque os objetos carregados na tentativa anterior estão velhos.
+
+### No SQL distribuído, o retry vira rotina
+
+Uma nota para quem olha os bancos que distribuem o SQL em vários nós e falam o protocolo do Postgres. O CockroachDB usa SERIALIZABLE como padrão e devolve 40001 para a aplicação repetir; o Aurora DSQL fixa o isolamento em Repeatable Read com controle otimista e também empurra o retry para a aplicação (o mapa de referências da série registra as duas documentações). Nesses bancos, o laço de retry deixa de ser exceção e vira parte de toda transação de escrita. O assunto volta em "Sharding, parte 2".
+
+## Quando subir o nível, e quando evitar
+
+| Escolha | Faz sentido quando | Evite quando |
+|---|---|---|
+| Ficar no padrão (Postgres RC, MySQL RR) e proteger cada regra com escrita atômica, restrição ou trava | A maioria das regras cabe numa linha ou numa restrição; o time conhece as poucas regras entre linhas | Ninguém sabe listar as regras de negócio que dependem de concorrência |
+| MySQL em Read Committed | Você quer o comportamento mais previsível do MySQL (cada comando com fotografia nova e sem gap lock), e as regras já estão em escrita atômica, restrição ou `FOR UPDATE` | Algum código conta com o gap lock para barrar inserção |
+| Postgres Repeatable Read | Relatório ou exportação que precisa de uma fotografia consistente de várias tabelas | Fluxos de escrita sem retry: até o `UPDATE` atômico passa a falhar com 40001 sob disputa |
+| SERIALIZABLE nas transações que sustentam regras entre linhas | A regra não cabe em restrição, envolve várias leituras, e a disputa é moderada | Há contador quente; há chamada externa dentro da transação; parte do código que escreve nas mesmas tabelas não vai migrar de nível |
+| SERIALIZABLE no banco inteiro | Domínio com muitas regras entre linhas e time disposto a tratar retry em toda escrita | Sistema legado sem retry nenhum: a primeira hora de pico vira uma tempestade de erros 40001 |
+
+## Como falha em produção
+
+| Falha | Sinal que aparece antes | Correção |
+|---|---|---|
+| Lost update no padrão carregar, mudar, salvar | Contador ou estoque que diverge de uma contagem refeita a partir dos pedidos; reclamação de venda acima do estoque em pico | Escrita atômica com condição no `WHERE`; `CHECK` contra negativo; versão otimista para edição |
+| Write skew numa regra entre linhas | Regra violada sem erro nenhum no log; auditoria que acha "zero de plantão" ou limite somado estourado | Trava nas linhas lidas, trava na linha que representa o recurso, ou SERIALIZABLE com retry |
+| Fantasma em "inserir se não existir" | Duplicidade que o código "conferia" | `UNIQUE` ou `EXCLUDE`; trava na linha do recurso |
+| Transação mal delimitada (o caso de 17 em 22 do ACIDRain) | Leitura e escrita em transações diferentes no log de SQL; leitura de decisão indo para réplica | Uma transação por operação de negócio, com a leitura de decisão dentro dela e no primário |
+| SERIALIZABLE sem retry | Picos de erro 40001 (Postgres) ou 1213 (MySQL) chegando ao usuário como erro 500 | Laço de retry com limite em volta da transação inteira; métrica por SQLSTATE |
+| Trava segurada durante chamada externa | Latência da rota sobe com a carga em degraus; muitas conexões esperando trava | Tirar a chamada da transação (padrões como *outbox*, registrar a intenção e chamar depois); `lock_timeout` |
+| Deadlock por ordem de trava | Erros 40P01 (Postgres) ou 1213 (MySQL) que crescem com a carga; no MySQL, `SHOW ENGINE INNODB STATUS` mostra o último | Travar sempre na mesma ordem; transações menores; no MySQL, `innodb_print_all_deadlocks` para registrar todos |
+| Gerenciado com garantia menor que o motor | Anomalia que não se reproduz no Postgres ou MySQL local | Transações críticas só no primário; conferir parâmetros como `slave_preserve_commit_order` |
+
+## Como achar antes do atacante
+
+O ACIDRain mostra que as anomalias se exploram por fora, com requisições simultâneas. Então o teste também precisa ser por fora, simultâneo.
+
+**O teste de dois terminais.** Para cada regra de negócio sensível (estoque, saldo, limite, cupom, plantão), abra duas sessões `psql` ou `mysql`, rode as duas transações intercaladas à mão, comando a comando, no nível que a aplicação usa, e veja o resultado. É o método do Hermitage, e leva dez minutos por regra. É também o jeito de confirmar as deduções deste artigo no seu banco e na sua versão.
+
+**O teste de rajada.** Um teste automatizado que dispara 50 ou 100 requisições simultâneas contra a mesma rota e o mesmo recurso (o último item do estoque, o mesmo cupom) e confere o invariante no fim: quantos pedidos para quantas unidades, quantos usos para um cupom de uso único. Teste com uma requisição por vez nunca acha essas falhas.
+
+**A métrica de retry e de espera.** Conte na aplicação os erros por SQLSTATE (40001, 40P01, 23505) e o número de tentativas por transação. No banco, o Postgres conta deadlocks por base na coluna `deadlocks` de `pg_stat_database`, e o MySQL expõe `Innodb_row_lock_waits` e `Innodb_row_lock_time`. Sem esses números, a decisão sobre nível de isolamento é no escuro.
+
+## Do tamanho do seu problema
+
+**O número que decide: a taxa de conflito nas transações que sustentam regras, e o tempo que cada uma segura trava.** Com ele, a escolha sai da opinião.
+
+**A opção mais simples: ficar no padrão e proteger cada regra.** Para a maioria dos sistemas (uma loja, um SaaS de agendamento, um backoffice), a lista é curta. Fazer o inventário das regras que dependem de concorrência; mover cada uma para escrita atômica ou restrição quando couber; usar `FOR UPDATE` com transação curta para as poucas regras entre linhas; versão otimista nas telas de edição; e o teste de rajada entre os testes automatizados. O custo é engenharia (na minha estimativa, de algumas horas a um dia por regra, contando o teste de rajada) e nenhuma fatura: não muda instância, não muda banco.
+
+**A opção de escala: SERIALIZABLE nas transações críticas, ou redesenho do recurso quente.** O custo aqui não aparece na fatura do provedor; aparece em latência e em vazão, e dá para estimar com duas contas de guardanapo (análise minha, sem fonte publicada):
+
+- **Retry.** Se uma transação tem probabilidade *p* de ser abortada por conflito, e as tentativas são independentes, o número médio de tentativas é 1/(1 − *p*). Com 1% de conflito, são 1,01 tentativas: o SERIALIZABLE sai quase de graça, na mesma ordem de grandeza do "só um pouco abaixo do snapshot isolation" que Ports e Grittner mediram (são medidas diferentes: a deles é vazão em benchmark próprio, esta é só aritmética de tentativas). Com 20%, 1,25 tentativas e 25% a mais de trabalho nessas transações. Com 50%, o dobro, e as repetições ainda aumentam a disputa. Em contador quente, a conta não fecha. Em dinheiro: se a rota de escrita já ocupa uma `db.r7g.xlarge` (~US$ 721 por mês no Multi-AZ com 100 GB, pela [lista de preços do RDS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.csv) consultada em 11 de dezembro de 2026, a mesma do [artigo sobre B-tree e LSM](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/)), 25% a mais de trabalho pode empurrar a conta para a `2xlarge` (~US$ 1.420): uns US$ 700 por mês. É a régua para comparar com as horas de engenharia da opção simples.
+- **Trava.** Uma linha travada por 5 ms atende umas 200 transações por segundo; travada por 50 ms, umas 20. Se o pico de pedidos para o tênis do começo é de 2.000 por segundo no mesmo item, nenhuma trava numa linha só dá conta: a saída é redesenhar o recurso (dividir o estoque em lotes em linhas diferentes, reservar com fila, vender por ordem de chegada num componente feito para isso). O estoque do tênis do começo escapa dessa conta por dois motivos: a transação de venda só tem o `UPDATE` e o `INSERT`, com o pagamento fora dela, então a trava dura milissegundos; e, depois da vigésima venda, a condição do `WHERE` falha e as demais transações terminam sem gravar nada. O problema de verdade é o contador que nunca esgota, como o de visualizações de uma página.
+
+**Os sinais de troca, com número** (os cortes são meus, ajuste ao seu caso):
+
+- a taxa de 40001 ou 1213 numa rota passa de uns 5% das transações dela no pico: hora de olhar o desenho da transação, não de aumentar as tentativas;
+- o tempo médio de espera por trava numa linha passa de metade do tempo da própria transação: a linha virou fila;
+- uma regra entre linhas aparece pela segunda vez num incidente: ela merece SERIALIZABLE ou trava explícita, com teste de rajada;
+- o pico num único recurso passa de 1 dividido pelo tempo de trava: nenhuma escolha de nível resolve, o recurso precisa ser redesenhado.
+
+## Como decidir (visão staff)
+
+O sênior sabe o que é write skew. O staff garante que o time saiba quais regras do produto estão expostas a ele, e que cada uma tenha dono e defesa.
+
+**Faça o inventário das invariantes.** Peça, na revisão de desenho, a lista das regras de negócio que dependem de concorrência: "estoque nunca negativo", "um uso por cupom", "pelo menos um de sobreaviso", "o saldo cobre o saque". Para cada uma, a pergunta é qual mecanismo a protege. "A transação" não é resposta; "a restrição `usos_cupom_cupom_id_key`" é.
+
+**Prefira a restrição ao nível, e o nível à disciplina.** A restrição vale para qualquer código, de qualquer serviço, em qualquer nível. O SERIALIZABLE vale para as transações que o usam. A trava manual vale enquanto todo mundo lembrar de usá-la na ordem certa. A confiabilidade cai nessa ordem; o custo, quase sempre, também sobe nela.
+
+**Diga o nível no documento de desenho.** "Usamos Postgres" não diz o que o código pode assumir. "Read Committed, com escrita atômica no estoque, `EXCLUDE` na reserva e SERIALIZABLE com retry na transferência entre contas" diz. E vale em dobro na migração entre bancos: o mesmo "Repeatable Read" muda de garantia entre Postgres e MySQL.
+
+**Revise o escopo da transação antes do nível.** O ACIDRain é o melhor argumento que conheço contra "basta ligar SERIALIZABLE": 17 de 22 falhas estavam fora do alcance de qualquer nível. Leitura de decisão fora da transação, leitura na réplica, chamada externa no meio: é isso que se procura primeiro.
+
+**Teste por fora, simultâneo.** O teste de rajada contra as rotas que mexem em dinheiro e estoque é barato e é o único que acha essas falhas antes de um atacante, ou de uma Black Friday, achar.
+
+Voltando ao lançamento do tênis: a correção não era trocar de banco nem ligar SERIALIZABLE no banco inteiro. Era uma linha de SQL (o `UPDATE` com a condição no `WHERE`), uma restrição `CHECK`, a cobrança do pagamento fora da transação para que a trava da linha dure milissegundos, e um teste que dispara cem compras ao mesmo tempo. O "estava tudo dentro de uma transação" estava certo, e era só metade da resposta: a outra metade é saber o que a transação deixa passar.
+
+## Para aprofundar
+
+- [Transaction Isolation](https://www.postgresql.org/docs/18/transaction-iso.html) e [Serialization Failure Handling](https://www.postgresql.org/docs/18/mvcc-serialization-failure-handling.html), PostgreSQL 18. As duas páginas que todo time com Postgres deveria ler uma vez.
+- [InnoDB Transaction Isolation Levels](https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html), [Locking Reads](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html) e [InnoDB Locking](https://dev.mysql.com/doc/refman/8.4/en/innodb-locking.html), MySQL 8.4.
+- [Hermitage](https://github.com/ept/hermitage), Martin Kleppmann. A tabela de anomalias por banco e os roteiros de teste de dois terminais.
+- [Jepsen: MySQL 8.0.34](https://jepsen.io/analyses/mysql-8.0.34) (2023), [PostgreSQL 12.3](https://jepsen.io/analyses/postgresql-12.3) (2020) e [Amazon RDS for PostgreSQL 17.4](https://jepsen.io/analyses/amazon-rds-for-postgresql-17.4) (2025).
+- [ACIDRain: Concurrency-Related Attacks on Database-Backed Web Applications](https://static.aminer.org/pdf/20170130/pdfs/sigmod/aw7mzkroxdfsqbiab0mhpkt4zoepg3cd.pdf), Warszawski e Bailis, SIGMOD 2017.
+- [A Critique of ANSI SQL Isolation Levels](https://arxiv.org/abs/cs/0701157), Berenson e coautores, SIGMOD 1995, e [Serializable Snapshot Isolation in PostgreSQL](https://arxiv.org/abs/1208.4179), Ports e Grittner, PVLDB 2012.
+- [SSI na wiki do PostgreSQL](https://wiki.postgresql.org/wiki/SSI), com exemplos de write skew para rodar em dois terminais.
+- Martin Kleppmann, *Designing Data-Intensive Applications*, o capítulo sobre transações (capítulo 7 na primeira edição).
+- Nesta casa: [Consistência por operação, não por banco](/blog/consistencia-por-operacao/) (restrição de exclusão e o bug do Postgres 12.3), [Atômico não é transacional](/blog/redis-atomico-nao-e-transacional/) (atomicidade e isolamento lado a lado), [Idempotência e dinheiro](/blog/redis-idempotencia-e-dinheiro/) e [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/) (o índice único como defesa).
