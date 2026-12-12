@@ -17,6 +17,7 @@ items:
   - title: 'Especificar antes de gerar: requisitos, regras e critérios de aceite'
     level: S+
     summary: O guardrail que vem antes do código, e quando a especificação fica maior que ele.
+    slug: especificar-antes-de-gerar
   - title: 'O caminho triste: os cenários de exceção que a IA não pergunta'
     level: S+
     summary: O agente resolve o caso principal; falha, concorrência, dado inválido e volta atrás são trabalho seu.
