@@ -29,10 +29,10 @@ items:
     summary: O que um revisor sem o histórico pega, o que ele não pega e por que ele também erra.
   - title: 'Revisão de PR na era da IA, parte 1: o volume quebrou o modelo antigo'
     level: S+
-    summary: PR pequeno e dois aprovadores nasceram para o ritmo humano; o que muda quando um agente abre dezenas por dia, e o que continua valendo.
+    summary: PR pequeno e revisão linha a linha nasceram para o ritmo humano; com agentes abrindo dezenas por dia, a atenção humana sobe para a especificação, os cenários e as regras que a máquina confere.
   - title: 'Revisão de PR na era da IA, parte 2: revisão por risco'
     level: Staff
-    summary: O que a máquina confere, o que um revisor de IA aprova e onde o humano continua obrigatório, como dinheiro, dado sensível e mudança irreversível.
+    summary: O que os guardrails garantem, o que nenhuma especificação cobre (o que o código faz além do pedido) e onde o humano ainda lê o código, como dinheiro, dado sensível e mudança irreversível.
   - title: 'Menos código, menos padrão: simplicidade, refatoração e dívida quando gerar é barato'
     level: S+
     summary: A IA empilha camadas e padrões de projeto que o problema não pede; gerar ficou barato, ler, manter e apagar continuam caros.
