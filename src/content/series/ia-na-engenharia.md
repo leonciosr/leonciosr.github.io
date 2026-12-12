@@ -14,6 +14,7 @@ items:
   - title: 'Contexto como produto: o que vai no AGENTS.md'
     level: S
     summary: Cada linha custa atenção em toda tarefa; só compensa o que o agente não descobre sozinho.
+    slug: contexto-como-produto
   - title: 'Especificar antes de gerar: requisitos, regras e critérios de aceite'
     level: S+
     summary: O guardrail que vem antes do código, e quando a especificação fica maior que ele.
