@@ -6,6 +6,9 @@ items:
   - title: 'Não existe oráculo: o seu contexto decide'
     level: S
     summary: Por que a receita de quem ensina IA na rede social não se transfere, e o que vale em qualquer contexto.
+  - title: 'Antes do prompt, o problema: o impacto que você gera e o que você recebe'
+    level: S
+    summary: Gerar ficou fácil; entender o que se resolve, quem sente a mudança e de quem ela depende continua sendo o trabalho.
   - title: 'Contexto como produto: o que vai no AGENTS.md'
     level: S
     summary: Cada linha custa atenção em toda tarefa; só compensa o que o agente não descobre sozinho.
@@ -27,9 +30,9 @@ items:
   - title: 'Revisar código gerado: o gargalo mudou de lugar'
     level: S+
     summary: Velocidade de geração contra capacidade de revisão.
-  - title: 'Menos código: simplicidade, refatoração e dívida quando gerar é barato'
+  - title: 'Menos código, menos padrão: simplicidade, refatoração e dívida quando gerar é barato'
     level: S+
-    summary: Gerar ficou barato; ler, manter e apagar continuam caros.
+    summary: A IA empilha camadas e padrões de projeto que o problema não pede; gerar ficou barato, ler, manter e apagar continuam caros.
   - title: 'Contexto apodrece: manutenção, conflito e precedência'
     level: S+
     summary: Arquivo completo contra arquivo atual, e regras que brigam entre si.
@@ -48,3 +51,5 @@ items:
 ---
 
 A IA produz código rápido. O que ela não sabe sozinha é como o seu time trabalha, o que importa no seu ecossistema e o que não pode quebrar. E não existe um jeito certo de trabalhar com ela que sirva para todo mundo: o que funciona depende do problema, do time e do ambiente. Esta série não vende receita. Trata do que vale em qualquer contexto: entender o problema antes de gerar, especificar regras e critérios de aceite, explorar os cenários de exceção, deixar a máquina conferir o que pode ser conferido, revisar com olhos que não leram o rascunho e manter o código simples. Com evidência de pesquisa e o caso real deste próprio site.
+
+A série conversa com outras duas. A pergunta "qual problema estou resolvendo?" vem de [Do código ao problema](/blog/do-codigo-ao-problema/) e [Pensar como produto](/blog/pensar-como-produto/), da série Engenharia Staff+ Hoje. E o excesso que a IA gera em minutos, camada sobre camada e padrão sobre padrão, é o mesmo que a série Arquitetura do Tamanho Certo discute desde [A bazuca e o carro básico](/blog/a-bazuca-e-o-carro-basico/): só que agora ele chega mais rápido e com cara de código bem feito.
