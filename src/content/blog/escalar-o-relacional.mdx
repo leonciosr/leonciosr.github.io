@@ -1,0 +1,414 @@
+---
+title: 'Escalar o relacional: réplicas, conexões e particionamento'
+description: 'Quanto um Postgres ou MySQL cresce numa máquina só, e com qual alavanca: réplica para leitura (com atraso e ler o que escreveu), pooler para conexões (e o que o modo transaction quebra), instância maior, particionamento declarativo para retenção e o VACUUM que derruba. Com preços de dezembro de 2026 e o sinal de que chegou a hora de fatiar.'
+date: 2026-12-12
+tags: ['Bancos de Dados', 'Performance', 'Arquitetura', 'Custo']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético. Um marketplace roda num Postgres gerenciado, um `db.r7g.large` (2 vCPUs, os núcleos virtuais, e 16 GiB de memória) com réplica de espera em outra zona. A API tem 40 pods, cada um com um pool de 20 conexões. Na Black Friday, o autoscaling sobe a API para 90 pods, e às 21h04 o log começa a repetir `FATAL: sorry, too many clients already`. A conta é simples e ninguém tinha feito: 90 vezes 20 dá 1.800, um pouco acima do teto padrão de conexões daquela instância (a fórmula do RDS dá 1.802 com os 16 GiB cheios e algo menos depois que o RDS desconta a memória do sistema; confira o seu com `SHOW max_connections`).
+
+A correção da madrugada é subir o `max_connections` para 5.000. Os erros param, a CPU vai a 100% e o tempo de resposta dobra. Na semana seguinte, alguém cria uma réplica de leitura e manda todos os `SELECT` para ela. A CPU do primário cai, e o suporte começa a receber chamados de clientes que pagaram e não veem o pedido em "Meus pedidos". Enquanto isso, a tabela `eventos_pedido`, com 900 GB, tem um `DELETE` noturno dos eventos com mais de 90 dias que já não termina antes do amanhecer, e o autovacuum dela (a faxina automática de linhas mortas) nunca para.
+
+Na retrospectiva, duas propostas aparecem: fatiar o banco (o *sharding*) ou migrar para um banco "que escala". As duas resolvem um problema que esse sistema ainda não tem. O que ele tem são três recursos esgotados diferentes (conexões, leitura no primário, manutenção de uma tabela grande), e para cada um foi puxada a alavanca errada ou puxada do jeito errado.
+
+A tese deste artigo:
+
+**Um Postgres ou um MySQL numa máquina só vai muito mais longe do que a maioria dos times leva, desde que cada alavanca seja puxada para o recurso que de fato acabou. A réplica compra leitura, o pooler (um intermediário que reparte poucas conexões reais entre muitos clientes) compra conexões, a instância maior compra CPU e memória, a partição compra manutenção e retenção. Cada uma cobra em correção (o atraso, o recurso de sessão que deixa de funcionar, a chave escolhida) e nenhuma compra escrita além do que um primário aguenta. Esse, e quase só esse, é o sinal para fatiar.**
+
+Este é o sexto artigo da série "Bancos de Dados para Quem Decide". O [anterior](/blog/isolamento-e-anomalias/) mostrou por que a leitura que sustenta uma decisão de escrita não pode ir para a réplica; o [terceiro](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) explicou o MVCC e o VACUUM e deixou para cá o caso extremo, o *wraparound* (o contador de transações que dá a volta). A convenção da série vale aqui: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## Primeiro, qual recurso acabou
+
+"O banco não aguenta" não é diagnóstico. Um banco relacional esgota um de poucos recursos, e cada um tem um sintoma que se mede com o que já vem no banco:
+
+| Recurso esgotado | Como aparece | Onde olhar | A alavanca que compra esse recurso |
+|---|---|---|---|
+| **Consulta ruim** | Uma ou poucas consultas dominam o tempo total | `pg_stat_statements`, plano de execução | Índice e reescrita da consulta |
+| **Leitura** | CPU alta no primário, com a maior parte do tempo em `SELECT` | `pg_stat_statements` (separe `SELECT` de `INSERT` e `UPDATE` pelo início do texto da consulta) | Cache, réplica de leitura |
+| **Conexões** | Erro de "too many clients", muitas conexões `idle`, CPU alta com pouca vazão | `pg_stat_activity` por estado | Pool menor, pooler |
+| **Memória** | Leituras de disco subindo sem mudança de carga, p99 (o tempo que 99 de cada 100 respostas cumprem) instável | taxa de acerto do cache, operações de disco por segundo (IOPS) de leitura | Instância maior, menos índices |
+| **Escrita** | CPU e IOPS do primário altos com a maior parte em `INSERT` e `UPDATE`, WAL (o log em que o banco anota cada mudança antes de aplicá-la) crescendo | `pg_stat_statements`, volume de WAL por minuto | Instância maior, menos índices; no fim, sharding |
+| **Manutenção** | Autovacuum que não termina, tabela inchada, idade do identificador de transação (XID) subindo | `pg_stat_user_tables`, `age(datfrozenxid)` | Particionamento, ajuste do autovacuum |
+
+A coluna da direita é a escada deste artigo, e a ordem dela importa. Do mais barato ao mais caro, contando dinheiro e, principalmente, o que cada degrau cobra em correção e em gente:
+
+1. **Consulta e índice.** Custa horas de engenharia e não muda a arquitetura. Assunto do [artigo de índices](/blog/indices-e-o-plano-de-execucao/), e o primeiro lugar a olhar em qualquer um dos sintomas acima, porque uma consulta sem índice parece "falta de leitura", "falta de memória" e "falta de CPU" ao mesmo tempo.
+2. **Cache.** Tira leitura repetida do banco. Barato quando o dado tolera ficar velho; caro quando alguém precisa invalidar com precisão. O lado de fazer isso no próprio Postgres está em [Postgres para quase tudo](/blog/postgres-para-quase-tudo/); o lado de quando o cache vira dependência crítica, em [Postmortems que ensinam](/blog/redis-postmortems-que-ensinam/).
+3. **Réplica de leitura.** Compra leitura. Cobra em atraso e em roteamento.
+4. **Pooler.** Compra conexões. Custa quase nada em fatura e cobra em recursos de sessão que deixam de funcionar.
+5. **Instância maior.** Compra CPU, memória e um pouco de escrita. Cobra só em dinheiro, e por isso é o degrau mais subestimado.
+6. **Particionamento.** Compra manutenção e retenção barata. Cobra na chave: escolhida errada, piora as consultas.
+7. **Sharding.** O único degrau que compra escrita além de uma máquina. Cobra em tudo, e é assunto de "Sharding, parte 1", mais adiante na série.
+
+A ordem não é rígida. O pooler, por exemplo, custa tão pouco que costuma entrar antes da réplica quando o sintoma é de conexões. O que a lista diz é outra coisa: **cada degrau resolve um recurso, e subir um degrau que não resolve o recurso esgotado só gasta**. No marketplace do começo, o `max_connections` mais alto transformou erro de conexões em lentidão, e a réplica entrou sem a lista de telas que podem ler o passado: duas alavancas puxadas do jeito errado, que a escada separa.
+
+Os casos públicos repetem essa escada. O Figma, segundo o post de [abril de 2023](https://www.figma.com/blog/how-figma-scaled-to-multiple-databases/), subiu para a maior instância do RDS, pôs réplicas e PgBouncer e criou bancos novos para funcionalidades novas antes de qualquer particionamento; o post diz que isso foi pensado para dar cerca de um ano de fôlego. O Instagram fez caminho parecido uma década antes. As duas histórias, com o sinal que fez cada time trocar de degrau, estão contadas em [Como sistemas famosos começaram pequenos](/blog/como-sistemas-famosos-comecaram-pequenos/); aqui o foco é o que cada degrau cobra.
+
+O diagrama abaixo mostra os dois degraus do meio, pooler e réplica, no caminho de uma requisição.
+
+<StepDiagram
+  caption="O caminho de leitura e escrita com pooler e réplica: o pooler reparte poucas conexões reais entre muitos clientes, a réplica recebe as leituras que toleram atraso, e a leitura logo depois de uma escrita espera a réplica alcançar a posição da escrita no WAL ou volta ao primário."
+  steps={[
+    { title: 'Cada pod abre o próprio pool', text: '40 pods com pool de 20 abrem 800 conexões direto no primário. No Postgres, cada conexão é um processo do sistema operacional; com 2 vCPUs, quase todas passam o tempo esperando, e o autoscaling multiplica o número sem perguntar ao banco.' },
+    { title: 'Um pooler no meio', text: 'As 800 conexões de cliente chegam ao PgBouncer em modo transaction, que as reparte entre umas 8 conexões reais (o padrão do PgBouncer é 20 por banco e usuário; com 2 vCPUs, menos rende mais). Cada conexão real atende uma transação por vez. O que dependia da sessão (SET, PREPARE em SQL, trava de sessão, LISTEN, o canal de notificações do Postgres) deixa de funcionar.' },
+    { title: 'A réplica entra', text: 'Leituras que toleram atraso vão para a réplica, que reaplica o WAL (o log de escrita) do primário. Ela alivia a leitura, mas toda escrita continua no primário e é refeita, inteira, em cada réplica.' },
+    { title: 'Ler o que acabou de escrever', text: 'Depois de uma escrita, a aplicação guarda o LSN, a posição daquela escrita no WAL. Na leitura seguinte do mesmo usuário, a réplica espera chegar até essa posição com WAIT FOR LSN e um prazo curto; se não chegar a tempo, a leitura vai ao primário.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 720 380" role="img" aria-label="Diagrama com quatro peças: os pods da aplicação à esquerda, o PgBouncer no meio, o primário em cima à direita e a réplica embaixo à direita. No primeiro passo, os 40 pods abrem 800 conexões direto no primário, cada uma um processo. Depois, o PgBouncer recebe as 800 conexões de cliente e abre cerca de 8 conexões reais no primário. Em seguida, a réplica recebe o WAL do primário com atraso e passa a atender as leituras que toleram atraso. Por fim, a aplicação guarda o LSN da escrita, a réplica espera alcançá-lo com WAIT FOR LSN antes de ler e, sem resposta a tempo, a leitura vai ao primário.">
+    <defs>
+      <marker id="dg-arrow-esc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="20" y="150" width="140" height="60" rx="6" />
+    <text class="dg-text" x="90" y="176" text-anchor="middle">40 pods</text>
+    <text class="dg-text dg-text--soft" x="90" y="198" text-anchor="middle">pool de 20 cada</text>
+    <rect class="dg-box dg-box--solid" x="540" y="60" width="160" height="60" rx="6" />
+    <text class="dg-text dg-text--on" x="620" y="86" text-anchor="middle">Primário</text>
+    <text class="dg-text dg-text--on" x="620" y="108" text-anchor="middle">toda escrita</text>
+    <g data-to="1">
+      <path class="dg-line dg-line--thick" d="M160 165 L538 100" marker-end="url(#dg-arrow-esc)" />
+      <text class="dg-text" x="200" y="100">800 conexões diretas</text>
+      <text class="dg-text dg-text--soft" x="200" y="118">cada uma, um processo</text>
+    </g>
+    <g data-from="2">
+      <rect class="dg-box" x="270" y="150" width="140" height="60" rx="6" />
+      <text class="dg-text" x="340" y="176" text-anchor="middle">PgBouncer</text>
+      <text class="dg-text dg-text--soft" x="340" y="198" text-anchor="middle">modo transaction</text>
+      <path class="dg-line dg-line--thick" d="M160 180 L268 180" marker-end="url(#dg-arrow-esc)" />
+      <text class="dg-text dg-text--soft" x="214" y="166" text-anchor="middle">800 clientes</text>
+      <path class="dg-line" d="M410 165 L538 100" marker-end="url(#dg-arrow-esc)" />
+      <text class="dg-text" x="450" y="168">{'~8 conexões'}</text>
+    </g>
+    <g data-from="3">
+      <rect class="dg-box" x="540" y="260" width="160" height="60" rx="6" />
+      <text class="dg-text" x="620" y="286" text-anchor="middle">Réplica</text>
+      <text class="dg-text dg-text--soft" x="620" y="308" text-anchor="middle">só leitura</text>
+      <path class="dg-line dg-line--dashed" d="M620 120 L620 258" marker-end="url(#dg-arrow-esc)" />
+      <text class="dg-text dg-text--soft" x="610" y="195" text-anchor="end">WAL, com atraso</text>
+      <path class="dg-line" d="M410 195 L538 280" marker-end="url(#dg-arrow-esc)" />
+      <text class="dg-text dg-text--soft" x="290" y="262">leituras que toleram atraso</text>
+    </g>
+    <g data-from="4">
+      <rect class="dg-box dg-box--solid" x="20" y="240" width="200" height="40" rx="6" />
+      <text class="dg-text dg-text--on" x="120" y="265" text-anchor="middle">guarda o LSN da escrita</text>
+      <text class="dg-text" x="620" y="345" text-anchor="middle">WAIT FOR LSN, depois lê</text>
+      <text class="dg-text dg-text--soft" x="710" y="368" text-anchor="end">sem resposta a tempo: lê do primário</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## Réplicas de leitura: o que compram e o que cobram
+
+Uma réplica física recebe o WAL do primário e o reaplica, página por página. No MySQL, a réplica lê o *binlog* (o log binário de mudanças) e refaz as transações. Nos dois casos, o resultado é o mesmo para quem decide: uma cópia inteira do banco, só de leitura, um pouco atrás do primário.
+
+### O que ela compra: leitura, e só leitura
+
+O caso público mais claro do que uma réplica compra é o do GitHub. No post de [setembro de 2021](https://github.blog/engineering/infrastructure/partitioning-githubs-relational-databases-scale/) sobre como particionaram o MySQL, Thomas Maurer conta que o cluster principal, o `mysql1`, atendia em 2019 cerca de 950 mil consultas por segundo em média: 900 mil nas réplicas e 50 mil no primário. Mais de 94% da carga estava em réplicas. Para um produto que se lê muito mais do que se escreve, é isso que as réplicas fazem: absorvem a leitura. Na minha leitura, a capacidade de leitura cresce com o número de réplicas enquanto cada uma acompanha o WAL.
+
+E é só isso. Toda escrita feita no primário é refeita em cada réplica, então dez réplicas não dão a um banco nem uma escrita por segundo a mais. Uma réplica que não acompanha o volume de escrita do primário fica cada vez mais atrasada, e mais réplicas não resolvem. É por isso que o mesmo post do GitHub não termina em "mais réplicas": termina em particionamento por domínio, com a carga por máquina caindo pela metade.
+
+### O atraso: medir antes de rotear
+
+A documentação do Postgres diz sem rodeio que os dados da réplica são [eventualmente consistentes](https://www.postgresql.org/docs/current/hot-standby.html) com o primário: a mesma consulta, rodada quase ao mesmo tempo nos dois, pode dar respostas diferentes. Quanto atraso, depende. A AWS diz que as réplicas do Aurora costumam ficar [bem abaixo de 100 ms](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Replication.html), e que isso cresce com escrita pesada. Não há um número que sirva para todos: o atraso cresce com o volume de WAL, e as operações que geram muito WAL de uma vez (reescrever uma tabela grande, criar um índice, um `UPDATE` em massa) são as que mais o empurram.
+
+Como medir o atraso e montar o alerta (inclusive a armadilha de a métrica de atraso virar NULL de madrugada, quando não há escrita) está em [Consistência por operação](/blog/consistencia-por-operacao/), com o exemplo de uma agenda. Aqui interessa a decisão que vem antes: **qual leitura pode ir para a réplica**. Uma regra prática é perguntar o que acontece se a leitura voltar alguns segundos no tempo. Se a resposta é "nada grave" (catálogo, busca, painel, relatório), ela pode ir. Se a resposta é "o usuário vê algo que contradiz o que ele acabou de fazer", ela precisa de cuidado. Se a resposta é "o sistema toma uma decisão de escrita errada" (estoque, saldo, vaga), ela vai ao primário, na mesma transação da escrita, como mostrou o [artigo de isolamento](/blog/isolamento-e-anomalias/).
+
+### Ler o que acabou de escrever
+
+O chamado do suporte no marketplace do começo é o problema mais comum de quem põe réplica: a pessoa paga, a página seguinte lê da réplica, a réplica ainda não recebeu o pedido, e "Meus pedidos" aparece sem ele. A garantia que falta tem nome, *read your writes* (ler o que você mesmo escreveu). [Consistência por operação](/blog/consistencia-por-operacao/) já mostrou o roteamento por operação e a comparação de posições do WAL com `pg_last_wal_replay_lsn()`; aqui ficam o jeito mais barato, a janela que os frameworks oferecem e o comando novo do Postgres 19, que torna a espera nativa.
+
+**O mais barato: não ler de novo.** A resposta da escrita já traz o que a tela seguinte precisa (o pedido criado, com número e status). Muitas vezes a leitura depois da escrita só existe porque a tela foi desenhada assim.
+
+**A janela no primário.** O Rails faz isso com a [troca automática de papel](https://guides.rubyonrails.org/active_record_multiple_databases.html): requisições POST, PUT, DELETE e PATCH vão ao banco de escrita, e as leituras do mesmo usuário também vão se ele escreveu há menos de 2 segundos (o padrão, ajustável). O próprio guia avisa o limite: a garantia é ler a própria escrita, não a escrita recente de outra pessoa. E a janela é uma aposta: se a réplica atrasar mais que ela, o problema volta.
+
+**Esperar a réplica alcançar a escrita.** O Postgres 19, lançado em novembro de 2026, trouxe o comando [`WAIT FOR LSN`](https://www.postgresql.org/docs/19/sql-wait.html). O LSN (*log sequence number*) é a posição de um registro no WAL. Depois de confirmar a escrita no primário, a aplicação pega a posição atual do WAL e guarda junto da sessão do usuário; antes de ler na réplica, manda esperar até a réplica ter aplicado aquela posição:
+
+```sql
+-- No primário, logo depois do COMMIT da escrita (qualquer conexão serve: a posição é do servidor)
+SELECT pg_current_wal_insert_lsn();   -- 0/0306EE20, guardado na sessão do usuário
+
+-- Na réplica, antes da leitura, fora de transação ou como primeiro comando dela
+WAIT FOR LSN '0/0306EE20' WITH (TIMEOUT '200ms', NO_THROW);
+-- 'success': pode ler aqui; 'timeout' ou 'not in recovery': leia do primário
+```
+
+A documentação usa `pg_current_wal_insert_lsn()` porque o commit assíncrono pode estar ligado, e pede que a posição guardada esteja no fim do registro de COMMIT ou depois. Há regras que mordem: o `WAIT FOR` não roda dentro de função nem de bloco `DO`, não roda numa transação que já tirou sua fotografia (em Repeatable Read ou Serializable, tem de vir antes do primeiro comando que lê) e, numa réplica, é recusado se a sessão já segura alguma trava e a posição ainda não foi alcançada (esperar com trava poderia travar a aplicação do WAL; por isso, rode-o antes de qualquer outro comando). Sem `TIMEOUT`, ele espera para sempre. E o `NO_THROW` cobre só o prazo e o "não está em recuperação": outros erros continuam sendo lançados, entre eles a interrupção da espera por conflito de recuperação na réplica. Trate a exceção também como "leia do primário".
+
+O comando também é novo, e serviços gerenciados demoram a oferecer versões novas. A Percona [relatou](https://www.percona.com/blog/stop-fighting-synchronous-replication-meet-wait-for-lsn-part-3-numbers-tuning-and-bugs/), em 3 de dezembro de 2026, um defeito do 19.0: quando a escrita termina exatamente na borda de uma página do WAL, a posição devolvida por `pg_current_wal_insert_lsn()` fica alguns bytes à frente do que a réplica marca como alcançado, e a espera só termina com escrita nova ou no prazo. No teste deles, isso aconteceu em cerca de 1 de cada 2.000 esperas. Segundo o mesmo relato, a correção entrou no ramo do 19 depois do lançamento e deve sair no 19.1; o post traz uma função de contorno. É uma fonte só, então confira o estado do defeito na versão que o seu serviço oferece. O desenho acima já absorve o problema: com `TIMEOUT` curto e volta ao primário, o pior caso é uma leitura 200 ms mais lenta, não uma tela travada (desde que a exceção também leve ao primário). É o motivo de o prazo nunca ser opcional.
+
+Seja qual for a técnica, ela remenda uma decisão que deveria estar escrita: para cada tela e cada endpoint, de onde ele lê. Roteamento automático "todo SELECT vai para a réplica" é o que produz o chamado do suporte; ele trata igual o catálogo e a confirmação de pagamento.
+
+### Onde mora o roteamento
+
+O roteamento pode morar na aplicação (duas conexões, uma de escrita e uma de leitura, e o código escolhe), num proxy que entende SQL ou no endereço que o serviço gerenciado oferece. O GitHub usou o [ProxySQL](https://github.blog/engineering/infrastructure/partitioning-githubs-relational-databases-scale/) para multiplexar conexões e mudar o roteamento rápido durante as migrações. O Aurora oferece um [endereço de leitura](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Overview.Endpoints.html) que distribui **conexões** entre as réplicas, não consultas: uma conexão longa de um pool fica presa à mesma réplica, e a carga pode ficar desigual entre elas. Na minha leitura, a aplicação é o lugar certo para a decisão (só ela sabe se aquela leitura sustenta uma escrita), e o proxy é o lugar certo para a mecânica (para onde vai, quantas conexões, o que fazer quando uma réplica cai).
+
+### A consulta longa na réplica, e o primário que incha
+
+Quem manda relatório pesado para a réplica descobre um conflito que não existe no primário. Quando o VACUUM do primário remove linhas mortas, esse registro chega à réplica pelo WAL, e ele [conflita com consultas na réplica](https://www.postgresql.org/docs/current/hot-standby.html) que ainda poderiam enxergar essas linhas. A réplica espera até o limite de `max_standby_streaming_delay` ([30 segundos por padrão](https://www.postgresql.org/docs/current/runtime-config-replication.html)) e então cancela a consulta. O relatório de 10 minutos morre com erro de cancelamento, e a primeira reação de quase todo time é ligar o `hot_standby_feedback`.
+
+Ele resolve o cancelamento do jeito mais caro: a réplica passa a avisar o primário de quais linhas ainda precisa, e o primário deixa de limpá-las. A documentação diz que isso pode causar inchaço indesejado das tabelas no primário. Um relatório longo na réplica passa a segurar a faxina do banco inteiro, que é exatamente o problema que o [artigo sobre B-tree e LSM](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) descreveu para transações longas no primário. Se a consulta analítica é longa por natureza, o lugar dela não é uma réplica física com feedback ligado; é uma réplica dedicada a relatórios com atraso aceito (sem feedback e com limite de espera alto), ou outro banco, assunto de "Transacional ou analítico", mais adiante na série.
+
+### Réplica não é backup
+
+Um `DELETE` sem `WHERE` no primário chega a todas as réplicas em milissegundos. Uma migração que corrompe dados também. A réplica protege contra a perda de uma máquina, não contra um erro, e o livro de SRE do Google resume isso numa frase: [replicação e redundância não são capacidade de recuperação](https://sre.google/sre-book/data-integrity/). Quem conta a réplica como plano de recuperação está contando a mesma cópia duas vezes. Backup, restauração com ponto no tempo e o RPO (quanto dado você aceita perder) que você promete têm artigo próprio nesta série.
+
+## Conexões: o recurso que acaba primeiro
+
+No marketplace do começo, nada estava lento antes das 21h04. O banco tinha CPU sobrando. O que acabou foi o número de conexões, e o que tornou o incidente pior foi o remédio.
+
+### Por que conexão custa caro no Postgres
+
+O Postgres [cria um processo do sistema operacional para cada conexão](https://www.postgresql.org/docs/current/tutorial-arch.html). O MySQL usa uma [thread dedicada por conexão](https://dev.mysql.com/doc/refman/8.4/en/connection-interfaces.html), com um cache de threads para não criar uma nova a cada vez. Em qualquer dos dois, cada conexão aberta é uma unidade de trabalho que o servidor administra, ativa ou não.
+
+A intuição comum é que o problema é memória. Andres Freund, um dos principais desenvolvedores do Postgres, mediu isso num [post de outubro de 2020](https://techcommunity.microsoft.com/blog/adforpostgresql/analyzing-the-limits-of-connection-scalability-in-postgres/1757266) e concluiu que, com a configuração certa (em especial *huge pages*, páginas de memória grandes), o custo de memória por conexão fica abaixo de 2 MiB e não é o problema principal. O problema que ele achou estava no `GetSnapshotData()`, a função que monta a fotografia de cada transação e precisava percorrer todas as conexões abertas. No Postgres 12, com uma única conexão ativa, a vazão caía de 33.457 para 14.496 transações por segundo quando havia 10.000 conexões ociosas ao lado; com 48 ativas, de cerca de 1,03 milhão para 521 mil. O mesmo post anuncia que esse gargalo foi atacado no Postgres 14, então o número exato envelheceu. O argumento continua de pé por outro motivo: conexões **ativas** disputam CPU, travas e cache, e um servidor com 2 vCPUs não executa 800 consultas ao mesmo tempo, só as alterna.
+
+### A conta que ninguém faz
+
+O número de conexões que chega ao banco é uma multiplicação: réplicas da aplicação vezes o tamanho do pool de cada uma, somadas a workers, tarefas agendadas, ferramentas de migração e o painel de alguém. O banco tem um teto. No Postgres, o padrão é [100 conexões](https://www.postgresql.org/docs/current/runtime-config-connection.html), com 3 reservadas ao superusuário. No RDS, o padrão é calculado pela memória da instância, [`LEAST({DBInstanceClassMemory/9531392}, 5000)`](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html), o que dá algo abaixo de 1.800 numa instância de 16 GiB (1.802 com a memória nominal, menos depois do desconto da memória reservada ao sistema); no RDS for MySQL, a fórmula é a memória dividida por 12.582.880, uns 630 numa instância de 8 GiB, segundo a mesma página. O autoscaling multiplica o primeiro fator sem perguntar ao banco, e é por isso que o incidente acontece no pico, nunca no teste.
+
+O tamanho do pool de cada pod é o fator que quase ninguém questiona. O padrão de muitos frameworks é 10 ou 20 "por garantia". A página do HikariCP, o pool de conexões padrão do Spring Boot, sobre [tamanho de pool](https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing) cita uma regra de partida atribuída ao projeto Postgres, conexões ativas perto de duas vezes o número de núcleos mais o número de discos efetivos, e um vídeo do grupo de desempenho da Oracle em que o pool cai de 2.048 para 96 conexões e, segundo a página, só essa redução leva o tempo de resposta de cerca de 100 ms para cerca de 2 ms. A frase da página resume: você quer um pool pequeno, saturado de threads esperando conexão. Numa instância de 2 vCPUs, a regra dá algo perto de 5 conexões trabalhando de verdade. O resto espera, e é melhor que espere na fila do pool, na aplicação, do que dentro do banco, disputando CPU com quem está trabalhando.
+
+Subir o `max_connections` para 5.000, como na madrugada do marketplace, faz o contrário: move a fila de fora para dentro do banco. O erro some e é trocado por lentidão de todos.
+
+### O pooler: muitos clientes, poucas conexões reais
+
+Um pooler externo, como o [PgBouncer](https://www.pgbouncer.org/features.html), fica entre a aplicação e o banco, aceita milhares de conexões de cliente e abre poucas conexões reais. A pergunta que decide tudo é quando uma conexão real volta para o pool. São três modos:
+
+- **Session** (sessão, o [padrão](https://www.pgbouncer.org/config.html)): a conexão real fica com o cliente até ele desconectar. Seguro e quase inútil para o problema de número de conexões, porque ociosa no cliente continua sendo ociosa no banco.
+- **Transaction** (transação): a conexão real fica com o cliente só durante uma transação e volta ao pool no COMMIT. É o modo que resolve o problema, e o que quebra coisas.
+- **Statement** (comando): volta ao pool a cada comando; transações com mais de um comando são proibidas. Nicho.
+
+No modo transaction, a transação seguinte do mesmo cliente pode cair noutra conexão real. Tudo que vive na **sessão**, e não na transação, fica para trás ou vaza para outro cliente. A [tabela de compatibilidade do PgBouncer](https://www.pgbouncer.org/features.html) lista o que nunca funciona nesse modo:
+
+| O que quebra | Como aparece | O que fazer |
+|---|---|---|
+| `SET` e `RESET` (fuso, `search_path`, `statement_timeout`) | A configuração "some" ou, pior, vale para outro cliente que pegou a conexão | `SET LOCAL` dentro da transação, ou configurar por usuário (`ALTER ROLE ... SET`) |
+| `PREPARE` e `DEALLOCATE` em SQL | Erro de "prepared statement does not exist" ao acaso | Usar o prepared do protocolo (ver abaixo) |
+| Trava consultiva de sessão (`pg_advisory_lock`) | A trava fica presa numa conexão que outro cliente está usando; o "dono" nunca a solta | `pg_advisory_xact_lock`, que vale até o fim da transação |
+| `LISTEN` | As notificações chegam numa conexão que não é a do cliente | Conexão direta, fora do pooler, para quem escuta |
+| Tabela temporária que sobrevive à transação, cursor `WITH HOLD`, `LOAD` | Objeto que existia "some" | Manter na transação, ou conexão direta |
+
+O caso das travas consultivas merece destaque porque falha em silêncio. Muita ferramenta de migração e muito agendador usam `pg_advisory_lock` para garantir que só uma instância rode por vez. Atrás de um pooler em modo transaction, a trava pode ficar presa numa conexão real que outro cliente herdou, e a próxima execução espera para sempre ou, conforme o código, acha que pode rodar. A regra prática é dar às migrações e aos processos que dependem de sessão uma conexão direta ao banco, fora do pooler.
+
+Os *prepared statements* (consultas preparadas uma vez e executadas várias, que os drivers usam por padrão em muitas linguagens) foram por anos o motivo de times desistirem do modo transaction. Desde a [versão 1.21](https://www.pgbouncer.org/2023/10/pgbouncer-1-21-0), de outubro de 2023, o PgBouncer acompanha os prepared statements do **protocolo** (os que o driver cria, não o `PREPARE` em SQL) se `max_prepared_statements` for diferente de zero; o [padrão atual é 200](https://www.pgbouncer.org/config.html). A mesma página avisa o custo: mais memória e CPU no PgBouncer, que passa a inspecionar e reescrever as consultas, e um erro de "cached plan must not change result type" depois de migrações que mudam o tipo de uma coluna, resolvido com `RECONNECT` no console de administração.
+
+### RDS Proxy: o pooler gerenciado, e a sessão presa
+
+Na AWS, o [RDS Proxy](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html) faz o papel do PgBouncer em modo transaction, com outro nome para o mesmo problema: quando ele detecta uma mudança de estado de sessão, **prende** (*pinning*) o cliente a uma conexão real até o fim da sessão, e aquela conexão deixa de ser reaproveitada. No Postgres, a lista do que prende inclui `SET` (exceto `SET LOCAL` dentro de transação), `PREPARE`, `EXECUTE` e `DEALLOCATE` em SQL, tabelas e sequências temporárias, cursores, `LISTEN`, `nextval` e `setval`, travas consultivas de sessão (as de transação não prendem), carregar um módulo como o `auto_explain` e `DISCARD ALL`, que muitas bibliotecas de pool mandam ao devolver a conexão. Qualquer comando com mais de 16 KB de texto também prende. No MySQL, prepared statements prendem sempre, em SQL ou no protocolo.
+
+A diferença para o PgBouncer é o modo de falhar: o PgBouncer quebra o recurso de sessão; o RDS Proxy preserva o recurso e perde o benefício. Um proxy com quase todas as sessões presas é uma fileira de conexões diretas com uma cobrança por cima. A métrica que mostra isso no CloudWatch é `DatabaseConnectionsCurrentlySessionPinned`, e ela deveria estar no painel desde o primeiro dia. O preço, na [lista oficial](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.csv) consultada em dezembro de 2026, é US$ 0,015 por vCPU-hora da instância associada: uns US$ 22 por mês num banco de 2 vCPUs. O caso de uso mais forte dele é o de [funções serverless](/blog/gerenciado-autogerenciado-ou-serverless/), em que cada ambiente de execução abre a própria conexão e o número de ambientes no pico não tem dono.
+
+### O pooler também tem teto: o caso Notion
+
+Pooler não é infinito, e o caso público que mostra a conta é o do Notion. No post de [julho de 2023](https://www.notion.com/blog/the-great-re-shard) sobre a segunda rodada de fatiamento, o time conta que, entre os motivos para triplicar o número de bancos (de 32 para 96 máquinas), alguns shards passavam de 90% de CPU no pico, os discos se aproximavam do limite de IOPS e eles estavam batendo em limites de conexão ao escalar o PgBouncer. A conta é a mesma do marketplace, um nível acima: cerca de 100 instâncias de PgBouncer, cada uma com até 6 conexões para cada shard, davam umas 600 conexões por banco. Triplicar os shards durante a migração significaria cada PgBouncer abrir 18 conexões para cada shard antigo, além do limite. Reduzir as conexões por shard também não servia: nos testes, consultas começaram a acumular. A saída foi dividir o PgBouncer em quatro grupos, cada um responsável por 24 bancos, o que permitiu limites maiores por grupo e confinou um problema de pooler a uns 25% da frota.
+
+A lição desse caso é que **o pooler vira parte da topologia**: quantas instâncias de pooler, quantas conexões cada uma abre para cada banco e o que acontece com essa multiplicação quando o número de bancos muda. E que o pool da aplicação continua necessário: o pooler externo protege o banco; o pool da aplicação protege a aplicação de abrir conexão a cada requisição.
+
+## Instância maior: o degrau mais subestimado
+
+Depois de consulta, cache, réplica e pooler, o próximo degrau é o mais chato e, na minha leitura, o mais subestimado: pagar por uma máquina maior. Ele não muda uma linha de código, não introduz nenhuma garantia nova a explicar ao time e compra CPU, memória e, até certo ponto, capacidade de escrita, que nenhum dos degraus anteriores compra.
+
+O preço cresce quase linear dentro da mesma família. Na lista oficial da AWS para o RDS PostgreSQL em us-east-1, consultada em dezembro de 2026, sob demanda e com Multi-AZ (réplica de espera em outra zona), a família r7g vai de US$ 0,478 por hora na `large` (2 vCPUs, 16 GiB) a US$ 15,30 na `16xlarge` (64 vCPUs, 512 GiB): 32 vezes o hardware por 32 vezes o preço. Não há desconto por tamanho, mas também não há penalidade. O topo dessa família custa uns US$ 11 mil por mês, e existem instâncias maiores em outras famílias; o Figma, no post de 2023, estava numa `r5.24xlarge`, com 96 vCPUs.
+
+O que a instância maior não compra, e é aqui que mora o sinal de fatiar:
+
+- **Escrita além de uma máquina.** Há um primário só. O WAL de todas as escritas passa por ele, e cada réplica refaz tudo.
+- **Tempo de recuperação.** Um banco de 5 TB demora mais para restaurar, para criar uma réplica nova e para rodar um `pg_upgrade` do que um de 500 GB. A máquina aguenta; a operação fica mais lenta.
+- **Manutenção de uma tabela gigante.** O VACUUM de uma tabela de 2 TB é um trabalho de horas ou dias, em qualquer instância. Esse é o assunto das duas próximas seções.
+
+## Particionamento declarativo: uma tabela, muitas peças, a mesma máquina
+
+Particionar é dividir uma tabela grande em tabelas menores (as partições) que o banco apresenta como uma só, dentro do mesmo servidor. Não é sharding: as partições moram na mesma máquina, dividem a mesma CPU e o mesmo disco, e a capacidade de escrita é a mesma. O que muda é o tamanho de cada peça que o banco precisa varrer, indexar, limpar e apagar.
+
+A documentação do Postgres dá a regra de bolso com franqueza: o benefício [normalmente só compensa quando a tabela seria muito grande](https://www.postgresql.org/docs/current/ddl-partitioning.html), e o ponto exato depende da aplicação, mas uma referência é a tabela passar da memória física do servidor. Uma tabela de 20 GB num servidor de 64 GB não pede partição; pede índice.
+
+### Como funciona no Postgres
+
+O Postgres tem particionamento declarativo desde a versão 10 (por faixa e por lista; o hash chegou na 11): `RANGE` é o caso típico de tempo, `LIST` serve para região ou tipo e `HASH`, para espalhar. A tabela de eventos do marketplace, por mês:
+
+```sql
+CREATE TABLE eventos_pedido (
+  pedido_id  bigint      NOT NULL,
+  criado_em  timestamptz NOT NULL,
+  tipo       text        NOT NULL,
+  dados      jsonb,
+  PRIMARY KEY (pedido_id, criado_em)   -- a chave de partição precisa estar aqui
+) PARTITION BY RANGE (criado_em);
+
+CREATE TABLE eventos_pedido_2026_12 PARTITION OF eventos_pedido
+  FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+```
+
+O ganho de leitura vem da **poda de partição** (*partition pruning*): quando o `WHERE` restringe a chave de partição, o planejador descarta as partições que não podem ter linhas. Uma consulta com `criado_em >= '2026-12-01'` lê uma partição, não sessenta. A poda acontece no planejamento, quando o valor é conhecido, e também na execução, quando o valor só aparece depois (parâmetro de consulta preparada, resultado de subconsulta); no `EXPLAIN ANALYZE`, as partições descartadas na execução aparecem como "Subplans Removed" ou "(never executed)".
+
+### O que a chave de partição cobra
+
+A chave de partição não é um detalhe de DDL; é uma decisão de modelagem que cobra em três lugares.
+
+**Unicidade.** No Postgres, uma restrição de chave primária ou única numa tabela particionada [precisa incluir todas as colunas da chave de partição](https://www.postgresql.org/docs/current/ddl-partitioning.html). Por isso o exemplo acima tem `PRIMARY KEY (pedido_id, criado_em)`, e não `(id)`. Consequência prática: não existe "id único na tabela inteira" garantido pelo banco, a menos que o id venha de uma fonte que já garanta isso (uma sequência, um UUID). E uma chave estrangeira que aponta para a tabela particionada precisa carregar as duas colunas. No MySQL, a regra é a mesma, escrita de outro jeito: [toda chave única](https://dev.mysql.com/doc/refman/8.4/en/partitioning-limitations-partitioning-keys-unique-keys.html), inclusive a primária, precisa usar todas as colunas da expressão de partição.
+
+**Consulta sem a chave.** Se a consulta mais frequente não filtra pela chave de partição, não há poda: o plano visita todas as partições, cada uma com o próprio índice. Imagine a tabela de eventos particionada por mês, e a tela "histórico do pedido", que filtra só por `pedido_id`. Com 60 partições, cada abertura dessa tela faz 60 buscas em 60 índices, onde antes fazia uma. A partição piorou a consulta que mais roda. A chave certa é a que aparece no `WHERE` da consulta mais importante; quando ela não é a do tempo, ou a consulta passa a levar a data (o pedido sabe quando foi criado, e a busca vira `pedido_id = $1 AND criado_em >= $2`), ou a partição por tempo é a escolha errada.
+
+**Partições demais.** A documentação diz que o planejador lida bem com hierarquias de [até alguns milhares de partições](https://www.postgresql.org/docs/current/ddl-partitioning.html), desde que as consultas típicas permitam podar quase todas, e que o tempo de planejamento e a memória crescem com o número de partições que sobram depois da poda. Há um custo menos visível: os metadados de cada partição tocada são carregados na memória de cada sessão que a toca, e as partições descartadas na inicialização da execução continuam sendo travadas. Partição diária com retenção de dez anos são 3.650 partições; partição mensal, 120. O recado da própria documentação: nunca assuma que mais partições é melhor que menos, nem o contrário.
+
+### Retenção por DROP: o melhor motivo para particionar
+
+O `DELETE` noturno do marketplace é o caso clássico. Apagar 300 milhões de linhas antigas com `DELETE` gera 300 milhões de versões mortas, WAL para todas as réplicas e um VACUUM enorme depois. Com a tabela particionada por mês, a retenção vira uma operação de metadados:
+
+```sql
+-- Desanexa sem bloquear leituras e escritas na tabela-mãe
+-- (fora de bloco de transação e só se a tabela não tiver partição padrão)
+ALTER TABLE eventos_pedido DETACH PARTITION eventos_pedido_2026_08 CONCURRENTLY;
+-- Arquiva, se precisar, e então:
+DROP TABLE eventos_pedido_2026_08;
+```
+
+A documentação diz que remover ou desanexar uma partição é [muito mais rápido que a operação em massa e evita por completo o custo de VACUUM](https://www.postgresql.org/docs/current/ddl-partitioning.html) de um `DELETE` em massa. O `DROP` direto pede um bloqueio exclusivo na tabela-mãe; o `DETACH ... CONCURRENTLY` pede um bloqueio mais leve, que não impede leitura nem escrita. Na minha leitura, retenção por tempo numa tabela que passa da memória é o motivo mais forte e mais seguro para particionar. "Desempenho" em geral é o mais fraco: partição não substitui índice.
+
+Duas tarefas operacionais vêm junto. Alguém precisa criar as partições do futuro antes que o tempo chegue (uma linha inserida com data sem partição dá erro, a menos que exista uma partição padrão, que vira depósito de tudo que ninguém planejou e que impede o `DETACH ... CONCURRENTLY` da tabela inteira; se a retenção usa o modo concorrente, a rede de segurança certa é criar as partições com folga e alertar quando faltar menos de um mês de partições futuras); extensões como o `pg_partman` ou uma tarefa agendada simples fazem isso. E o `REPACK (CONCURRENTLY)` do Postgres 19, citado no artigo de B-tree, não aceita a tabela-mãe particionada (a documentação lista a tabela particionada entre os casos proibidos); o `REPACK` comum aceita a mãe e reescreve cada partição, sem a vantagem do modo concorrente. Confira na sua versão se a variante concorrente roda numa partição avulsa.
+
+### No MySQL
+
+O MySQL tem particionamento por faixa, lista, hash e chave, com retenção pelo mesmo caminho (`ALTER TABLE ... DROP PARTITION`). As [limitações](https://dev.mysql.com/doc/refman/8.4/en/partitioning-limitations.html) pesam mais que no Postgres: no máximo 8.192 partições por tabela (contando subpartições), **nenhuma chave estrangeira** em tabelas InnoDB particionadas (nem saindo delas, nem apontando para elas), nenhum índice `FULLTEXT` e a expressão de partição precisa resultar em inteiro, com exceções para as variantes `COLUMNS`. Para quem usa chave estrangeira como defesa de integridade, particionar no MySQL é abrir mão dela naquela tabela, e essa troca precisa estar escrita.
+
+## O VACUUM que derruba: o wraparound
+
+O [artigo sobre B-tree e LSM](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) mostrou o VACUUM como faxina de linhas mortas. Ele tem um segundo trabalho, menos conhecido e mais perigoso: **congelar** linhas antigas para que o banco não fique sem identificadores de transação.
+
+Cada transação que escreve no Postgres recebe um identificador de transação (XID) de 32 bits. A comparação entre eles é circular: para qualquer XID, [cerca de dois bilhões são "mais velhos" e dois bilhões são "mais novos"](https://www.postgresql.org/docs/current/routine-vacuuming.html). Uma linha escrita há mais de dois bilhões de transações passaria a parecer escrita no futuro, e sumiria. Para evitar isso, o VACUUM marca as linhas antigas como congeladas, visíveis para sempre. O autovacuum força essa varredura numa tabela quando a idade do XID mais antigo dela passa de `autovacuum_freeze_max_age`, 200 milhões de transações por padrão.
+
+Se o congelamento não acompanha, a documentação atual descreve a escada: avisos no log quando faltam cem milhões de transações para o limite e, quando faltam menos de três milhões, o banco **recusa qualquer comando que precise de um XID novo**. Leituras continuam; nenhuma escrita passa até um VACUUM terminar o trabalho. Num banco de vários terabytes, esse VACUUM pode levar horas ou dias, com o produto parado.
+
+Três casos públicos mostram o risco, dois deles com o produto parado:
+
+- **Sentry, 2015.** David Cramer [contou](https://blog.sentry.io/transaction-id-wraparound-in-postgres/) que o banco ficou fora do ar durante a maior parte do dia útil nos Estados Unidos. O autovacuum não terminou a tempo, e a saída foi truncar uma tabela.
+- **Mandrill, 2019.** O [relatório](https://mailchimp.com/what-we-learned-from-the-recent-mandrill-outage/) diz que o risco foi visto em novembro de 2018 e ficou no backlog; em fevereiro de 2019, o banco parou de aceitar escritas. O VACUUM foi estimado em até 40 dias, a resolução levou cerca de 40 horas e meia, e a empresa ofereceu reembolso de seis semanas de compras.
+- **Notion, 2021.** No post sobre o [primeiro fatiamento](https://www.notion.com/blog/sharding-postgres-at-notion), o VACUUM que travava e o risco de wraparound aparecem entre os motivos para sair de um banco único.
+
+O que segura o congelamento é quase sempre a mesma lista que segura a faxina: transação esquecida aberta (sessão `idle in transaction`), réplica com `hot_standby_feedback` e consulta longa, slot de replicação abandonado (um consumidor de CDC desligado que ninguém removeu; o [artigo de Outbox e CDC](/blog/outbox-e-cdc/) trata dos slots) e tabelas enormes cujo VACUUM não termina antes do próximo começar. Duas defesas são baratas:
+
+```sql
+-- Idade do XID mais antigo por banco; acompanhe a tendência, não só o valor
+SELECT datname, age(datfrozenxid) FROM pg_database ORDER BY 2 DESC;
+```
+
+A primeira é o alerta. Com o padrão de 200 milhões, a idade oscila perto desse valor num banco saudável; um alerta em 500 milhões e outro em um bilhão (os cortes são meus) dão uma folga que depende do ritmo de escrita: com pouco mais de 1 bilhão de XIDs restantes, são uns 12 dias a 1.000 transações de escrita por segundo e menos de 2 dias a 10.000. Meça o seu ritmo pela diferença entre duas leituras de `age(datfrozenxid)` com uma hora de intervalo. E a folga só vale se o alerta tiver dono, coisa que o caso Mandrill mostra que não é óbvio. A segunda é o particionamento: partições menores congelam mais rápido, e uma partição antiga apagada leva junto os XIDs antigos dela. É um dos poucos casos em que a partição compra confiabilidade, não só desempenho.
+
+O Postgres vem atacando o problema por dentro: as versões recentes trazem varredura antecipada de páginas para congelar mais cedo e, no 19, uma nova [priorização do autovacuum](https://www.postgresql.org/docs/current/routine-vacuuming.html) que pesa a idade do XID na escolha da próxima tabela. Isso reduz o risco; não dispensa o alerta. O MySQL não tem esse problema na mesma forma (o InnoDB guarda o identificador de transação em [6 bytes](https://dev.mysql.com/doc/refman/8.4/en/innodb-multi-versioning.html), 48 bits), mas tem o primo dele, o *purge* que fica para trás com transações longas, citado no artigo de B-tree.
+
+## A fronteira: quando uma máquina não basta
+
+Todos os degraus até aqui mantêm um primário só. O sinal de que acabaram não é o número de usuários nem o tamanho do banco em si; é uma de três coisas medidas:
+
+- **A escrita do primário não cabe na maior instância que o orçamento aceita**, depois de enxugar índices (que multiplicam cada escrita) e com a consulta e o modelo já revisados. O Figma, segundo o post de [março de 2024](https://www.figma.com/blog/how-figmas-databases-team-lived-to-tell-the-scale/), tinha tabelas mais escritas se aproximando do limite de IOPS do RDS.
+- **Uma tabela é grande demais para ser mantida numa máquina**, mesmo particionada: VACUUM que não acompanha, restauração que leva dias, migração de esquema que não termina.
+- **O tempo de recuperação passou do que o negócio aceita**: restaurar ou recriar uma réplica do banco inteiro leva mais que o RTO (quanto tempo o negócio aceita ficar fora) prometido.
+
+Antes do sharding horizontal existe um degrau intermediário que os casos repetem: separar tabelas por domínio em bancos diferentes (o particionamento vertical do Figma, os "schema domains" do GitHub, com *linters* que apontavam consultas e transações que atravessavam domínios). Ele compra tempo sem mudar a chave de nenhuma tabela, e para na maior tabela, que não se divide. A partir daí, a pergunta é a chave de shard, e esse é o assunto de "Sharding, parte 1: fatiar o seu Postgres ou MySQL", mais adiante nesta série. O que dá para fazer já, sem fatiar nada, é o que o GitHub fez primeiro: descobrir quais tabelas conversam entre si e parar de criar novas conversas entre domínios.
+
+Se o seu produto é um SaaS com muitos clientes, existe ainda um corte natural que não é técnico, o cliente (o *tenant*). Fatiar por cliente, mover um cliente grande para um banco próprio e o vizinho barulhento são o assunto da série "Multi-tenancy em SaaS", que fica com a fronteira do cliente; esta série fica com a mecânica do banco.
+
+## Quando usar e quando evitar
+
+**Réplica de leitura.** Use quando a leitura domina a CPU do primário, quando há leituras que toleram segundos de atraso (catálogo, busca, painéis) e quando você precisa de uma réplica de qualquer jeito para disponibilidade. Evite como remédio para escrita (não resolve), para relatórios de horas com `hot_standby_feedback` ligado (incha o primário) e como roteamento automático por verbo SQL sem a lista de telas que não podem ler o passado.
+
+**Pooler em modo transaction.** Use quando o número de clientes é maior que o número de conexões que o banco aguenta trabalhando, em especial com autoscaling e funções serverless. Evite sem antes procurar no código `SET` de sessão, `PREPARE` em SQL, `pg_advisory_lock`, `LISTEN` e tabelas temporárias; e mantenha as migrações e os processos que dependem de sessão em conexão direta.
+
+**Subir `max_connections`.** Use com folga pequena e motivo medido (um pico de conexões ociosas conhecido). Evite como resposta a "too many clients": quase sempre o pool está grande demais.
+
+**Instância maior.** Use quando CPU ou memória do primário são o gargalo e os degraus anteriores já foram feitos; é o degrau mais barato em gente. Evite quando o gargalo é uma consulta ruim (você paga para esconder) ou o tempo de recuperação (máquina maior não restaura mais rápido).
+
+**Particionamento.** Use em tabela maior que a memória com acesso por tempo e retenção por idade (eventos, logs, histórico), ou quando o VACUUM de uma tabela não acompanha. Evite em tabela pequena, quando a consulta principal não filtra pela chave, no MySQL quando a tabela precisa de chave estrangeira e como substituto de índice.
+
+## Como falha em produção
+
+**O remédio que move a fila para dentro.** `max_connections` alto, pool grande por pod e autoscaling: o banco aceita tudo, alterna entre centenas de processos e fica lento para todos. Sinal: muitas conexões `active` esperando trava ou CPU, vazão estável ou caindo enquanto as conexões sobem.
+
+**A réplica que mente para quem acabou de pagar.** Roteamento por verbo, sem *read your writes*. Sinal: chamados de "sumiu" logo depois de uma ação, que se resolvem sozinhos se a pessoa recarrega a página.
+
+**A decisão tomada na réplica.** Conferir estoque, saldo ou vaga na réplica e gravar no primário. Sinal: violação de regra que só aparece em pico, quando o atraso cresce. O [artigo de isolamento](/blog/isolamento-e-anomalias/) mostra por que nenhum nível de isolamento protege isso.
+
+**A trava que ficou na conexão errada.** `pg_advisory_lock` atrás de PgBouncer em modo transaction: migração que espera para sempre ou duas instâncias de um job rodando juntas. Sinal: `pg_locks` com travas consultivas de conexões que nenhum processo da aplicação reconhece.
+
+**O proxy que virou fileira de conexões diretas.** RDS Proxy com quase todas as sessões presas por `SET` ou `DISCARD ALL` da biblioteca de pool. Sinal: `DatabaseConnectionsCurrentlySessionPinned` perto do total de conexões.
+
+**O relatório que incha o primário.** Réplica com `hot_standby_feedback` e consultas de horas. Sinal: tabelas quentes crescendo no primário sem crescer em linhas vivas, e o horizonte do VACUUM preso.
+
+**A partição que piorou a consulta principal.** Chave escolhida pelo campo de retenção, consulta principal sem ele. Sinal: planos com dezenas de buscas em índice dentro de um `Append`, para uma consulta que antes era uma busca.
+
+**O wraparound no backlog.** Idade de XID subindo há semanas, alerta sem dono. Sinal: `age(datfrozenxid)` crescendo de forma contínua, autovacuum da maior tabela rodando sem parar, e uma transação ou slot antigo que ninguém explica.
+
+**A réplica contada como backup.** Um `DELETE` errado se propaga em milissegundos. Sinal, antes do incidente: um plano de recuperação que cita a réplica.
+
+## Do tamanho do seu problema
+
+**O número que decide: qual recurso está no limite, medido no pico.** Conexões ativas contra vCPUs, fração da CPU do primário gasta em leitura, tamanho das maiores tabelas contra a memória, idade de XID. Sem esses quatro números, qualquer degrau é chute.
+
+Os preços abaixo são da [lista oficial do RDS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.csv), us-east-1, sob demanda, consultada em dezembro de 2026, com 730 horas por mês e 100 GB de gp3 (US$ 0,115 por GB-mês, o dobro em Multi-AZ). Sem impostos, sem tráfego e sem backup excedente.
+
+| Peça | Configuração | Por mês |
+|---|---|---|
+| Primário | `db.r7g.large` Multi-AZ (2 vCPUs, 16 GiB) + 100 GB | ~US$ 372 |
+| Réplica de leitura | `db.r7g.large` Single-AZ + 100 GB | ~US$ 186 |
+| RDS Proxy | US$ 0,015 por vCPU-hora, instância de 2 vCPUs | ~US$ 22 |
+| Primário maior | `db.r7g.xlarge` Multi-AZ (4 vCPUs, 32 GiB) | ~US$ 721 |
+| Primário maior | `db.r7g.2xlarge` Multi-AZ (8 vCPUs, 64 GiB) | ~US$ 1.420 |
+| Primário maior | `db.r7g.4xlarge` Multi-AZ (16 vCPUs, 128 GiB) | ~US$ 2.815 |
+| Topo da família | `db.r7g.16xlarge` Multi-AZ (64 vCPUs, 512 GiB) | ~US$ 11.190 |
+| Réplica no Aurora | `db.r7g.large` Aurora PostgreSQL Standard, só a instância | ~US$ 201 |
+
+No Aurora, a réplica compartilha o volume de armazenamento do cluster, então a conta da réplica é a instância; no modo Standard, o I/O continua sendo cobrado por milhão de operações. A fatura completa de cada modelo é assunto de "Banco gerenciado: RDS, Aurora, serverless e a conta", mais adiante na série.
+
+**A opção mais simples, que resolve a maioria dos casos: pool pequeno, um pooler e as consultas em ordem.** Para o marketplace do começo, a lista é: pool de 5 a 10 conexões por pod em vez de 20, com fila de espera curta e timeout na aplicação; PgBouncer em modo transaction (software livre, numa máquina pequena ou como contêiner ao lado da aplicação) ou RDS Proxy por uns US$ 22 por mês; migrações e jobs com trava em conexão direta; `max_connections` de volta perto do padrão; e as dez consultas mais caras revisadas. O custo é engenharia, quase nenhuma fatura. Com isso, os 90 pods do pico abrem 90 vezes 5 conexões de cliente no pooler, e o banco vê de 5 a 8 conexões reais trabalhando (a regra do HikariCP dá 5 para 2 vCPUs; o `default_pool_size` do PgBouncer é 20, então ajuste para baixo e meça).
+
+**O degrau seguinte: uma réplica, com a lista de telas.** Mais uns US$ 186 por mês e, o que custa mais, a decisão escrita de quais leituras vão para ela e como cada tela garante ler o que o usuário acabou de escrever (resposta da própria escrita, janela no primário ou `WAIT FOR LSN`). A tabela de eventos ganha partição mensal e retenção por `DROP`, e o `DELETE` noturno sai.
+
+**A opção de escala, ainda numa máquina: subir a instância.** De `large` para `2xlarge`, a fatura do primário vai de ~US$ 372 para ~US$ 1.420 por mês, uns US$ 12.600 a mais por ano. Parece muito até ser comparado com o custo em gente do sharding: o Figma levou cerca de nove meses, de ponta a ponta, para fatiar a primeira tabela, com uma equipe que o próprio post descreve como pequena (os agradecimentos nomeiam 20 pessoas do time de bancos, entre atuais e antigas, então não é um número de equipe). Na minha leitura, enquanto houver um degrau de instância disponível e o gargalo for CPU ou memória, ele quase sempre ganha em custo total.
+
+**Os sinais de troca, com número** (os cortes são meus, não publicados; ajuste ao seu caso):
+
+- conexões `active` no pico passam de umas 4 vezes o número de vCPUs de forma sustentada, com fila, ou o total de conexões passa de 70% do `max_connections`: reduzir pool e pôr pooler, não subir o teto;
+- a CPU do primário passa de uns 60% a 65% no pico e mais da metade do tempo das consultas está em leituras que toleram atraso: réplica;
+- a mesma CPU no limite com a maior parte do tempo em escrita: índices a menos e instância maior; réplica não ajuda;
+- `DatabaseConnectionsCurrentlySessionPinned` acima de metade das conexões do RDS Proxy: caçar os `SET` e o `DISCARD ALL`, ou trocar de ferramenta;
+- uma tabela passa da memória da instância e tem retenção por tempo, ou o autovacuum dela roda mais de metade do dia: partição;
+- `age(datfrozenxid)` passa de 500 milhões e continua subindo: achar a transação, réplica ou slot que segura o horizonte, antes de qualquer outra coisa;
+- a escrita do primário satura a maior instância que o orçamento aceita, depois de tudo acima: é hora de abrir "Sharding, parte 1".
+
+## Como decidir (visão staff)
+
+O sênior conhece as alavancas. O staff garante que o time puxe a alavanca do recurso que acabou, com o custo de correção escrito, e que exista um número para dizer quando a próxima entra.
+
+**Peça o recurso, não a solução.** "Precisamos de réplica" ou "precisamos fatiar" não é proposta; "o primário passa 70% do tempo de CPU em três leituras de catálogo que toleram cinco segundos" é. A tabela do começo deste artigo cabe numa revisão de desenho: qual recurso, medido onde, e qual degrau compra esse recurso.
+
+**Escreva a conta das conexões.** Pods máximos do autoscaling vezes pool por pod, mais workers, mais jobs, contra o que o banco aguenta trabalhando. Essa linha num documento de desenho teria evitado o incidente das 21h04. E ela muda a cada mudança de autoscaling, então pertence à revisão dessas mudanças também.
+
+**Dê a cada leitura um endereço.** Para cada endpoint, primário ou réplica, e, quando for réplica, como ele lida com o atraso. O roteamento automático por verbo é conveniente no primeiro dia e é a origem dos chamados de "sumiu" no segundo.
+
+**Trate o pooler como peça de topologia.** Modo, tamanho, número de instâncias, conexões por banco, o que não pode passar por ele (migrações, `LISTEN`, travas de sessão) e a métrica de sessões presas. O caso Notion mostra que o pooler tem teto e que esse teto aparece justamente quando o número de bancos muda.
+
+**Particione pela consulta e pela retenção, não pela moda.** A chave de partição tem de estar no `WHERE` da consulta mais importante, a unicidade precisa caber nela e a retenção precisa de um dono que crie as partições do futuro e apague as do passado.
+
+**Ponha o wraparound no painel, com dono.** Nos relatos públicos lidos para esta série, ele aparece em dois incidentes com o produto parado (Sentry e Mandrill) e num motivo para fatiar (Notion); e o caso Mandrill é a prova de que ver o risco não basta: ele estava no backlog quase três meses antes.
+
+**Suba o degrau da instância sem culpa.** Dinheiro de máquina é o mais barato que existe perto de nove meses de trabalho de um time de bancos, mesmo pequeno. O degrau caro de verdade é o que muda a chave de todas as tabelas; ele deve ser puxado por um número de escrita ou de recuperação, não por ansiedade.
+
+Voltando ao marketplace do começo: ele não precisava fatiar nem trocar de banco. Precisava de um pool menor por pod e de um pooler na frente do banco, de uma lista de telas que podem ler o passado, de uma tabela de eventos particionada por mês com retenção por `DROP`, e de um alerta de idade de XID. Com isso, a próxima Black Friday encontra o mesmo `db.r7g.large`, ou o degrau seguinte, com CPU sobrando, e a conversa sobre sharding volta para quando houver um número que a justifique.
+
+## Para aprofundar
+
+- PostgreSQL: [Hot Standby](https://www.postgresql.org/docs/current/hot-standby.html), [WAIT FOR](https://www.postgresql.org/docs/19/sql-wait.html) (Postgres 19), [Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) e [Routine Vacuuming](https://www.postgresql.org/docs/current/routine-vacuuming.html), em especial a seção sobre evitar o wraparound.
+- [Analyzing the Limits of Connection Scalability in Postgres](https://techcommunity.microsoft.com/blog/adforpostgresql/analyzing-the-limits-of-connection-scalability-in-postgres/1757266), Andres Freund, 2020. Por que o problema de conexões não é memória.
+- PgBouncer: [Features](https://www.pgbouncer.org/features.html), com a tabela do que funciona em cada modo, e [Configuration](https://www.pgbouncer.org/config.html).
+- [Avoiding pinning an RDS Proxy](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html), AWS. A lista do que prende a sessão, por banco.
+- [About Pool Sizing](https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing), HikariCP. O melhor texto curto sobre por que o pool deve ser pequeno.
+- [Multiple Databases with Active Record](https://guides.rubyonrails.org/active_record_multiple_databases.html), guia do Rails. Um exemplo concreto de roteamento com janela de leitura no primário.
+- MySQL 8.4: [Partitioning Limitations](https://dev.mysql.com/doc/refman/8.4/en/partitioning-limitations.html) e [Partitioning Keys, Primary Keys, and Unique Keys](https://dev.mysql.com/doc/refman/8.4/en/partitioning-limitations-partitioning-keys-unique-keys.html).
+- Casos: [Partitioning GitHub's relational databases to handle scale](https://github.blog/engineering/infrastructure/partitioning-githubs-relational-databases-scale/), GitHub, 2021; [The Great Re-shard](https://www.notion.com/blog/the-great-re-shard), Notion, 2023; [The growing pains of database architecture](https://www.figma.com/blog/how-figma-scaled-to-multiple-databases/), Figma, 2023; [Transaction ID Wraparound in Postgres](https://blog.sentry.io/transaction-id-wraparound-in-postgres/), Sentry, 2015; [What We Learned from the Recent Mandrill Outage](https://mailchimp.com/what-we-learned-from-the-recent-mandrill-outage/), Mailchimp, 2019.
+- Nesta casa: [Consistência por operação](/blog/consistencia-por-operacao/) (medir o atraso da réplica e decidir por operação), [Isolamento e anomalias](/blog/isolamento-e-anomalias/) (a leitura de decisão que não pode ir à réplica), [Por dentro: B-tree, LSM e o preço de cada escrita](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) (VACUUM e bloat), [Índices de verdade e o plano de execução](/blog/indices-e-o-plano-de-execucao/) (o primeiro degrau), [Como sistemas famosos começaram pequenos](/blog/como-sistemas-famosos-comecaram-pequenos/) (a escada no Instagram e no Figma) e [Gerenciado, autogerenciado ou serverless](/blog/gerenciado-autogerenciado-ou-serverless/) (o RDS Proxy na conta do serverless).

@@ -26,6 +26,7 @@ items:
   - title: 'Escalar o relacional: réplicas, conexões e particionamento'
     level: S+
     summary: Pool de conexões, réplica atrasada, partição por tempo, o VACUUM que derruba e o limite de uma máquina.
+    slug: escalar-o-relacional
   - title: 'Postgres com JSONB ou MongoDB, parte 1: o documento'
     level: S+
     summary: Modelagem, índices, validação de esquema e o custo de atualizar um documento.
