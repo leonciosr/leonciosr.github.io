@@ -30,6 +30,7 @@ items:
   - title: Testes como rede de segurança e como sinal para o agente
     level: S+
     summary: Verificador rápido e determinístico, o teste visto falhando e quantas rodadas antes de chamar um humano.
+    slug: testes-como-rede-de-seguranca
   - title: 'Revisor com contexto limpo: o segundo agente que não leu o rascunho'
     level: S+
     summary: O que um revisor sem o histórico pega, o que ele não pega e por que ele também erra.
