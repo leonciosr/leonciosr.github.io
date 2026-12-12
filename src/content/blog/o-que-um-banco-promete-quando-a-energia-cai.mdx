@@ -1,0 +1,361 @@
+---
+title: 'O que um banco promete quando a energia cai'
+description: 'O "commit ok" não quer dizer "está no disco" em todo banco nem em toda configuração. WAL, fsync, caches, réplicas e padrões de fábrica do Postgres, MySQL e MongoDB, o que cada um perde num desligamento e como testar a sua promessa.'
+date: 2026-12-11
+tags: ['Bancos de Dados', 'Sistemas Distribuídos', 'Arquitetura']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético. Uma loja vende ingressos. O cliente paga, o gateway de pagamento aprova, a aplicação grava o pedido, recebe "commit ok" do banco e manda o e-mail com o QR code. Dois segundos depois, o servidor físico que hospeda a máquina virtual do banco primário cai por falta de energia. O failover (a troca automática do primário que caiu por uma réplica, promovida a novo primário) funciona em menos de um minuto, e os gráficos ficam verdes. Na semana seguinte, o cliente aparece na porta do show com o QR code no celular e o sistema não encontra o pedido. O pagamento existe no gateway, o e-mail existe na caixa dele, e o banco, que respondeu "ok", não tem a linha.
+
+Ninguém fez nada de errado no código da loja. A aplicação esperou o commit, como manda o manual, e o primário até gravou o pedido no disco dele antes de responder. O que ninguém perguntou foi: **quando o banco diz "ok", o que exatamente já está num lugar que sobrevive a uma queda de energia, e esse lugar é o que vai estar de pé depois dela?** O elo que quebrou na loja aparece mais adiante, na seção sobre réplicas.
+
+A resposta não é "sim" ou "não". É uma janela, que se mede em milissegundos e se traduz em pedidos.
+
+A tese deste artigo:
+
+**Durabilidade não é uma propriedade do banco, é uma cadeia. Entre o "ok" e a mídia que guarda os bits há um buffer do banco, o cache do sistema operacional, o cache do disco e, muitas vezes, uma réplica, e cada elo pode responder antes de o dado estar seguro. O padrão de fábrica escolhe por você em qual elo o "ok" sai. Quem decide precisa saber qual é esse elo, quantas transações cabem na janela e o que o negócio perde com elas, e precisa testar, porque já houve hardware, sistema operacional e banco que prometeram mais do que entregavam.**
+
+Este é o primeiro artigo da série "Bancos de Dados para Quem Decide", e começa por aqui de propósito: antes de comparar bancos, vale saber o que qualquer um deles promete quando a luz apaga. A convenção da série vale aqui: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O problema: o "ok" chega antes do disco
+
+Gravar em disco é lento comparado com gravar em memória, e por isso o caminho até a mídia física é cheio de memória intermediária: a do banco, a do sistema operacional (o *page cache*, a parte da RAM onde o kernel, o núcleo do sistema operacional, guarda pedaços de arquivos), a da controladora e a do próprio disco. Em cada camada, "escrevi" pode significar "guardei na minha memória e passo adiante quando der", e a falta de energia apaga o que estava ali. A pergunta de durabilidade é sempre a mesma: **o "ok" foi dado antes ou depois de o dado passar pela última memória volátil?**
+
+## O padrão: o WAL e a chamada que obriga o disco
+
+### Escrever o diário antes da tabela
+
+O WAL (*write-ahead log*, log de escrita antecipada; no MySQL o nome é *redo log*, no MongoDB é *journal*) é um arquivo em que o banco anota, em sequência, cada mudança antes de aplicá-la às páginas de dados. A regra é uma só: a anotação no log precisa estar em disco antes de o banco considerar a transação confirmada. As páginas de tabela e de índice, essas sim, podem ficar sujas na memória e ir para o disco depois, em lote, num processo periódico chamado *checkpoint*.
+
+Gravar em sequência no fim de um arquivo é muito mais barato que espalhar escritas por páginas aleatórias, e, se o banco cair, ele lê o log a partir do último checkpoint e refaz o que faltava. O log é a fonte da verdade; as páginas são uma cópia que o alcança com atraso. Por isso **a durabilidade inteira de um banco relacional mora no momento em que o log chega ao disco.**
+
+### fsync: "grave de verdade"
+
+Quando um programa chama `write()` no Linux, o kernel copia os bytes para o page cache e devolve sucesso. Os bytes ainda não estão no disco. Se o processo do banco morre nesse momento, não tem problema: o kernel continua de pé e grava depois. Se a máquina inteira cai, os bytes somem.
+
+Para fechar essa janela existe o `fsync()` (e o primo `fdatasync()`, que pula alguns metadados e é o [padrão do Postgres no Linux](https://www.postgresql.org/docs/current/runtime-config-wal.html)). Segundo a [página de manual](https://man7.org/linux/man-pages/man2/fsync.2.html), ele transfere para o dispositivo tudo o que foi modificado em memória naquele arquivo, o que inclui gravar através do cache do disco ou esvaziá-lo, se houver um, e só volta quando o dispositivo informa que terminou. É a chamada que transforma "entreguei ao kernel" em "está na mídia".
+
+A mesma página tem duas letras miúdas: o `fsync` num arquivo não garante que a entrada do diretório esteja em disco (arquivo novo pede `fsync` no diretório também), e kernels antigos ou sistemas de arquivos pouco usados não sabem esvaziar o cache do disco. Os bancos sérios cuidam da primeira; a segunda é problema seu.
+
+### O disco que diz que gravou
+
+O último elo é o hardware, e a [documentação do Postgres](https://www.postgresql.org/docs/current/wal-reliability.html) é franca sobre ele. Um cache *write-back* (que responde "gravado" e grava depois) na controladora RAID é um risco, porque a memória é volátil; as boas controladoras têm bateria (BBU, *battery-backup unit*) que mantém o cache vivo até a energia voltar. Discos SATA de consumo e muitos SSDs têm cache *write-back* que não sobrevive à falta de energia, e muitos SSDs não honram, por padrão, o comando de esvaziar o cache. A página conclui com uma frase que todo mundo que decide banco deveria ler uma vez: quando o sistema operacional manda uma escrita para o hardware, há pouco que ele possa fazer para garantir que o dado chegou a uma área de armazenamento de fato não volátil.
+
+A do MySQL é mais direta: [muitos sistemas operacionais e algum hardware de disco "enganam" a operação de flush](https://dev.mysql.com/doc/refman/8.4/en/innodb-parameters.html), e aí nem as configurações recomendadas garantem durabilidade; no pior caso, a queda de energia corrompe o InnoDB.
+
+### A página rasgada
+
+Há mais um defeito físico que o WAL sozinho não resolve. O Postgres grava páginas de 8 KB; o disco grava em setores de 512 bytes ou 4 KB. Se a energia cai no meio, parte da página tem o conteúdo novo e parte o velho: uma página "rasgada" (*torn page*), que o registro de mudança no log não consegue consertar, porque ele descreve uma alteração, não a página inteira.
+
+A defesa do Postgres é o `full_page_writes`, ligado por padrão: na primeira modificação de cada página depois de um checkpoint, o banco grava no WAL a [imagem completa da página](https://www.postgresql.org/docs/current/runtime-config-wal.html), e na recuperação usa essa imagem como ponto de partida. O InnoDB resolve o mesmo problema com o *doublewrite buffer* (`innodb_doublewrite`, [ligado por padrão](https://dev.mysql.com/doc/refman/8.4/en/innodb-parameters.html)): grava a página primeiro numa área separada e só depois no lugar dela. Os dois custam escrita a mais e aparecem em guias de "tuning" como coisa a desligar. A doc do Postgres só admite desligar com um sistema de arquivos que impeça escrita parcial (cita o ZFS).
+
+Para fechar o lado da detecção: cada registro do WAL do Postgres tem um [código de verificação (CRC-32C)](https://www.postgresql.org/docs/current/wal-reliability.html) conferido na recuperação e na replicação, e as páginas de dados têm checksum, ligado por padrão no `initdb` desde o [Postgres 18](https://www.postgresql.org/docs/release/18.0/). Checksum não impede a perda; ele transforma uma corrupção silenciosa num erro que alguém vê.
+
+### O caminho inteiro, passo a passo
+
+Use os botões para seguir uma escrita da aplicação até a mídia e ver o que cada tipo de falha leva embora.
+
+<StepDiagram
+  caption="O caminho de um commit até a mídia estável, e o que cada falha leva embora. A réplica assíncrona é o padrão do Postgres e do MySQL."
+  steps={[
+    { title: 'O commit chega ao banco', text: 'A aplicação manda COMMIT. O banco anota a transação no buffer do WAL, na memória dele. Se o processo do banco morrer agora, essa anotação some, e o banco ainda não respondeu nada.' },
+    { title: 'write(): do banco para o kernel', text: 'O banco entrega o registro ao sistema operacional, que o guarda no page cache e devolve sucesso. Agora a morte do processo do banco não perde nada, mas a queda da máquina (energia, pane do kernel, a VM que some) perde.' },
+    { title: 'fsync(): do kernel para o disco', text: 'O banco pede ao kernel que grave de verdade. O kernel manda os blocos ao disco e pede que ele esvazie o cache. Um disco ou controladora com cache volátil, sem bateria, pode responder antes de gravar: aí a falta de energia ainda perde o dado.' },
+    { title: 'A mídia estável, e o ok', text: 'Só quando o disco confirma de verdade o registro sobrevive a uma queda de energia. Com o padrão (synchronous_commit = on no Postgres, innodb_flush_log_at_trx_commit = 1 no MySQL), é depois deste passo que o banco responde ok.' },
+    { title: 'A réplica, em outra máquina', text: 'Por padrão, a réplica recebe o log depois do ok, de forma assíncrona. Se o primário some e a réplica é promovida, o que ela ainda não tinha recebido desaparece, mesmo que o primário tenha gravado tudo no próprio disco.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 660 290" role="img" aria-label="Cadeia de uma escrita: aplicação, buffer do WAL no banco, cache do sistema operacional, cache do disco e mídia estável, ligados por COMMIT, write, fsync e flush. Abaixo de cada elo, a falha que o apaga: o buffer perde se o processo cair, o cache do SO perde se a máquina cair, o cache do disco perde sem energia se for volátil, a mídia sobrevive. O ok padrão sai depois da mídia. Uma réplica assíncrona recebe o log depois do ok e, no failover, perde o que não chegou.">
+    <defs>
+      <marker id="dg-arrow-dur" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="10" y="70" width="104" height="44" rx="6" />
+    <text class="dg-text" x="62" y="97" text-anchor="middle">Aplicação</text>
+    <g data-from="1">
+      <path class="dg-line" d="M114 92 L138 92" marker-end="url(#dg-arrow-dur)" />
+      <rect class="dg-box dg-box--solid" x="140" y="70" width="104" height="44" rx="6" />
+      <text class="dg-text dg-text--on" x="192" y="89" text-anchor="middle">Buffer</text>
+      <text class="dg-text dg-text--on" x="192" y="106" text-anchor="middle">do WAL</text>
+      <text class="dg-text dg-text--soft" x="192" y="140" text-anchor="middle">perde se o</text>
+      <text class="dg-text dg-text--soft" x="192" y="158" text-anchor="middle">processo cair</text>
+    </g>
+    <text class="dg-text dg-text--mono" x="127" y="58" text-anchor="middle">COMMIT</text>
+    <g data-from="2">
+      <path class="dg-line" d="M244 92 L268 92" marker-end="url(#dg-arrow-dur)" />
+      <text class="dg-text dg-text--mono" x="257" y="58" text-anchor="middle">write()</text>
+      <rect class="dg-box dg-box--solid" x="270" y="70" width="104" height="44" rx="6" />
+      <text class="dg-text dg-text--on" x="322" y="89" text-anchor="middle">Cache</text>
+      <text class="dg-text dg-text--on" x="322" y="106" text-anchor="middle">do SO</text>
+      <text class="dg-text dg-text--soft" x="322" y="140" text-anchor="middle">perde se a</text>
+      <text class="dg-text dg-text--soft" x="322" y="158" text-anchor="middle">máquina cair</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line" d="M374 92 L398 92" marker-end="url(#dg-arrow-dur)" />
+      <text class="dg-text dg-text--mono" x="387" y="58" text-anchor="middle">fsync</text>
+      <rect class="dg-box dg-box--solid" x="400" y="70" width="104" height="44" rx="6" />
+      <text class="dg-text dg-text--on" x="452" y="89" text-anchor="middle">Cache</text>
+      <text class="dg-text dg-text--on" x="452" y="106" text-anchor="middle">do disco</text>
+      <text class="dg-text dg-text--soft" x="452" y="140" text-anchor="middle">perde sem energia</text>
+      <text class="dg-text dg-text--soft" x="452" y="158" text-anchor="middle">se for volátil</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M504 92 L528 92" marker-end="url(#dg-arrow-dur)" />
+      <text class="dg-text dg-text--mono" x="517" y="58" text-anchor="middle">flush</text>
+      <rect class="dg-box dg-box--solid" x="530" y="70" width="104" height="44" rx="6" />
+      <text class="dg-text dg-text--on" x="582" y="89" text-anchor="middle">Mídia</text>
+      <text class="dg-text dg-text--on" x="582" y="106" text-anchor="middle">estável</text>
+      <text class="dg-text dg-text--soft" x="582" y="140" text-anchor="middle">sobrevive</text>
+      <text class="dg-text dg-text--soft" x="582" y="158" text-anchor="middle">à queda</text>
+      <text class="dg-text" x="582" y="30" text-anchor="middle">o ok padrão</text>
+      <path class="dg-line dg-line--thick" d="M582 38 L582 66" />
+    </g>
+    <g data-from="5">
+      <path class="dg-line dg-line--dashed" d="M192 170 L192 250 L268 250" marker-end="url(#dg-arrow-dur)" />
+      <rect class="dg-box" x="270" y="228" width="170" height="44" rx="6" />
+      <text class="dg-text" x="355" y="255" text-anchor="middle">Réplica assíncrona</text>
+      <text class="dg-text dg-text--soft" x="452" y="245">no failover, perde</text>
+      <text class="dg-text dg-text--soft" x="452" y="263">o que não chegou</text>
+      <text class="dg-text dg-text--soft" x="200" y="215">depois do ok</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O diagrama simplifica um ponto: no padrão do Postgres, várias transações que confirmam ao mesmo tempo dividem o mesmo `fsync` (o chamado *group commit*), e é isso que deixa um banco com `fsync` por commit ainda rápido sob concorrência. O preço de cada `fsync` é pago por grupo, não por transação.
+
+## O que cada banco promete por padrão
+
+Com a cadeia na cabeça, cada parâmetro de durabilidade vira uma escolha de em qual elo sai o "ok".
+
+### Postgres: synchronous_commit, fsync e full_page_writes
+
+O `synchronous_commit` tem [cinco valores](https://www.postgresql.org/docs/current/runtime-config-wal.html), e o padrão é `on`:
+
+| Valor | O commit espera | Perde numa queda de energia do primário |
+|---|---|---|
+| `remote_apply` | WAL em disco local e réplica síncrona com a transação aplicada e visível | nada confirmado |
+| `on` (padrão) | WAL em disco local; com réplica síncrona configurada, também em disco nela | nada confirmado |
+| `remote_write` | WAL em disco local e réplica síncrona com o WAL entregue ao sistema de arquivos dela | nada, se só o primário cair |
+| `local` | WAL em disco local, sem esperar réplica | nada no primário |
+| `off` | nada: responde antes do disco | até 3 × `wal_writer_delay` (padrão 200 ms), ~600 ms |
+
+Duas observações que a tabela esconde. Primeira: os modos `remote_*` e o comportamento de réplica do `on` só existem se houver uma réplica síncrona configurada em `synchronous_standby_names`, que vem vazio. Sem isso, `on`, `remote_write`, `remote_apply` e `local` se comportam igual: disco local, e nenhuma réplica esperada. Segunda: no modo `off`, segundo a [doc do commit assíncrono](https://www.postgresql.org/docs/current/wal-async-commit.html), o risco é de perda, não de corrupção. Se o banco ou o sistema operacional cair, a recuperação refaz o log até o último registro gravado, e o banco fica consistente, só sem as últimas transações. Volto a ele mais adiante.
+
+O `fsync` é outra coisa. Desligado, o Postgres deixa de forçar qualquer gravação; a documentação avisa que isso pode causar corrupção irrecuperável numa queda de energia ou do sistema, só aceitável se você puder recriar o banco inteiro de fora, e acrescenta a vacina contra "mas o nosso hardware é bom": hardware de alta qualidade, sozinho, não justifica desligar o `fsync`. O `synchronous_commit = off` é uma troca; o `fsync = off` é uma aposta.
+
+### MySQL com InnoDB: innodb_flush_log_at_trx_commit e sync_binlog
+
+O [`innodb_flush_log_at_trx_commit`](https://dev.mysql.com/doc/refman/8.4/en/innodb-parameters.html) tem três valores:
+
+- `1` (padrão): o log é escrito e esvaziado no disco a cada commit. A doc diz que é o valor exigido para conformidade ACID completa (atomicidade, consistência, isolamento e durabilidade; o D é o assunto deste artigo).
+- `2`: o log é escrito a cada commit (no cache do sistema operacional) e esvaziado no disco uma vez por segundo.
+- `0`: o log é escrito e esvaziado uma vez por segundo, sem relação com o commit.
+
+Para `0` e `2`, a doc avisa que até um segundo de transações pode ser perdido numa queda e que o esvaziamento por segundo "não é 100% garantido" (às vezes acontece menos, por escalonamento): "até um segundo" é o caso típico, não um teto. E a doc não separa `0` de `2` quando o que cai é só o processo: ao falar da frequência do esvaziamento, ela diz que qualquer saída inesperada do `mysqld` pode apagar até N segundos de transações. Pelo mecanismo, o `2` deveria sobreviver melhor à morte só do processo, porque o log já foi entregue ao sistema operacional; trate isso como leitura minha, não como garantia, e teste se o seu desenho depender disso.
+
+O MySQL tem um segundo log: o *binlog* (log binário), que alimenta a replicação. O [`sync_binlog`](https://dev.mysql.com/doc/refman/8.4/en/replication-options-binary-log.html) vem com padrão `1`, sincronizando o binlog antes do commit. Com `0` ou um número maior que 1, numa queda de energia o servidor pode ter confirmado transações que não chegaram ao binlog, e aí a réplica e o primário passam a discordar. A doc recomenda `1` nos dois.
+
+### MongoDB: write concern, j e o journal
+
+No MongoDB, a durabilidade é pedida por operação, no *write concern* (o nível de confirmação que o cliente exige). Hoje a [documentação](https://www.mongodb.com/docs/manual/reference/write-concern/) diz que o padrão implícito é `w: "majority"`: a escrita só é confirmada depois de chegar à maioria dos membros com voto do *replica set* (o grupo de servidores com um primário e secundários). A exceção são conjuntos com árbitros (membros que votam mas não guardam dados): se os membros com dados e voto não passam da maioria, o padrão cai para `w: 1`.
+
+O `j` decide se a confirmação espera o *journal* em disco. Com `w: "majority"` e `j` sem valor, quem decide é o `writeConcernMajorityJournalDefault`, que vem `true`: a maioria precisa ter gravado no journal em disco. Com `w: 1` (ou qualquer número) e `j` sem valor, a confirmação exige só a escrita em memória. O journal é esvaziado no disco a [cada 100 ms](https://www.mongodb.com/docs/manual/core/journaling/) (`storage.journal.commitIntervalMs`), ou na hora, se a escrita pedir `j: true`; e, desde a versão 6.1, não dá mais para desligá-lo.
+
+Dois avisos da doc. Com `w: 1`, a escrita pode ser revertida (*rollback*) se o primário deixar de ser primário antes de replicar para algum secundário. E `j: true` sozinho não impede esse rollback: ele garante o disco do primário, não a sobrevivência da escrita a uma troca de primário. É a diferença entre durabilidade numa máquina e durabilidade no conjunto, que o MongoDB deixa visível, por estar na API de cada escrita.
+
+O padrão nem sempre foi esse: em 2020 era `w: 1`, história contada em [Consistência por operação, não por banco](/blog/consistencia-por-operacao/).
+
+### Redis: a mesma pergunta, outra resposta
+
+O Redis faz a mesma escolha com o `appendfsync` do AOF, com padrão `everysec`: até um a dois segundos de escritas numa queda da máquina. Os detalhes, inclusive a opção que, ligada, leva a janela a 30 segundos durante cada reescrita do arquivo, estão em [O que o Redis promete quando cai](/blog/redis-quando-cai/). O padrão do Postgres e do MySQL espera o disco a cada commit; o do Redis, não. Nenhum está errado; o erro é usar um esperando a promessa do outro.
+
+### A tabela que vale imprimir
+
+| Banco | Parâmetro | Padrão | Janela numa queda da máquina, no padrão | Janela no modo relaxado |
+|---|---|---|---|---|
+| Postgres | `synchronous_commit` | `on` | nada confirmado | `off`: até ~600 ms |
+| MySQL/InnoDB | `innodb_flush_log_at_trx_commit`, `sync_binlog` | `1`, `1` | nada confirmado | `0` ou `2`: ~1 s, "não 100% garantido" |
+| MongoDB | write concern | `w: "majority"` com journal | nada confirmado pela maioria | `w: 1`: até ~100 ms do journal, mais rollback no failover |
+| Redis | `appendfsync` | `everysec` | 1 a 2 s | `no`: ~30 s |
+
+"Nada confirmado" tem asteriscos: supõe disco honesto, kernel que reporta erro de escrita e uma só máquina. As próximas seções tratam de cada asterisco.
+
+## Réplica não é disco
+
+Há um argumento sedutor em revisões de desenho: "não precisamos de `fsync` a cada commit, porque temos réplica". Ele troca durabilidade em disco por durabilidade em memória de várias máquinas, e funciona enquanto elas falham uma de cada vez. Quebra quando falham juntas, o que é mais comum do que parece: a mesma falta de energia num datacenter, o mesmo bug de kernel em todos os nós, um deploy que reinicia todo mundo, várias quedas em sequência rápida.
+
+Dois relatórios recentes do Jepsen (o projeto de Kyle Kingsbury que testa bancos sob falha) mostram isso.
+
+**NATS JetStream, dezembro de 2025.** Na [análise do 2.12.1](https://jepsen.io/analyses/nats-2.12.1), o Jepsen documentou que, por padrão, o NATS chama `fsync` só uma vez a cada dois minutos, mas confirma as mensagens na hora. Numa falta de energia simulada, o cluster perdeu cerca de trinta segundos de escritas: 131.418 de 930.005 mensagens. A queda foi simulada com o LazyFS, um sistema de arquivos que descarta tudo o que não passou por `fsync`. A resposta do projeto foi documentar o risco do padrão, não mudá-lo.
+
+**MariaDB Galera, março de 2026.** O Galera é um cluster de replicação síncrona para MariaDB. Segundo a [análise do 12.1.2](https://jepsen.io/analyses/mariadb-galera-cluster-12.1.2), a própria página de configuração da MariaDB descreve `innodb_flush_log_at_trx_commit = 0` como uma opção mais segura e recomendada com Galera, ainda que a mesma página diga que esse valor não costuma ser recomendado para o MariaDB comum. A lógica é a do argumento acima: a replicação cobre o disco. O Jepsen derrubou os processos de todos os nós quase ao mesmo tempo e o cluster perdeu escritas confirmadas; com o valor `1`, a perda caiu muito, mas não sumiu. (Outro caso do relatório, de cerca de dezenove segundos perdidos, foi com o valor `1`, quedas de processo e partições de rede: um defeito do cluster, não um argumento sobre disco.)
+
+A lição não é "esses sistemas são ruins", e sim que **"está em N memórias" e "está em disco" são promessas diferentes**, e a primeira depende de as falhas serem independentes. Quem aceita a primeira precisa escrever, no documento de desenho, quais falhas correlacionadas está aceitando.
+
+### O outro lado: o failover que perde o que o disco guardou
+
+O argumento também falha ao contrário: `fsync` perfeito em cada commit não impede perder transações confirmadas se o failover promover uma réplica assíncrona.
+
+A replicação por streaming do Postgres é [assíncrona por padrão](https://www.postgresql.org/docs/current/warm-standby.html). Se o primário cair, diz a doc, algumas transações confirmadas podem não ter chegado à réplica, e a quantidade de dados perdida é proporcional ao atraso da replicação no momento do failover. Na prática, o RPO (*recovery point objective*, quanto dado você aceita perder) do seu sistema é o atraso da réplica no pior momento, não o `fsync` do primário. O caso público mais didático é o do GitHub em 2018, contado em [Consistência por operação](/blog/consistencia-por-operacao/): um failover entre costas com escritas não replicadas, que virou 24 horas de serviço degradado.
+
+É também o que aconteceu com a loja de ingressos do começo. O padrão `on` fez o primário gravar o pedido no disco antes de responder; o `fsync` cumpriu o papel. Mas o primário ficou sem energia, a réplica promovida estava dois segundos atrás, e o pedido estava nesses dois segundos. O disco que guardou o pedido estava na máquina que o sistema decidiu abandonar.
+
+A replicação síncrona fecha essa janela, com um preço. Com `synchronous_standby_names` configurado, cada commit espera a confirmação de que o WAL está no disco do primário e no da réplica. Cada commit paga uma ida e volta de rede, e a doc avisa: se a réplica síncrona cair, os commits podem nunca terminar. O banco prefere parar a mentir. A saída recomendada é ter mais réplicas candidatas do que as exigidas (por exemplo, `ANY 1 (s1, s2)`, que espera qualquer uma de duas), para que a perda de uma não trave as escritas.
+
+Uma sutileza da mesma página: se o primário reinicia com commits esperando a réplica, eles aparecem como confirmados quando ele volta, mesmo sem a réplica tê-los recebido. A garantia é sobre o "ok" que a aplicação recebe, não sobre primário e réplica nunca divergirem.
+
+Ler da réplica e medir o atraso dela é assunto de "Escalar o relacional: réplicas, conexões e particionamento".
+
+## O que o serviço gerenciado muda
+
+Banco gerenciado muda elos da cadeia, não a cadeia inteira.
+
+**RDS com Multi-AZ de instância.** A AWS mantém uma réplica de espera (*standby*) [síncrona em outra zona de disponibilidade](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZSingleStandby.html) (AZ, um datacenter separado dentro da mesma região). A escrita é replicada de forma síncrona entre as zonas, e a doc avisa que isso aumenta a latência de escrita e de commit em relação ao Single-AZ. O standby não serve leitura; ele existe para o failover. O desenho síncrono existe para que o failover não perca o que foi confirmado, sem você operar `synchronous_standby_names`.
+
+**RDS com Multi-AZ de cluster.** Um primário e duas réplicas legíveis em três zonas, com [replicação semissíncrona](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/multi-az-db-clusters-concepts.html): o commit exige a confirmação de pelo menos uma das duas réplicas. No failover, o RDS promove a réplica com o registro de mudança mais recente.
+
+**Aurora.** Aqui a cadeia muda de forma. O armazenamento não é um disco por instância: o volume é dividido em segmentos de 10 GiB, cada um [replicado seis vezes em três zonas](https://docs.aws.amazon.com/rds/latest/auroraextendedcontent/aurora-faq-availability-and-durability.html), e o sistema aguenta perder até duas cópias sem perder a escrita e até três sem perder a leitura. A durabilidade entre zonas, portanto, já vem com uma instância só: segundo a mesma FAQ, se a instância única falha, o Aurora tenta recriá-la (melhor esforço) e recuperar o banco numa zona saudável sem perda de dados, o que leva o tempo de criar uma instância nova. Com réplicas, que leem o mesmo volume, qualquer uma pode ser promovida sem perda de dados, e o failover termina tipicamente em até 30 segundos. Ou seja, no Aurora a réplica compra velocidade de failover e leitura, não durabilidade. O elo "réplica assíncrona" desaparece de dentro da região. Ele reaparece entre regiões: o Aurora Global Database replica para outra região com atraso típico abaixo de um segundo, e promover a região secundária num desastre perde o que estava nesse atraso.
+
+O que não muda: os parâmetros do motor continuam existindo e continuam sendo seus. O serviço gerenciado garante o armazenamento e o failover que ele desenhou; se alguém relaxar a durabilidade do motor no grupo de parâmetros (o *parameter group*, onde ficam as configurações do banco no RDS), essa escolha passa por cima. Confira o que o seu grupo de parâmetros tem. E o gerenciado não garante automaticamente o mesmo que o motor: o Jepsen achou, em 2025, uma anomalia de isolamento no RDS PostgreSQL Multi-AZ de cluster que o Postgres comum não tem (assunto de "Isolamento e anomalias: o que a transação não protege"). Leia a análise do serviço, não só a do motor.
+
+## Como falha em produção
+
+### fsyncgate: quando o fsync mentiu
+
+Em março de 2018, Craig Ringer relatou na lista de desenvolvimento do Postgres um problema que ficou conhecido como *fsyncgate*. ([LWN, abril de 2018](https://lwn.net/Articles/752063/)). O Postgres supunha que um `fsync` bem-sucedido cobria tudo o que fora escrito desde o anterior, e por isso, se um falhava, tentava de novo depois. Só que, no Linux, quando uma escrita em segundo plano falhava por erro de hardware, os sistemas de arquivos costumavam descartar os dados das páginas afetadas e marcá-las como limpas. O `fsync` seguinte "dava certo", porque não havia mais nada sujo para gravar, e o banco seguia achando que o dado estava salvo. O resultado, nas palavras do artigo, podia ser corrupção silenciosa do banco.
+
+A correção do Postgres foi parar de confiar no retry. Desde as versões lançadas em [14 de fevereiro de 2019](https://www.postgresql.org/docs/release/11.2/) (11.2 e as minors das versões suportadas), uma falha de `fsync` faz o servidor entrar em PANIC, isto é, derrubar-se e se recuperar a partir do WAL, que pode ter a única cópia que sobrou do dado. As notas de versão admitem que é feio e ineficiente. O comportamento antigo ficou atrás de um parâmetro novo, `data_sync_retry`, desligado por padrão. O [wiki do Postgres](https://wiki.postgresql.org/wiki/Fsync_Errors) registra que o kernel 4.13 melhorou o relato de erros de `fsync` e que o InnoDB, do MySQL, e o WiredTiger, do MongoDB, fizeram mudanças parecidas.
+
+Duas lições: um banco que cai de propósito diante de um erro de disco está fazendo a coisa certa (não "estabilize" isso ligando `data_sync_retry`), e kernel velho é risco de durabilidade, não só de segurança.
+
+### As pesquisas que mostram que o problema é geral
+
+O fsyncgate não foi um acidente do Postgres. Dois trabalhos do grupo de Remzi e Andrea Arpaci-Dusseau, na Universidade de Wisconsin, mostram o tamanho do terreno; o que segue vem dos resumos oficiais. Em [All File Systems Are Not Created Equal](https://www.usenix.org/conference/osdi14/technical-sessions/presentation/pillai) (OSDI 2014), Pillai e coautores mostraram que a ordem e a forma em que as escritas chegam ao disco numa queda variam entre seis sistemas de arquivos populares do Linux, e acharam 60 vulnerabilidades em 11 aplicações muito usadas (bancos, armazenamentos chave-valor, controle de versão, sistemas distribuídos): pontos em que uma queda no momento errado deixa o estado inconsistente. O mesmo programa pode ser seguro num sistema de arquivos e não no outro. Em [Can Applications Recover from fsync Failures?](https://www.usenix.org/conference/atc20/presentation/rebello) (USENIX ATC 2020), Rebello e coautores mostraram que, no ext4, no XFS e no Btrfs, as páginas são sempre marcadas como limpas depois de uma falha de `fsync`, mesmo sem terem chegado ao disco; e, das aplicações estudadas (PostgreSQL, LMDB, LevelDB, SQLite e Redis), nenhuma protegia totalmente os dados.
+
+A consequência prática não é virar especialista em sistemas de arquivos: é tratar sistema de arquivos e versão de kernel como parte da configuração de durabilidade, usar o que o fornecedor do banco recomenda e testa, e não inventar combinações exóticas em produção.
+
+### Dois padrões banais
+
+Além dos que o artigo já tratou (o disco que mente, o failover para réplica assíncrona, a réplica síncrona única que trava os commits), dois padrões de falha merecem nome próprio:
+
+- **O `fsync = off` do ambiente de teste que virou produção.** Configuração copiada de um guia de desempenho, ou de um ambiente de integração contínua, onde ela faz sentido porque o banco é descartável.
+- **O volume efêmero.** Banco em container com dados num disco que não sobrevive ao reagendamento do pod (a unidade de execução do Kubernetes) ou à troca de host. Aí não há janela de milissegundos; o arquivo inteiro vai embora.
+
+## Como testar a sua promessa
+
+Testar durabilidade é desconfortável, porque o objetivo é perder dado de propósito, mas é a única forma de trocar "achamos que" por "sabemos que". Do mais barato ao mais caro:
+
+**1. Ler a configuração em produção, não a do repositório.** No Postgres:
+
+```sql
+SHOW synchronous_commit;
+SHOW fsync;
+SHOW full_page_writes;
+SHOW synchronous_standby_names;
+SHOW data_sync_retry;
+-- valores alterados por usuário ou banco escapam do SHOW global:
+SELECT setdatabase, setrole, setconfig FROM pg_db_role_setting;
+```
+
+A última consulta importa porque um `ALTER ROLE app SET synchronous_commit = off` feito há dois anos não aparece no arquivo de configuração. No MySQL, `SELECT @@innodb_flush_log_at_trx_commit, @@sync_binlog, @@innodb_doublewrite;`. No MongoDB, o write concern padrão do cluster (`getDefaultRWConcern`) e, principalmente, o que o driver da aplicação manda em cada escrita.
+
+**2. Medir o `fsync` do seu disco com `pg_test_fsync`.** A ferramenta vem com o Postgres e [mede o tempo médio de cada sincronização](https://www.postgresql.org/docs/current/pgtestfsync.html) para cada método disponível, cinco segundos por teste. Ela diz quanto custa o `fsync` no seu volume, o piso da latência de commit sem *group commit*, e serve de detector de mentira barato (análise minha): um `fsync` que volta em poucos microssegundos num disco que não tem cache protegido por bateria ou capacitor é suspeito; o dado provavelmente parou num cache volátil.
+
+**3. O teste de puxar o fio.** A doc do Postgres também recomenda o [`diskchecker.pl`](https://brad.livejournal.com/2116715.html), de Brad Fitzpatrick, que testa o disco: a máquina testada escreve um arquivo e relata cada escrita a um ouvinte numa outra máquina; você corta a energia da testada e, na volta, o script confere o arquivo contra o que o ouvinte anotou. A ideia se estende ao banco inteiro, no estilo do Jepsen: um cliente, numa **outra** máquina, grava continuamente e anota cada escrita que recebeu confirmação (só o cliente sabe o que ouviu); você corta a energia do servidor do banco de verdade (em hardware próprio, o fio) e, quando ele volta, confere se tudo o que foi confirmado está lá. O número de escritas perdidas mede a sua janela real. Repita algumas vezes, porque uma rodada limpa não prova nada, e inclua as falhas correlacionadas (todos os nós juntos, um atrás do outro em poucos segundos), que foi onde o NATS e o Galera perderam dados.
+
+Dois cuidados. Matar o processo com `kill -9` não testa durabilidade de disco, porque o kernel continua de pé e grava o que recebeu; só derrubar a máquina, ou um sistema de arquivos que descarta o que não foi sincronizado (o LazyFS que o Jepsen usa), testa. E numa VM, o desligamento forçado pelo hipervisor (o software que hospeda as máquinas virtuais) testa o sistema operacional convidado, mas não o cache do disco físico do host, então não prova a mesma coisa. Num serviço gerenciado você não tem o fio; o que dá para ensaiar é o failover.
+
+**4. Testar o failover como ele vai acontecer.** Em ambiente de teste com a mesma topologia de produção, gere escrita contínua, derrube o primário e conte quantas escritas confirmadas faltam no novo primário. Esse número é o seu RPO de verdade. Se o plano diz zero e o teste diz 300, o plano está errado. O resto da conversa sobre RPO (backup, restauração, o teste que quase ninguém faz) fica para "Backup, PITR e o RPO que você promete".
+
+## Quando relaxar a durabilidade é a escolha certa
+
+Nada disso quer dizer "sempre o máximo". Durabilidade custa latência, e a pergunta certa é por dado, não por banco.
+
+A [doc do commit assíncrono](https://www.postgresql.org/docs/current/wal-async-commit.html) do Postgres dá o critério melhor do que eu daria: não use commit assíncrono se o cliente vai tomar uma ação externa contando que a transação será lembrada. O exemplo é o caixa eletrônico que entregou dinheiro; o contraexemplo, o registro de eventos.
+
+Na loja de ingressos, o pedido pago é o caixa eletrônico: houve e-mail e cobrança. Já a tabela de visualizações de página pode perder meio segundo numa queda rara sem mudar nenhuma decisão.
+
+O Postgres deixa escolher por transação, sem trocar o padrão do servidor:
+
+```sql
+BEGIN;
+SET LOCAL synchronous_commit = off;  -- vale só para esta transação
+INSERT INTO page_views (event_id, viewed_at) VALUES (42, now());
+COMMIT;
+```
+
+Ou por usuário, se um serviço inteiro só grava dados desse tipo: `ALTER ROLE analytics_writer SET synchronous_commit = off;`. Diferente do `fsync = off`, o modo assíncrono perde só as últimas transações daquele tipo, e as síncronas que rodam ao mesmo tempo mantêm a promessa completa. É uma troca bem delimitada, e por isso legítima.
+
+Meça o ganho em vez de presumir: com *group commit*, a carga concorrente já divide o custo do `fsync`, e o ganho do modo assíncrono tende a aparecer mais em muitas transações pequenas e sequenciais numa mesma conexão (análise minha).
+
+Outros relaxamentos legítimos, com o mesmo critério: banco de teste e de integração contínua com `fsync = off`, porque o banco é recriado a cada execução; carga inicial de dados que pode ser refeita do zero se a máquina cair no meio, desde que alguém volte o parâmetro no fim (e um alarme para quando não voltar).
+
+## Quando usar e quando evitar
+
+Fique no padrão de durabilidade (Postgres `on`, InnoDB `1` com `sync_binlog = 1`, MongoDB `majority` com journal) quando o "ok" dispara uma ação externa, quando o dado não pode ser reconstruído de outra fonte, ou quando você não sabe quantas transações cabem na janela do modo relaxado. Considere relaxar, por transação ou por serviço, quando o dado é de volume alto e valor individual baixo, pode ser refeito a partir de outra fonte durável, e o ganho de latência foi medido e importa.
+
+**Evite sempre:**
+
+- `fsync = off` em qualquer banco que você não possa recriar do zero.
+- Desligar `full_page_writes` ou o *doublewrite* sem um sistema de arquivos que comprovadamente impeça escrita parcial.
+- Trocar `fsync` por "temos réplica" sem ter escrito quais falhas correlacionadas você aceita.
+- Prometer RPO zero com replicação assíncrona.
+
+## Do tamanho do seu problema
+
+A conta começa pela janela, em transações. Num exemplo hipotético de 500 commits por segundo no pico:
+
+| Configuração | Janela numa queda da máquina | Transações que podem sumir |
+|---|---|---|
+| Postgres `synchronous_commit = off` | até ~600 ms | até ~300 |
+| InnoDB `innodb_flush_log_at_trx_commit = 0` ou `2` | ~1 s, sem garantia | ~500, podendo passar |
+| MongoDB `w: 1` sem `j` | até ~100 ms do journal | ~50 numa queda da máquina, mais o que for revertido num failover |
+| Redis `appendfsync everysec` | 1 a 2 s | 500 a 1.000 |
+| Failover para réplica assíncrona | o atraso da réplica naquele momento | atraso × vazão: 2 s de atraso são ~1.000 |
+| Padrão com disco honesto, sem failover | zero confirmado | zero |
+
+A última linha da tabela é a que mais engana: o atraso de uma réplica num dia normal é de milissegundos, mas no pico de escrita, que é quando as coisas costumam cair, ele pode ser de segundos. Meça o atraso no seu pior momento, não na média.
+
+Agora os degraus, do mais simples ao mais robusto, com preços da AWS em us-east-1, sob demanda, da [tabela de 11 de dezembro de 2026](https://aws.amazon.com/rds/postgresql/pricing/) (lida pela [Price List API oficial](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.json) nessa data, porque a página monta a tabela com JavaScript), para um `db.r7g.large` (2 vCPUs, 16 GiB) com 100 GB de gp3:
+
+**O mais simples: uma instância, padrão de fábrica, backup.** RDS PostgreSQL Single-AZ: US$ 0,239 por hora, cerca de US$ 174 por mês, mais US$ 11,50 de armazenamento: **~US$ 186 por mês**. O commit espera o disco. O que você não tem: proteção contra a perda da zona ou do volume, a não ser o backup (com a janela de recuperação dele). Para muito sistema de começo basta, se alguém souber que a promessa é essa.
+
+**O degrau seguinte: standby síncrono.** RDS Multi-AZ de instância: US$ 0,478 por hora e armazenamento a US$ 0,23 por GB-mês, **~US$ 372 por mês**. Você paga o dobro por uma máquina que não serve leitura nenhuma e por alguns milissegundos a mais em cada commit. Em troca, o failover vai para uma cópia que recebeu tudo o que foi confirmado. Na minha leitura, é o degrau mínimo para todo sistema no RDS cujo "ok" dispara uma ação externa (cobrança, e-mail, documento), porque é onde o failover deixa de perder o que foi confirmado. E é o primeiro que costuma entrar na lista de cortes de uma revisão de custo, porque a economia aparece na fatura e o risco só aparece no dia da queda.
+
+**O outro desenho: armazenamento distribuído.** Aurora PostgreSQL: o `db.r7g.large` custa US$ 0,276 por hora (~US$ 201 por mês por instância), o armazenamento US$ 0,10 por GB-mês já com as seis cópias em três zonas (~US$ 10 para 100 GB), e mais US$ 0,20 por milhão de operações de I/O no modo Standard. Uma instância só, a ~US$ 211 por mês mais I/O, já tem o dado em três zonas; o que ela não tem é failover rápido, porque, se a instância cai, o Aurora precisa criar outra. A réplica (~US$ 403 por mês de instâncias, mais armazenamento e I/O) não compra durabilidade: compra o failover típico de até 30 segundos e leitura que escala. Por isso a comparação justa com os ~US$ 372 do RDS Multi-AZ não é "qual guarda melhor" (os dois guardam o confirmado entre zonas), e sim quanto tempo cada um leva para voltar e se a cópia extra serve leitura. A conta completa do Aurora, com I/O e serverless, é de "Banco gerenciado: RDS, Aurora, serverless e a conta". O Multi-AZ de cluster do RDS, com duas réplicas legíveis, fica fora desta escada; o preço dele não está na tabela usada aqui.
+
+Autogerenciado, a fatura de instâncias costuma ser menor e o que cresce é o trabalho de operação (esta conta não foi feita aqui): Postgres com `synchronous_standby_names = 'ANY 1 (s1, s2)'`, duas réplicas, uma ferramenta de failover testada e alguém que saiba o que fazer quando uma réplica cai e os commits travam.
+
+**Os sinais de troca de degrau:**
+
+- Sair da instância única do RDS para o Multi-AZ, ou para o Aurora: o primeiro dado que gera ação externa (cobrança, documento, compromisso com cliente) entra no banco, ou alguém escreve "RPO zero" num contrato.
+- Pôr réplica no Aurora, ou réplicas síncronas múltiplas no autogerenciado: o dado já está protegido entre zonas, e o sinal passa a ser o tempo de volta (o negócio não aceita minutos sem escrita depois de uma queda) ou a leitura que não cabe no primário.
+- Descer, ou relaxar por transação: a maior parte do volume de escrita é de dado refazível ou de baixo valor individual, e a latência de commit aparece no orçamento de latência do produto, medida.
+
+## Como decidir (visão staff)
+
+A primeira pergunta que eu faria numa revisão de desenho não é sobre parâmetro: **"quando este banco responde ok, o que o sistema faz em seguida, fora dele?"**. Se a resposta é "manda e-mail", "cobra", "chama o parceiro", a promessa precisa sobreviver à queda da máquina e ao failover. Se é "nada, só mostra na tela", há espaço para negociar.
+
+Depois, eu pediria a promessa por escrito, numa frase, para cada tipo de dado importante. Algo como: "pedidos: sobrevivem à queda de qualquer máquina e à perda de uma zona; eventos de navegação: podemos perder até um segundo numa queda". Uma frase dessas obriga alguém a conferir parâmetros, replicação e failover, e transforma configuração esquecida em decisão.
+
+Terceiro, eu desconfiaria de três frases: "o banco é ACID", "temos réplica" e "é gerenciado". Nenhuma responde à pergunta. ACID com `synchronous_commit = off` é outro contrato; réplica assíncrona perde no failover; gerenciado protege o armazenamento que o provedor desenhou, não os parâmetros que alguém mudou.
+
+Quarto, eu pediria o teste da seção anterior rodando a cada mudança de topologia: é ele que avisa, antes da energia, que alguém mudou um parâmetro "só para a carga de hoje" e esqueceu.
+
+Por último, uma decisão que vale para a empresa toda, não para um sistema: **o padrão é o padrão de fábrica, e quem relaxa precisa justificar por escrito, por dado.** O contrário (tuning agressivo por padrão e exceções para o que importa) depende de alguém lembrar, para cada dado novo, de pedir a exceção. O dado mais claro sobre isso vem do MongoDB: segundo a análise do Jepsen de 2020, cerca de 80% dos usuários hospedados ficavam no write concern padrão. Não é estatística geral, mas indica que a maioria fica com o padrão, saiba ou não o que ele promete. Então que o padrão prometa o suficiente.
+
+## Para aprofundar
+
+- PostgreSQL: [Reliability and the Write-Ahead Log](https://www.postgresql.org/docs/current/wal-reliability.html), [Asynchronous Commit](https://www.postgresql.org/docs/current/wal-async-commit.html), [WAL Configuration](https://www.postgresql.org/docs/current/runtime-config-wal.html) e [replicação síncrona](https://www.postgresql.org/docs/current/warm-standby.html). Juntas, são a melhor aula curta sobre durabilidade que conheço.
+- MySQL: [`innodb_flush_log_at_trx_commit`](https://dev.mysql.com/doc/refman/8.4/en/innodb-parameters.html) e [`sync_binlog`](https://dev.mysql.com/doc/refman/8.4/en/replication-options-binary-log.html).
+- MongoDB: [Write Concern](https://www.mongodb.com/docs/manual/reference/write-concern/) e [Journaling](https://www.mongodb.com/docs/manual/core/journaling/).
+- [PostgreSQL's fsync() surprise](https://lwn.net/Articles/752063/), Jonathan Corbet, LWN, 2018, e o [wiki Fsync Errors](https://wiki.postgresql.org/wiki/Fsync_Errors).
+- [All File Systems Are Not Created Equal](https://www.usenix.org/conference/osdi14/technical-sessions/presentation/pillai), Pillai et al., OSDI 2014, e [Can Applications Recover from fsync Failures?](https://www.usenix.org/conference/atc20/presentation/rebello), Rebello et al., USENIX ATC 2020.
+- Jepsen: [NATS 2.12.1](https://jepsen.io/analyses/nats-2.12.1) (2025) e [MariaDB Galera 12.1.2](https://jepsen.io/analyses/mariadb-galera-cluster-12.1.2) (2026).
+- AWS: [Multi-AZ de instância](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZSingleStandby.html), [Multi-AZ de cluster](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/multi-az-db-clusters-concepts.html) e [disponibilidade e durabilidade do Aurora](https://docs.aws.amazon.com/rds/latest/auroraextendedcontent/aurora-faq-availability-and-durability.html).
+- Nesta casa: [O que o Redis promete quando cai](/blog/redis-quando-cai/) (a mesma pergunta para o Redis) e [Consistência por operação, não por banco](/blog/consistencia-por-operacao/) (o que as réplicas mostram, e o caso do GitHub).

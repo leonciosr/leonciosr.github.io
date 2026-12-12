@@ -6,9 +6,11 @@ items:
   - title: 'O que um banco promete quando a energia cai'
     level: S
     summary: 'WAL, fsync, flush e padrões de fábrica: o que se perde num desligamento e como testar.'
+    slug: o-que-um-banco-promete-quando-a-energia-cai
   - title: 'SQL ou NoSQL: a pergunta errada'
     level: S+
     summary: Padrão de acesso, consistência e operação decidem; o rótulo não.
+    slug: sql-ou-nosql-a-pergunta-errada
   - title: 'Por dentro: B-tree, LSM e o preço de cada escrita'
     level: S+
     summary: Amplificação de escrita, leitura e espaço, e por que isso decide o banco.
