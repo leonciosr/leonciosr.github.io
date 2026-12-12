@@ -18,6 +18,7 @@ items:
   - title: Índices de verdade e o plano de execução
     level: S+
     summary: Compostos, parciais e de cobertura, o EXPLAIN e o índice que piora tudo.
+    slug: indices-e-o-plano-de-execucao
   - title: 'Isolamento e anomalias: o que a transação não protege'
     level: S+
     summary: Read committed, snapshot e serializable, lost update e write skew no Postgres e no MySQL.

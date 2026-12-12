@@ -1,0 +1,497 @@
+---
+title: 'Índices de verdade e o plano de execução'
+description: 'Como o planejador do Postgres escolhe entre varrer a tabela e usar um índice, como ler o EXPLAIN pelo que importa, como desenhar índices compostos, parciais e de cobertura pela consulta, e por que cada índice é uma conta que toda escrita paga.'
+date: 2026-12-11
+tags: ['Bancos de Dados', 'Performance', 'Arquitetura']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético. Um sistema de pedidos tem uma tela que lista os pedidos em aberto de um cliente, do mais recente para o mais antigo, vinte por página. A consulta é inocente:
+
+```sql
+SELECT id, total, criado_em
+FROM pedidos
+WHERE cliente_id = $1 AND status = 'aberto'
+ORDER BY criado_em DESC
+LIMIT 20;
+```
+
+Em homologação, ela volta em milissegundos. Em produção, com 40 milhões de pedidos, demora quase dois segundos para alguns clientes e é instantânea para outros. Alguém abre um chamado, alguém cria um índice em `status`, outro em `criado_em`, e mais quatro aparecem "por garantia" nas semanas seguintes; a tabela, que já tinha a chave primária e um índice em `cliente_id`, passa a ter oito. A tela continua lenta para os mesmos clientes. Uma semana depois, a equipe de pagamentos reclama que a atualização de status, que muda de "aberto" para "pago", ficou mais cara, e o WAL (o log de escrita do banco) cresceu sem que o volume de pedidos tenha mudado.
+
+Nada disso é azar. O índice em `status` quase não ajuda a consulta (o filtro que separa um cliente dos demais é `cliente_id`, e `status` sozinho não diz nada sobre qual cliente) e piora a escrita, porque `status` é justamente a coluna que mais muda. O índice em `criado_em` ajudou demais: o banco passou a percorrer esse índice de trás para frente, linha por linha, procurando vinte pedidos em aberto de um cliente que só tem pedidos antigos. E ninguém olhou o plano.
+
+A tese deste artigo:
+
+**Um índice não é uma otimização que se acrescenta; é uma aposta que o planejador faz por você, com base em estatísticas, e que cada escrita paga para sempre. Quem decide precisa ler o plano para saber se a aposta está certa, desenhar o índice pela consulta (não pela coluna) e tratar o conjunto de índices de cada tabela como um orçamento, com dono, medida e revisão.**
+
+Este é o quarto artigo da série "Bancos de Dados para Quem Decide". O [anterior](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) mostrou por dentro como uma B-tree grava e por que, no Postgres, uma atualização que não é HOT escreve em todos os índices da tabela; aqui o assunto é o outro lado dessa conta, a leitura que cada índice compra. O foco é o PostgreSQL 18, a versão estável anterior ao 19 (o 19 saiu em 19 de novembro de 2026 e aparece onde muda algo), com o MySQL onde ele difere. A convenção da série vale aqui: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O planejador faz uma aposta
+
+O Postgres, como quase todo banco relacional, tem um planejador de consultas baseado em custo (o *query planner*, ou otimizador). Para cada consulta, ele monta vários jeitos de executá-la (ler a tabela inteira, usar este ou aquele índice, juntar as tabelas nesta ou naquela ordem), estima quanto cada um custa e escolhe o mais barato. Ele não executa nada para decidir: tudo é estimativa.
+
+Duas coisas alimentam essa estimativa. A primeira são as **estatísticas** de cada coluna, que o `ANALYZE` coleta numa amostra da tabela: quantos valores distintos existem, quais são os mais comuns e com que frequência, como os demais se distribuem. Com elas, o planejador estima a **seletividade** de cada filtro, ou seja, a fração das linhas que passa por ele. A segunda são os **parâmetros de custo**, que dizem quanto vale cada operação. A [documentação](https://www.postgresql.org/docs/current/using-explain.html) explica que o custo é medido em unidades arbitrárias, tradicionalmente "páginas lidas em sequência": `seq_page_cost` vale 1,0 e o resto é relativo a ele. Ler uma página fora de ordem, como faz um índice que salta pelo heap (a área sem ordem onde o Postgres guarda as linhas), custa [`random_page_cost`, 4,0 por padrão](https://www.postgresql.org/docs/current/runtime-config-query.html). Processar cada linha custa `cpu_tuple_cost`, 0,01.
+
+Com essas peças, a escolha é uma conta. Ler a tabela inteira em sequência custa o número de páginas mais um centésimo por linha; no exemplo da documentação, uma tabela de 345 páginas e 10 mil linhas custa 345 + 100 = 445. Usar um índice custa descer a árvore e, para cada linha encontrada, buscar a página dela no heap, a 4 por página. Se o filtro devolve poucas linhas, o índice ganha de longe. Se devolve uma fração grande da tabela, o índice vira milhares de leituras aleatórias, e varrer tudo em sequência sai mais barato. Entre os dois extremos, o Postgres tem um meio-termo, o *bitmap scan*: ele percorre o índice, junta os endereços das linhas num mapa, ordena por página e lê o heap em ordem, cada página uma vez só.
+
+O ponto de virada não é um percentual fixo. Ele depende da largura das linhas, de quanto a ordem física da tabela acompanha a ordem do índice (a correlação, que o `ANALYZE` também mede) e de os parâmetros de custo refletirem o seu disco. O `random_page_cost` de 4 já é um desconto: a leitura aleatória em disco custa bem mais que quatro vezes a sequencial, e o padrão supõe que a maior parte das leituras por índice virá do cache. A própria documentação diz que, se o dado tende a estar em cache, baixá-lo pode ser apropriado. Em SSD, é comum ver valores perto de 1,1 (prática corrente, não recomendação do manual). Não é um ajuste para fazer no escuro, mas deixar o padrão sem pensar também é uma escolha.
+
+E há um quarto caminho, o mais barato de todos quando dá: o *index-only scan*, em que o índice tem todas as colunas que a consulta pede e o banco nem precisa abrir o heap. Ele tem uma condição que pega muita gente, e ela aparece adiante.
+
+Siga a mesma consulta pelos quatro caminhos.
+
+<StepDiagram
+  caption="Como o planejador do Postgres escolhe o caminho: a seletividade estimada decide entre index scan, bitmap scan e seq scan; o index-only scan depende de o índice ter todas as colunas e de as páginas estarem marcadas como visíveis."
+  steps={[
+    { title: "A estimativa", text: "A consulta filtra por cliente e status. O planejador não executa nada: consulta as estatísticas da tabela (valores mais comuns, histograma, número de valores distintos), estima quantas linhas passam pelo filtro e calcula o custo de cada caminho possível." },
+    { title: "Poucas linhas: Index Scan", text: "Se a estimativa é de poucas linhas, o banco desce a árvore do índice e, para cada entrada, busca a linha na página do heap. Cada busca é uma leitura fora de ordem, que custa 4 por padrão contra 1 da leitura em sequência. Com poucas linhas, isso é muito barato." },
+    { title: "Faixa intermediária: Bitmap Heap Scan", text: "Se a estimativa é de muitas linhas espalhadas, o banco percorre o índice, junta os endereços num mapa de bits, ordena por página e lê o heap em ordem, cada página uma vez. É o meio-termo entre saltar pelo heap e ler tudo." },
+    { title: "Muitas linhas: Seq Scan", text: "Se o filtro devolve uma fração grande da tabela, usar o índice viraria milhares de leituras aleatórias. Ler a tabela inteira em sequência sai mais barato, e o planejador ignora o índice de propósito. Isso não é defeito." },
+    { title: "Tudo no índice: Index Only Scan", text: "Se o índice tem todas as colunas que a consulta usa, o banco pode responder só com ele. Mas o índice não sabe se a linha é visível para a sua transação: o banco consulta o mapa de visibilidade e só pula o heap nas páginas marcadas como todas visíveis, marca que o VACUUM mantém." },
+    { title: "Quando a estimativa erra", text: "Toda a escolha depende da estimativa. Se as estatísticas dizem 50 linhas e a consulta devolve 500 mil, o banco escolhe o caminho de poucas linhas para um caso de muitas, e a consulta que levava milissegundos leva minutos. É por isso que ler o plano começa comparando linhas estimadas com linhas reais." },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 720 400" role="img" aria-label="No alto, a consulta com o filtro por cliente e status e as estatísticas da tabela alimentam o planejador, que estima quantas linhas passam. No meio, um eixo vai de 0 a 100 por cento da tabela. Abaixo do eixo, três caminhos em ordem: Index Scan para poucas linhas, que desce a árvore e busca cada linha no heap; Bitmap Heap Scan para a faixa intermediária, que junta os endereços e lê o heap em ordem; Seq Scan para muitas linhas, que lê a tabela inteira em sequência. Embaixo, o Index Only Scan, que responde só com o índice quando ele tem todas as colunas e a página está marcada como visível. Uma seta tracejada mostra a estimativa errada: o planejador estimou poucas linhas e a consulta devolveu muitas.">
+    <defs>
+      <marker id="dg-arrow-plano" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="16" width="330" height="56" rx="6" />
+    <text class="dg-text dg-text--mono" x="28" y="38">WHERE cliente_id = $1</text>
+    <text class="dg-text dg-text--mono" x="28" y="58">{"AND status = 'aberto'"}</text>
+    <rect class="dg-box" x="374" y="16" width="330" height="56" rx="6" />
+    <text class="dg-text" x="386" y="38">estatísticas (pg_stats)</text>
+    <text class="dg-text dg-text--soft" x="386" y="58">mais comuns, histograma, distintos</text>
+    <path class="dg-line" d="M181 72 L296 98" marker-end="url(#dg-arrow-plano)" />
+    <path class="dg-line" d="M539 72 L424 98" marker-end="url(#dg-arrow-plano)" />
+    <rect class="dg-box dg-box--solid" x="235" y="100" width="250" height="40" rx="6" />
+    <text class="dg-text dg-text--on" x="360" y="125" text-anchor="middle">planejador estima N linhas</text>
+
+    <text class="dg-text dg-text--soft" x="360" y="176" text-anchor="middle">fração da tabela que o filtro devolve</text>
+    <text class="dg-text" x="60" y="176" text-anchor="middle">0%</text>
+    <text class="dg-text" x="660" y="176" text-anchor="middle">100%</text>
+    <path class="dg-line" d="M60 190 L660 190" />
+    <path class="dg-line" d="M60 184 L60 196" />
+    <path class="dg-line" d="M660 184 L660 196" />
+
+    <g data-from="2">
+      <path class="dg-line dg-line--thick" d="M62 190 L190 190" />
+      <rect class="dg-box" x="40" y="222" width="170" height="40" rx="6" />
+      <text class="dg-text" x="125" y="247" text-anchor="middle">Index Scan</text>
+      <text class="dg-text dg-text--soft" x="125" y="284" text-anchor="middle">desce a árvore e</text>
+      <text class="dg-text dg-text--soft" x="125" y="302" text-anchor="middle">busca cada linha</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <rect class="dg-box dg-box--solid" x="40" y="222" width="170" height="40" rx="6" />
+      <text class="dg-text dg-text--on" x="125" y="247" text-anchor="middle">Index Scan</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M226 190 L430 190" />
+      <rect class="dg-box" x="275" y="222" width="170" height="40" rx="6" />
+      <text class="dg-text" x="360" y="247" text-anchor="middle">Bitmap Heap Scan</text>
+      <text class="dg-text dg-text--soft" x="360" y="284" text-anchor="middle">junta os endereços</text>
+      <text class="dg-text dg-text--soft" x="360" y="302" text-anchor="middle">e lê o heap em ordem</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <rect class="dg-box dg-box--solid" x="275" y="222" width="170" height="40" rx="6" />
+      <text class="dg-text dg-text--on" x="360" y="247" text-anchor="middle">Bitmap Heap Scan</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M466 190 L658 190" />
+      <rect class="dg-box" x="510" y="222" width="170" height="40" rx="6" />
+      <text class="dg-text" x="595" y="247" text-anchor="middle">Seq Scan</text>
+      <text class="dg-text dg-text--soft" x="595" y="284" text-anchor="middle">lê a tabela inteira</text>
+      <text class="dg-text dg-text--soft" x="595" y="302" text-anchor="middle">em sequência</text>
+    </g>
+    <g data-from="4" data-to="4">
+      <rect class="dg-box dg-box--solid" x="510" y="222" width="170" height="40" rx="6" />
+      <text class="dg-text dg-text--on" x="595" y="247" text-anchor="middle">Seq Scan</text>
+    </g>
+
+    <g data-from="5">
+      <rect class="dg-box" x="40" y="330" width="250" height="40" rx="6" />
+      <text class="dg-text" x="165" y="355" text-anchor="middle">Index Only Scan</text>
+      <text class="dg-text dg-text--soft" x="310" y="346">todas as colunas no índice e página</text>
+      <text class="dg-text dg-text--soft" x="310" y="364">marcada visível: nem abre o heap</text>
+    </g>
+    <g data-from="5" data-to="5">
+      <rect class="dg-box dg-box--solid" x="40" y="330" width="250" height="40" rx="6" />
+      <text class="dg-text dg-text--on" x="165" y="355" text-anchor="middle">Index Only Scan</text>
+    </g>
+
+    <g data-from="6">
+      <path class="dg-line dg-line--dashed" d="M110 206 L560 206" marker-end="url(#dg-arrow-plano)" />
+      <text class="dg-text dg-text--soft" x="500" y="116">estimou 50,</text>
+      <text class="dg-text dg-text--soft" x="500" y="134">eram 500 mil</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Repare no último passo, porque ele organiza o resto do artigo. O planejador quase nunca erra a conta; ele erra a entrada da conta. Quando a consulta fica lenta, a pergunta útil raramente é "por que o banco não usa o meu índice?" e quase sempre é "o que o banco achava que ia encontrar?".
+
+## Ler o EXPLAIN pelo que importa
+
+O `EXPLAIN` mostra o plano escolhido, com as estimativas. O `EXPLAIN ANALYZE` executa a consulta de verdade e mostra, ao lado de cada estimativa, o que aconteceu. No Postgres 18, o `ANALYZE` [passou a incluir](https://www.postgresql.org/docs/release/18.0/) automaticamente o `BUFFERS`, que conta as páginas lidas da memória e do disco; em versões anteriores, escreva `EXPLAIN (ANALYZE, BUFFERS)`.
+
+Um cuidado antes de tudo: como o `EXPLAIN ANALYZE` executa a consulta, um `UPDATE` ou `DELETE` analisado altera os dados de verdade. A [documentação](https://www.postgresql.org/docs/current/using-explain.html) sugere envolver o comando numa transação e desfazê-la:
+
+```sql
+BEGIN;
+EXPLAIN ANALYZE UPDATE pedidos SET status = 'pago' WHERE id = 981223;
+ROLLBACK;
+```
+
+Mesmo assim, ele segura os bloqueios até o `ROLLBACK` e gera WAL. Em produção, prefira a réplica ou uma cópia.
+
+Agora, o plano da consulta do começo, num exemplo hipotético mas fiel ao formato do Postgres 18:
+
+```text
+Limit  (cost=0.43..812.77 rows=20 width=24) (actual time=0.041..1843.552 rows=20.00 loops=1)
+  Buffers: shared hit=48122 read=211905
+  ->  Index Scan Backward using pedidos_criado_em_idx on pedidos
+        (cost=0.43..1624691.43 rows=40000 width=24) (actual time=0.040..1843.540 rows=20.00 loops=1)
+        Filter: ((cliente_id = 4821) AND (status = 'aberto'::text))
+        Rows Removed by Filter: 3912877
+        Buffers: shared hit=48122 read=211905
+        Index Searches: 1
+Planning Time: 0.190 ms
+Execution Time: 1843.601 ms
+```
+
+Um plano é uma árvore: cada linha com `->` é um nó, e os nós de dentro alimentam os de fora. Leia de dentro para fora, e na ordem abaixo, que é a ordem em que os problemas costumam aparecer.
+
+**1. Linhas estimadas contra linhas reais, em cada nó.** `rows=40000` é a estimativa; `actual ... rows=20.00` é o que saiu. Aqui o nó parou em 20 por causa do `LIMIT`, então a comparação direta engana; o número que conta a história está na linha seguinte.
+
+**2. O que foi lido e jogado fora.** `Rows Removed by Filter: 3912877`: o banco leu quase 4 milhões de entradas para devolver 20. A condição aparece como `Filter`, e não como `Index Cond`, o que quer dizer que o índice usado (o de `criado_em`) só serviu para dar a ordem; o filtro por cliente e status foi aplicado linha a linha, depois de buscar cada uma no heap. Esse par, `Filter` com muitas linhas removidas, é a assinatura de um índice que não serve à consulta.
+
+**3. A aposta do planejador.** Por que ele escolheu isso? Ele estimou 40 mil pedidos em aberto desse cliente, espalhados uniformemente pela tabela. Se fossem, andar pelo índice de data de trás para frente acharia 20 deles depois de ler uns 20 mil, a um custo de 812 (repare: o custo do `Limit` é 20/40.000 do custo total do índice). A aposta parecia ótima. O que o planejador não sabe é que os pedidos em aberto desse cliente são antigos, esquecidos no fim da fila; para achá-los, o banco atravessa quase 4 milhões de linhas (cerca de 10% da tabela), todas buscadas no heap só para serem descartadas. O planejador assume que as colunas são independentes e que o dado se distribui por igual; quando o seu dado tem correlação (cliente grande com pedidos velhos parados), a aposta perde.
+
+**4. Buffers.** `read=211905` são páginas de 8 KB que vieram do disco ou do cache do sistema operacional: cerca de 1,7 GB para devolver vinte linhas. `hit` são as que já estavam na memória do Postgres. O tempo engana, porque depende de cache quente ou frio; as páginas, não. Em revisão de desenho, eu compararia planos pelos buffers antes do tempo.
+
+**5. Loops.** Num nó dentro de uma junção em laço (o *nested loop*), `loops=5000` quer dizer que ele rodou 5 mil vezes, e o tempo e as linhas mostrados são a **média por execução**. A documentação manda multiplicar pelo número de loops para ter o total. É um erro de leitura fácil de cometer: um nó de "0,05 ms" que, vezes 5 mil, é o gargalo inteiro.
+
+Outros sinais que valem um olhar: `Heap Fetches` num `Index Only Scan` (quantas vezes ele precisou abrir o heap, o que deveria ser perto de zero), `Sort Method: external merge` (a ordenação não coube em `work_mem` e foi para o disco) e, desde o 18, `Index Searches`, que conta quantas descidas na árvore um nó fez e ajuda a ver o *skip scan* trabalhando.
+
+E o aviso da documentação que deveria vir impresso em todo teste: o resultado do `EXPLAIN` **não pode ser extrapolado** para situações muito diferentes da testada, e o resultado numa tabela de brinquedo não vale para uma tabela grande. Com mil linhas, o Postgres faz seq scan em tudo, e está certo. O plano de homologação só diz algo sobre produção se as estatísticas forem parecidas, o que quase nunca é verdade.
+
+A correção dessa consulta, para não deixar a história no meio: um índice desenhado para ela. Com `CREATE INDEX ... ON pedidos (cliente_id, criado_em) WHERE status = 'aberto'`, o plano vira:
+
+```text
+Limit  (cost=0.56..15.77 rows=20 width=24) (actual time=0.031..0.074 rows=20.00 loops=1)
+  Buffers: shared hit=27
+  ->  Index Scan Backward using pedidos_abertos_cliente_idx on pedidos
+        (cost=0.56..30412.56 rows=40000 width=24) (actual time=0.030..0.070 rows=20.00 loops=1)
+        Index Cond: (cliente_id = 4821)
+        Buffers: shared hit=27
+        Index Searches: 1
+Planning Time: 0.210 ms
+Execution Time: 0.092 ms
+```
+
+A estimativa continua errada (40 mil), e não importa: agora o caminho escolhido é bom para qualquer número de linhas. O índice entrega só pedidos em aberto, só desse cliente, já na ordem de data. Vinte e sete páginas em vez de 260 mil.
+
+O caso não é inventado do nada. Em outubro de 2024, Hubert Lubaczewski (o depesz, consultor de Postgres conhecido) [publicou um caso](https://www.depesz.com/?p=4277) com a mesma anatomia: um `max()` de data com filtro por um identificador, numa tabela de cerca de 232 GB com 30 índices que somavam uns 380 GB, em que o planejador escolheu varrer de trás para frente o índice da data e estourava o limite de 3 minutos. O `ANALYZE` não resolveu. O índice que ele adotou foi um parcial composto (batizado, com humor, de `depesz_bandaid`, um curativo), e a consulta caiu para 0,028 ms. O detalhe mais incômodo: no primário, com as mesmas estatísticas, o plano era outro; só a réplica, com mais memória configurada, fazia a escolha ruim, e o autor não conseguiu confirmar a causa. Volto a isso na seção de regressão.
+
+No **MySQL**, o `EXPLAIN ANALYZE` existe desde a série 8.0, também [executa a consulta](https://dev.mysql.com/doc/refman/8.4/en/explain.html), mostra custo estimado, linhas estimadas e reais, tempo e loops por iterador, e só usa o formato em árvore (`FORMAT=TREE`). A leitura é a mesma: estimado contra real, de dentro para fora.
+
+## As estatísticas: de onde vem a estimativa
+
+Se o plano é uma aposta, as estatísticas são a informação do apostador. Vale saber o que elas guardam e onde falham.
+
+### O que o ANALYZE coleta
+
+O `ANALYZE` lê uma amostra aleatória da tabela; com o alvo de estatística padrão de 100, a amostra é de [30 mil linhas](https://www.postgresql.org/message-id/20200404072851.3w4xokdm5mlzkpos%40nol) (300 por unidade do alvo), seja a tabela de um milhão ou de um bilhão de linhas. Para cada coluna, ele guarda na view `pg_stats`, entre outras coisas: `n_distinct` (quantos valores distintos), `most_common_vals` e `most_common_freqs` (os valores mais comuns e a frequência de cada um, até 100 no padrão), `histogram_bounds` (as fronteiras de faixas com a mesma quantidade de linhas, para os demais valores) e `correlation` (quanto a ordem física da tabela acompanha a ordem da coluna, de -1 a 1).
+
+Com isso, a estimativa de `status = 'aberto'` é direta, se "aberto" estiver entre os mais comuns. A de `cliente_id = 4821` depende: se o cliente for grande, ele está na lista de mais comuns e a estimativa é boa; se não, o planejador divide o resto das linhas pelo número de distintos e supõe que todos os clientes "não comuns" são do mesmo tamanho.
+
+Três ajustes resolvem a maior parte dos problemas de estimativa numa coluna só:
+
+- **Mais amostra numa coluna difícil.** `ALTER TABLE pedidos ALTER COLUMN cliente_id SET STATISTICS 1000` aumenta a lista de mais comuns e o histograma dessa coluna (o [limite vai de 0 a 10.000](https://www.postgresql.org/docs/current/sql-altertable.html)). Custa um `ANALYZE` mais lento e planejamento um pouco mais caro; faça por coluna, não no banco inteiro.
+- **Fixar o número de distintos.** A estimativa de `n_distinct` numa amostra pequena erra muito em colunas com cauda longa. O Postgres deixa fixá-lo: `ALTER TABLE ... ALTER COLUMN ... SET (n_distinct = -0.05)` diz "5% das linhas são valores distintos", e o valor negativo acompanha o crescimento da tabela.
+- **Rodar o `ANALYZE` quando o dado muda de forma.** Depois de uma carga grande, de um backfill (preencher em lote uma coluna nova) ou de apagar metade de uma tabela, não espere o autovacuum: rode o `ANALYZE` na hora.
+
+### Colunas que andam juntas: estatísticas estendidas
+
+O limite mais sério das estatísticas por coluna é que o planejador supõe que as colunas são independentes. Para `cidade = 'Campinas' AND cep = '13010-000'`, ele multiplica a seletividade de cada uma, como se o CEP não determinasse a cidade, e subestima o resultado. A [documentação](https://www.postgresql.org/docs/current/planner-stats.html) usa o mesmo exemplo, com CEPs americanos, e mostra uma subestimativa de duas ordens de grandeza numa combinação de cidade e estado.
+
+A saída são as estatísticas estendidas, criadas com `CREATE STATISTICS` sobre um grupo de colunas:
+
+```sql
+CREATE STATISTICS pedidos_cliente_status (dependencies, mcv)
+  ON cliente_id, status FROM pedidos;
+ANALYZE pedidos;
+```
+
+São três tipos: `dependencies` (uma coluna determina a outra), `ndistinct` (quantos grupos distintos a combinação forma, o que conserta estimativas de `GROUP BY`) e `mcv` (as combinações mais comuns e suas frequências). A documentação recomenda criá-las só para grupos de colunas que de fato andam juntos nos filtros, porque o resto é custo de `ANALYZE` e de planejamento desperdiçado. Na minha leitura, é a ferramenta menos usada e mais barata da lista: não muda escrita, não ocupa memória relevante e conserta exatamente a classe de erro que derruba planos.
+
+Elas não resolvem tudo. O caso da consulta do começo (cliente grande cujos pedidos em aberto são os mais antigos) é uma correlação entre um filtro e a **ordem** de outra coluna, e nenhuma estatística do Postgres captura isso. Ali, a saída é o índice certo, não estatística melhor.
+
+### Onde as estatísticas somem
+
+Três situações em que o planejador fica sem informação, e que valem um item no roteiro de operação:
+
+- **Tabela particionada.** O autovacuum [não roda `ANALYZE`](https://www.postgresql.org/docs/current/routine-vacuuming.html) na tabela particionada em si (só nas partições). Consultas que dependem da estatística do conjunto precisam de um `ANALYZE` manual na tabela-mãe quando ela é populada e quando a distribuição muda.
+- **Atualização de versão.** Até o Postgres 17, o `pg_upgrade` não levava as estatísticas: o banco subia na versão nova planejando no escuro até o `ANALYZE` terminar, e em banco grande isso é uma janela de planos ruins logo depois da troca. O [18 passou a preservá-las](https://www.postgresql.org/docs/release/18.0/), com uma exceção: as estatísticas estendidas não vão junto. Quem usa `CREATE STATISTICS` ainda precisa do `ANALYZE` depois do upgrade.
+- **Dentro de um JSONB.** O Postgres não guarda estatística por chave dentro de um documento `jsonb`, e o planejador usa uma seletividade fixa para filtros ali dentro. O caso da Heap, contado em [SQL ou NoSQL: a pergunta errada](/blog/sql-ou-nosql-a-pergunta-errada/), mostra o tamanho do erro. Filtro frequente dentro do JSON pede uma coluna de verdade (ou uma coluna gerada) com estatística própria.
+
+No **MySQL**, a estimativa para colunas indexadas vem sobretudo de mergulhos no próprio índice (*index dives*), e as colunas sem índice podem ter [histogramas](https://dev.mysql.com/doc/refman/8.4/en/optimizer-statistics.html), criados com `ANALYZE TABLE ... UPDATE HISTOGRAM`. A documentação avisa que o histograma só é criado ou atualizado sob demanda: ele envelhece até alguém rodar de novo.
+
+## Desenhar o índice pela consulta, não pela coluna
+
+Na minha leitura, o erro mais caro em desenho de índices é pensar por coluna: "filtramos por cliente, por status e por data, então três índices". O índice certo nasce da consulta inteira: quais filtros são de igualdade, qual é de faixa, qual ordem a resposta precisa ter e quais colunas ela devolve.
+
+### Composto: a ordem das colunas decide
+
+Um índice composto em `(a, b, c)` é uma B-tree ordenada por `a`, depois por `b` dentro de cada `a`, depois por `c`. Ele é uma lista telefônica: ótimo para "sobrenome e nome", inútil para "só o nome". A [documentação](https://www.postgresql.org/docs/current/indexes-multicolumn.html) dá a regra: as condições de igualdade nas colunas da esquerda, mais a primeira condição de desigualdade (uma faixa) na coluna seguinte, delimitam o pedaço do índice que é lido; o resto vira filtro.
+
+Daí a regra prática, que vale para Postgres e MySQL:
+
+1. **Igualdade primeiro.** `cliente_id = $1` e `status = 'aberto'` na frente.
+2. **Depois a faixa ou a ordem.** `criado_em > now() - interval '30 days'`, ou o `ORDER BY criado_em DESC`. Um índice em `(cliente_id, status, criado_em)` entrega as linhas já ordenadas, e com `LIMIT 20` o banco para na vigésima. Sem isso, ele busca todas as linhas do cliente e ordena.
+3. **Faixa no meio mata o resto.** Em `(cliente_id, criado_em, status)` com faixa em `criado_em`, o `status` não delimita mais nada: é lido e filtrado entrada por entrada.
+
+Entre colunas de igualdade, a ordem importa menos para a busca e mais para o reuso: ponha na frente a que outras consultas também filtram sozinha, porque o índice `(cliente_id, status)` serve a "pedidos do cliente" e o `(status, cliente_id)` não servia (e, no 18, só serve se `status` tiver poucos valores).
+
+Aqui entra uma novidade do Postgres 18: o [*skip scan*](https://www.postgresql.org/docs/release/18.0/). Antes dele, um índice em `(status, cliente_id)` era quase inútil para uma consulta só por `cliente_id`. Agora, o banco pode "pular" pelos valores distintos de `status` e fazer uma busca por `cliente_id` em cada um. A documentação de índices multicoluna avisa que isso só compensa quando a coluna da frente tem poucos valores distintos (cinco status, sim; um milhão de clientes, não). O MySQL tem o [*skip scan range access*](https://dev.mysql.com/doc/refman/8.4/en/range-optimization.html) há mais tempo, mas bem mais restrito: só vale se a consulta usa apenas colunas do índice, tem uma condição de faixa na coluna seguinte e envolve uma tabela só, sem `GROUP BY` nem `DISTINCT`. É uma rede de segurança, não um motivo para desenhar índice na ordem errada.
+
+E o aviso da mesma página, que eu levaria para qualquer revisão: índices com mais de três colunas dificilmente ajudam. Um índice que tenta servir a todas as consultas ao mesmo tempo serve mal a todas e custa em toda escrita.
+
+### Cobertura: INCLUDE e o index-only scan
+
+Se o índice tem todas as colunas que a consulta usa, o banco pode responder sem abrir a tabela. No Postgres, as colunas extras entram com `INCLUDE`, como carga, sem fazer parte da chave de busca:
+
+```sql
+CREATE INDEX pedidos_cliente_cobre
+  ON pedidos (cliente_id, criado_em) INCLUDE (total, status);
+```
+
+A diferença para pôr tudo na chave é sutil e útil: a coluna incluída não precisa ser ordenável pelo tipo do índice, não entra na regra de unicidade (dá para ter um `UNIQUE` em `cliente_id` que carrega `total` de brinde) e, segundo a documentação, mantém os níveis de cima da árvore mais enxutos.
+
+Agora a condição que pega muita gente. O índice do Postgres não guarda a informação de visibilidade das linhas (se a versão da linha é visível para a sua transação, assunto do [MVCC no artigo anterior](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/)). Para responder só com o índice, o banco consulta o **mapa de visibilidade**, que marca, por página da tabela, se todas as linhas dela são visíveis para todo mundo. Se a página está marcada, ele pula o heap; se não, abre o heap como num index scan comum. A [documentação](https://www.postgresql.org/docs/current/indexes-index-only-scans.html) diz que o index-only scan só compensa se uma fração significativa das páginas estiver marcada, e que não há muito sentido em incluir colunas num índice a menos que a tabela mude devagar o suficiente para isso acontecer. Quem marca as páginas é o VACUUM.
+
+Traduzindo para a decisão: cobertura é ótima em tabela de histórico, de catálogo, de evento já fechado. Numa tabela de pedidos em que as linhas recentes mudam o tempo todo, as páginas recentes quase nunca estão marcadas, e o plano mostra `Index Only Scan` com `Heap Fetches` alto: o nome promete e a execução não entrega. E o custo é certo: cada coluna incluída duplica dado, engorda o índice e, por um detalhe da implementação, [desliga a deduplicação](https://www.postgresql.org/docs/current/sql-createindex.html) da B-tree, que é o que mantém pequenos os índices com muitos valores repetidos. A documentação pede parcimônia, sobretudo com colunas largas: se a entrada passar do tamanho máximo, a inserção falha.
+
+No **InnoDB**, a cobertura funciona de outro jeito: como todo índice secundário guarda a chave primária (a tabela é a árvore da chave primária, como o artigo anterior mostrou), um índice em `(cliente_id, criado_em)` já "cobre" consultas que pedem só essas colunas e o `id`. O InnoDB não tem `INCLUDE`; para cobrir mais, a coluna entra na chave.
+
+### Parcial: indexar só o que se procura
+
+Um índice parcial tem um `WHERE` e guarda só as linhas que passam por ele. No exemplo do começo, pedidos em aberto são uma fração pequena da tabela e são justamente o que a tela procura; indexar os 40 milhões para achar os em aberto é pagar pela tabela inteira. O índice parcial é menor, cabe melhor na memória e, ponto que pesa no orçamento de escrita, só é atualizado quando a linha entra, sai ou muda dentro do predicado.
+
+Ele também resolve um problema que não é de desempenho: unicidade condicional. "Só um endereço principal por cliente" é um `CREATE UNIQUE INDEX ... ON enderecos (cliente_id) WHERE principal`, e o banco garante a regra sem código.
+
+Três cuidados:
+
+- **O planejador precisa provar que a consulta cabe no predicado.** A [documentação](https://www.postgresql.org/docs/current/indexes-partial.html) diz que o índice só é usado se o `WHERE` da consulta implicar matematicamente o do índice, e que, por isso, cláusulas com parâmetro não funcionam com índice parcial: `x < $1` nunca implica `x < 2` para qualquer valor. Na minha leitura da documentação de `PREPARE`, a consequência prática é mais sutil: num plano personalizado (feito com o valor do parâmetro na mão) o índice pode ser usado; num plano genérico, não. Se o valor do predicado é fixo (`status = 'aberto'`), escreva-o literal na consulta, não como parâmetro.
+- **Muitos parciais por categoria é um erro.** Um índice parcial por cliente, por região ou por status é o exemplo que a documentação chama, com todas as letras, de "a bad idea": um índice composto normal faz melhor.
+- **A exceção que confirma a regra.** A Heap, ferramenta de análise de produto, [contou em 2016](https://heap.io/blog/running-10-million-postgresql-indexes-in-production) que mantinha mais de 10 milhões de índices parciais, um para cada evento que um cliente define ("clique no botão de login"), cada um em `time`, com o predicado do evento. Funcionava porque cada evento é uma fração pequena dos dados brutos e o dado é fatiado por cliente. O custo declarado: CPU, porque cada evento novo é testado contra o predicado de cada índice, e criação lenta, até 24 horas para todos os índices de um cliente grande. É um desenho de empresa cujo produto é a consulta; não é receita.
+
+### De expressão: indexar o que a consulta calcula
+
+Se a consulta filtra por `lower(email) = $1` ou por `date(criado_em) = $1`, um índice em `email` ou em `criado_em` não serve, porque o banco não sabe inverter a função. A saída é indexar a expressão:
+
+```sql
+CREATE INDEX clientes_email_lower ON clientes (lower(email));
+```
+
+A consulta precisa usar exatamente a mesma expressão, a função precisa ser imutável (sempre o mesmo resultado para a mesma entrada), e o `ANALYZE` passa a coletar estatística da expressão, o que muitas vezes conserta a estimativa de quebra. Com frequência, a correção mais barata é reescrever o filtro: `criado_em >= '2026-12-01' AND criado_em < '2026-12-02'` usa o índice comum e dispensa o de expressão. No **MySQL**, o equivalente são as [partes funcionais](https://dev.mysql.com/doc/refman/8.4/en/create-index.html) de índice, com a expressão entre parênteses. O MySQL não tem índice parcial com `WHERE`; o que mais se aproxima é indexar uma expressão ou uma coluna gerada.
+
+### Além da B-tree: GIN, GiST e BRIN
+
+A B-tree serve a igualdade, faixa e ordem, e cobre a maior parte das consultas de sistema transacional. Três outros tipos do Postgres resolvem o que ela não resolve, e cada um tem o seu preço:
+
+| Tipo | Quando cabe | O preço |
+|---|---|---|
+| **GIN** (índice invertido: para cada elemento, a lista de linhas que o contêm) | Arrays, `jsonb` com `@>`, busca textual, `pg_trgm` para busca por trecho de texto | Escrita cara: uma linha gera muitas entradas. Com `fastupdate` (padrão), as entradas novas esperam numa lista pendente que, ao ser descarregada, deixa uma inserção ocasional bem mais lenta. Não faz index-only scan. |
+| **GiST** (árvore de busca genérica) | Geometria e PostGIS, faixas (`tsrange`), vizinho mais próximo, restrição de exclusão ("duas reservas não se sobrepõem") | Busca menos precisa que a B-tree para igualdade simples; construção mais lenta. |
+| **BRIN** (resumo por bloco de páginas: mínimo e máximo de cada faixa) | Tabelas enormes, só de inserção, em que a coluna acompanha a ordem física (data de evento, identificador crescente) | Inútil se a correlação for baixa: a [documentação](https://www.postgresql.org/docs/current/indexes-types.html) diz que ele é mais eficaz em colunas bem correlacionadas com a ordem física. Em compensação, ocupa uma fração mínima de uma B-tree e quase não pesa na escrita (e, desde o Postgres 16, não impede o HOT). |
+
+Os detalhes de GIN para documento ficam para "Postgres com JSONB ou MongoDB", e os de busca textual e vetores já foram tratados em [Postgres para quase tudo](/blog/postgres-para-quase-tudo/). O que importa aqui é a regra: o tipo do índice segue o operador da consulta. Um `WHERE dados @> '...'` não usa uma B-tree em `dados`, por melhor que ela seja.
+
+## Por que o planejador ignora o seu índice
+
+É talvez a pergunta mais repetida sobre bancos relacionais, e quase sempre tem uma destas respostas. A ordem abaixo é a em que eu as conferiria:
+
+1. **Ele está certo.** O filtro devolve uma fração grande da tabela, e varrer em sequência é mais barato. Índice em coluna de baixa seletividade (status, booleano, país) quase nunca é usado sozinho, e quando é, costuma ser pior.
+2. **A estatística está errada ou velha.** Estimado e real divergem por ordens de grandeza no `EXPLAIN ANALYZE`. Rode o `ANALYZE`, aumente o alvo da coluna, crie estatística estendida.
+3. **A consulta não casa com o índice.** Função na coluna (`lower(email)`, `date(criado_em)`), conversão de tipo implícita (comparar uma coluna `bigint` com um parâmetro `numeric`, ou, no MySQL, uma coluna de texto com um número), `LIKE '%termo'` com curinga no começo, ou `LIKE 'abc%'` numa coluna com ordenação de idioma, que precisa do operador `text_pattern_ops` no índice.
+4. **A coluna da frente do composto não está no filtro.** Antes do Postgres 18, o índice era praticamente inútil; com o skip scan, ele pode ajudar se a coluna da frente tiver poucos valores.
+5. **Parâmetro de prepared statement com índice parcial**, no plano genérico.
+6. **A tabela é pequena.** Em homologação, quase tudo vira seq scan, e está certo.
+7. **Os parâmetros de custo não refletem o hardware.** `random_page_cost` de 4 num banco que cabe na memória, ou `effective_cache_size` (quanto de cache o planejador supõe disponível, 4 GB por padrão) muito abaixo da memória real, empurram o planejador para varreduras.
+
+A ferramenta de diagnóstico dos itens 1 e 7 é a mesma: numa sessão de teste, `SET enable_seqscan = off` força o planejador a evitar a varredura sempre que puder, e o `EXPLAIN ANALYZE` mostra o custo estimado e o tempo real do caminho por índice. Se o índice for mesmo mais rápido e o custo estimado for maior, o modelo de custo está descalibrado para o seu caso. Nunca deixe isso ligado fora do teste.
+
+## O preço de cada índice
+
+Até aqui, o índice só ganhou. Agora a conta.
+
+O artigo anterior mostrou o mecanismo: no Postgres, todo `UPDATE` cria uma versão nova da linha, e se o update não for HOT (*heap-only tuple*, a atualização que não toca índice), cada índice da tabela ganha uma entrada nova, mesmo os que não incluem a coluna alterada. O `INSERT` sempre escreve em todos. O `DELETE` deixa entradas para o VACUUM limpar em todos. No InnoDB, o índice secundário é atualizado quando a coluna dele muda, e toda inserção escreve em todos.
+
+Três consequências que quem decide precisa ter na cabeça:
+
+**O índice que piora tudo.** A primeira condição do HOT é que nenhuma coluna indexada mude. Um índice novo numa coluna que muda muito (o `status` do exemplo, um `atualizado_em`, um contador) tira **todas** essas atualizações do HOT, e a partir daí cada mudança de status escreve nos oito índices da tabela. A [documentação de desenvolvimento do GitLab](https://docs.gitlab.com/development/database/adding_database_indexes/) põe isso entre os custos de todo índice novo: ele impede o HOT para qualquer coluna que referencia. Não achei um postmortem público medindo esse efeito isolado; a regra vem da documentação do Postgres, e o sinal aparece na razão de HOT que o [artigo anterior ensina a medir](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/). Antes de indexar uma coluna quente, pergunte se um índice parcial resolve (um predicado fixo como `status = 'aberto'` não põe `status` na chave, mas a coluna do predicado também conta para o HOT, então o ganho está no tamanho, não na escrita) ou se a consulta pode ser servida por um índice que já existe. E lembre que coluna em `INCLUDE` também é coluna indexada para o HOT: cobrir uma consulta com a coluna que mais muda é pagar o preço inteiro por um ganho pequeno.
+
+Seja honesto com o exemplo do começo: o índice parcial que resolveu a tela tem `status` no predicado, então ele também tira a mudança de status do HOT. Não há índice que sirva bem a essa consulta sem olhar o status. A diferença está em pagar sabendo o que se compra: um índice que uma tela importante usa, no lugar de dois que nenhuma consulta usa, e uma tabela que, enxugada, escreve em até três índices a cada mudança de status (em dois na prática, porque o parcial não recebe entrada quando o pedido sai de "aberto"), não em oito.
+
+**O índice compete pela memória.** Uma B-tree numa coluna `bigint` gasta perto de 20 bytes por linha (análise minha: cabeçalho da entrada, chave e ponteiro), com páginas 90% cheias: numa tabela de 40 milhões de linhas, uns 0,9 GB. Compostos com data e texto ficam maiores. Oito índices numa tabela dessas somam facilmente 10 GB, e o que é lido com frequência disputa o mesmo cache que a tabela. No caso do depesz, os índices (380 GB) eram maiores que a própria tabela (232 GB). Muitas vezes o custo de um índice não aparece na escrita, e sim no dia em que o conjunto quente deixa de caber na memória.
+
+**O índice é para sempre, até alguém apagá-lo.** Ninguém apaga índice, porque ninguém sabe quem depende dele. O GitLab resolveu isso com uma regra de organização: um [limite de 15 índices por tabela](https://docs.gitlab.com/development/database/adding_database_indexes/), plano de execução obrigatório na revisão de toda consulta nova ou alterada, e uma orientação para achar índices sem uso que manda olhar o contador de pelo menos os últimos seis meses no Grafana (o sinal automático de zero leituras cobre só uma janela curta). Na minha leitura, é a melhor prática pública sobre índices que existe, e ela é sobre governança, não sobre banco.
+
+### Achar o índice que ninguém usa
+
+O Postgres conta o uso de cada índice em [`pg_stat_user_indexes`](https://www.postgresql.org/docs/current/monitoring-stats.html):
+
+```sql
+SELECT s.relname AS tabela,
+       s.indexrelname AS indice,
+       s.idx_scan,
+       s.last_idx_scan,          -- Postgres 16 ou mais
+       pg_size_pretty(pg_relation_size(s.indexrelid)) AS tamanho
+FROM pg_stat_user_indexes s
+JOIN pg_index i ON i.indexrelid = s.indexrelid
+WHERE s.idx_scan = 0
+  AND NOT i.indisunique          -- índice único protege uma regra, mesmo sem leitura
+ORDER BY pg_relation_size(s.indexrelid) DESC;
+```
+
+Antes de apagar, quatro conferências. **Desde quando** o contador conta: ele zera num reset manual e depois de uma parada não limpa do servidor (no 19, a view ganhou a coluna `stats_reset` para isso). **Em qual servidor**: os contadores são de cada instância, e um índice que só os relatórios da réplica usam aparece com zero no primário. **Para quê**: índice único e índice que sustenta chave estrangeira (a busca do `ON DELETE` na tabela filha) podem ter poucas leituras e ser indispensáveis. **Com que frequência**: o fechamento mensal, o relatório trimestral, a rotina anual de expurgo; o GitLab recomenda olhar ao menos seis meses por isso.
+
+No **MySQL** há duas ferramentas melhores para essa tarefa. A view [`sys.schema_unused_indexes`](https://dev.mysql.com/doc/refman/8.4/en/sys-schema-unused-indexes.html) lista os índices sem uso (com o aviso de que só vale depois de o servidor rodar tempo suficiente para a carga ser representativa). E o [índice invisível](https://dev.mysql.com/doc/refman/8.4/en/invisible-indexes.html): `ALTER TABLE pedidos ALTER INDEX idx_status INVISIBLE` faz o otimizador ignorá-lo, de forma instantânea e reversível, enquanto o índice continua sendo mantido. Você observa uma semana e só então apaga. Repare que o índice invisível não economiza escrita (a documentação é explícita: ele continua sendo atualizado); ele serve para testar a remoção sem o risco de reconstruir. O Postgres não tem equivalente nativo; o caminho prudente é apagar com `DROP INDEX CONCURRENTLY` tendo o `CREATE INDEX CONCURRENTLY` pronto, e o tempo de reconstrução estimado, no plano de volta.
+
+## Criar índice em produção sem parar a escrita
+
+O `CREATE INDEX` comum, no Postgres, [bloqueia as escritas](https://www.postgresql.org/docs/current/sql-createindex.html) na tabela (as leituras continuam) até terminar. Numa tabela grande, isso é uma parada. A saída é o `CREATE INDEX CONCURRENTLY`, que constrói sem bloquear inserções, atualizações e exclusões. A documentação descreve o preço, e cada item já derrubou alguém:
+
+- **Duas varreduras e esperas.** Ele faz duas varreduras da tabela e, antes de cada uma, espera terminarem as transações que alteraram a tabela; no fim, espera as transações que ainda enxergam uma versão mais antiga dos dados. Uma transação esquecida aberta (um relatório longo, uma sessão parada com a transação aberta, `idle in transaction`) segura a criação indefinidamente. Ela leva bem mais tempo que a comum.
+- **Se falhar, deixa um índice inválido.** Um impasse (*deadlock*, duas transações esperando uma pela outra) ou uma violação de unicidade no meio deixa para trás um índice marcado como `INVALID`, que o planejador ignora **mas que continua sendo atualizado em toda escrita**. É o pior dos dois mundos, e passa despercebido. A recuperação recomendada é apagar e tentar de novo (ou `REINDEX INDEX CONCURRENTLY`). Toda migração que cria índice concorrente precisa conferir, no fim, que ele ficou válido (`pg_index.indisvalid`).
+- **Unicidade antes da hora.** Num índice único concorrente, a regra já vale para as outras transações a partir da segunda varredura: elas podem receber erro de duplicidade mesmo que a criação falhe depois.
+- **Fora de transação.** Ele não roda dentro de um bloco de transação, e muitas ferramentas de migração envolvem cada migração numa transação; é preciso desligar isso para a migração do índice.
+- **Um por vez por tabela, e não em tabela particionada.** Para a particionada, o caminho documentado é criar concorrentemente em cada partição e, no fim, criar o índice da tabela-mãe sem `CONCURRENTLY`, o que aí vira só metadado.
+
+Um aviso de que o próprio Postgres pode errar aqui: uma otimização introduzida na versão 14 fazia o `CREATE INDEX CONCURRENTLY` e o `REINDEX CONCURRENTLY` deixarem de indexar, às vezes, linhas atualizadas durante a construção. A correção veio na [14.4, em junho de 2022](https://www.postgresql.org/docs/release/14.4/), com a recomendação de reconstruir todo índice criado assim nas versões 14 anteriores. Índice corrompido não dá erro: dá resultado errado. É mais um motivo para manter versão menor em dia.
+
+Mesmo sem bloqueio, criar índice numa tabela grande lê a tabela inteira, gera WAL do tamanho do índice (que vai para as réplicas e para o backup contínuo) e disputa disco com a produção. O GitLab, por isso, tem um processo para [criar índices de tabelas grandes de forma assíncrona, nos fins de semana](https://docs.gitlab.com/development/database/adding_database_indexes/), e pede que operações concorrentes caibam em uns 20 minutos.
+
+E a escala muda o risco. Em 2021, a Heap [contou um incidente](https://www.heap.io/blog/the-million-indexes-incident) ao criar um índice novo em mais de um milhão de tabelas: a criação (sem `CONCURRENTLY`, que não funcionava bem para eles) bloqueava a inserção em cada tabela, e o atraso de ingestão, normalmente de um ou dois minutos, cresceu. A causa não foi o índice, e sim processos de sincronização fora do rollout controlado, que passaram a criar índices ao mesmo tempo. A lição que eles tiraram vale para qualquer mudança de índice em produção: pergunte o que mudou na carga desde a última vez que você fez algo parecido.
+
+No **MySQL**, criar índice secundário no InnoDB é, em geral, uma operação *online* (`ALGORITHM=INPLACE, LOCK=NONE`): a escrita continua durante a construção. A armadilha está no fim (e, em algumas operações, na preparação), em que a operação precisa de um bloqueio exclusivo breve de metadados. Se uma transação longa segura um bloqueio de metadados na tabela, o `ALTER` espera, e toda consulta nova na tabela fila atrás dele. Na prática, uma transação esquecida mais um `ALTER` "online" param a tabela. Use `lock_wait_timeout` baixo na sessão da migração e confira transações abertas antes.
+
+## Quando o plano muda sozinho: regressão em produção
+
+O incidente mais difícil de diagnosticar não é a consulta que sempre foi lenta; é a que era rápida ontem. Nada mudou no código, e o plano mudou. As causas, na ordem em que eu procuraria:
+
+**1. O plano genérico do prepared statement.** Prepared statement é a consulta preparada uma vez e executada muitas, com parâmetros. Muitos drivers e ORMs fazem isso sem você pedir. A [documentação de `PREPARE`](https://www.postgresql.org/docs/current/sql-prepare.html) descreve a regra no modo padrão (`plan_cache_mode = auto`): as cinco primeiras execuções usam planos personalizados, feitos com os valores dos parâmetros; depois disso, o banco monta um plano genérico, que não olha os valores, compara o custo estimado dele com a média dos personalizados e, se não for muito pior, passa a usá-lo daí em diante. Para a maioria das consultas, ótimo: economiza o planejamento. Para consultas cujo melhor plano depende do valor (o cliente pequeno e o cliente gigante, o status raro e o comum, o índice parcial), a sexta execução pode trocar um plano de milissegundos por um de segundos, e o sintoma é exatamente esse: rápido nas primeiras chamadas de cada conexão, lento depois.
+
+A Prefect, empresa de orquestração de fluxos de dados, [contou em 2023](https://www.prefect.io/blog/more-memory-more-problems) uma variação cara disso. O banco principal (Postgres 14 no Cloud SQL) passou a usar memória alta e constante e teve reinícios por falta de memória em 28 de abril e 1º de maio. O driver `asyncpg` prepara toda consulta, e os planos genéricos em tabelas particionadas custavam memória em cada conexão. O detalhe que torna o caso didático: um comentário de rastreio que a instrumentação acrescentava a cada consulta tornava o texto de cada uma único, e com isso o cache de planos nunca era reaproveitado; quando o comentário foi desligado, o problema apareceu (a equipe mudou a reciclagem do pool de conexões no mesmo período, então o post não isola o efeito de cada mudança). A correção foi `plan_cache_mode = force_custom_plan` nas conexões do banco principal. O post não traz números de antes e depois, só a descrição de um banco "mais saudável que nunca".
+
+A defesa tem três níveis. Saber se o problema existe: no Postgres 19, o `pg_stat_statements` ganhou [`generic_plan_calls` e `custom_plan_calls`](https://www.postgresql.org/docs/current/pgstatstatements.html) por consulta; antes disso, o sinal é a variância (`stddev_exec_time` alto em relação à média) e a comparação de `EXPLAIN EXECUTE` com e sem plano genérico. Corrigir onde dói: `SET plan_cache_mode = force_custom_plan` pode valer para uma sessão, um usuário do banco ou uma transação (`SET LOCAL`), não precisa ser global. E desenhar a consulta para não depender do valor: o índice certo, como no exemplo do começo, faz o plano genérico e o personalizado coincidirem.
+
+**2. As estatísticas mudaram.** O autovacuum roda um `ANALYZE`, a amostra nova vê o dado um pouco diferente e a estimativa cruza o ponto de virada entre dois planos. A tabela cresceu e um cliente entrou (ou saiu) da lista de mais comuns. Um `ANALYZE` manual resolve às vezes, e às vezes é ele que causa. A resposta estrutural é a mesma de antes: estatística estendida e alvo maior nas colunas que decidem planos, e índices que não deixem dois planos com custos parecidos e desempenhos muito diferentes.
+
+**3. A configuração difere entre servidores.** O caso do depesz: mesmas estatísticas, plano bom no primário e ruim na réplica, que tinha mais memória e `effective_cache_size` maior (o autor não confirmou que isso fosse a causa). Réplica de relatório, réplica nova com outro tamanho de instância, ambiente restaurado com parâmetros padrão: o plano que você testou foi feito com outra configuração. Compare os parâmetros do planejador entre os servidores antes de comparar planos.
+
+**4. Atualização de versão.** O planejador muda a cada versão (o 19 mudou bastante as junções), e antes do 18 as estatísticas não sobreviviam ao `pg_upgrade`. Atualizar sem rodar as consultas mais caras contra a versão nova, com dado de produção, é aceitar regressão de plano como surpresa.
+
+### Ver o problema antes do usuário
+
+Duas extensões que vêm com o Postgres cobrem quase tudo, e eu as ligaria em todo banco de produção:
+
+- **[`pg_stat_statements`](https://www.postgresql.org/docs/current/pgstatstatements.html)** agrega cada consulta normalizada (os valores viram `$1`) com número de chamadas, tempo total e médio, linhas e blocos lidos do cache e do disco. Ordenar por `total_exec_time` mostra onde o banco gasta o tempo; olhar a variação de `mean_exec_time` de um dia para o outro mostra a regressão. Ela precisa estar em `shared_preload_libraries`, o que exige reinício; os serviços gerenciados costumam trazê-la ligada ou a um parâmetro de distância.
+- **[`auto_explain`](https://www.postgresql.org/docs/current/auto-explain.html)** grava no log o plano de toda consulta que passar de um limite (`auto_explain.log_min_duration`, desligado por padrão). É ele que guarda o plano ruim das 3 da manhã, que ninguém consegue reproduzir às 10. Cuidado com `log_analyze`: a documentação avisa que, ligado, ele mede o tempo por nó de **todos** os comandos, sejam eles registrados ou não, com impacto "extremamente negativo" no desempenho; se ligar, desligue `log_timing` ou use `sample_rate` para amostrar.
+
+Nas entrevistas técnicas que conduzo, um padrão aparece mesmo em candidatos sênior e staff: muitos não perguntam como vão saber se a operação está saudável. Com banco, a resposta mínima é essa dupla, mais alertas em cima dela.
+
+### Fixar o plano: o último recurso
+
+Quando o planejador insiste num plano ruim e as correções de estatística e de índice não bastam, existe a opção de forçar. No Postgres, por muito tempo, isso foi só por extensão de terceiros (`pg_hint_plan`) ou pelo gerenciamento de planos do Aurora PostgreSQL. O Postgres 19 trouxe o [`pg_plan_advice`](https://www.postgresql.org/docs/current/pgplanadvice.html): o `EXPLAIN (PLAN_ADVICE)` gera uma descrição do plano atual (ordem de junção, tipo de varredura de cada tabela), e você pode aplicar partes dela pelo parâmetro `pg_plan_advice.advice`, ou por consulta com o `pg_stash_advice`. No MySQL, as dicas de otimizador e de índice (`FORCE INDEX`) existem há muito tempo.
+
+A documentação do `pg_plan_advice` diz o risco melhor do que eu diria: o planejador normalmente ajusta o plano quando a distribuição do dado muda, e se o conselho o impede, um plano muito ruim pode ser escolhido. Plano fixado é um pedaço de configuração que envelhece em silêncio. Na minha leitura, ele serve para estancar um incidente e para estabilizar a meia dúzia de consultas críticas em que previsibilidade vale mais que o melhor plano possível, sempre com dono e data de revisão. Não é a forma normal de trabalhar com o banco.
+
+## Quando usar e quando evitar
+
+| Técnica | Use quando | Evite quando |
+|---|---|---|
+| Índice composto | Consultas frequentes com igualdade em várias colunas, ou igualdade mais ordem e `LIMIT` | Tentar servir todas as consultas com um índice de cinco colunas |
+| Cobertura (`INCLUDE`) | Consulta quente que lê poucas colunas de tabela que muda devagar | Tabela muito atualizada (o heap é lido de qualquer jeito); colunas largas |
+| Parcial | O filtro procura uma fração pequena e estável (pendentes, ativos, não apagados); unicidade condicional | Um índice por valor de categoria; predicado vindo de parâmetro |
+| De expressão | A consulta filtra por uma função que não dá para reescrever | Dá para reescrever o filtro como faixa na coluna |
+| GIN | Arrays, `jsonb`, busca textual | Tabela com escrita intensa e latência de inserção apertada |
+| BRIN | Tabela enorme, só de inserção, coluna alinhada à ordem física | Dado atualizado ou fora de ordem |
+| Estatística estendida | Colunas correlacionadas nos mesmos filtros, estimativas erradas por ordens de grandeza | Colunas independentes (é só custo) |
+| `force_custom_plan` | Consultas cujo melhor plano depende do parâmetro; partições com plano genérico caro | Consultas simples, muito frequentes, em que o planejamento pesa |
+| Plano fixado | Incidente, ou poucas consultas críticas que precisam de previsibilidade | Como prática geral |
+
+## Como falha em produção
+
+| Falha | Sinal que aparece antes | Correção |
+|---|---|---|
+| Plano que muda depois da quinta execução (plano genérico) | Latência boa em conexão nova e ruim depois; `stddev_exec_time` alto no `pg_stat_statements`; no 19, `generic_plan_calls` alto nessa consulta | Índice que serve a todos os valores; `force_custom_plan` na sessão ou no usuário |
+| Estimativa errada por correlação | `EXPLAIN ANALYZE` com linhas estimadas e reais diferindo por 100 vezes ou mais | `CREATE STATISTICS`; alvo maior na coluna; índice que dispensa a estimativa |
+| `LIMIT` com ordem que faz o banco varrer a tabela inteira (o caso do depesz) | `Index Scan Backward` com `Filter` e milhões de `Rows Removed by Filter` | Índice composto ou parcial com as colunas de igualdade antes da de ordem |
+| Índice novo que tira as atualizações do HOT | Razão `n_tup_hot_upd / n_tup_upd` cai depois do deploy; WAL por dia sobe | Questionar o índice; servir a consulta sem pôr a coluna quente em chave, predicado ou `INCLUDE` |
+| `CREATE INDEX CONCURRENTLY` que falha e deixa índice inválido | `indisvalid = false` em `pg_index`; escrita mais cara sem consulta mais rápida | Conferir no fim da migração; apagar e recriar |
+| `CREATE INDEX CONCURRENTLY` que nunca termina | Fase de espera em `pg_stat_progress_create_index`; transação antiga em `pg_stat_activity` | `idle_in_transaction_session_timeout`; encerrar a transação esquecida |
+| `ALTER TABLE` online do MySQL que para a tabela | Consultas em espera por bloqueio de metadados | `lock_wait_timeout` baixo na migração; conferir transações abertas |
+| Planos ruins logo depois do upgrade | Picos de latência nas primeiras horas da versão nova | `ANALYZE` depois do upgrade como passo do roteiro (no 18, as estatísticas estendidas não são preservadas; no 19, as notas de versão não tratam disso, então confira no seu caminho de upgrade) |
+| Índices que só crescem | Índices somando mais que a tabela; conjunto quente não cabe na memória | Inventário com `idx_scan`, invisível no MySQL, limite por tabela |
+
+## Do tamanho do seu problema
+
+**O número que decide: o tempo total por consulta normalizada, e o que cada índice custa em escrita e memória.** Os dois saem de ferramentas que vêm com o banco.
+
+**A opção mais simples, que resolve a maioria dos casos: medir, ler o plano e desenhar o índice pela consulta.** `pg_stat_statements` ligado, `auto_explain` com `log_min_duration` de algumas centenas de milissegundos, e um ritual: toda semana, as dez consultas com maior tempo total; todo trimestre, os índices sem uso e as tabelas com mais índices. Plano de execução em toda revisão de código que mexe em consulta de tabela grande, como o GitLab exige. O custo é horas de engenharia e quase nada de infraestrutura: as duas extensões vêm com o Postgres, e o `auto_explain` sem `log_analyze` só custa quando registra.
+
+O custo de não fazer aparece na fatura de um jeito indireto, como no [artigo anterior](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/): em memória. Retomo os preços do RDS PostgreSQL em us-east-1, sob demanda, Multi-AZ, com 100 GB de gp3, da [lista oficial de preços](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.csv) consultada em 11 de dezembro de 2026:
+
+| Instância | Memória | Por mês, com 100 GB |
+|---|---|---|
+| `db.r7g.large` | 16 GiB | ~US$ 372 |
+| `db.r7g.xlarge` | 32 GiB | ~US$ 721 |
+| `db.r7g.2xlarge` | 64 GiB | ~US$ 1.420 |
+
+Imagine a tabela de pedidos do começo, com 40 milhões de linhas: algo como 6 GB de dado e, pela conta de uns 20 bytes por linha, perto de 1 GB em cada índice de uma coluna numérica e mais nos compostos. Com três índices bem desenhados, tabela e índices quentes cabem com folga nos 16 GiB da `r7g.large`. Com oito, metade deles sem uso ou duplicados, os índices sozinhos passam de 10 GB, o conjunto quente deixa de caber, as leituras vão ao disco e a latência dos piores 1% das consultas (o p99) sobe. A correção que alguém propõe é a instância de cima: mais US$ 349 por mês, uns US$ 4.190 por ano, para pagar com memória índices que nenhuma consulta usa. Do lado da escrita, se a tabela recebe 300 mudanças de status por segundo e o índice em `status` tirou todas do HOT, são 2.400 entradas de índice por segundo (300 vezes 8) onde antes havia nenhuma. Com a tabela enxugada para três índices, o teto é 900; na prática, 600, porque a versão nova do pedido, já "pago", não satisfaz o predicado do índice parcial e não ganha entrada nele. Em qualquer dos casos, o WAL correspondente vai para a réplica e para o backup. Ninguém vê isso numa linha da fatura; vê no tamanho do disco, no atraso da réplica e no próximo degrau de instância.
+
+**A opção de escala: gestão de planos e ferramenta dedicada, quando o número de consultas críticas passa do que uma pessoa revisa.** Plano fixado com `pg_plan_advice` (Postgres 19) ou com o gerenciamento de planos do Aurora para as consultas em que a previsibilidade vale mais que o ótimo; uma ferramenta de monitoramento de consultas que guarda histórico de planos e sugere índices, comprada ou montada sobre o `auto_explain`. O `pg_plan_advice` vem com o Postgres 19, sem licença; o preço das ferramentas pagas de monitoramento varia por número de servidores e fica fora desta conta. O custo maior, de novo, é gente: alguém precisa ser dono do inventário de índices e dos planos fixados. E, quando a consulta pesada é analítica (relatórios que varrem meses de dado), o índice deixa de ser a resposta: o assunto vira réplica de leitura, em "Escalar o relacional", ou banco analítico, em "Transacional ou analítico". Uma réplica de leitura `db.r7g.large` (Single-AZ, US$ 0,239 por hora na mesma lista) com 100 GB de gp3 a US$ 0,115 por GB-mês custa uns US$ 186 por mês, metade do primário Multi-AZ, e tira os relatórios do caminho da escrita.
+
+**Os sinais de troca, com número** (os cortes são meus, não publicados; ajuste ao seu caso):
+
+- uma consulta do topo do `pg_stat_statements` tem nós com linhas estimadas e reais diferindo por mais de 100 vezes, e ela já passou pelo `ANALYZE` e pela estatística estendida: hora de redesenhar o índice ou a consulta;
+- a variação diária do tempo médio de uma consulta crítica passa de 2 vezes sem mudança de carga: suspeite de plano genérico ou de estatística, e ligue o `auto_explain` para ela;
+- uma tabela quente passa de uns 10 índices, ou os índices somam mais que a tabela: inventário antes de qualquer índice novo (o GitLab trava em 15);
+- a razão de HOT de uma tabela muito atualizada cai mais de 10 pontos depois de um deploy: o deploy criou um índice que não deveria;
+- as dez consultas mais caras já estão com o melhor índice possível e ainda passam do seu orçamento de latência, ou varrem uma fração grande da tabela por natureza: o problema deixou de ser índice e virou capacidade ou forma da carga.
+
+## Como decidir (visão staff)
+
+O sênior sabe criar o índice que resolve a consulta da vez. O staff garante que a organização decida índices pela consulta medida, pague o custo de escrita sabendo que paga e tenha como perceber quando a aposta do planejador mudou.
+
+**Peça o plano, não a opinião.** "Coloca um índice em X" não é proposta; o `EXPLAIN ANALYZE` antes e depois, com estatísticas de produção ou de uma cópia dela, é. O que olhar na revisão cabe em três perguntas: estimado e real batem? Quantas linhas foram lidas e jogadas fora? Quantas páginas? Se o time não sabe ler isso, o investimento de maior retorno é ensinar, uma hora, com um plano real do próprio sistema.
+
+**Desenhe índice por consulta, e uma consulta por índice só quando ela merece.** A pergunta de desenho é "quais são as cinco consultas que esta tabela precisa responder rápido, e qual o menor conjunto de índices que serve a todas?". Igualdade antes de faixa, ordem do `ORDER BY` no fim, parcial quando o filtro procura uma fração pequena e estável, estatística estendida quando colunas andam juntas.
+
+**Trate os índices de cada tabela como orçamento.** Cada um cobra em toda escrita, compete pela memória e pode tirar atualizações do HOT. Um limite por tabela, como o do GitLab, não é burocracia: é o que obriga alguém a perguntar qual índice sai quando outro entra. Dê dono ao inventário e revise os sem uso a cada trimestre, com as quatro conferências antes de apagar.
+
+**Escreva a migração de índice como operação de produção.** `CONCURRENTLY`, prazo de bloqueio, conferência de validade no fim, horário e plano de volta; no MySQL, transações abertas conferidas antes do `ALTER`. A migração que cria índice numa tabela de 200 GB não é uma linha no PR; é uma mudança com risco de parar a escrita ou de deixar um índice inválido custando para sempre.
+
+**Assuma que o plano vai mudar e monte o alarme.** `pg_stat_statements` e `auto_explain` em todo banco, alerta de regressão nas consultas críticas, `ANALYZE` e teste das consultas mais caras como passo obrigatório de todo upgrade, e uma decisão consciente sobre `plan_cache_mode` para o driver que vocês usam. Plano fixado só com dono e data de revisão.
+
+Voltando à tela de pedidos do começo: ela não precisava de seis índices novos. Precisava de alguém lendo o plano e vendo um `Filter` que jogava fora quatro milhões de linhas, de um índice desenhado para a consulta inteira, e de uma pergunta que ninguém fez antes de criar o índice em `status`: quanto ele custa a cada mudança de status? Com essas respostas, a tela fica instantânea para todos os clientes, a tabela volta a ter três índices em vez de oito e a equipe de pagamentos para de reclamar sem saber de quê.
+
+## Para aprofundar
+
+- PostgreSQL: [Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html), [Statistics Used by the Planner](https://www.postgresql.org/docs/current/planner-stats.html), [Multicolumn Indexes](https://www.postgresql.org/docs/current/indexes-multicolumn.html), [Partial Indexes](https://www.postgresql.org/docs/current/indexes-partial.html), [Index-Only Scans and Covering Indexes](https://www.postgresql.org/docs/current/indexes-index-only-scans.html) e [CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html). Curtas, precisas e quase ninguém lê.
+- [PREPARE](https://www.postgresql.org/docs/current/sql-prepare.html), para a regra do plano genérico, e [pg_plan_advice](https://www.postgresql.org/docs/current/pgplanadvice.html), do Postgres 19, para quando fixar o plano.
+- [Use The Index, Luke](https://use-the-index-luke.com/), Markus Winand. O melhor material sobre índices que existe, neutro entre bancos.
+- [Case study: optimization of weirdly picked bad plan](https://www.depesz.com/?p=4277), depesz, 2024. Um plano ruim lido do começo ao fim.
+- [More Memory, More Problems](https://www.prefect.io/blog/more-memory-more-problems), Chris White, Prefect, 2023. O plano genérico em produção.
+- [Running 10 Million PostgreSQL Indexes In Production](https://heap.io/blog/running-10-million-postgresql-indexes-in-production), Heap, 2016, e [Lessons From Rolling Out One Million Postgres Indexes](https://www.heap.io/blog/the-million-indexes-incident), Matt Dupree, Heap, 2021.
+- [Adding Database Indexes](https://docs.gitlab.com/development/database/adding_database_indexes/), GitLab. A governança de índices de uma empresa grande, por escrito.
+- MySQL 8.4: [EXPLAIN](https://dev.mysql.com/doc/refman/8.4/en/explain.html), [Invisible Indexes](https://dev.mysql.com/doc/refman/8.4/en/invisible-indexes.html) e [Optimizer Statistics](https://dev.mysql.com/doc/refman/8.4/en/optimizer-statistics.html).
+- Nesta casa: [Por dentro: B-tree, LSM e o preço de cada escrita](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) (o custo de escrita de cada índice e o HOT), [SQL ou NoSQL: a pergunta errada](/blog/sql-ou-nosql-a-pergunta-errada/) (o JSONB sem estatística) e [Estimativa de guardanapo](/blog/estimativa-de-guardanapo/) (para as contas de I/O).
