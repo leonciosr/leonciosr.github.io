@@ -14,6 +14,7 @@ items:
   - title: 'API Gateway: quando vale a pena'
     level: S+
     summary: Gateway robusto, proxy reverso ou nada, e o que decide entre eles.
+    slug: api-gateway-quando-vale-a-pena
   - title: 'Assíncrono com pouco dinheiro, parte 1: fila no Postgres'
     level: S+
     summary: SKIP LOCKED, a transação junto com o dado e como isso falha.
