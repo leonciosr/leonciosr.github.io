@@ -11,7 +11,7 @@ items:
     level: S
     summary: Onde hospedar, quais serviços são de fato necessários e o que pode esperar.
     slug: subir-na-nuvem-pela-primeira-vez
-  - title: 'API Gateway: quando um Kong vale a pena'
+  - title: 'API Gateway: quando vale a pena'
     level: S+
     summary: Gateway robusto, proxy reverso ou nada, e o que decide entre eles.
   - title: 'Assíncrono com pouco dinheiro, parte 1: fila no Postgres'
@@ -33,6 +33,7 @@ items:
   - title: 'Gerenciado, autogerenciado ou serverless: a conta completa'
     level: Staff
     summary: Fatura, pessoas e plantão, camadas grátis e o penhasco de custo.
+    slug: gerenciado-autogerenciado-ou-serverless
   - title: Como sistemas famosos começaram pequenos
     level: S+
     summary: Instagram, WhatsApp, Stack Overflow, Discord e Figma, com quantas pessoas e o sinal que mudou tudo.
