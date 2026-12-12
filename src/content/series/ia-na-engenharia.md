@@ -32,6 +32,7 @@ items:
   - title: 'Revisor com contexto limpo: o segundo agente que não leu o rascunho'
     level: S+
     summary: O que um revisor sem o histórico pega, o que ele não pega e por que ele também erra.
+    slug: revisor-com-contexto-limpo
   - title: 'Revisão de PR na era da IA, parte 1: o volume quebrou o modelo antigo'
     level: S+
     summary: PR pequeno e revisão linha a linha nasceram para o ritmo humano; com agentes abrindo dezenas por dia, a atenção humana sobe para a especificação, os cenários e as regras que a máquina confere.
