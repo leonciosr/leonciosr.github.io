@@ -75,6 +75,7 @@ items:
   - title: Como escolher o banco
     level: Staff
     summary: As perguntas com número e os sinais para revisar a escolha.
+    slug: como-escolher-o-banco
 ---
 
 Muita gente escolhe o banco pela fama: MongoDB porque "é flexível", DynamoDB porque "escala", Postgres porque "todo mundo usa". Quase sempre a decisão certa existe, mas ela vem do padrão de acesso, da consistência que o negócio exige, de quem vai operar e da fatura, não do rótulo SQL ou NoSQL. O Postgres guarda documento com JSONB e índice; o MongoDB tem transação com várias coleções; o DynamoDB é barato num padrão e caro no outro. Esta série compara os caminhos com prós e contras reais, mostra como cada um falha em produção e quanto custa, para você escolher com segurança e saber o sinal de que chegou a hora de trocar.
