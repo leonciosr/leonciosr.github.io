@@ -7,6 +7,7 @@ items:
   - title: Encurtador de URL
     level: S
     summary: Geração de códigos, leitura muito maior que escrita e o redirecionamento que decide o custo.
+    slug: encurtador-de-url
   - title: Rate limiter distribuído
     level: S
     summary: Algoritmos, onde o limite mora e o que fazer quando o limitador cai.

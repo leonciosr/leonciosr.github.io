@@ -1,0 +1,274 @@
+---
+title: 'Encurtador de URL: o redirecionamento decide o custo'
+description: 'Gerar o código curto é a parte fácil. O que decide um encurtador é o redirecionamento: o cabeçalho que escolhe entre custo e medição, o clique contado sem atrasar ninguém, o abuso que ele atrai e a promessa de link para sempre, da versão de US$ 5 por mês à de escala, com o caso da Bitly e os desligamentos do Google.'
+date: 2026-12-19
+tags: ['System Design', 'Arquitetura', 'Custo']
+series: projetos-classicos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+No dia 11 de janeiro de 2027, o Firebase Dynamic Links, serviço de links curtos do Google, desliga. Segundo o [FAQ oficial](https://firebase.google.com/support/dynamic-links-faq), todo link servido por ele, no domínio `page.link` ou em domínio próprio do cliente, passa a responder 404 (o FAQ diz que a transição é gradual no dia e chega a 100% depois), e os domínios `page.link` não podem ser mantidos nem transferidos. A data original era 25 de agosto de 2025 (é o que o mesmo FAQ dizia [em janeiro de 2025](http://web.archive.org/web/20250111025226/https://firebase.google.com/support/dynamic-links-faq)) e foi adiada. Há uma ironia nisso: em 2018, quando parou de criar links no goo.gl, o Google [recomendou, aos desenvolvedores, o Firebase Dynamic Links](https://developers.googleblog.com/en/transitioning-google-url-shortener-to-firebase-dynamic-links/) como substituto. Quem seguiu a recomendação trocou um encurtador que parava de aceitar links novos por outro que, anos depois, também seria desligado.
+
+O encurtador de URL é o primeiro exercício de quase todo curso de System Design, e por um bom motivo: cabe numa frase, tem conta fácil e parece pedir só uma tabela com duas colunas. Os cursos costumam gastar o tempo na geração do código curto (base62, que é escrever o número com 62 símbolos, letras e dígitos; hash; contador) e no cache. Este artigo vai por outro caminho, porque a geração do código é a decisão mais barata de corrigir do sistema inteiro. A tese:
+
+**O que decide um encurtador é o redirecionamento. O cabeçalho da resposta escolhe entre custo e medição; o clique precisa ser contado sem atrasar quem clicou; o redirecionamento é exatamente o que torna o serviço útil para golpistas; e a promessa de que o link funciona para sempre é uma conta que alguém paga por décadas.**
+
+## O problema de verdade
+
+Um encurtador recebe uma URL longa, devolve um código curto e, quando alguém acessa o código, manda essa pessoa para a URL longa. A regra que não pode quebrar, a invariante do sistema (no sentido de [Do enunciado aos requisitos](/blog/do-enunciado-aos-requisitos/)), é: **o link curto leva sempre ao mesmo destino**. Guarde essa frase; ela vai reaparecer quando o produto quiser deixar o usuário editar o destino.
+
+Os números do caso clássico já estão no artigo de [estimativa de guardanapo](/blog/estimativa-de-guardanapo/): 100 milhões de links novos por mês, 100 leituras para cada escrita, 4.000 redirecionamentos por segundo em média e 20.000 no pico, 3 TB em cinco anos. Não vou refazer as contas aqui. Vale conferir, isso sim, se as premissas resistem a um sistema real.
+
+A Bitly publicou números em 2023, ao contar a [migração dos dados de links para o Bigtable](https://cloud.google.com/blog/products/databases/bitly-migrates-link-data-from-mysql-to-bigtable-for-scalability): uns 40 bilhões de links ativos, cerca de 360 milhões de cliques e leituras de QR Code num dia típico e de 6 a 7 milhões de links ou QR Codes criados por dia. Dá uns 4.200 cliques por segundo em média, a mesma ordem de grandeza do exemplo do guardanapo. A proporção entre leitura e escrita, porém, fica perto de 55 para 1, e não 100 para 1. O número exato importa pouco; importa o que ele esconde. A média junta links que ninguém clica com links que viralizam. Quando o Google anunciou o fim do goo.gl em 2024, [mais de 99% dos links](https://developers.googleblog.com/en/google-url-shortener-links-will-no-longer-be-available/) não tinham tido nenhuma atividade no mês anterior.
+
+Isso muda o desenho mais que qualquer proporção. A quase totalidade do armazenamento é de links frios, que alguém prometeu manter funcionando, e a quase totalidade dos cliques cai num conjunto pequeno de links quentes, que cabe em memória. Um encurtador é, ao mesmo tempo, um arquivo morto enorme e um cache pequeno e muito disputado.
+
+Nas entrevistas técnicas que conduzo, o tropeço mais comum é ir direto à solução sem entender o problema, e o encurtador é um ótimo lugar para ver isso acontecer: dá para passar boa parte da entrevista discutindo base62 sem nunca perguntar quem clica nesses links, quem paga pelas métricas de clique ou o que acontece quando alguém usa o serviço para esconder um golpe. A [entrevista de System Design](/blog/o-que-a-entrevista-de-system-design-avalia/) avalia justamente essa pergunta anterior. Outro tropeço frequente aparece no fim: o desenho fica pronto e ninguém diz como saber se ele está saudável em produção. Este artigo responde às duas.
+
+## A versão inicial, com pouco recurso
+
+Antes de qualquer peça nova, a pergunta é se o encurtador precisa ser um sistema. Para uma empresa que quer links curtos nas próprias campanhas, ou um produto que quer compartilhar páginas com um link bonito, a primeira versão cabe no que já existe:
+
+- **Uma tabela no banco que você já tem.** Código como chave primária, URL de destino, dono, data de criação e, se houver, data de expiração. No Postgres, isso é uma tabela comum; [Postgres para quase tudo](/blog/postgres-para-quase-tudo/) discute até onde esse tipo de escolha aguenta.
+- **Um código aleatório de 7 ou 8 caracteres**, gerado com um gerador seguro, inserido com a restrição de unicidade da chave primária fazendo a checagem de colisão. Se colidir, gera outro e tenta de novo.
+- **Uma rota de redirecionamento** na aplicação que já está no ar, que busca o código pela chave e responde com o redirecionamento e um cabeçalho de cache pensado (a próxima seção inteira é sobre isso).
+- **O clique registrado fora do caminho da resposta.** Na versão mais barata, o log de acesso do balanceador de carga ou do proxy reverso já é o registro de cliques: cada linha tem o caminho, a hora, o agente do navegador e o código de status. Uma consulta diária sobre esses logs dá a contagem por link sem nenhuma escrita a mais no banco.
+
+O custo marginal disso é perto de zero. Se o encurtador precisa ser um produto separado, a versão mais barata hoje é rodar na borda de um provedor de nuvem (servidores espalhados perto de quem acessa, sem você alugar máquina), na modalidade serverless, em que o provedor cobra por requisição. Com a [tabela da Cloudflare consultada em 19 de dezembro de 2026](https://developers.cloudflare.com/workers/platform/pricing/), o plano pago do Workers, as funções da Cloudflare que rodam na borda, custa US$ 5 por mês e inclui 10 milhões de requisições, 10 milhões de leituras e 1 milhão de escritas no Workers KV (o armazenamento chave-valor deles) e 1 GB guardado. Um encurtador hipotético com 100 mil links novos e 10 milhões de cliques por mês cabe nesses US$ 5, e o redirecionamento acontece no servidor da Cloudflare mais perto de quem clicou.
+
+Essa versão tem dois preços que a tabela não mostra. O primeiro é a consistência: a [documentação do KV](https://developers.cloudflare.com/kv/concepts/how-kv-works/) avisa que uma escrita pode levar 60 segundos ou mais para ficar visível em outras localidades. A pessoa cria o link em São Paulo, cola no grupo, e um colega em Lisboa pode clicar antes de o código chegar lá e receber 404 (a mesma documentação avisa que a ausência de uma chave também fica em cache, então o erro pode durar tanto quanto a propagação). O segundo é a curva de custo, que cresce com cada clique; a seção "Do tamanho do seu problema" faz a conta de onde ela cruza a versão com servidor próprio.
+
+## O código curto: a decisão mais barata de corrigir
+
+Há quatro jeitos de gerar o código, e cada um vaza alguma coisa diferente.
+
+| Jeito | Tamanho para 6 bilhões de links | Coordenação | O que vaza ou cobra |
+|---|---|---|---|
+| Contador do banco convertido para base62 | 6 caracteres | Uma sequência central | Ordem e volume: qualquer um enumera e mede o seu crescimento |
+| Aleatório, com checagem de colisão | 7 a 8 caracteres | Só a restrição de unicidade | Uma inserção a mais quando colide; nada sobre ordem |
+| Hash da URL, truncado | 7 a 8 caracteres | Só a restrição de unicidade | Mesma URL, mesmo código: deduplica, e mistura donos e métricas |
+| Faixas pré-reservadas ou ID ordenado no tempo | 6 (faixas) a 11 (ID de 64 bits) | Na reserva da faixa ou no relógio | Ordem aproximada e momento de criação |
+
+**O contador** é o mais curto e o mais previsível. Base62 usa letras maiúsculas, minúsculas e dígitos; 62 elevado a 6 dá uns 57 bilhões de combinações, folga para os 6 bilhões de links dos cinco anos do exemplo. O problema é que códigos sequenciais são enumeráveis: quem cria dois links com um dia de intervalo sabe quantos você criou nesse dia, e quem quiser varrer os destinos só precisa contar. Embaralhar o alfabeto não resolve: o [FAQ da Sqids](https://sqids.org/faq), biblioteca feita para isso, avisa que os códigos podem ser decodificados de volta para números. O mesmo FAQ lembra um detalhe de produção: a biblioteca traz uma lista de palavrões, porque um código gerado ao acaso às vezes forma uma palavra que nenhuma marca quer no próprio link.
+
+**O aleatório** cobra uma checagem, e aqui o paradoxo do aniversário (numa sala de 23 pessoas, a chance de duas fazerem aniversário no mesmo dia já passa de 50%) engana quem acha que colisão é astronomicamente rara. Com 7 caracteres há uns 3,5 trilhões de códigos; a chance de existir pelo menos uma colisão chega a 50% com só 2,2 milhões de links. A checagem é obrigatória desde o primeiro mês, e custa pouco: com 6 bilhões de links guardados, cada código novo de 7 caracteres colide com probabilidade de 0,17%; com 8, 0,003%. É uma nova tentativa a cada algumas centenas ou dezenas de milhares de inserções.
+
+**O hash da URL** parece elegante porque a mesma URL longa sempre gera o mesmo código. Esse é exatamente o problema. Duas pessoas que encurtam a mesma página passam a dividir o link, as métricas e o destino: se uma desativa o link, desativa o da outra. Truncar o hash para 7 caracteres também traz de volta as colisões do caso aleatório, agora com a complicação de que a colisão é determinística. Se a deduplicação for um requisito, faça por dono (o hash da combinação de conta e URL) e com uma consulta explícita, não pelo formato do código.
+
+**As faixas pré-reservadas** tiram a coordenação do caminho de cada escrita: cada instância reserva um bloco de números de uma vez e distribui da memória, e um ID de 64 bits ordenado no tempo, como o Snowflake (o gerador de IDs do Twitter, que compõe o número com a hora e o identificador da máquina), dispensa até a reserva. Os dois desenhos, com as falhas de cada um, estão em [O buffer de IDs no Redis](/blog/redis-buffer-de-ids/). Para um encurtador, resolvem um problema que quase ninguém tem: 6 a 7 milhões de links por dia, o volume da Bitly, são uns 70 a 80 por segundo, o que qualquer banco absorve sem perceber. E um ID de 64 bits em base62 ocupa 11 caracteres, quase o dobro do necessário, e vaza a ordem de criação.
+
+Minha recomendação é o aleatório de 7 ou 8 caracteres com checagem pela chave primária: curto, não vaza ordem nem volume e não pede coordenação além do banco. Um cuidado costuma ficar fora do quadro branco: os códigos moram no mesmo espaço de nomes das rotas da aplicação, e um código `login` ou `api` (ou um apelido escolhido pelo cliente) colide com uma rota real. Reserve uma lista de palavras proibidas ou ponha os códigos num prefixo próprio.
+
+E por que essa é a decisão mais barata de corrigir? Porque trocar o gerador não invalida nenhum link existente. Os códigos antigos continuam na tabela; só os novos mudam de formato. O outro lado dessa moeda é que a correção só vale daqui para frente: os links antigos continuam com código curto e enumerável (foi por isso que o Google, no caso da seção sobre abuso, teve de limitar as varreduras em vez de simplesmente trocar os códigos). Já o cabeçalho que você mandou junto com o redirecionamento, esse ficou gravado no navegador de quem clicou.
+
+## O redirecionamento decide o custo
+
+O redirecionamento é uma resposta HTTP com um código de status da família 3xx e o cabeçalho `Location` apontando para o destino. O debate clássico é entre o 301 (movido de forma permanente) e o 302 (encontrado em outro lugar, de forma temporária), e ele costuma ser contado assim: o 301 fica no cache do navegador, alivia o servidor e esconde os cliques repetidos; o 302 passa sempre pelo servidor e mede tudo. A versão de curso para aí. A versão de produção começa onde ela para.
+
+A especificação do HTTP, a [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.2), diz que a resposta 301 é cacheável por heurística: sem instrução explícita, um cache pode decidir sozinho guardá-la e por quanto tempo. A 302 não é. A mesma frase da RFC tem uma ressalva que muda tudo: isso vale a menos que haja controles de cache explícitos. Ou seja, quem manda de verdade é o cabeçalho `Cache-Control`, e o código de status só decide o que acontece quando você não manda nada.
+
+Os grandes encurtadores mostram isso na prática. Os cabeçalhos das respostas, consultados em 19 de dezembro de 2026 com um cliente de linha de comando e com um agente de navegador, foram estes:
+
+| Serviço | Status | `Cache-Control` | O que significa |
+|---|---|---|---|
+| bit.ly | 301 | `private, max-age=90` | O navegador pode guardar por 90 segundos; caches compartilhados, como os de uma CDN (rede de servidores que guardam respostas perto de quem acessa), não |
+| t.co (X) | 301 para quem não é navegador; 200 com página que redireciona por JavaScript para o navegador | `private,max-age=300` | Nos dois casos, o navegador pode guardar por 5 minutos |
+| tinyurl.com | 301 | `no-store, no-cache, must-revalidate` | Nada guarda; todo clique chega ao servidor |
+
+Os três dizem, de forma explícita, quanto cache aceitam, e nenhum deixa o navegador decidir sozinho. Repare também que o status varia conforme quem pergunta: bit.ly e TinyURL respondem 301 aos dois clientes, mas o t.co só responde 301 a quem não é navegador; ao navegador, devolve uma página 200 que redireciona por JavaScript. Testar o redirecionamento só com `curl` mostra uma resposta que o seu usuário talvez nunca receba. Na minha leitura, a Bitly, cujo produto vende métricas de clique, aceita perder os cliques repetidos do mesmo navegador dentro de 90 segundos, que são justamente os menos interessantes (o duplo clique, o voltar e avançar), e em troca faz qualquer mudança chegar a todos em minuto e meio.
+
+Por que, então, a maioria responde 301 e não 302? Um motivo é a busca. O Google [usa o redirecionamento permanente](https://developers.google.com/search/docs/crawling-indexing/301-redirects) como sinal de que o destino é a página canônica e mostra o destino nos resultados; o temporário não é tratado como esse sinal. Para um encurtador, cujos links aparecem em milhões de páginas, isso decide quem recebe o crédito do link: o destino ou o próprio domínio curto. Os códigos 307 e 308 são as versões que proíbem o navegador de trocar POST por GET no meio do caminho; para um clique, que é sempre GET, essa proibição não faz diferença. Quanto ao cache e ao sinal para o Google, o 308 se comporta como o 301 e o 307 como o 302.
+
+A tabela abaixo resume a decisão real, que tem duas dimensões e não uma:
+
+| Combinação | Quem vê cada clique | Quanto custa o clique repetido | Se o destino mudar |
+|---|---|---|---|
+| 301 sem `Cache-Control` | Só o primeiro, por tempo indeterminado | Nada | O navegador que guardou continua indo ao destino antigo, por quanto tempo ele quiser |
+| 301 ou 302 com `private, max-age` curto | Quase todos | Uma requisição por janela | Chega a todos no fim da janela |
+| 302 ou `no-store` | Todos | Uma requisição por clique | Chega na hora |
+| Qualquer um, cacheável na CDN | Só a CDN, no seu log | Barato na origem | Depende da limpeza do cache da CDN |
+
+O erro caro é a primeira linha: 301 sem cabeçalho nenhum. Ele não aparece em teste e se torna irreversível no dia em que alguém precisa mudar o destino de um link: o produto passa a permitir edição do destino, a página da campanha sai do ar ou o link é denunciado como golpe. Nesse dia, a invariante "o link leva sempre ao mesmo destino" deixa de ser verdade, e os navegadores que guardaram a resposta continuam obedecendo à versão antiga dela. Não há comando para limpar o cache do navegador dos outros.
+
+A última linha da tabela é a que mais confunde. Uma CDN pode servir o redirecionamento sem consultar a origem, e é ótimo para latência. Só que aí o clique deixa de chegar ao seu servidor, e a medição passa a depender do log da CDN. Na Cloudflare, por exemplo, um caminho sem extensão de arquivo, como `/aB3x9Kq`, em princípio [não entra no cache por padrão](https://developers.cloudflare.com/cache/concepts/default-cache-behavior/) (a página diz que o cache é decidido pela extensão do arquivo); com uma regra que o torne cacheável e sem cabeçalho da origem, o padrão é guardar um 301 por 120 minutos e um 302 por 20 minutos. Cento e vinte minutos para desativar um link de phishing (página falsa que rouba senha ou dado de cartão) é muito tempo. Decida o tempo de cache na borda de propósito, com o processo de denúncia em mente, e não pelo padrão de alguém.
+
+O diagrama abaixo junta as peças: o caminho que precisa ser rápido, o que pode esperar e o clique que você nunca vê.
+
+<StepDiagram
+  caption="O caminho de um clique: o redirecionamento responde primeiro, o registro do clique vem depois, e um segundo clique pode nem chegar ao encurtador."
+  steps={[
+    { title: 'O clique chega', text: 'O navegador pede o código ao encurtador. Cada milissegundo daqui em diante soma ao tempo de abertura da página de destino, que ainda nem começou a carregar.' },
+    { title: 'Uma consulta por chave', text: 'O encurtador busca o destino pelo código, no cache ou no banco. Os links quentes são poucos e cabem em memória; os frios são quase todos e moram no disco.' },
+    { title: 'A resposta', text: 'O encurtador responde com o redirecionamento e um Cache-Control explícito. O navegador segue o Location até o destino.' },
+    { title: 'Depois da resposta', text: 'Só então o clique vira um evento: vai para uma fila ou um buffer, é agregado por link e por minuto e chega ao banco de análise. Se essa parte cair, o redirecionamento continua.' },
+    { title: 'O segundo clique', text: 'Dentro da janela de cache, o navegador reaproveita a resposta guardada e o encurtador não fica sabendo. É o preço de não pagar por esse clique.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 260" role="img" aria-label="O navegador pede o código ao encurtador, que consulta o destino no cache ou no banco de links e responde com 301 ou 302 e Cache-Control; o navegador segue para o site de destino. Depois da resposta, o encurtador envia um evento do clique para uma fila, que alimenta a agregação de métricas. Num segundo clique dentro da janela de cache, o navegador usa a resposta guardada e o encurtador não vê nada.">
+    <defs>
+      <marker id="dg-arrow-encurtador" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="10" y="110" width="110" height="44" rx="6" />
+    <text class="dg-text" x="65" y="137" text-anchor="middle">Navegador</text>
+    <rect class="dg-box dg-box--solid" x="200" y="110" width="130" height="44" rx="6" />
+    <text class="dg-text" x="265" y="137" text-anchor="middle">Encurtador</text>
+    <g data-from="1">
+      <path class="dg-line" d="M120 124 L198 124" marker-end="url(#dg-arrow-encurtador)" />
+      <text class="dg-text dg-text--mono" x="160" y="102" text-anchor="middle">GET /aB3x9Kq</text>
+    </g>
+    <g data-from="2">
+      <rect class="dg-box" x="440" y="20" width="180" height="44" rx="6" />
+      <text class="dg-text" x="530" y="47" text-anchor="middle">Cache ou banco de links</text>
+      <path class="dg-line" d="M330 118 L438 50" marker-end="url(#dg-arrow-encurtador)" />
+      <text class="dg-text dg-text--soft" x="230" y="72">código para destino</text>
+    </g>
+    <g data-from="3">
+      <rect class="dg-box" x="10" y="20" width="110" height="44" rx="6" />
+      <text class="dg-text" x="65" y="47" text-anchor="middle">Destino</text>
+      <path class="dg-line" d="M198 144 L122 144" marker-end="url(#dg-arrow-encurtador)" />
+      <path class="dg-line" d="M65 110 L65 66" marker-end="url(#dg-arrow-encurtador)" />
+      <text class="dg-text dg-text--soft" x="75" y="84">segue o Location</text>
+      <text class="dg-text dg-text--soft" x="20" y="174">301 ou 302 + Cache-Control</text>
+    </g>
+    <g data-from="4">
+      <rect class="dg-box dg-box--ghost" x="440" y="110" width="180" height="44" rx="6" />
+      <text class="dg-text" x="530" y="137" text-anchor="middle">Fila de cliques</text>
+      <path class="dg-line dg-line--dashed" d="M330 132 L438 132" marker-end="url(#dg-arrow-encurtador)" />
+      <text class="dg-text dg-text--soft" x="384" y="124" text-anchor="middle">evento</text>
+      <rect class="dg-box dg-box--ghost" x="440" y="200" width="180" height="44" rx="6" />
+      <text class="dg-text" x="530" y="227" text-anchor="middle">Métricas agregadas</text>
+      <path class="dg-line dg-line--dashed" d="M530 154 L530 198" marker-end="url(#dg-arrow-encurtador)" />
+      <text class="dg-text dg-text--soft" x="400" y="186" text-anchor="end">depois da resposta</text>
+    </g>
+    <g data-from="5">
+      <text class="dg-text dg-text--soft" x="10" y="214">2º clique na janela de cache:</text>
+      <text class="dg-text dg-text--soft" x="10" y="234">o encurtador não vê nada</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## Contar o clique sem atrasar quem clicou
+
+O redirecionamento é puro custo para quem clica: a pessoa quer a página de destino, e o encurtador é um desvio no caminho. Cada milissegundo gasto nele é somado ao carregamento da outra página. Isso define a primeira regra das métricas de clique: **nada que não seja necessário para responder pode estar antes da resposta**.
+
+A Bitly chegou a isso cedo. Num relato de 2014, quando o serviço tinha uns 6 bilhões de cliques por mês, a [palestra resumida pelo High Scalability](https://highscalability.com/bitly-lessons-learned-building-a-distributed-system-that-han/) descreve o redirecionamento como síncrono e o sistema de métricas como assíncrono: depois de responder, o serviço publica um evento do clique numa fila (o NSQ, criado lá), consumida por vários serviços independentes, e a palestra resume a regra: uma queda do sistema de métricas nunca deve afetar o encurtamento. É um caso antigo, mas a separação continua sendo o centro do desenho. A diferença entre [síncrono e assíncrono](/blog/sincrono-ou-assincrono/) aparece aqui na forma mais pura: quem clicou precisa da resposta agora; quem olha o painel de métricas aceita minutos de atraso.
+
+O erro mais comum no primeiro desenho é o contador na própria linha do link: um `UPDATE` que soma 1 a cada clique, dentro do redirecionamento. Ele transforma toda leitura numa escrita, impede que réplicas de leitura atendam o redirecionamento sozinhas e, no dia em que um link viraliza, faz milhares de requisições por segundo disputarem o bloqueio da mesma linha. O link mais clicado do mês vira o mais lento.
+
+A escada que funciona, do mais barato ao de escala:
+
+1. **O log de acesso como registro de cliques.** Zero escrita a mais. Funciona até o momento em que alguém pede métrica em tempo quase real ou por atributo que o log não tem.
+2. **Registrar depois de responder.** A aplicação devolve o redirecionamento e só então grava o evento, num buffer em memória que descarrega em lote ou numa tabela só de inserção. Na borda da Cloudflare, o equivalente é o [`waitUntil`](https://developers.cloudflare.com/workers/runtime-apis/context/), que mantém o código rodando por até 30 segundos depois que a resposta saiu. Se o processo morrer antes de descarregar, perde-se um punhado de cliques.
+3. **Fila e agregação.** O evento vai para uma fila, um consumidor agrega por link e por minuto, e o resultado vai para um banco analítico. Contar cliques por link, país e dia sobre bilhões de eventos é exatamente o caso em que o [relatório sai do banco principal](/blog/transacional-ou-analitico/). Visitantes únicos cabem num HyperLogLog, que estima a contagem distinta com memória fixa e erro pequeno, como em [Estruturas do Redis como primitivas](/blog/redis-estruturas-como-primitivas/).
+
+Duas perguntas de produto decidem quanto investir nessa escada. A primeira é se o clique vale dinheiro. Se o cliente paga por plano com limite de cliques, ou se o clique alimenta uma cobrança de anúncio, perder ou duplicar eventos vira problema de faturamento, e a fila precisa de entrega pelo menos uma vez com deduplicação (as [semânticas de entrega](/blog/semanticas-de-entrega/) tratam disso). Se o clique é só um número no painel, perder 0,1% numa queda é aceitável e muito mais barato.
+
+A segunda pergunta é o que conta como clique. Redes sociais e aplicativos de mensagem buscam o link para montar a prévia com título e imagem; antivírus e filtros de segurança seguem o link para conferir o destino. Os dois aparecem como cliques. Fornecedores de links rastreados, como a [Linkly](https://linklyhq.com/support/robot-clicks), tiram esse tráfego da contagem combinando o agente do navegador, a rede de origem e os cabeçalhos da requisição, e a fronteira é sempre cinzenta. É uma decisão de produto que muda o pipeline de métricas: guarde o evento bruto com os atributos necessários para reclassificar depois, porque a definição de robô vai mudar. Só que esse evento bruto traz IP e agente do navegador, que são dado pessoal. Defina por quanto tempo guardar o IP completo e quando reduzi-lo a um prefixo ou a um agregado, separando a métrica do registro de acesso (IP e horário) que o Marco Civil da Internet (art. 15) manda guardar por seis meses a quem se enquadra como provedor de aplicações, o que é pergunta para o jurídico; a [parte 2 de LGPD na arquitetura real](/blog/lgpd-na-arquitetura-real-parte-2/) trata exatamente dessa separação no log.
+
+## Abuso: o encurtador é uma ferramenta de disfarce
+
+O mesmo recurso que torna o encurtador útil, esconder uma URL longa atrás de outra curta, o torna útil para golpes. O link curto não mostra o destino, carrega a reputação do domínio do encurtador e, nos serviços com métricas, ainda informa ao golpista quem clicou, de onde e quando.
+
+A Cofense, empresa de segurança de e-mail, analisou campanhas maliciosas de julho de 2024 a junho de 2025 e [publicou em novembro de 2025](https://cofense.com/blog/the-6-url-shorteners-you-didn-t-know-were-helping-hackers) os seis encurtadores mais vistos nelas (entre eles TinyURL, Rebrandly e t.ly). Segundo o relatório, 28% das campanhas que usavam um desses serviços entregavam malware, como ladrões de senha (são campanhas que a própria Cofense observou, não uma amostra de todo o uso desses serviços); em alguns serviços, quase todas as campanhas eram de roubo de credenciais. O mesmo texto descreve como os recursos legítimos do produto servem ao ataque: métricas para confirmar que a vítima está ativa, expiração para o link sumir antes da análise, senha para impedir a inspeção automática, cadeias de dois encurtadores para despistar os filtros de e-mail e QR Codes, que ferramentas automáticas analisam com mais dificuldade. E registra que os serviços suspendem links maliciosos, mas, na maior parte das vezes, só depois que alguém denuncia.
+
+Para quem opera um encurtador, isso não é só uma questão ética. Na minha leitura, é a maior ameaça à disponibilidade do serviço. Se o domínio curto entra em listas de bloqueio de filtros de e-mail ou de navegadores, todos os links de todos os clientes param de funcionar de uma vez, inclusive os legítimos. Nenhuma troca automática de servidor (failover) resolve isso.
+
+As defesas entram em três momentos:
+
+- **Na criação.** Conta obrigatória para criar links, com limite de criação por conta e por IP que endurece para contas novas (o limitador em si está em [Rate limiting de verdade](/blog/redis-rate-limiting/)). Checagem do destino contra listas de URLs maliciosas. Atenção à licença: a API do Google Safe Browsing é [só para uso não comercial](https://developers.google.com/safe-browsing); o uso comercial vai para o Web Risk, que é pago. Aceite só `http` e `https` (nada de `javascript:` ou `data:`), e, se o seu servidor busca a página de destino para conferi-la ou montar uma prévia, faça isso por um caminho isolado da rede interna: senão o encurtador vira um jeito de o golpista fazer o seu servidor visitar endereços que só ele alcança, como o serviço de metadados da nuvem (o ataque se chama SSRF, falsificação de requisição do lado do servidor).
+- **Depois da criação.** O destino pode ser inofensivo no dia da criação e virar um golpe depois, porque quem controla a página é o golpista, não você. Rechecar os links ativos, a começar pelos que de repente recebem muitos cliques, pega o que a checagem inicial perdeu. Alguns serviços oferecem uma prévia do destino (o t.ly mostra o destino e as estatísticas do link quando se acrescenta um `+`, segundo a Cofense; o mesmo recurso também serve a quem quer espiar as campanhas dos outros); é barato de fazer e útil para quem desconfia.
+- **Na denúncia.** Um caminho para denunciar, alguém responsável por responder e um tempo de resposta medido. Desativar um link é trocar o redirecionamento por uma página de aviso ou por um 410 (o código HTTP para "não existe mais, e não vai voltar"). É aqui que o tempo de cache da seção anterior cobra a conta: um link de phishing guardado por duas horas numa CDN, ou indefinidamente num navegador, continua levando vítimas ao destino depois de desativado.
+
+### Enumeração: o link curto não é segredo
+
+O outro abuso é varrer o espaço de códigos. Em 2016, Martin Georgiev e Vitaly Shmatikov, da Cornell Tech, publicaram [Gone in Six Characters](https://blog.citp.princeton.edu/?p=11871), depois de 18 meses de estudo. De 100 milhões de códigos de 6 caracteres do bit.ly sorteados, 42% levavam a uma URL real. Entre os destinos havia documentos do OneDrive compartilhados por link curto: uma varredura de 100 milhões de códigos de 7 caracteres encontrou mais de 1,1 milhão de documentos acessíveis a qualquer um, e cerca de 7% das pastas descobertas nesse estudo aceitavam escrita, o que permitiria a um atacante plantar arquivos que o sincronismo espalharia pelos outros aparelhos da vítima. No goo.gl/maps, que usava códigos de 5 caracteres, encontraram quase 24 milhões de links ativos, cerca de 10% com rotas de carro, algumas para clínicas e presídios. O Google reagiu rápido, passando a gerar códigos de 11 ou 12 caracteres para mapas e limitando as varreduras; a Microsoft respondeu que o comportamento era intencional e, alguns meses depois, a opção de link curto sumiu da interface do OneDrive (a empresa negou que as duas coisas tivessem relação).
+
+A lição de desenho tem duas partes. A primeira é que o tamanho do código é uma decisão sobre densidade: com 6 bilhões de links em códigos de 7 caracteres, um robô acerta um link válido a cada 600 tentativas, mais ou menos; com 8 caracteres, a cada 36 mil; com 11, a cada 9 bilhões, mais ou menos. A segunda é que nenhum tamanho transforma o link curto em controle de acesso. Se o destino é privado (um documento, uma rota, um recibo), quem decide quem vê é o destino, com autenticação, e não a dificuldade de adivinhar o código. Para o encurtador, a defesa operacional é limitar a taxa de respostas 404 por IP e alertar sobre ela: um pico de 404 é a assinatura de uma varredura.
+
+## Expiração e a promessa de "para sempre"
+
+O link curto vai parar em lugares que ninguém controla: livros, embalagens, placas, QR Codes impressos em cardápio, artigos científicos. Quem cria o link assume que ele funciona para sempre, e quem opera o encurtador herda essa promessa sem ter assinado nada.
+
+O goo.gl é o caso completo. Em 2018, o Google [parou de aceitar links novos](https://developers.googleblog.com/en/transitioning-google-url-shortener-to-firebase-dynamic-links/), dizendo que as pessoas passaram a encontrar conteúdo mais em aplicativos do que em páginas, e prometeu continuar servindo os links existentes. Em julho de 2024, [anunciou](https://developers.googleblog.com/en/google-url-shortener-links-will-no-longer-be-available/) que todos deixariam de responder depois de 25 de agosto de 2025, com uma página de aviso intermediária mostrada a uma parcela crescente dos acessos desde agosto de 2024. Em 1º de agosto de 2025, recuou: só os links sem atividade no fim de 2024 seriam desativados, e todos os outros continuariam funcionando. Os links gerados por aplicativos do Google, como o compartilhamento do Maps, continuam funcionando.
+
+Repare no que *não* foi o problema. Guardar links frios é barato: os 3 TB dos cinco anos do exemplo do guardanapo custam uns US$ 450 por mês em SSD pela tabela de referência daquele artigo. O custo de manter um encurtador vivo não é o disco. Na minha leitura, é ter alguém responsável: um time que atende denúncia de abuso, renova certificado, atualiza dependência e responde quando o domínio é bloqueado, para um produto que, no caso do goo.gl, era gratuito e não fazia parte da estratégia. É esse custo que faz empresas grandes desligarem encurtadores, e é ele que você precisa pôr no plano antes de prometer "para sempre".
+
+As decisões de desenho que saem daí:
+
+- **Nunca reutilize um código.** Um código expirado ou desativado que volta a ser sorteado manda as pessoas que ainda têm o link antigo (impresso, salvo, citado) para um destino que nada tem a ver com o original, possivelmente escolhido por um golpista. Expirar é marcar o código como morto, não liberá-lo.
+- **Confira a expiração na leitura.** Mecanismos automáticos de apagar registros vencidos não são imediatos: no DynamoDB, por exemplo, o TTL (a validade que você grava em cada item) apaga os itens vencidos [tipicamente dentro de alguns dias](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/howitworks-ttl.html). Um link com prazo de validade precisa ter a data conferida no redirecionamento, e o apagamento é só limpeza.
+- **Responda com significado.** Um link expirado responde 410, ou uma página que diga o que aconteceu, e não um 404 genérico nem um redirecionamento para a página inicial, que confunde quem clicou e esconde o problema nas métricas.
+- **Se você é cliente de um encurtador, seja dono do domínio.** Os domínios `page.link` não podem ser transferidos; um domínio curto próprio, apontado para um serviço de terceiros, pode ser levado para outro serviço junto com a exportação da tabela de códigos e destinos. É a diferença entre uma migração e milhares de QR Codes impressos que viram 404.
+
+## A versão em escala
+
+O desenho de escala (cache para os links quentes, réplicas em outras regiões, particionamento bem depois) já tem as contas no guardanapo. O caso público mais útil para ver como ele envelhece é, de novo, a Bitly.
+
+Em 2023, a Bitly tinha os links num MySQL autogerenciado e particionado à mão. O relato não aponta falta de vazão como causa. Segundo o [relato de Zoe McCormick](https://cloud.google.com/blog/products/databases/bitly-migrates-link-data-from-mysql-to-bigtable-for-scalability), engenheira da Bitly, o backup diário levava quase um dia inteiro, uma restauração completa exigiria pelo menos duas pessoas por vários dias, o time evitava mexer na configuração de particionamento porque cada mudança era arriscada, e a distribuição por várias regiões, que era o próximo passo, ficava muito difícil com esse modelo. Pelo que o relato conta, foi um limite de operação, não de desempenho.
+
+Eles escolheram o Bigtable, o banco NoSQL gerenciado do Google Cloud, usado aqui como chave-valor, e, entre outros motivos (replicação entre regiões, backups gerenciados), explicaram que os dados migrados eram indexados por uma única chave primária na aplicação e não precisavam de semântica relacional. É o padrão de acesso de um encurtador em uma frase, e é por ele que a escolha de banco começa, como em [SQL ou NoSQL: a pergunta errada](/blog/sql-ou-nosql-a-pergunta-errada/) e [Como escolher o banco](/blog/como-escolher-o-banco/). O relato não lista desvantagens; na minha leitura, o preço é depender de um serviço gerenciado de um provedor e abrir mão de consultas relacionais sobre esses dados.
+
+A migração seguiu a receita de [Escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/): escrita nos dois bancos, comparação a cada clique ou criação, leitura virada em porcentagens e o MySQL ainda recebendo escritas para permitir voltar atrás. A cópia de pouco mais de 40 bilhões de linhas (de 80 bilhões percorridas; quase metade era de um recurso já eliminado) levou seis dias e deu 26 TB no destino.
+
+A tradução para um time enxuto é a parte que importa. A Bitly tinha 40 bilhões de links ativos quando decidiu sair do banco relacional particionado à mão. O exemplo do guardanapo chega a 6 bilhões em cinco anos e cabe num Postgres com disco crescido. Dois sinais da história da Bitly valem para qualquer tamanho: o tempo de restauração, que cresce em silêncio com o volume, e o número de pessoas necessárias para mexer no particionamento. Quando um dos dois passa do que o time aceita, é hora de olhar para um banco que faça isso por você. O próprio relato de 2014 da Bitly tem a outra metade do conselho: se cabe numa máquina, ponha numa máquina.
+
+## Como falha em produção
+
+Os modos de falha de um encurtador raramente são o banco caindo. São estes:
+
+- **O 301 sem cabeçalho e o destino que precisa mudar.** Descrito acima; o dano aparece meses depois e não tem conserto pelo lado do servidor.
+- **O cache que cai e leva o banco junto.** O cache vazio depois de uma reinicialização joga toda a carga de volta num banco dimensionado para a sobra, como a conta do guardanapo mostra. O banco precisa sobreviver a um cache frio, ou o cache precisa ser aquecido antes do tráfego.
+- **A métrica que trava o redirecionamento.** O registro do clique feito antes da resposta, ou uma fila cheia que bloqueia quem publica, transforma uma lentidão das métricas numa lentidão de todos os links. A regra que a Bitly já enunciava em 2014 (queda de métricas nunca deve afetar o encurtamento) vale, por extensão, para o redirecionamento.
+- **O 404 da propagação.** Em armazenamento com consistência eventual, como o KV na borda, um link recém-criado pode responder 404 em outra região por um minuto ou mais, porque o KV também guarda em cache a resposta "chave inexistente". Se você puser outro cache na frente, o erro dura mais ainda.
+- **O domínio bloqueado.** Golpes em volume levam o domínio curto para listas de bloqueio, e todos os clientes perdem os links de uma vez.
+- **A varredura.** Um pico de 404 vindo de poucos IPs, que custa leituras ao banco (cada código inexistente é uma consulta que o cache não responde) e expõe destinos. Na versão na borda, ela também custa dinheiro: o KV [cobra até as leituras de chaves que não existem](https://developers.cloudflare.com/kv/platform/pricing/).
+
+E como saber se a operação está saudável? Eu acompanharia poucos números: a latência p99 do redirecionamento (o tempo abaixo do qual respondem 99% dos cliques) medida do lado de quem clica (na borda, não só no servidor), a taxa de 404 por minuto e por origem, a proporção entre redirecionamentos servidos e eventos de clique processados (se ela cai, a métrica está perdendo cliques em silêncio), o atraso da fila de cliques, a taxa de acerto do cache e o tempo entre uma denúncia de abuso e a desativação efetiva do link, contando o tempo de cache.
+
+## Quando construir e quando usar um pronto
+
+Para links de campanha, use um serviço pronto, com domínio curto próprio e exportação dos dados garantida em contrato. Construa quando o link curto faz parte do seu produto e precisa seguir as regras de acesso, privacidade e retenção do resto dele, ou quando você precisa controlar o cache, a definição de clique e o destino de um link desativado. E, se construir, considere o atalho mais subestimado: um encurtador só interno, em que apenas os seus sistemas criam links, elimina quase todo o problema de abuso. Aberto ao público, é um produto de segurança; só interno, é uma tabela com uma rota.
+
+## Do tamanho do seu problema
+
+**O mais simples** é a versão inicial descrita no começo: custo adicional perto de zero, enquanto o banco atual absorve as leituras sem que elas apareçam nas métricas dele.
+
+**O produto separado, barato,** é a borda serverless: US$ 5 por mês até uns 9 milhões de cliques e 1 milhão de links novos (10 milhões de requisições no total). Acima disso, pela [tabela de dezembro de 2026](https://developers.cloudflare.com/workers/platform/pricing/), cada milhão de cliques custa uns US$ 0,80 (US$ 0,30 de requisições mais US$ 0,50 de leituras no KV, deixando de lado a CPU: uns US$ 200 por mês a cada 10 bilhões de cliques se cada um gastar 1 ms, já que tempo de espera por I/O não conta), cada milhão de links novos uns US$ 5 e cada GB guardado US$ 0,50 por mês.
+
+**A versão de escala com servidor próprio** é a do guardanapo: uns US$ 1.600 por mês pela tabela de referência daquele artigo (dezembro de 2026), mais uns US$ 520 de saída para a internet; com cache, réplicas em duas regiões e disco crescido, uns US$ 5.800.
+
+A conta que vale fazer é onde as duas curvas se cruzam. Na mesma carga do guardanapo, com uns 10 bilhões de cliques e 100 milhões de links novos por mês, a versão na borda custaria uns US$ 3.000 de requisições, US$ 5.000 de leituras no KV e US$ 500 de escritas, perto de US$ 8.500 por mês, mais o armazenamento, que cresce uns US$ 25 por mês a cada mês: no quinto ano, os 3 TB já custam uns US$ 1.500 por mês na borda, contra uns US$ 450 em SSD, e essa parcela puxa o cruzamento para antes. A versão com servidor custa uns US$ 2.100 com a saída incluída, e boa parte disso é fixa. Cada bilhão de cliques custa uns US$ 800 na borda. US$ 2.100 divididos por US$ 800 dão uns 2,6 bilhões de cliques; descontando antes os US$ 500 das escritas, US$ 1.600 divididos por US$ 800 dão 2 bilhões. O ponto de cruzamento fica, portanto, na casa de 2 a 3 bilhões de cliques por mês no primeiro ano, e antes depois disso, porque o armazenamento na borda só cresce e uma versão com servidor para menos tráfego também seria menor. As duas não entregam a mesma coisa: a da borda é global desde o primeiro dia, a do servidor está numa região só. Mas a ordem de grandeza mostra que o serverless barato tem um teto, e que ele chega bem antes do volume da Bitly.
+
+**Os sinais de troca:**
+
+- **Da tabela no banco existente para um serviço próprio:** as leituras de redirecionamento aparecem entre as consultas mais frequentes do banco principal, ou o encurtador passa a precisar de um ritmo de deploy diferente do da aplicação.
+- **Da borda serverless para servidor próprio:** a fatura mensal passa a ser proporcional aos cliques e cruza o custo fixo de uma versão com servidor, ou a propagação de até um minuto vira reclamação de cliente.
+- **Para o cache dedicado:** o teste de carga mostra que o banco não sustenta o pico de leituras (a conta está no guardanapo).
+- **Para a fila de cliques:** alguém pede métrica em menos de uma hora, ou a escrita do evento começa a aparecer na latência do redirecionamento.
+- **Para um banco chave-valor gerenciado:** o tempo de restauração passa do RTO (o tempo máximo aceitável para voltar a funcionar) ou mexer no particionamento passa a exigir mais de uma pessoa e uma janela de manutenção.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de encurtador, eu começaria pelo cabeçalho, não pelo gerador de código. A pergunta é: "qual é o `Cache-Control` do redirecionamento, e quem decidiu?". Se a resposta for "nenhum, é um 301", a próxima pergunta é o que acontece no dia em que um link precisar ser desativado por golpe. Essa conversa revela, em dois minutos, se o desenho pensou em produto, medição e abuso, ou só em armazenamento.
+
+A segunda pergunta é quem é dono do abuso. Se ninguém quer esse papel, o encurtador deveria ser só interno.
+
+A terceira é o que conta como clique e quanto ele vale. Se o clique entra em cobrança, a fila de eventos é parte do faturamento e merece o rigor de um. Se é só um número no painel, o log de acesso resolve por muito tempo.
+
+A quarta é a promessa de permanência, escrita. "Os links funcionam enquanto a conta existir", "por cinco anos" ou "para sempre" são produtos diferentes, com custos diferentes, e a que não está escrita vira "para sempre" por omissão. Se for "para sempre", diga quem paga quando o encurtador deixar de ser estratégico. O Google desligou o Firebase Dynamic Links e desativou os links parados do goo.gl.
+
+Por último, o gerador de código. Aleatório, 7 ou 8 caracteres, checagem pela chave primária, lista de palavras reservadas. Se alguém propuser um serviço dedicado de geração de IDs para 80 links por segundo, eu pediria a conta que justifica. Quase sempre ela não existe, e o tempo de desenho estaria melhor gasto no cabeçalho do redirecionamento.
+
+## Para aprofundar
+
+- [From MySQL to NoSQL: Bitly's big move to Bigtable](https://cloud.google.com/blog/products/databases/bitly-migrates-link-data-from-mysql-to-bigtable-for-scalability), Zoe McCormick (Bitly), 2023. Por que o MySQL particionado à mão deixou de servir e como a migração foi provada antes da virada.
+- [Google URL Shortener links will no longer be available](https://developers.googleblog.com/en/google-url-shortener-links-will-no-longer-be-available/), Google, 2024, com a atualização de agosto de 2025. O desligamento do goo.gl e o recuo para preservar os links ativos.
+- [Firebase Dynamic Links FAQ](https://firebase.google.com/support/dynamic-links-faq), Google. O que acontece com os links no desligamento de janeiro de 2027.
+- [The 6 URL Shorteners You Didn't Know Were Helping Hackers](https://cofense.com/blog/the-6-url-shorteners-you-didn-t-know-were-helping-hackers), Cofense, 2025. Como recursos legítimos de encurtadores servem a campanhas de golpe.
+- [RFC 9110, seção 15.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4), IETF, 2022. A semântica dos redirecionamentos e a cacheabilidade de cada código.
+- [Gone In Six Characters: Short URLs Considered Harmful for Cloud Services](https://blog.citp.princeton.edu/?p=11871), Georgiev e Shmatikov, 2016. Um caso antigo, que continua sendo a melhor demonstração de por que link curto não é segredo.
+- [Bitly: Lessons Learned Building a Distributed System that Handles 6 Billion Clicks a Month](https://highscalability.com/bitly-lessons-learned-building-a-distributed-system-that-han/), High Scalability, 2014. Resumo de palestra; marco histórico da separação entre redirecionamento e métricas.
