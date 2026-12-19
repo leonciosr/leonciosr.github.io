@@ -31,6 +31,7 @@ items:
   - title: Streaming de vídeo
     level: S+
     summary: Transcodificação, CDN, bitrate adaptativo e o custo de banda.
+    slug: streaming-de-video
   - title: Localização e corridas
     level: S+
     summary: Índice geoespacial, atualizações de posição em massa e o pareamento motorista e passageiro.

@@ -1,0 +1,363 @@
+---
+title: 'Streaming de vídeo: codificar segue a audiência, entregar paga a conta'
+description: 'Codificar se paga uma vez por aula e guardar custa pouco por mês; entregar se paga a cada minuto assistido. O upload que cai no minuto 50, a escada de qualidades por título, o codec caro só onde há audiência, o manifesto, o player que decide, a CDN e a cauda longa, e a fatura de banda de uma plataforma de cursos, da versão de US$ 1,2 mil por mês à de escala.'
+date: 2026-12-19
+tags: ['System Design', 'Custo', 'Performance']
+series: projetos-classicos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Em dezembro de 2025, engenheiros da Netflix publicaram que o [AV1 já respondia por cerca de 30% do streaming da empresa](https://netflixtechblog.com/av1-now-powering-30-of-netflix-streaming-02f592242d80). O AV1 é um codec (o algoritmo que comprime o vídeo) aberto e mais recente que o H.264, e já era o segundo mais usado na empresa. Os números do texto: as sessões em AV1 usam um terço a menos de banda que as em H.264 (o codec que toca em quase todo aparelho) ou HEVC (o seu sucessor), têm 45% menos interrupções para carregar (segundo a Netflix, sem separar essa comparação por codec) e, na métrica de qualidade de imagem que a Netflix usa, o VMAF (uma nota de 0 a 100 que tenta prever o que um espectador acharia da imagem), ficam 4,3 pontos acima das sessões em H.264.
+
+O preço disso não aparece no post da Netflix, mas aparece em outros dois. Em 2021, o YouTube contou que o VP9, codec do próprio Google e mais eficiente que o H.264, [consumiu cinco vezes mais computação para codificar que o H.264 num vídeo de comparação do próprio post](https://blog.youtube/inside-youtube/new-era-video-infrastructure/), e que a saída para receber mais de 500 horas de vídeo por minuto foi desenhar um chip próprio de transcodificação (a conversão do arquivo enviado nas versões que o público assiste), com ganho de até 20 a 33 vezes em eficiência de computação sobre o sistema anterior. Em 2023, a Meta contou como [levou o AV1 para o Reels](https://engineering.fb.com/2023/02/21/video-engineering/av1-codec-facebook-instagram-reels/): todo vídeo passa, na hora do envio, por uma codificação rápida em hardware, que serve para medir qualidade e bitrate (a Meta diz que guarda só essas medidas, não os arquivos), e só os vídeos cujo tempo assistido previsto passa de um limite recebem a codificação cara, em software, em AV1, VP9 ou H.264.
+
+As três empresas encaram a mesma conta, e cada uma responde de um jeito. A Meta racionou: o codec caro só roda onde o tempo assistido previsto paga. O YouTube foi pelo outro lado: em vez de racionar, construiu um chip para baratear a computação. A Netflix mostra o que o codec caro devolve quando a audiência é enorme. A resposta que este caso defende é a da Meta, e ela vale para quem não é nenhuma das três, porque a conta de quanto custa um byte entregue é a mesma.
+
+A tese deste artigo:
+
+**Em vídeo sob demanda, codificar se paga uma vez por aula e guardar custa pouco por mês, tanto faz quantos assistam; entregar se paga a cada minuto assistido. Por isso o investimento em codificação segue a audiência: escada de qualidades por título e codec caro para o pedaço do catálogo que concentra as horas assistidas, o mínimo para a cauda longa. E o sucesso se mede no player (tempo até o primeiro quadro, rebuffer, que é a parada para carregar, e bitrate médio, os bits por segundo que o vídeo usa), não no servidor, porque é lá que a economia de banda vira experiência ou vira travamento.**
+
+## O problema de verdade
+
+Um exemplo hipotético para ter números na mão: uma plataforma de cursos em vídeo no Brasil, com aulas gravadas por instrutores (programação, idiomas, preparação para concursos). Premissas, usadas em todas as contas do texto:
+
+- **Catálogo de 6.000 horas de aula** (360 mil minutos), com **200 horas novas por mês** (12 mil minutos).
+- **60 mil alunos ativos por mês**, que assistem em média **10 horas cada**: 600 mil horas, ou 36 milhões de minutos assistidos por mês.
+- **A audiência é concentrada:** os 10% do catálogo mais assistidos (600 horas, entre lançamentos e cursos em destaque) somam 70% das horas assistidas. O resto é cauda longa: aulas que alguém assiste de vez em quando, e algumas que ninguém assiste.
+- **Bitrate médio entregue de 1,5 Mbps** (megabits por segundo). Aula é conteúdo fácil de comprimir, e boa parte do público assiste no celular. Isso dá 0,675 GB por hora assistida, ou uns **405 TB entregues por mês**.
+- **O pico é à noite**, das 20h às 23h. Se a hora mais cheia concentra uns 12% das horas do dia, são uns 2.400 alunos assistindo ao mesmo tempo, uns 3,6 Gbps saindo da CDN (a rede de servidores que guarda o conteúdo perto de quem assiste). No lançamento de um curso, 10 mil inscritos recebem o aviso às 20h.
+- **Os instrutores enviam arquivos de 2 a 8 GB por aula de uma hora**, de conexões domésticas com 20 a 50 Mbps de subida.
+
+Antes de qualquer caixa no quadro, as perguntas que decidem o desenho:
+
+- **Quanto tempo entre o fim do envio e a aula publicada?** Minutos ou horas? Isso decide se a codificação cara pode vir depois.
+- **Em que aparelhos e redes o aluno assiste?** Celular com 4G, TV, notebook no wi-fi da empresa. Isso decide a escada de qualidades e os codecs possíveis.
+- **Quem pode assistir, e quanto o vazamento importa?** Curso pago pede controle de acesso; conteúdo licenciado de estúdio pede DRM (a cifra que só um player autorizado consegue abrir).
+- **Como saber se o aluno está vendo bem?** Não "o servidor respondeu 200", e sim "o vídeo começou rápido, não travou e não ficou borrado".
+
+Nas entrevistas técnicas que conduzo, a maior parte das falhas vem de não focar no problema real. No vídeo, esse desvio tem uma forma fácil de prever: desenhar a transcodificação com carinho (fila, workers, formatos) sem perguntar quantos minutos são assistidos por mês. Esse é o número que decide o resto, porque ele multiplica a fatura de banda, e a fatura de banda é quase a conta inteira.
+
+## A conta que manda: o que se paga uma vez e o que se paga todo mês
+
+A [conta de guardanapo](/blog/estimativa-de-guardanapo/) com as premissas do cenário, em AWS, com preços consultados em 19 de dezembro de 2026. Suponha uma escada fixa de quatro qualidades (360p a 0,4 Mbps, 540p a 1,2, 720p a 2,5 e 1080p a 5 Mbps) em H.264, o original de cada aula guardado, e a entrega pela CloudFront, a CDN da AWS, com o público no Brasil.
+
+| Parcela | Como se paga | Conta | US$ por mês |
+|---|---|---|---|
+| Armazenar | Por GB guardado, cresce com o catálogo | As quatro qualidades somam 9,1 Mbps, uns 4,1 GB por hora de aula: 24,6 TB no [S3 Standard](https://aws.amazon.com/s3/pricing/) a US$ 0,023 por GB. Os originais, supondo uns 5 GB por hora, somam 30 TB na classe Glacier Instant Retrieval a US$ 0,004, depois de codificados | uns 690 |
+| Codificar | Uma vez por minuto de aula, por qualidade | No [MediaConvert](https://aws.amazon.com/mediaconvert/pricing/), camada Basic, H.264 a 30 quadros por segundo: US$ 0,0075 por minuto em definição padrão e US$ 0,015 em HD. A escada custa US$ 0,045 por minuto de aula; 12 mil minutos novos | uns 540 |
+| Entregar | A cada minuto assistido | 405 TB pela [tabela por uso da CloudFront](https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/) para a América do Sul (1 TB grátis, depois de US$ 0,110 a US$ 0,080 por GB nas faixas até 500 TB), mais uns 720 milhões de pedidos de segmentos (os pedaços de poucos segundos em que o vídeo é cortado para a entrega) a US$ 0,022 por 10 mil | uns 36 mil |
+
+O original só migra para a classe fria depois de codificado: nela, [cada GB lido paga US$ 0,03 de recuperação](https://aws.amazon.com/s3/pricing/), e a AWS avisa que a codificação em várias passadas pode ler o original mais de uma vez. Recodificar o catálogo inteiro a partir dessa classe custaria uns US$ 900 só de leitura por passada. Os preços são de us-east-1; com a origem em São Paulo o armazenamento é mais caro, sem mudar a ordem de grandeza.
+
+A entrega é umas 30 vezes o resto somado. E as três linhas se comportam de jeitos diferentes no tempo. Codificar o catálogo inteiro de novo, as 6.000 horas, custa uns US$ 16 mil uma vez. Armazenar cresce devagar com o catálogo. Entregar cresce com cada aluno novo e com cada hora que ele assiste, todo mês, para sempre.
+
+Daí sai a pergunta que organiza o resto do artigo: **quanto vale gastar a mais uma vez, na codificação, para baixar os bytes que se pagam todo mês?** A resposta depende de quantas vezes cada minuto de aula vai ser assistido. É por isso que a codificação segue a audiência.
+
+## A versão inicial, com pouco recurso
+
+Com 2 mil alunos ativos e 300 horas de catálogo, eu não construiria pipeline de vídeo nenhum. Eu usaria uma API de vídeo gerenciada, em que você envia o arquivo e recebe de volta um identificador, um player e as métricas de reprodução. A codificação, a escada de qualidades, o empacotamento e a CDN ficam com o fornecedor.
+
+A conta, com 20 mil horas assistidas por mês (1,2 milhão de minutos):
+
+- **[Mux](https://www.mux.com/pricing)**, tabela consultada em 19 de dezembro de 2026: codificação grátis no nível básico, armazenamento a US$ 0,003 por minuto de vídeo por mês e entrega a US$ 0,001 por minuto assistido em 1080p, depois de 100 mil minutos grátis por mês. Dá uns US$ 1.100 de entrega e US$ 54 de armazenamento: **uns US$ 1,15 mil por mês**.
+- **[Cloudflare Stream](https://developers.cloudflare.com/stream/pricing/)**, tabela com última alteração em outubro de 2026: codificação e envio grátis, US$ 5 por mil minutos armazenados e US$ 1 por mil minutos entregues. Dá **uns US$ 1,3 mil por mês**.
+
+Montar o mesmo com peças da AWS sai uns US$ 850 por mês mais barato no plano fixo da CloudFront, e uns US$ 300 mais caro pagando a CloudFront por uso (a conta está em "Do tamanho do seu problema"). A diferença, no melhor caso, paga poucas horas de engenharia. A API gerenciada compra não ter de construir e operar fila de codificação, empacotamento, player e coleta de métricas no lado do aluno; [A bazuca e o carro básico](/blog/a-bazuca-e-o-carro-basico/) defende esse tipo de escolha. Continua com você o que nenhum fornecedor resolve: o envio dos instrutores, quem pode assistir a cada aula e a leitura das métricas de experiência. As próximas seções seguem a aula peça por peça e valem para as duas versões.
+
+## O envio: o arquivo de 8 GB que cai no minuto 50
+
+Um arquivo de 8 GB, enviado a 20 Mbps, leva uns 53 minutos. Se a conexão cair no minuto 50 e o envio for uma requisição só, o instrutor recomeça do zero, e o instrutor que recomeça do zero duas vezes desiste da plataforma. Envio retomável não é refinamento; para arquivo grande e conexão doméstica, é o requisito.
+
+O padrão tem três partes:
+
+- **O arquivo vai direto para o armazenamento de objetos, sem passar pela aplicação.** A aplicação só autoriza, gerando URLs pré-assinadas (endereços com uma assinatura temporária que permite enviar um objeto específico); [Além do banco: cache, fila, busca e arquivos](/blog/alem-do-banco-cache-fila-busca-e-arquivos/) trata dos cuidados com elas.
+- **O envio é dividido em partes, cada uma enviada e confirmada separadamente.** No S3, o [envio em várias partes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html) aceita até 10 mil partes de 5 MiB a 5 GiB cada (a última pode ser menor) e objetos de até 48,8 TiB. Com partes de 16 MiB, o arquivo de 8 GB vira umas 480 partes. Se a conexão cai, o navegador pergunta quais partes já chegaram e envia só as que faltam.
+- **O fim do envio é um evento, não uma chamada síncrona.** Quando o objeto é montado, um evento entra na fila de codificação com o identificador da aula.
+
+Fora da AWS, o mesmo desenho existe como protocolo aberto. O tus nasceu como protocolo de envio retomável e deu origem a uma proposta de padrão no IETF, o órgão que padroniza os protocolos da internet: o [rascunho de envio retomável para HTTP](https://datatracker.ietf.org/doc/draft-ietf-httpbis-resumable-upload/) estava, em dezembro de 2026, na última chamada do grupo de trabalho de HTTP. Nele, o cliente pergunta a posição com um `HEAD` (a resposta traz o cabeçalho `Upload-Offset`, o byte em que o servidor parou) e continua dali com `PATCH`.
+
+Dois detalhes custam caro quando esquecidos. **Envio abandonado é cobrado:** as partes de um envio que nunca terminou ficam guardadas, fora da listagem comum de objetos, até uma regra de ciclo de vida abortar os envios incompletos. E **o arquivo deve ser validado antes de gastar computação:** original corrompido, formato que o codificador não lê ou vídeo de 3 segundos enviado por engano falham numa checagem barata de metadados, antes da fila cara.
+
+## A escada de qualidades: fixa ou por título
+
+O player não recebe um vídeo; recebe uma escada de versões do mesmo vídeo, em qualidades diferentes, e sobe ou desce de degrau conforme a rede. Cada degrau tem uma resolução e um bitrate (quantos bits por segundo o vídeo usa). A [especificação de autoria de HLS da Apple](https://developer.apple.com/documentation/http-live-streaming/hls-authoring-specification-for-apple-devices), cuja última revisão é de junho de 2025, traz um exemplo de escada em H.264 que vai de 145 kbps em 416×234 a 7.800 kbps em 1080p, com nove degraus, e avisa que é "um conjunto possível", não uma recomendação para todo conteúdo.
+
+O problema da escada fixa é que o mesmo bitrate rende imagens muito diferentes conforme o conteúdo. Uma aula de programação com a tela do editor parada e o rosto do instrutor num canto muda pouco de um quadro para o outro, e o codificador gasta poucos bits para manter a imagem nítida. Uma aula de educação física filmada ao ar livre, com câmera na mão, muda tudo a cada quadro. Com a mesma escada, a primeira desperdiça bytes em todos os degraus de cima, e a segunda fica borrada.
+
+A Netflix descreveu esse problema em dezembro de 2015, num texto que hoje vale como marco histórico, resumido em janeiro de 2016 pela [cobertura da Streaming Media](https://streamingmedia.com/Articles/Editorial/Featured-Articles/How-Netflix-Pioneered-Per-Title-Video-Encoding-Optimization-108547.aspx), de janeiro de 2016. A empresa usava uma escada fixa; em conteúdo difícil, o degrau mais alto, de 5.800 kbps, ainda mostrava blocos, e em desenho animado esse mesmo degrau era muito mais do que o necessário para um 1080p excelente. A saída foi a **escada por título**: codificar cada título em várias resoluções e níveis de qualidade, medir a qualidade de cada tentativa, e escolher os pares de resolução e bitrate que dão a melhor imagem por bit. Os pares escolhidos formam a fronteira dos melhores pontos, que os textos chamam de *convex hull* (envoltória convexa). A Meta usa o mesmo princípio no Reels, para os vídeos de muita audiência.
+
+Para quem não tem um time de codificação, a escada por título virou um botão:
+
+- **Taxa de bits variável por qualidade.** Em vez de fixar o bitrate de cada degrau, você fixa um nível de qualidade e um teto, e o codificador gasta os bits que o conteúdo pede. No MediaConvert, o modo se chama [QVBR](https://docs.aws.amazon.com/mediaconvert/latest/ug/qvbr-guidelines.html), e a documentação diz o que o cenário precisa: com as mesmas configurações, conteúdos simples saem com arquivos menores que os complexos.
+- **Escada automática.** A [escada automática do MediaConvert](https://docs.aws.amazon.com/mediaconvert/latest/ug/auto-abr.html) (ABR automático, de *adaptive bitrate*, bitrate adaptativo) analisa o vídeo, escolhe quantos degraus fazer (de 3 a 15) e elimina os que aumentam o bitrate sem aumentar a qualidade. É cobrado na camada Professional, com codificação em duas passadas (o codificador analisa o vídeo inteiro antes de decidir onde gastar bits): US$ 0,042 por minuto de saída em HD e US$ 0,021 em definição padrão, contra US$ 0,015 e US$ 0,0075 da escada fixa na camada Basic. Configure o bitrate mínimo: o padrão é 600 kbps, acima do degrau de 0,4 Mbps do cenário, e o degrau baixo é o que permite começar rápido no celular.
+- **Escada por categoria.** O meio-termo artesanal: duas ou três escadas (aula de tela, aula filmada, aula com muito movimento), escolhidas no envio, sem codificar nada duas vezes.
+
+Quanto se ganha é uma pergunta que só a medição responde. Uma hipótese para o cenário, que você precisaria confirmar comparando o VMAF das duas escadas numa amostra de aulas: com escada por título, o bitrate médio entregue cai de 1,5 para 1,0 Mbps, porque a maior parte do catálogo é aula de tela. Os 405 TB por mês viram 270 TB, e a parte de dados da fatura de entrega cai de uns US$ 34,6 mil para uns US$ 23,8 mil: uns **US$ 10,8 mil por mês**.
+
+## O codec: computação agora contra bytes para sempre
+
+O codec é a segunda alavanca, e a mais cara. Três famílias importam em 2026:
+
+- **H.264 (AVC):** toca em praticamente todo aparelho, codifica barato e é o piso que toda escada precisa ter.
+- **HEVC (H.265):** comprime melhor que o H.264, tem decodificação em hardware em boa parte dos aparelhos recentes e carrega uma história de licenciamento de patentes complicada.
+- **AV1:** aberto, sem royalties pela licença da AOMedia, e o que mais comprime dos três. Nos números da Netflix de 2025, um terço a menos de banda que H.264 e HEVC. Na Meta, cerca de 30% mais eficiente que VP9 e HEVC. É também o mais caro de codificar, e a decodificação em hardware ainda não está em todo lugar: 88% das TVs e aparelhos de tela grande certificados pela Netflix entre 2021 e 2025 tocam AV1, mas a Meta escreveu em 2023 que a maioria dos celulares dependia de decodificação em software, que nos Android testados aguentava 720p a 30 quadros por segundo.
+
+A tabela do MediaConvert é um jeito prático de comparar o custo de computação entre codecs sem montar um laboratório. Por minuto de saída, a 30 quadros por segundo, em us-east-1:
+
+| Codec e modo | Definição padrão | HD |
+|---|---|---|
+| H.264, Basic, uma passada | US$ 0,0075 | US$ 0,015 |
+| H.264, Professional, duas passadas | US$ 0,021 | US$ 0,042 |
+| HEVC, Professional, uma passada | US$ 0,024 | US$ 0,048 |
+| AV1, Professional | US$ 0,042 | US$ 0,084 |
+
+O AV1 em HD custa umas 5,6 vezes o H.264 da camada Basic. Para o cenário, codificar o catálogo inteiro em AV1, com uma escada de cinco degraus (três em HD e dois em definição padrão, uns US$ 0,336 por minuto de aula), custaria uns US$ 121 mil uma vez, e mais uns US$ 4 mil por mês para as aulas novas, fora o armazenamento de uma segunda escada inteira, porque o H.264 continua necessário para quem não toca AV1.
+
+Em troca de quê? Suponha que 40% dos minutos assistidos aconteçam em aparelhos que tocam AV1 bem (TVs e celulares recentes; o número real sai do seu painel, por modelo de aparelho), e que o ganho de um terço da Netflix valha para aulas, o que também precisa ser medido (a comparação da Netflix não é controlada: sessões em AV1 tendem a vir de aparelhos mais novos e redes melhores). Depois da escada por título, os 270 TB por mês caem uns 36 TB, para uns 234 TB. Na faixa de preço em que essa economia acontece, US$ 0,08 por GB, são uns **US$ 2,9 mil por mês**. Pagar US$ 121 mil para economizar US$ 2,9 mil por mês daria retorno em uns três anos e meio se o catálogo parasse de crescer. Como as aulas novas custam uns US$ 4 mil por mês a mais em AV1, a economia líquida é negativa: no catálogo inteiro, o investimento nunca se paga. Ninguém deveria fazer isso, e é aqui que a tese aparece.
+
+## Codificar segue a audiência
+
+A conta acima trata o catálogo como uma coisa só, e o catálogo não é uma coisa só. No cenário, 10% das aulas somam 70% das horas assistidas. Separando as duas partes, com as mesmas premissas e o preço por uso da CloudFront (no plano fixo, só a linha dos 10% rende, porque só ela muda de faixa). A coluna de retorno já desconta a codificação cara das aulas novas, que se repete todo mês: uns US$ 200 e US$ 400 nas linhas do topo, US$ 1,8 mil e US$ 3,6 mil nas da cauda.
+
+| Investimento | Custo único | Economia por mês | Retorno |
+|---|---|---|---|
+| Escada por título nos 10% mais assistidos (36 mil minutos, uns US$ 0,168 por minuto com cinco degraus) | uns US$ 6 mil | 70% de US$ 10,8 mil, uns US$ 7,6 mil | menos de um mês |
+| Escada por título na cauda longa (324 mil minutos) | uns US$ 54 mil | 30% de US$ 10,8 mil, uns US$ 3,2 mil | uns 3 anos |
+| AV1 nos 10% mais assistidos | uns US$ 12 mil | 70% de US$ 2,9 mil, uns US$ 2 mil | uns 7 a 8 meses |
+| AV1 na cauda longa | uns US$ 109 mil | 30% de US$ 2,9 mil, uns US$ 870 | nunca (as aulas novas custam mais do que economizam) |
+
+A tabela é a tese em números. O mesmo investimento técnico se paga em semanas numa parte do catálogo e leva anos, ou nunca, na outra. O critério não é "AV1 é melhor"; é **quantas vezes este minuto vai ser assistido daqui para a frente**.
+
+Daí sai o desenho que adaptei da Meta. A decisão em dois estágios é dela; os passos 1, 3 e 4 são a tradução para uma plataforma de cursos, sem a máquina de previsão e os chips dela:
+
+1. **Toda aula recebe, no envio, uma escada barata e rápida em H.264.** É o que permite publicar em minutos e tocar em qualquer aparelho.
+2. **Uma segunda codificação, mais cara, roda depois, só para o que tem audiência.** Na Meta, o gatilho é a previsão de tempo assistido passar de um limite. Na plataforma de cursos, pode ser mais simples: curso com mais de N inscritos, aula com mais de M horas assistidas na semana, ou todo lançamento com campanha de divulgação. A codificação nova substitui a antiga no manifesto (a lista de segmentos que o player lê), sem o aluno perceber.
+3. **A cauda longa fica com a escada barata para sempre**, a menos que um curso antigo volte a ser muito assistido, e aí ele cruza o gatilho como qualquer outro. A escada por título na cauda pagaria em uns 3 anos por uso; com um ganho que ainda é hipótese, é decisão de caixa, não de engenharia, e eu a deixaria para depois.
+4. **O que ninguém assiste pode perder degraus, mas o ganho é pequeno.** Cortar o 1080p na cauda inteira economiza uns US$ 280 por mês no cenário (12 TB a menos no S3 Standard), então só vale se for automático.
+
+Esse desenho tem um custo de complexidade, e eu não pagaria cedo demais: são dois caminhos de codificação, um gatilho que precisa de dados de audiência e uma troca de manifesto em produção. Com o catálogo do cenário, só a primeira linha da tabela já paga o esforço. Com 300 horas e 2 mil alunos, nenhuma linha paga.
+
+## Filas, workers e pedaços paralelos
+
+A codificação é o exemplo de livro de trabalho assíncrono: pesado, demorado, sem ninguém esperando na tela. O desenho:
+
+- **Uma fila de trabalhos, um trabalho por aula.** [Assíncrono com pouco dinheiro, parte 2](/blog/assincrono-com-pouco-dinheiro-parte-2/) tem as opções e preços; no volume do cenário, algumas centenas de aulas por mês, qualquer uma serve.
+- **Workers que pegam um trabalho, codificam e gravam a saída em caminhos determinísticos.** O caminho depende só da aula, da versão da escada e do degrau (`aula-123/v2/720p/`), então um trabalho entregue duas vezes sobrescreve os mesmos arquivos em vez de criar cópias órfãs: a [idempotência](/blog/idempotencia-e-deduplicacao/) aplicada a arquivos.
+- **Arquivo que falha sempre vai para uma fila de mensagens mortas**, com o erro do codificador, em vez de travar um worker a cada tentativa ([Falhas: retry, backoff, DLQ e backpressure](/blog/falhas-retry-dlq-e-backpressure/)). O caso típico é o original corrompido no meio, que o codificador lê até a metade e aborta.
+- **Justiça entre instrutores.** Quem envia 80 aulas de uma vez não pode atrasar em horas a aula única de outro: prioridade (lançamentos primeiro, importações em lote por último) ou limite de trabalhos simultâneos por instrutor.
+
+Dá também para dividir um vídeo entre vários workers: cortá-lo em pedaços que começam num quadro-chave (um quadro completo, que não depende dos anteriores), codificar os pedaços em paralelo e juntá-los. O tempo total até a aula ficar pronta cai, e o preço é coordenação (o pedaço mais lento segura a aula inteira, como em [Latência de cauda, fan-out e a Lei de Little](/blog/latencia-de-cauda-fan-out-e-lei-de-little/)) e alguma perda de compressão nas fronteiras, que o codificador não enxerga. Com prazo de publicação em horas, eu não dividiria; o corte paga quando o prazo é apertado (o lançamento que precisa estar no ar em 20 minutos) ou o codec é lento, como AV1 de alta qualidade.
+
+A métrica dessa parte é o **tempo do envio à publicação**, em p50 (a mediana) e p95 (o valor que 95% das aulas não ultrapassam): é o número que o instrutor sente.
+
+## O empacotamento: segmentos, manifesto e CMAF
+
+O empacotamento corta cada degrau em segmentos de alguns segundos e escreve o manifesto: um arquivo de texto que lista os degraus e, para cada um, a sequência de segmentos. O player lê o manifesto, baixa os segmentos um a um e, a cada segmento, pode trocar de degrau.
+
+Dois formatos de manifesto dominam: o **HLS** (*HTTP Live Streaming*), da Apple, necessário para tocar nativamente em iPhone e Safari, e o **DASH** (*Dynamic Adaptive Streaming over HTTP*), padrão aberto do MPEG, comum em Android, TVs e navegadores. Por muito tempo, cada um tinha o seu formato de segmento, e servir os dois era guardar e entregar tudo duas vezes. O **CMAF** (Common Media Application Format) resolveu isso com segmentos em MP4 fragmentado que servem aos dois: um conjunto de segmentos, dois manifestos pequenos. A especificação da Apple exige MP4 fragmentado para HEVC e AV1 em HLS.
+
+Três decisões de empacotamento que mudam a operação:
+
+- **A duração do segmento.** A Apple recomenda segmentos de 6 segundos e quadros-chave a cada 2 segundos. Segmento curto deixa o player reagir e começar mais depressa, mas multiplica os pedidos: uma hora em segmentos de 6 segundos são 600 pedidos de vídeo e outros 600 de áudio, se o áudio for separado; em 2 segundos, o triplo. Isso pesa na fatura por pedido e pode decidir em qual plano da CDN você cabe. No sob demanda, 6 segundos é um bom padrão.
+- **Publicar o manifesto por último.** Manifesto publicado antes dos segmentos dá 404 no meio da aula para quem abriu cedo. Grava os segmentos, confere, grava o manifesto. A segunda codificação segue a mesma regra: segmentos num caminho novo (`v3/`), e só no fim o manifesto aponta para eles.
+- **Segmento imutável, manifesto com prazo curto.** Se a aula for recodificada, o caminho muda; por isso o segmento pode ficar no cache da CDN por um ano, e o manifesto, que é o ponteiro, por minutos. Assim a escada muda sem limpar cache e sem o player misturar duas versões.
+
+**Controle de acesso e DRM.** Para um curso pago, o risco habitual é o link circular num grupo, e a defesa proporcional é uma credencial de curta duração para os segmentos, de preferência um cookie assinado que vale para a aula toda. Cuidado com o token por aluno na URL de cada segmento: se ele entrar na chave de cache da CDN, cada aluno vira um objeto diferente e a taxa de acerto despenca. No DRM, o vídeo vai cifrado e a chave só é entregue a um player autorizado por sistemas como Widevine, FairPlay e PlayReady, o que estúdios exigem para conteúdo licenciado e que, para aulas próprias, quase nunca se paga, porque nada impede alguém de filmar a tela.
+
+O caminho completo de uma aula, do envio ao aluno:
+
+<StepDiagram
+  caption="Sete peças em cinco passos. O envio, a fila, a codificação e o empacotamento se pagam uma vez por aula; a origem (o servidor de onde a CDN busca o que não tem), a CDN e o player trabalham a cada minuto assistido, e é no player que se mede se tudo funcionou."
+  steps={[
+    { title: 'Enviar em partes', text: 'O navegador do instrutor envia o original em partes direto para o armazenamento de objetos, com URLs pré-assinadas. Se a conexão cai, só as partes que faltam são reenviadas. No fim, um evento entra na fila.' },
+    { title: 'Codificar', text: 'Um worker pega o trabalho, valida o arquivo e codifica a escada barata em H.264. Se a aula tiver audiência, uma segunda codificação, por título ou em AV1, roda depois. A saída vai para um caminho por versão.' },
+    { title: 'Empacotar', text: 'Cada degrau vira segmentos CMAF de 6 segundos. Os manifestos HLS e DASH são gravados por último, depois de todos os segmentos.' },
+    { title: 'Origem e CDN', text: 'Os segmentos são imutáveis e ficam no cache da CDN por muito tempo; o manifesto fica por minutos. Uma camada de cache na frente da origem junta os pedidos repetidos da cauda longa e dos lançamentos.' },
+    { title: 'Tocar e medir', text: 'O player começa num degrau baixo, enche o buffer e sobe ou desce conforme o buffer e a rede. Ele mede o tempo até o primeiro quadro, as pausas para carregar e o bitrate, e envia tudo para o painel.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 320" role="img" aria-label="Diagrama em três linhas. Na primeira, da esquerda para a direita: Envio em partes, direto ao armazenamento; seta para Fila, um trabalho por aula; seta para Codificar, escada e segunda passada. Da caixa Codificar desce uma seta para a segunda linha, que vai da direita para a esquerda: Empacotar, CMAF, HLS e DASH; seta para Origem, segmentos imutáveis; seta para CDN, cache perto do aluno. Da CDN desce uma seta para a terceira linha: Player, que sobe e desce de degrau, ligado por uma linha tracejada a Métricas do player, primeiro quadro e rebuffer.">
+    <defs>
+      <marker id="dg-arrow-video" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <g data-from="1">
+      <rect class="dg-box dg-box--solid" x="10" y="20" width="180" height="44" rx="6" />
+      <text class="dg-text" x="100" y="47" text-anchor="middle">Envio em partes</text>
+      <text class="dg-text dg-text--soft" x="100" y="86" text-anchor="middle">direto ao armazenamento</text>
+      <path class="dg-line" d="M190 42 L228 42" marker-end="url(#dg-arrow-video)" />
+      <rect class="dg-box dg-box--solid" x="230" y="20" width="180" height="44" rx="6" />
+      <text class="dg-text" x="320" y="47" text-anchor="middle">Fila</text>
+      <text class="dg-text dg-text--soft" x="320" y="86" text-anchor="middle">um trabalho por aula</text>
+    </g>
+    <g data-from="2">
+      <path class="dg-line" d="M410 42 L448 42" marker-end="url(#dg-arrow-video)" />
+      <rect class="dg-box dg-box--solid" x="450" y="20" width="180" height="44" rx="6" />
+      <text class="dg-text" x="540" y="47" text-anchor="middle">Codificar</text>
+      <text class="dg-text dg-text--soft" x="530" y="86" text-anchor="middle">escada e 2ª passada</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line" d="M618 64 L618 128" marker-end="url(#dg-arrow-video)" />
+      <rect class="dg-box dg-box--solid" x="450" y="130" width="180" height="44" rx="6" />
+      <text class="dg-text" x="540" y="157" text-anchor="middle">Empacotar</text>
+      <text class="dg-text dg-text--soft" x="540" y="196" text-anchor="middle">CMAF, HLS e DASH</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M450 152 L412 152" marker-end="url(#dg-arrow-video)" />
+      <rect class="dg-box dg-box--solid" x="230" y="130" width="180" height="44" rx="6" />
+      <text class="dg-text" x="320" y="157" text-anchor="middle">Origem</text>
+      <text class="dg-text dg-text--soft" x="320" y="196" text-anchor="middle">segmentos imutáveis</text>
+      <path class="dg-line" d="M230 152 L192 152" marker-end="url(#dg-arrow-video)" />
+      <rect class="dg-box dg-box--solid" x="10" y="130" width="180" height="44" rx="6" />
+      <text class="dg-text" x="100" y="157" text-anchor="middle">CDN</text>
+      <text class="dg-text dg-text--soft" x="90" y="196" text-anchor="middle">cache perto do aluno</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line" d="M176 174 L176 238" marker-end="url(#dg-arrow-video)" />
+      <rect class="dg-box dg-box--solid" x="10" y="240" width="180" height="44" rx="6" />
+      <text class="dg-text" x="100" y="267" text-anchor="middle">Player</text>
+      <text class="dg-text dg-text--soft" x="100" y="306" text-anchor="middle">sobe e desce de degrau</text>
+      <path class="dg-line dg-line--dashed" d="M190 262 L228 262" marker-end="url(#dg-arrow-video)" />
+      <rect class="dg-box" x="230" y="240" width="180" height="44" rx="6" />
+      <text class="dg-text" x="320" y="267" text-anchor="middle">Métricas do player</text>
+      <text class="dg-text dg-text--soft" x="320" y="306" text-anchor="middle">primeiro quadro, rebuffer</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## O player decide: bitrate adaptativo
+
+Toda a economia das seções anteriores vira experiência, ou travamento, num lugar só: o algoritmo do player que escolhe o próximo degrau. Ele trabalha com duas informações imperfeitas: a **vazão estimada** (quanto tempo os últimos segmentos levaram para chegar) e o **buffer** (quantos segundos de vídeo baixados e ainda não exibidos ele tem guardados). Se o buffer chega a zero, o vídeo para com o círculo girando. Essa parada é o **rebuffer**.
+
+Estimar a vazão é frágil: no celular, um segmento que chegou rápido não garante o próximo. Em [Using the Buffer to Avoid Rebuffers](https://arxiv.org/abs/1401.2209), um trabalho de 2014 que vale como marco histórico, pesquisadores de Stanford e engenheiros da Netflix escolheram o degrau olhando principalmente o nível do buffer e relataram, em experimentos com milhões de usuários da Netflix, 20% menos rebuffer com o mesmo bitrate médio. A mesma ideia, o buffer como sinal principal, está hoje no dash.js, o player de referência do DASH, que [combina por padrão](https://dashif.org/dash.js/pages/usage/abr/settings.html) uma regra por vazão com uma regra por buffer (a BOLA), alternando conforme o nível do buffer, além de regras de proteção, como abandonar o download de um segmento que está demorando demais.
+
+Na prática, dois comportamentos decidem a experiência:
+
+**Começar baixo.** No início, o buffer está vazio e o player não sabe nada da rede. Imagine um celular em 4G com 10 Mbps: para o primeiro quadro, o player busca, em sequência, o manifesto principal, o do degrau, um segmento de inicialização e o primeiro segmento de mídia. Se ele começar no 1080p a 5 Mbps, o primeiro segmento de 6 segundos tem 3,75 MB e leva uns 3 segundos só para baixar. Se começar no 540p a 1,2 Mbps, o segmento tem 0,9 MB e chega em menos de um segundo. O aluno vê os primeiros segundos menos nítidos e a imagem melhora sozinha, em vez de olhar uma tela preta. Na escala de pontuação de experiência da [Mux](https://www.mux.com/docs/guides/data-startup-time-metric), um início em 2 segundos vale 80 pontos de 100, e um início em 8 segundos vale 50.
+
+**Subir devagar, descer depressa e não oscilar.** Subir com o buffer ainda curto é a receita do rebuffer: o próximo segmento é maior, a rede oscila, o buffer esvazia. E trocar de degrau a cada segmento dá uma imagem que pisca entre nítida e borrada, o que incomoda mais que ficar num degrau médio; os players penalizam voltar a um degrau abandonado há pouco.
+
+A métrica que resume o player é a **taxa de rebuffer**, que a Mux define como a [duração das pausas para carregar em proporção ao tempo assistido](https://www.mux.com/docs/guides/data-smoothness-metric), sem contar as esperas depois de o aluno pular para outro trecho (essas são medidas à parte). Duas pausas de 5 segundos numa aula de 60 minutos dão 0,28%. Parece pouco, e é por isso que vale olhar também a frequência: na mesma escala da Mux, o exemplo de um vídeo de 5 minutos com uma única pausa de 5 segundos fica perto de 85 pontos, contra 100 sem pausa.
+
+## A CDN: taxa de acerto e a cauda longa
+
+A CDN guarda cópias dos segmentos em servidores perto dos alunos, e a métrica que decide se ela funciona é a **taxa de acerto** (a fração dos pedidos respondidos pelo cache, sem ir à origem). Meça por bytes, além de por pedidos: manifestos são muitos pedidos pequenos, segmentos são poucos e grandes, e uma taxa alta por pedidos pode esconder segmentos vindos da origem. E desconfie da média, que esconde a cauda longa.
+
+Na plataforma de cursos, os 10% do catálogo que concentram 70% das horas ficam quentes em todos os servidores de borda. A cauda longa não: uma aula de 2019 assistida duas vezes por semana, em cidades diferentes, quase sempre é uma falta no servidor de borda que atendeu o aluno. A CloudFront tem uma camada intermediária, os caches regionais, que absorve parte dessas faltas, e uma terceira camada opcional, o [Origin Shield](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/origin-shield.html): todos os pedidos que não acharam o objeto nas camadas anteriores passam por um único cache regional antes da origem. A documentação descreve dois ganhos: a taxa de acerto sobe, porque as faltas de vários lugares se encontram no mesmo cache, e pedidos simultâneos pelo mesmo objeto são consolidados, às vezes num único pedido à origem.
+
+O segundo ganho é o do **lançamento**. Às 20h, 10 mil inscritos recebem o aviso de que o curso novo está no ar; se todos abrirem a 1,5 Mbps, são 15 Gbps, umas quatro vezes o pico normal. Os primeiros segmentos da primeira aula não estão em cache em lugar nenhum, e todos os servidores de borda pedem os mesmos objetos ao mesmo tempo. Com origem em S3, a rajada é barata; com uma origem que empacota na hora do pedido (o empacotamento sob demanda), cada falta é computação, e a rajada pode derrubar a origem no momento mais visível do mês. A consolidação na camada de proteção resolve a maior parte, e aquecer o cache antes do aviso (pedir os primeiros segmentos de cada degrau pela própria CDN) resolve o resto.
+
+Para o cenário, o custo da origem é quase nada. A transferência da S3 para a CloudFront [não é cobrada](https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/), e mesmo com uma taxa de acerto de só 95%, as faltas seriam uns 36 milhões de pedidos de leitura por mês, uns US$ 14 a US$ 0,004 por 10 mil. A origem importa pela latência, não pela fatura: com a origem na Virgínia e o aluno no Brasil, cada falta da cauda longa atravessa o continente, e o início da aula antiga fica mais lento que o da aula popular. Pôr a origem em São Paulo (sa-east-1) é a correção; se usar Origin Shield, a AWS manda habilitá-lo na região de menor latência até a origem, que aqui é a mesma sa-east-1. Origem na Virgínia com Shield no Brasil não encurta a viagem até a origem. Nos planos fixos da CloudFront, o Origin Shield só vem no Premium.
+
+No extremo oposto está o [Open Connect](https://openconnect.netflix.com/en/), a CDN própria da Netflix: servidores dentro da rede de mais de mil provedores de internet, cedidos sem custo aos que se qualificam, que chegam já carregados com o conteúdo da região e são atualizados por cargas noturnas. Não há nada ali para copiar numa plataforma de cursos, mas a lição serve: quando você sabe o que vai ser assistido, o melhor cache é o que foi enchido antes de alguém pedir, fora do pico.
+
+## Custo de banda: quem fica com a economia
+
+A linha de entrega é quase a conta inteira, e em dezembro de 2026 há três formas muito diferentes de pagá-la. Para o cenário de 405 TB por mês, 720 milhões de pedidos e 36 milhões de minutos assistidos:
+
+| Forma de cobrança | Exemplo, tabela de dezembro de 2026 | Conta para o cenário | O que a escada por título e o AV1 mudam |
+|---|---|---|---|
+| Por GB entregue, por uso | [CloudFront por uso](https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/), América do Sul: US$ 0,110 por GB nos primeiros 10 TB, caindo por faixas até US$ 0,040 acima de 5 PB; nos Estados Unidos, US$ 0,085 a US$ 0,020 | uns US$ 36 mil por mês, dos quais uns US$ 1,6 mil de pedidos | Toda economia de bytes vira economia na fatura, na faixa de preço marginal |
+| Preço fixo por faixa de uso | [Planos de preço fixo da CloudFront](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/flat-rate-pricing-plan.html): Premium a US$ 1.000 com 50 TB e 500 milhões de pedidos, configurável até US$ 10.000 com 600 TB e 6 bilhões de pedidos | 405 TB cabem na faixa de 600 TB: US$ 10 mil por mês | Só economiza quando muda de faixa: a escada por título só nos 10% mais assistidos já leva a uns 310 TB, na faixa de 350 TB a US$ 6 mil; no catálogo todo, a 270 TB, mesma faixa; o AV1 leva a 234 TB e não cabe na faixa de 200 TB (US$ 3,5 mil), então não economiza nada |
+| Por minuto assistido | Mux: US$ 0,001 por minuto em 1080p. Cloudflare Stream: US$ 1 por mil minutos | uns US$ 37 mil a 38 mil por mês, com codificação, armazenamento e player incluídos | Nada. Quem cobra por minuto fica com toda a economia de bytes |
+
+No cenário, a forma de cobrança mexe mais na fatura que qualquer decisão de codec: uns US$ 36 mil por uso contra US$ 10 mil no plano fixo, uma diferença maior que todas as alavancas de codificação somadas (uns US$ 9 mil). A linha do meio também reforça a tese: no plano fixo, a escada por título aplicada só ao topo do catálogo rende a mesma troca de faixa que no catálogo inteiro, por um décimo da codificação. A folga é curta, porém: 310 TB são 89% da faixa de 350 TB, e um mês de lançamento forte passa disso; o pico de até três vezes é tolerado uma vez só.
+
+Três leituras dessa tabela, que eu levaria para qualquer conversa sobre a fatura de vídeo:
+
+**Quem cobra por minuto embolsa a sua engenharia de compressão.** Pelo preço de lista (e preço de lista nesse volume é ponto de partida de negociação, também para as APIs gerenciadas), API gerenciada e CDN por uso custam quase o mesmo no cenário, mas na primeira a escada por título e o AV1 baixam a conta do fornecedor, não a sua. A migração para peças próprias se paga pela capacidade de reduzir bytes, não pelo preço de lista.
+
+**O preço fixo troca risco de fatura por risco de experiência.** O plano fixo da CloudFront não cobra excedente. A documentação diz que o primeiro pico de até três vezes a franquia é tolerado uma vez, que excessos sustentados são avaliados ao longo de dois a três meses ou mais, e que, se o uso continuar muito acima do plano sem mudança de faixa, a entrega pode ser ajustada, em grau proporcional ao excesso: servida de menos locais, ou de locais mais distantes. A AWS não descreve o efeito sobre vídeo, diz que a maioria dos clientes nunca vê ajuste e avisa por e-mail aos 50%, 80% e 100% da franquia. Minha leitura é que, em vídeo, um ajuste apareceria como início mais lento e rebuffer, e por isso o alarme de custo precisa vir junto com o do player. O plano também tem franquia de pedidos, e nos planos menores, com segmentos curtos, os pedidos estouram antes dos bytes.
+
+**A economia de banda tem um teto, e ele se conhece antes de codificar.** Aplique o que cada alavanca promete sobre a parte da audiência que ela alcança e compare com a forma de cobrança que você tem de fato (contratos com compromisso de volume, negociados fora da tabela, mudam os números de novo). Como em [Governança que roda no pipeline](/blog/governanca-no-pipeline-e-finops/), o número a deixar visível é o custo por unidade de negócio, aqui dólares por hora assistida.
+
+## Ao vivo, só como contraste
+
+O ao vivo usa as mesmas peças e quebra quase todas as premissas do sob demanda. Não há tempo para a segunda codificação, nem para escada por título com várias tentativas: o vídeo é codificado no instante em que acontece. Não há como encher o cache antes, porque o segmento não existia um segundo atrás. E a audiência chega toda junta.
+
+A Netflix descreveu esse contraste na série "Behind the Streams", em 2025. No [primeiro texto](https://netflixtechblog.com/behind-the-streams-live-at-netflix-part-1-d23f917c2f40), de julho, o time conta que usa segmentos de 2 segundos, construiu uma origem própria para o ao vivo, com acordos rígidos de tempo de leitura e escrita para os segmentos, e mantém pipelines redundantes de codificação e empacotamento na nuvem. Conta também uma lição que vale para qualquer escala: depois de interrupções de apenas 30 segundos, os reinícios de reprodução multiplicaram por dez a carga, e a resposta foi o servidor orientar o tempo de espera de cada aparelho antes de tentar de novo, mais descarte de tráfego por prioridade, favorecendo o ao vivo sobre tarefas como a pré-busca. [Autoscaling na vida real](/blog/autoscaling-na-vida-real/) discute esse descarte por prioridade.
+
+Para a plataforma de cursos, o ao vivo (uma aula ao vivo por semana, digamos) é quase sempre um produto à parte, comprado pronto, com a gravação entrando depois no mesmo pipeline de sob demanda.
+
+## Como saber se está saudável
+
+Nas entrevistas, muitos candidatos não chegam a se perguntar como saberiam se a operação está saudável. Em vídeo, a resposta é incômoda: o servidor quase nunca sabe. A CDN pode responder tudo com 200 enquanto o aluno vê o vídeo travar. As métricas que importam nascem no player. O que eu poria no painel desde o primeiro mês:
+
+- **Tempo até o primeiro quadro**, em p50 e p95, por tipo de aparelho e por aula popular contra cauda longa; a diferença entre as duas mede a origem distante e as faltas de cache.
+- **Saídas antes de começar:** alunos que abriram a aula e saíram antes do primeiro quadro. É o sintoma mais grave e o que mais some em médias, porque essas sessões não têm tempo assistido.
+- **Taxa de rebuffer e fração de sessões com pelo menos um rebuffer.** A primeira mede o volume; a segunda, quantos alunos foram incomodados.
+- **Bitrate médio entregue e distribuição por degrau.** Liga experiência e fatura: se ele cai depois de uma troca de escada, confira o rebuffer antes de comemorar.
+- **Falhas de reprodução**, por código de erro: credencial expirada, segmento não encontrado, aparelho que não decodifica o formato.
+- **Do lado do servidor:** taxa de acerto da CDN por bytes e por pedidos, pedidos à origem por segundo, idade do trabalho mais antigo na fila de codificação e o tempo do envio à publicação. Nos planos fixos da CloudFront os logs em tempo real não são suportados; os logs padrão funcionam, com atraso, e bastam para esse painel.
+- **Uma sentinela:** um player automatizado, em algumas cidades e redes, que abre uma aula popular e uma da cauda longa a cada poucos minutos e mede o caminho inteiro.
+- **O custo por hora assistida**, no mesmo painel, para produto e infraestrutura conversarem sobre o mesmo número.
+
+## Como falha em produção
+
+As falhas do envio, da fila, do manifesto, da chave de cache e do lançamento já apareceram junto das peças em que acontecem. Quatro ficaram de fora, e todas aparecem primeiro no player:
+
+- **A credencial que expira no meio da aula.** O token vale uma hora; o aluno pausa a aula de duas horas para almoçar e, na volta, o próximo segmento é negado. Defesa: o player renova a credencial durante a reprodução, e as falhas de reprodução são medidas por código de erro.
+- **O degrau que o aparelho não aguenta.** AV1 ou 1080p entregue a um celular que decodifica em software, descarta quadros e esquenta. Defesa: lista de formatos por modelo de aparelho, alimentada pela métrica de quadros descartados.
+- **A tempestade de reconexão.** Uma interrupção curta e milhares de players tentando de novo ao mesmo tempo, como a Netflix viu no ao vivo. Defesa: espera crescente com variação aleatória entre tentativas e, se possível, o servidor dizendo quanto esperar.
+- **O excesso silencioso no plano fixo.** Uma falha que a documentação permite prever, sem relato público de incidente: o uso cresce, ninguém muda de faixa, e a entrega passa a ser ajustada sem nenhum erro. Defesa: os e-mails de 50%, 80% e 100% da AWS, mais o rebuffer por região no mesmo painel.
+
+## A versão em escala
+
+Quando a plataforma passa do cenário em uma ou duas ordens de grandeza, o desenho ganha peças, mas a forma é a do diagrama:
+
+**A codificação vira um sistema de decisão, não só de execução.** Um serviço decide, para cada aula, que escada e que codecs ela merece, a partir da audiência prevista e observada, e reagenda codificações quando uma aula antiga volta a ser assistida. É o que a Meta descreve com a previsão de tempo assistido.
+
+**A entrega ganha mais de uma CDN**, com uma camada que escolhe para onde mandar cada sessão, por região e por qualidade medida: alavanca de preço e de resiliência. A documentação do Origin Shield descreve esse uso, com a mesma camada de proteção servindo várias CDNs para a origem não receber os mesmos pedidos de cada uma.
+
+**O player vira um produto com time próprio**, e cada mudança de algoritmo ou de escada passa por teste A/B (duas versões servidas a grupos diferentes e comparadas), medido em rebuffer e em tempo assistido.
+
+**O ao vivo, se existir, ganha pipeline próprio**, com redundância entre regiões, como o da Netflix.
+
+## Do tamanho do seu problema
+
+Preços consultados em 19 de dezembro de 2026: [CloudFront por uso](https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/) e [planos fixos](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/flat-rate-pricing-plan.html), [MediaConvert](https://aws.amazon.com/mediaconvert/pricing/) e S3 pelas listas de preços de us-east-1 publicadas entre 11 e 14 de dezembro de 2026, [Mux](https://www.mux.com/pricing) e [Cloudflare Stream](https://developers.cloudflare.com/stream/pricing/). Trate como ordem de grandeza.
+
+**O mais simples: uma API de vídeo gerenciada.** Para 2 mil alunos e 300 horas de catálogo, uns US$ 1,15 mil a 1,3 mil por mês, com codificação, empacotamento, CDN, player e métricas de experiência incluídos. O que fica com você: envio retomável dos instrutores, controle de acesso e a leitura das métricas.
+
+**O degrau seguinte: peças próprias, ainda simples.** Envio em partes para o S3, MediaConvert com escada fixa em H.264, empacotamento em CMAF com segmentos de 6 segundos, CloudFront com cookie assinado. Para o mesmo tamanho, com 20 horas de aula novas por mês: 13,5 TB entregues por mês custariam uns US$ 1,39 mil por uso, com os pedidos, ou US$ 200 no plano fixo Business da CloudFront (50 TB e 125 milhões de pedidos; os 24 milhões de pedidos de segmentos estouram os 10 milhões do plano Pro de US$ 15). Mais uns US$ 35 de armazenamento e uns US$ 55 por mês de codificação das aulas novas, e uns US$ 810 uma vez para o catálogo inicial. No plano fixo, uns US$ 290 por mês, contra US$ 1,15 mil da API gerenciada (por uso, ficaria mais caro que ela): a diferença não paga quem vai cuidar disso, e só vale quando alguém já cuida de vídeo por outro motivo.
+
+**A versão do cenário, com 60 mil alunos.** Pelo preço de lista, API gerenciada e peças próprias por uso empatam perto de US$ 36 mil a 38 mil por mês. As peças próprias abrem duas portas que a API fechada não abre: escada por título e AV1 para o que tem audiência (no cenário, uns US$ 9 mil por mês líquidos a menos, já descontada a codificação das aulas novas, depois de uns US$ 18 mil de codificação do catálogo), e o plano fixo ou um contrato com compromisso de volume, que no cenário fica em US$ 6 mil a 10 mil por mês, ao preço de um risco de experiência que precisa de alarme.
+
+**Os sinais de troca:**
+
+- **Da API gerenciada para peças próprias:** a fatura de entrega passou a ser uma linha relevante do custo do produto, e você tem gente para operar pipeline e player. A conta que justifica é a de bytes que você consegue baixar, não a do preço de lista.
+- **Da escada fixa para a escada por título:** a fatura de entrega cresce e o catálogo é heterogêneo (aulas de tela e aulas filmadas no mesmo lugar). Comece pelos 10% mais assistidos.
+- **Do H.264 para AV1 no topo do catálogo:** a fração de minutos em aparelhos que tocam AV1 bem passou de um limiar que faz o retorno caber em meses, medido no seu painel, não no da Netflix.
+- **De uma CDN para várias:** o volume justifica contratos negociados, ou uma falha da CDN única já custou uma noite de lançamento.
+- **O sinal para descer:** se a fatura de entrega é pequena perto do resto, qualquer otimização de codificação é complexidade sem retorno. Volte para a escada fixa ou para a API gerenciada.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de vídeo, eu começaria pelos minutos: quantos são assistidos por mês, como se distribuem pelo catálogo e em que aparelhos. Com esses três números, a fatura de entrega sai numa linha de conta, e as decisões de codificação deixam de ser preferência técnica e viram retorno sobre investimento.
+
+A segunda pergunta é quem fica com a economia de bytes. Se a cobrança é por minuto, compressão melhor é problema do fornecedor; se é por GB, cada degrau mais enxuto é dinheiro; se é por faixa, só importa a economia que muda de faixa. Muita discussão sobre AV1 termina aqui, sem precisar de laboratório.
+
+A terceira é onde a codificação cara é aplicada. "Vamos migrar o catálogo para AV1" é a frase que eu pediria para transformar em número antes de qualquer aprovação. A pergunta certa é qual pedaço do catálogo concentra as horas, qual é o gatilho que manda uma aula para a codificação cara e o que acontece com uma aula antiga que volta a ser assistida.
+
+A quarta é como sabemos que o aluno está vendo bem. Se o painel só tem métricas de servidor, falta o essencial: tempo até o primeiro quadro, saídas antes de começar, rebuffer e bitrate médio, vindos do player, por aparelho e por região. Toda mudança de escada, de codec ou de plano de CDN deveria ser lançada para uma parte dos alunos e comparada nessas métricas antes de ir para todos.
+
+A quinta é o que acontece no lançamento: quem aquece o cache, o que protege a origem e o que o player faz quando a CDN engasga por 30 segundos.
+
+Só então o fornecedor de codificação, o formato de manifesto e a CDN, e aí a conversa é mais curta do que parece. A regra que atravessa os três casos é a conta, não a decisão: computação se gasta uma vez, banda se paga a cada minuto. A Meta tirou daí o desenho de pôr a computação cara onde estão os minutos; o YouTube, o de baratear a computação; a Netflix, a medida do que o codec caro rende. Numa plataforma de cursos como a do cenário, o que vale copiar da Meta é o gatilho (codificação cara só onde o tempo assistido previsto paga), e é o que a tabela de retorno mostra com as premissas deste texto: 10% das aulas somando 70% das horas, ganho de um terço do AV1 só em 40% dos minutos. Se a sua audiência for menos concentrada, refaça a tabela antes de copiar.
+
+## Para aprofundar
+
+- [AV1: Now Powering 30% of Netflix Streaming](https://netflixtechblog.com/av1-now-powering-30-of-netflix-streaming-02f592242d80), Liwei Guo, Zhi Li, Sheldon Radford e Jeff Watts, Netflix, dezembro de 2025. Adoção do AV1, ganho de banda, rebuffer e suporte nos aparelhos.
+- [How Meta brought AV1 to Reels](https://engineering.fb.com/2023/02/21/video-engineering/av1-codec-facebook-instagram-reels/), Meta, 2023. Codificação em dois estágios, a mais cara só para vídeos com previsão de muito tempo assistido, e o problema da decodificação em celulares.
+- [Behind the Streams: Live at Netflix, Part 1](https://netflixtechblog.com/behind-the-streams-live-at-netflix-part-1-d23f917c2f40), Netflix, julho de 2025. O ao vivo: segmentos de 2 segundos, origem própria, pipelines redundantes e a tempestade de reconexão.
+- [HLS Authoring Specification for Apple Devices](https://developer.apple.com/documentation/http-live-streaming/hls-authoring-specification-for-apple-devices), Apple, revisada em 2025. Duração de segmentos, quadros-chave, formatos por codec e um exemplo de escada.
+- [Automated ABR](https://docs.aws.amazon.com/mediaconvert/latest/ug/auto-abr.html) e [QVBR](https://docs.aws.amazon.com/mediaconvert/latest/ug/qvbr-guidelines.html), AWS MediaConvert. Escada por título como recurso pronto, e o que ela custa.
+- [Origin Shield](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/origin-shield.html) e [planos de preço fixo](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/flat-rate-pricing-plan.html), AWS CloudFront. A camada que protege a origem e as regras do plano que troca excedente por ajuste de entrega.
+- [Resumable Uploads for HTTP](https://datatracker.ietf.org/doc/draft-ietf-httpbis-resumable-upload/), IETF, rascunho de 2026. O envio retomável que nasceu do tus, como protocolo aberto.
+- [Startup Time](https://www.mux.com/docs/guides/data-startup-time-metric) e [Smoothness](https://www.mux.com/docs/guides/data-smoothness-metric), Mux. Definições de tempo de início e rebuffer, com uma escala de pontuação.
+- [Using the Buffer to Avoid Rebuffers](https://arxiv.org/abs/1401.2209), Huang e outros, 2014. Marco histórico: escolher o degrau pelo buffer, não pela estimativa de banda.
+- [Reimagining video infrastructure to empower YouTube](https://blog.youtube/inside-youtube/new-era-video-infrastructure/), YouTube, 2021. O custo de computação de um codec melhor, a ponto de justificar um chip próprio.
+- [Além do banco: cache, fila, busca e arquivos](/blog/alem-do-banco-cache-fila-busca-e-arquivos/) e [Latência de cauda, fan-out e a Lei de Little](/blog/latencia-de-cauda-fan-out-e-lei-de-little/), neste blog. URL pré-assinada e cache de CDN, e o trabalho dividido que espera pelo pedaço mais lento.
