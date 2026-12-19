@@ -5,6 +5,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Artigo em rascunho com revisão crítica da série Trabalhando com IA: entender o que você entrega (dívida de compreensão; os estudos de Oertel et al. e Shen e Tamkin com os seus limites; explicar antes do merge, pedir explicação no núcleo crítico e fazer sem IA de vez em quando). O artigo-mapa corrige a descrição desses estudos e de Perry et al.
 - Artigo-mapa em rascunho com revisão crítica da série Trabalhando com IA: o que fica mais valioso quando gerar é barato (sete habilidades, a evidência de cada uma com o seu limite e como praticar); "Não existe oráculo" passa a dizer que a própria METR considera desatualizados os números de 2025.
 - Plugin Sätteri (`src/lib/external-links.mjs` e testes em `src/lib/external-links.test.ts`, ligado em `astro.config.mjs`) que adiciona `target="_blank"` e `rel="noopener noreferrer"` em links externos de artigos e séries mantendo links internos na mesma aba.
 - Regra de longevidade e atualidade das referências no `docs/plano-editorial-onda-2-2027.md` e em `docs/curadoria/README.md`, priorizando fontes recentes (últimos 3 a 4 anos) e documentações vivas e exigindo contraste explícito quando citações históricas forem mantidas.

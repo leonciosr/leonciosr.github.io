@@ -24,7 +24,7 @@ Série 7, item 2 (S), artigo-mapa. Aprovado no plano em 2026-12-19 ("Habilidades
 | He et al., CMU, MSR 2026 ([arXiv](https://arxiv.org/abs/2511.04427)) | +30% alertas, +42% complexidade no estimador principal, com as ressalvas de `nao-existe-oraculo` | Lido (via série) |
 | Cotroneo, Improta e Liguori, ISSRE 2025 ([arXiv](https://arxiv.org/abs/2508.21634)) | Contraponto: código gerado mais simples e repetitivo | Abstract |
 | Veracode, jul. 2025 ([comunicado](https://www.veracode.com/press-release/ai-generated-code-poses-major-security-risks-in-nearly-half-of-all-development-tasks-veracode-research-reveals/)) | 45% com OWASP Top 10; modelos maiores não melhores | Lido (comunicado) |
-| Perry et al., CCS 2023 ([arXiv](https://arxiv.org/abs/2211.03622)) | Menos seguro e mais confiante; quem desconfiou errou menos | Lido (`o-caminho-triste`) |
+| Perry et al., CCS 2023 ([arXiv](https://arxiv.org/abs/2211.03622)) | Menos seguro e mais confiante; quem desconfiou e reformulou mais os pedidos errou menos. 47 participantes (33 com IA, 14 sem), cinco tarefas de segurança em Python, JavaScript e C, codex-davinci-002 (conferido no PDF em 19/12/2026) | Lido (`o-caminho-triste`; n e tarefas conferidos no PDF) |
 | Gloaguen et al., ETH Zurich, 2026 ([arXiv](https://arxiv.org/abs/2602.11988)) | Arquivo gerado não ajuda e encarece ~20%; humano um pouco melhor | Lido (HTML v3) |
 | ParallelPilot, set. 2026 ([arXiv](https://arxiv.org/abs/2609.33113)) | +63% tickets em tarefas curtas, 16 pessoas, sem qualidade | Abstract |
 | Reconstrução da palestra de Lauren Tan ([poteto.fyi](https://poteto.fyi/en/interviews/all-code-is-slop-except-mine-lauren-tan-spacexsi/)) | 70% dos tokens em verificação (colega dela, autodeclarado) | Via `nao-existe-oraculo` |
@@ -57,3 +57,10 @@ Série 7, item 2 (S), artigo-mapa. Aprovado no plano em 2026-12-19 ("Habilidades
 - METR 2026 (**Lido**): a seleção é atribuída "primarily due to higher expectation of AI-driven uplift"; o pagamento menor "likely contributed"; os 30% a 50% vêm de pesquisa com os participantes ("When surveyed"). A METR diz que os dados são "only very weak evidence" do tamanho do ganho.
 - ETH, apêndice B, figura 12 (**Lido**, legenda e texto): quando a documentação é retirada do repositório, os arquivos gerados melhoram em média 2,7% e superam os humanos.
 - Shen e Tamkin: não existe padrão de "explicação antes do código" no estudo. Os padrões com nota alta são só perguntas conceituais (7 pessoas), código com explicação (3) e gerar e depois perguntar (2). O artigo agora diz "não terceirizar o entendimento", como hipótese.
+
+## Ajustes vindos da revisão de `entender-o-que-voce-entrega` (2026-12-19)
+
+- Oertel: tarefas "de um método a poucas classes" (a tarefa 3 abrange várias classes), não "de um método só".
+- Oertel, experiência: no modelo misto, mais experiência profissional veio com desempenho levemente pior (β = 0,052, p = 0,006) e mais proficiência em programação com desempenho melhor (β = −0,467, p < 0,001). A linha "nada ali diz que isso poupa os experientes" foi reescrita com os dois lados.
+- Perry et al.: "amostra pequena" saiu; entrou n = 47, cinco tarefas, modelo de 2022.
+- Pendente, não alterado por estar fora do pedido: o mapa ainda diz "bem mais fraco que os de ponta" sobre o Qwen3-32B; a fonte não diz isso (diz que um modelo mais potente poderia reduzir a dívida).

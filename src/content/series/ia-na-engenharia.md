@@ -55,6 +55,7 @@ items:
   - title: 'Entender o que você entrega: dívida de compreensão'
     level: S+
     summary: O código que ninguém formou na cabeça e que chama no plantão; explicar a mudança antes do merge, pedir explicação e não só geração no núcleo crítico, e fazer sem IA de vez em quando.
+    slug: entender-o-que-voce-entrega
   - title: 'Contexto apodrece: manutenção, conflito e precedência'
     level: S+
     summary: Arquivo completo contra arquivo atual, e regras que brigam entre si.
