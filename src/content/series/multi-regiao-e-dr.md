@@ -54,7 +54,8 @@ items:
     slug: game-day-e-teste-de-recuperacao
   - title: Como planos de recuperação falham
     level: Staff
-    summary: 'Os grandes incidentes públicos: mudança global, ferramenta que depende do que caiu e backup que nunca voltou.'
+    summary: 'Seis classes de falha nos grandes incidentes públicos: o que as cópias compartilhavam, da mudança que chega a todas à cópia nunca restaurada.'
+    slug: como-planos-de-recuperacao-falham
   - title: 'Como decidir: o plano de recuperação de uma página'
     level: Staff
     summary: As perguntas com número e dono que levam do "precisamos de multi-região?" a um plano testável.
