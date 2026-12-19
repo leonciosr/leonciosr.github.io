@@ -51,6 +51,7 @@ items:
   - title: 'Game day e teste de recuperação: provar antes do dia'
     level: S+
     summary: Restaurar, trocar de região e desligar dependências de propósito, com pessoas e calendário.
+    slug: game-day-e-teste-de-recuperacao
   - title: Como planos de recuperação falham
     level: Staff
     summary: 'Os grandes incidentes públicos: mudança global, ferramenta que depende do que caiu e backup que nunca voltou.'
