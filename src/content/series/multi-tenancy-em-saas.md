@@ -11,6 +11,7 @@ items:
   - title: 'Silo, pool ou ponte: isolamento é um espectro'
     level: Staff
     summary: Os modelos de tenancy como decisão técnica e comercial, o custo de cada um e o modelo misto que quase todo SaaS acaba tendo.
+    slug: silo-pool-ou-ponte
   - title: 'Isolar dados, parte 1: uma tabela para todos e o RLS do Postgres'
     level: S+
     summary: 'Coluna de tenant, políticas de RLS, BYPASSRLS, dono da tabela, contexto que vaza pelo pool de conexões e o teste que prova o isolamento.'
