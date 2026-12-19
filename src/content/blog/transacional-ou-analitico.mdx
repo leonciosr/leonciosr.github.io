@@ -1,0 +1,342 @@
+---
+title: 'Transacional ou analítico: quando o relatório sai do banco principal'
+description: 'Os sinais de que o relatório está cobrando da escrita, por que o formato colunar varre rápido e sofre com update, a escada de destinos (réplica, pg_duckdb, DuckDB, ClickHouse, data warehouse e Iceberg no S3) com preços de dezembro de 2026, e como o dado chega até lá com o atraso que o negócio aceita.'
+date: 2026-12-19
+tags: ['Bancos de Dados', 'Arquitetura', 'Performance', 'Custo']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético. Uma plataforma de cobrança para empresas roda num Postgres gerenciado, um `db.r7g.xlarge` (4 vCPUs, 32 GiB de memória), com a tabela `eventos_cobranca` passando de um bilhão de linhas e uns 400 GB contando os índices. Todo dia 1º, o financeiro roda o fechamento: receita por cliente, por plano e por mês nos últimos 24 meses, cruzando faturas, pagamentos e estornos. A consulta leva 40 minutos. No começo rodava no primário, e o checkout ficava lento na manhã do dia 1º. Alguém a mandou para a réplica de leitura.
+
+Na réplica, que já tinha o atraso máximo de aplicação subido para alguns minutos, o relatório passou a morrer no minuto 12 com `canceling statement due to conflict with recovery`. A correção da tarde foi ligar o `hot_standby_feedback`. O relatório voltou a terminar. Três semanas depois, a tabela de faturas no primário tinha dobrado de tamanho sem ganhar linhas, o autovacuum (a faxina automática de linhas mortas) dela não terminava nunca, e o p99 do checkout (o tempo que 99 de cada 100 requisições cumprem) tinha subido 30%. Na retrospectiva, a proposta foi "vamos para o Snowflake". Outra pessoa sugeriu ClickHouse, porque viu um benchmark.
+
+As duas propostas podem estar certas, e as duas pulam a pergunta que decide. O problema desse time não é volume: 400 GB cabem com folga em qualquer motor analítico, e cabem até num notebook. O problema é que uma leitura de 40 minutos passou a segurar a faxina de um banco que vive de escrever. E o destino certo depende de duas coisas que ninguém escreveu na retrospectiva: quão velho o fechamento pode chegar, e como as faturas mudam depois de criadas.
+
+A tese deste artigo:
+
+**O relatório sai do banco principal quando começa a cobrar da escrita (transação longa segurando o VACUUM, réplica cancelando ou inchando o primário, CPU disputada no horário de pico), não quando o volume "parece grande". E o destino se escolhe por dois números, não pela velocidade de benchmark: o atraso que o negócio aceita e a fração das mudanças que é update. Formato colunar varre e comprime muito bem dado que só cresce; dado que muda o tempo todo cobra caro nos motores colunares comuns (só quem faz atualização por desenho, como o Hudi (um formato de tabela sobre arquivos no S3, visto no caso do Notion), amortece, ao custo de mais peças). Por isso, para a maioria dos times, o primeiro destino é o mais curto (uma tabela de resumo, uma réplica dedicada, um DuckDB sobre uma exportação; o ClickHouse quando o dado só cresce), e o data warehouse (o banco colunar gerenciado onde dados de várias fontes se encontram) entra quando a pergunta cruza muitas fontes e muitos times.**
+
+Este é o décimo terceiro artigo da série "Bancos de Dados para Quem Decide". [Escalar o relacional](/blog/escalar-o-relacional/) mostrou o conflito entre o VACUUM do primário e a consulta longa na réplica e deixou para cá a pergunta "para onde, então?"; o [artigo sobre B-tree e LSM](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) explicou por que uma transação aberta segura a faxina do banco inteiro. A convenção da série vale aqui: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## Os sinais de que o relatório está cobrando da escrita
+
+Um banco transacional (OLTP, *online transaction processing*) é otimizado para muitas operações pequenas: buscar uma fatura pela chave, gravar um pagamento, atualizar um status. Uma consulta analítica (OLAP, *online analytical processing*) faz o oposto: lê milhões de linhas, poucas colunas de cada, e devolve um punhado de números. As duas cabem no mesmo Postgres por muito tempo. O momento de separar não é quando o relatório fica lento (relatório lento é problema do analista); é quando o relatório deixa a escrita lenta, ou ameaça deixar.
+
+Esse momento tem sintomas mensuráveis, e quase todos estão em visões que já vêm no Postgres:
+
+| Sinal | Como aparece | Onde olhar |
+|---|---|---|
+| **Transação longa segurando a faxina** | Linhas mortas crescendo em tabelas quentes, autovacuum rodando sem reduzir nada | `pg_stat_activity` (idade de `backend_xmin` e de `xact_start`), `pg_stat_user_tables.n_dead_tup` |
+| **Réplica cancelando consultas** | Erro `conflict with recovery` nos relatórios | `pg_stat_database_conflicts` na réplica |
+| **Réplica com feedback inchando o primário** | Tabela crescendo sem crescer em linhas vivas, mesmo sem transação longa no primário | [`pg_stat_replication.backend_xmin`](https://www.postgresql.org/docs/current/monitoring-stats.html) (vazio se a réplica usa slot; aí, [`pg_replication_slots.xmin`](https://www.postgresql.org/docs/current/view-pg-replication-slots.html)), tamanho da tabela contra contagem de linhas |
+| **Réplica atrasando** | Atraso de aplicação do WAL (o log de escrita do Postgres) crescendo durante os relatórios | `pg_stat_replication.replay_lag` |
+| **CPU e I/O disputados** | p99 das rotas de escrita subindo nos horários dos painéis | `pg_stat_statements` separado por tipo de consulta, métricas da instância por hora |
+
+O `xmin` de uma sessão é o marcador da transação mais antiga que ela ainda pode precisar enxergar; a faxina não passa dele. O primeiro sinal é o mais traiçoeiro, porque não dá erro. Uma linha morta só pode ser removida quando nenhuma transação aberta ainda puder enxergá-la; um relatório de 40 minutos é uma transação de 40 minutos, e durante esse tempo nenhuma versão velha de nenhuma tabela do banco é limpa. A consulta que mostra quem está segurando cabe em poucas linhas:
+
+```sql
+SELECT pid, state, now() - xact_start AS transaction_age,
+       age(backend_xmin) AS xmin_age, left(query, 60) AS query_head
+  FROM pg_stat_activity
+ WHERE backend_xmin IS NOT NULL
+ ORDER BY age(backend_xmin) DESC
+ LIMIT 5;
+```
+
+Se o topo dessa lista, no horário comercial, é rotineiramente um relatório, um processo de carga ou uma ferramenta de BI (*business intelligence*, os painéis e consultas do negócio), o banco já está pagando a analítica com a escrita. Na minha leitura, uma transação de leitura passando de 10 a 15 minutos no primário, todo dia, é o limiar prático para agir; o número exato depende do ritmo de escrita, porque um banco que muda pouco acumula pouco lixo no mesmo intervalo.
+
+Os sinais da réplica são o mesmo problema mudado de lugar. Sem feedback, a réplica cancela a consulta depois de `max_standby_streaming_delay` (30 segundos por padrão); com `hot_standby_feedback`, o primário deixa de limpar o que a réplica ainda lê, e a [documentação](https://www.postgresql.org/docs/current/hot-standby.html) avisa do inchaço, mas diz que a limpeza não fica pior do que rodar a consulta direto no primário. Ou seja, o feedback leva a CPU do relatório para a réplica, mas o problema da faxina continua no primário, igual ao de rodar o relatório lá. O [artigo sobre escalar o relacional](/blog/escalar-o-relacional/) mostra o mecanismo; foi exatamente o que aconteceu com a plataforma de cobrança.
+
+## Linha e coluna: formatos opostos para perguntas opostas
+
+O Postgres guarda cada linha inteira junta, numa página de 8 KB. Para buscar a fatura 42, isso é perfeito: uma ou duas páginas lidas pelo índice e a linha inteira está ali. Para somar `valor` de um bilhão de linhas agrupando por `plano` e `mes`, é o pior arranjo possível, porque cada página lida traz as outras 37 colunas junto.
+
+Um banco colunar guarda cada coluna separada. A conta de guardanapo mostra o tamanho da diferença: numa tabela de 40 colunas de larguras parecidas, um agregado sobre 3 delas lê cerca de 7,5% dos bytes, antes de qualquer compressão. E a compressão ajuda muito mais no colunar do que na linha, porque valores do mesmo tipo e do mesmo domínio ficam vizinhos: a coluna `plano` com seis valores possíveis repetidos um bilhão de vezes, a coluna `mes` ordenada, a coluna `status` com quatro valores. Some a isso a execução vetorizada (o motor processa blocos de milhares de valores de uma coluna por vez, em vez de uma linha por vez, o que o [DuckDB](https://duckdb.org/why_duckdb) e o ClickHouse fazem por desenho) e a diferença entre os dois formatos, para esse tipo de consulta, costuma ser de uma a duas ordens de grandeza (estimativa minha; meça com as suas consultas).
+
+O índice também muda de natureza. No ClickHouse, a chave primária é [esparsa](https://clickhouse.com/docs/guides/best-practices/sparse-primary-indexes): uma marca a cada 8.192 linhas, que serve para pular blocos inteiros que não interessam, não para achar uma linha. A mesma página avisa que a chave primária não garante unicidade. Isso não é defeito; é a troca que torna o índice pequeno o bastante para morar em memória sobre bilhões de linhas.
+
+### O que o colunar cobra
+
+O preço do colunar está todo do lado da mudança, e é aqui que a maioria das migrações apressadas tropeça.
+
+**Update e delete são operações de exceção.** No ClickHouse, o `UPDATE` clássico é uma [mutation](https://clickhouse.com/docs/guides/developer/mutations): uma operação pesada que, segundo a [referência do `UPDATE`](https://clickhouse.com/docs/sql-reference/statements/update), reescreve colunas inteiras nas partes de dados afetadas. Há uma versão leve, que grava uma "parte de remendo" só com as linhas e colunas alteradas e a aplica na hora da leitura até o próximo merge. Ela é útil e tem limites declarados: está em beta, foi pensada para atualizar até uns 10% da tabela por comando, cobra um custo extra em toda leitura enquanto houver remendos pendentes, e updates pequenos e frequentes provocam o erro de "partes demais". Colunas da chave de ordenação não podem ser atualizadas por mutation.
+
+**Duplicata até o merge.** O jeito idiomático de "atualizar" num motor colunar é acrescentar a versão nova da linha e deixar um processo de fundo, o merge, juntar as partes e descartar as versões velhas. No ClickHouse, isso é o `ReplacingMergeTree`. Até o merge acontecer, as duas versões existem, e a consulta precisa deduplicar na leitura (com o modificador `FINAL`, que manda o ClickHouse juntar as versões na hora da consulta, ou com agregação pela versão mais recente) ou aceitar números inflados. O Langfuse, num caso contado mais abaixo, viu "muitas duplicatas nos primeiros minutos e horas depois da inserção".
+
+**Junções pedem cuidado.** Em servidores como o ClickHouse, com tabelas grandes dos dois lados a memória vira o limite; warehouses gerenciados fazem junções grandes melhor, e cobram por isso em computação. A resposta comum é desnormalizar: gravar a tabela larga já com os atributos que as consultas cruzam. Isso transfere o custo para o pipeline, que precisa saber montar a linha larga.
+
+Daí sai metade da tese: **o colunar é excelente para dado que só cresce (eventos, lançamentos, logs, medições) e caro para dado que muda depois de escrito (status de pedido, saldo, cadastro).** Antes de escolher o destino, meça a fração de updates das tabelas que o relatório lê. Com `pg_stat_user_tables`, tire dois instantâneos com um mês de distância e compare a diferença de `n_tup_upd` e `n_tup_ins` de cada tabela (os contadores são cumulativos, e um update repetido na mesma linha conta várias vezes, então isto é um teto da fração de linhas mudadas, não a fração exata).
+
+## O caminho do dado, e onde o atraso mora
+
+Tirar o relatório do banco principal cria um sistema novo: um caminho que leva cada mudança do transacional até o analítico. O diagrama mostra esse caminho com CDC (*change data capture*, captura de mudanças: ler o log do banco e mandar cada mudança para outro sistema), o caminho mais comum em 2026. Repare nas três filas de espera, porque o atraso que o negócio enxerga é a soma delas.
+
+<StepDiagram
+  caption="O caminho de um update, do Postgres ao banco colunar: o log guarda a mudança, o slot retém o log até o conector confirmar, o conector lê e grava em lotes, e o merge em segundo plano junta as versões. O atraso do relatório é a soma de leitura do log, lote e merge."
+  steps={[
+    { title: 'O commit no transacional', text: 'A fatura 42 passa de pendente para paga. O Postgres grava a mudança no WAL. No banco colunar, a fatura 42 ainda existe só na versão antiga, pendente.' },
+    { title: 'O slot segura o log', text: 'Um slot de replicação marca até onde o conector de CDC já confirmou. O Postgres não apaga WAL que o slot não confirmou. O slot não atrasa nada; ele retém. Primeira espera: o conector lendo o log (quando ele para, o atraso cresce e o slot segura WAL até encher o disco do primário).' },
+    { title: 'O conector grava em lote', text: 'O conector junta as mudanças e grava um lote de tempos em tempos. Um update vira uma linha nova, com a versão mais recente. Segunda espera: o intervalo do lote. Agora existem duas versões da fatura 42, e a consulta precisa deduplicar na leitura.' },
+    { title: 'O merge junta as versões', text: 'Em segundo plano, o motor junta as partes e descarta a versão velha. Terceira espera: o merge não tem hora marcada. Só depois dele a contagem sem deduplicação fica certa.' },
+    { title: 'O relatório lê poucas colunas', text: 'A consulta lê só as colunas que usa, comprimidas, e pula blocos pelo índice esparso. O atraso total que o financeiro vê é leitura do log, mais lote, mais merge (ou o custo de deduplicar na leitura).' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Diagrama do caminho de uma mudança. À esquerda, em cima, o Postgres, onde a fatura 42 passa a paga. Abaixo dele, o slot de replicação, que recebe o WAL. No meio, o conector de CDC, que lê o slot. À direita, o banco colunar, que começa com uma parte antiga onde a fatura 42 está pendente. O conector grava uma parte nova com a fatura 42 paga, versão 2, e por um tempo as duas versões coexistem. Depois, o merge junta as duas numa parte unificada com a fatura 42 paga. Por fim, o relatório, embaixo à direita, lê três de quarenta colunas da parte unificada. Um texto à esquerda resume que o atraso é a soma de leitura do log, lote e merge.">
+    <defs>
+      <marker id="dg-arrow-olap" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box dg-box--solid" x="20" y="40" width="190" height="60" rx="6" />
+    <text class="dg-text dg-text--on" x="115" y="66" text-anchor="middle">Postgres</text>
+    <text class="dg-text dg-text--on" x="115" y="88" text-anchor="middle">fatura 42: paga</text>
+    <rect class="dg-box dg-box--ghost" x="490" y="20" width="210" height="250" rx="6" />
+    <text class="dg-text dg-text--soft" x="595" y="42" text-anchor="middle">banco colunar</text>
+    <g data-to="3">
+      <rect class="dg-box" x="515" y="60" width="160" height="50" rx="6" />
+      <text class="dg-text dg-text--soft" x="595" y="80" text-anchor="middle">parte antiga</text>
+      <text class="dg-text" x="595" y="100" text-anchor="middle">42: pendente, v1</text>
+    </g>
+    <g data-from="2">
+      <path class="dg-line" d="M115 100 L115 168" marker-end="url(#dg-arrow-olap)" />
+      <text class="dg-text dg-text--soft" x="125" y="140">WAL</text>
+      <rect class="dg-box" x="20" y="170" width="190" height="50" rx="6" />
+      <text class="dg-text" x="115" y="200" text-anchor="middle">slot de replicação</text>
+      <rect class="dg-box" x="270" y="170" width="160" height="50" rx="6" />
+      <text class="dg-text" x="350" y="200" text-anchor="middle">conector CDC</text>
+      <path class="dg-line" d="M210 195 L268 195" marker-end="url(#dg-arrow-olap)" />
+      <text class="dg-text dg-text--soft" x="115" y="245" text-anchor="middle">espera 1: a leitura do log</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <rect class="dg-box" x="515" y="130" width="160" height="50" rx="6" />
+      <text class="dg-text dg-text--soft" x="595" y="150" text-anchor="middle">parte nova</text>
+      <text class="dg-text" x="595" y="170" text-anchor="middle">42: paga, v2</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M430 190 L512 140" marker-end="url(#dg-arrow-olap)" />
+      <text class="dg-text dg-text--soft" x="350" y="245" text-anchor="middle">espera 2: o lote</text>
+    </g>
+    <g data-from="4">
+      <rect class="dg-box dg-box--solid" x="515" y="95" width="160" height="50" rx="6" />
+      <text class="dg-text dg-text--on" x="595" y="115" text-anchor="middle">parte unificada</text>
+      <text class="dg-text dg-text--on" x="595" y="135" text-anchor="middle">42: paga</text>
+      <text class="dg-text dg-text--soft" x="595" y="215" text-anchor="middle">espera 3: o merge</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line" d="M595 270 L595 318" marker-end="url(#dg-arrow-olap)" />
+      <rect class="dg-box dg-box--solid" x="490" y="320" width="210" height="60" rx="6" />
+      <text class="dg-text dg-text--on" x="595" y="346" text-anchor="middle">relatório</text>
+      <text class="dg-text dg-text--on" x="595" y="368" text-anchor="middle">lê 3 de 40 colunas</text>
+      <text class="dg-text" x="20" y="320">atraso = leitura + lote + merge</text>
+      <text class="dg-text dg-text--soft" x="20" y="345">ou o custo de deduplicar na leitura</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+A peça mais perigosa do caminho é o slot, porque é a única que pode derrubar o transacional. O [artigo de Outbox e CDC](/blog/outbox-e-cdc/) trata o slot de replicação em detalhe: sem limite configurado (`max_slot_wal_keep_size` é ilimitado por padrão), um conector parado faz o Postgres guardar WAL até o disco acabar; com limite, o banco sobrevive e o slot se perde. Um pipeline analítico é exatamente o tipo de consumidor que alguém desliga numa sexta-feira e esquece. O alarme do WAL retido por slot vale tanto para o relatório quanto para a outbox.
+
+### Os jeitos de levar o dado, e o atraso de cada um
+
+| Caminho | Como funciona | Atraso típico | O que cobra |
+|---|---|---|---|
+| **Exportação periódica** | Um job copia tabelas inteiras (ou o que mudou desde a última data) para arquivos Parquet (formato de arquivo colunar aberto) ou para o destino | Horas (o intervalo do job) | Leitura pesada no banco na hora do job; dificuldade de pegar deletes; tabelas grandes levam muito tempo |
+| **ELT em lote** (extrair e carregar, transformar depois, no destino) | Ferramenta copia periodicamente e a transformação roda em SQL no destino | Dezenas de minutos a horas | Mais um serviço com ciclo de release próprio; custo por volume |
+| **CDC** | Conector lê o WAL por um slot e aplica as mudanças no destino | Segundos a minutos | O slot no primário, o esquema que muda na origem, as duplicatas na entrega |
+| **Integração gerenciada ("zero-ETL")** | O próprio provedor faz o CDC até o destino dele | Segundos a minutos | Fica preso ao destino do provedor; regras e limites da integração |
+
+O nome "zero-ETL" da AWS merece uma leitura atenta, porque o "zero" se refere ao trabalho de montar o pipeline, não à existência dele. Para um RDS for PostgreSQL como o do exemplo, a [página de regiões e motores](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.RDS_Fea_Regions_DB-eng.Feature.ZeroETL.html) lista a integração com o Redshift a partir das versões 15.11, 16.7 e 17.3 (a página de limitações cita versões um pouco anteriores; vale a mais restritiva), sem o 18 nem o 19. Na [lista de limitações](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/zero-etl.reqs-lims.html), cinco mordem: a origem não pode ser uma réplica de leitura nem um cluster Multi-AZ; operações de particionamento declarativo na origem deixam as tabelas afetadas em estado de falha; um `ALTER TABLE` pode disparar a ressincronização da tabela, que fica indisponível no Redshift enquanto isso, e a carga inicial ou uma ressincronização leva "20 a 25 minutos ou mais"; upgrade de versão principal do Postgres exige apagar a integração e recriá-la depois; e a AWS recomenda deixar `max_slot_wal_keep_size` ilimitado, porque um slot invalidado obriga a recriar a integração. Esse último ponto é o trade-off do [artigo de CDC](/blog/outbox-e-cdc/) decidido por você: a integração fica protegida, e o risco de disco cheio no primário fica com o seu alarme. É um bom produto para quem já está no Redshift; não é ausência de pipeline.
+
+O ponto de decisão desta seção é um número que quase nunca está escrito: **quanto atraso cada relatório aceita.** O fechamento do dia 1º aceita horas. O painel de inadimplência que o time de cobrança olha à tarde aceita minutos. A tela de "minhas faturas" do cliente não aceita nenhum, e por isso não é relatório: continua no transacional, com índice. Separar esses três antes de escolher a ferramenta costuma reduzir pela metade o tamanho do projeto.
+
+E o contrato. [Cortar o banco compartilhado](/blog/cortar-o-banco-compartilhado/) defende que o `JOIN` analítico entre domínios mude para um banco analítico alimentado por CDC, com cada dono publicando as próprias tabelas com colunas, significado e atraso declarados; este artigo é o outro lado da mesma decisão. Copiar o esquema interno inteiro para um warehouse só muda o lugar onde os times ficam presos ao mesmo esquema.
+
+## A escada de destinos
+
+Do mais curto ao mais longo. "Curto" aqui quer dizer menos sistemas novos para operar e menos distância entre o dado e quem o lê; a ordem não é de qualidade. Cada degrau diz o que compra, o que cobra e quando evitar.
+
+### Degrau 0: consertar a consulta e o horário
+
+Antes de mover qualquer byte: o fechamento de 40 minutos precisa ler 24 meses brutos todo dia 1º? Quase sempre não. Uma tabela de resumo mensal, alimentada no fim de cada mês (ou incrementalmente, a cada dia), transforma a consulta de 40 minutos em uma de segundos. Isso vale se o negócio tem uma regra de fechamento (estorno tardio entra no mês seguinte); se o estorno pode mexer num mês antigo, recalcule os últimos meses em aberto, não só o corrente. O [artigo de índices](/blog/indices-e-o-plano-de-execucao/) cobre o lado de ler o plano; aqui o ponto é outro: **muita "analítica" é a mesma agregação refeita do zero todo dia.** O caso Canva, mais abaixo, é parente disso: ganhou ao trocar processamento registro a registro por SQL sobre o conjunto.
+
+### Degrau 1: uma réplica dedicada aos relatórios
+
+Uma réplica separada da réplica de alta disponibilidade, configurada para consultas longas: sem `hot_standby_feedback` e com atraso máximo alto. A [documentação](https://www.postgresql.org/docs/current/hot-standby.html) prevê esse uso: uma réplica destinada a consultas de apoio à decisão pode aceitar esperas de muitas horas, ou até `-1`, esperar para sempre. O preço é que, enquanto um relatório longo segura a aplicação do WAL, a réplica fica para trás; durante o fechamento, ela pode estar horas atrasada. Para o fechamento do dia 1º, tudo bem. Para o painel da tarde, talvez não.
+
+**Compra:** zero sistemas novos, o mesmo SQL, o mesmo esquema. **Cobra:** o mesmo formato de linha (a consulta continua lendo as 40 colunas), uma instância do tamanho do primário, o esquema interno exposto ao BI e um banco somente leitura: nada de índice ou tabela de resumo próprios (a tabela do degrau 0 tem de ser criada no primário). Se o BI precisa de índices e resumos seus, a variante é uma réplica lógica (um Postgres à parte que assina as tabelas por replicação lógica), que não depende do feedback, mas não leva mudanças de esquema nem sequências (veja [Cortar o banco compartilhado](/blog/cortar-o-banco-compartilhado/)). **Evite** como solução permanente quando vários times passam a ler as tabelas internas (vira o banco compartilhado de novo), e nunca reaproveite a réplica de alta disponibilidade para isso.
+
+### Degrau 2: um motor colunar dentro do Postgres
+
+Há extensões que colocam um motor colunar dentro do próprio Postgres, e o estado delas mudou muito em 2026:
+
+- **pg_duckdb**, a extensão oficial do DuckDB: com `duckdb.force_execution` ligado, consultas `SELECT` existentes rodam no motor do DuckDB sem mudar o SQL, e ela lê arquivos no armazenamento de objetos, segundo o [README](https://github.com/duckdb/pg_duckdb). A linha 1.2, com o DuckDB 2.0 por baixo, saiu entre novembro e dezembro de 2026; a [1.2.0](https://github.com/duckdb/pg_duckdb/releases), que trouxe o Postgres 19, foi marcada pelos próprios mantenedores como experimental, com problemas sérios relatados, e as notas da 1.2.3, de 14 de dezembro, já não trazem esse aviso, só correções (de memória, de cancelamento e do `EXPLAIN`). O ganho real é a execução vetorizada; o dado continua guardado em linha, então a economia de bytes lidos não vem.
+- **pg_mooncake**: mantém um espelho colunar das tabelas em Iceberg (uma camada de tabela sobre arquivos Parquet), alimentado por um serviço próprio de ingestão, com as mudanças visíveis cerca de meio segundo depois. A Mooncake Labs foi [comprada pela Databricks](https://www.databricks.com/blog/mooncake-labs-joins-databricks-accelerate-vision-lakebase) em outubro de 2025; a 0.3.0, primeira com o desenho novo, aparece nos [commits de 29 de novembro de 2026](https://github.com/Mooncake-Labs/pg_mooncake/commits/main), mas a página do projeto não mostra uma release publicada, e o README ainda lista só o Postgres 14 a 18.
+- **Hydra Columnar**: o [repositório](https://github.com/hydradatabase/columnar) não está arquivado, mas o último release é de abril de 2024 e o último código, de fevereiro de 2025, e o README desaconselha o uso com updates grandes frequentes. Para projeto novo, eu não começaria por ele.
+
+Há uma restrição prática que decide mais que qualquer benchmark: nenhuma dessas extensões aparece na [lista de extensões do RDS for PostgreSQL](https://docs.aws.amazon.com/AmazonRDS/latest/PostgreSQLReleaseNotes/postgresql-extensions.html), que já lista o Postgres 19 em prévia. Elas servem para quem opera o próprio Postgres ou usa um provedor que as ofereça, e o custo fica na mesma ordem da réplica do degrau anterior. E servem melhor **numa réplica**, não no primário: o motor colunar deixa a consulta mais rápida, mas uma consulta de 5 minutos no primário continua sendo uma transação de 5 minutos segurando a faxina.
+
+**Compra:** consultas analíticas bem mais rápidas sem pipeline novo. **Cobra:** extensão jovem no banco mais crítico da empresa e atualização de versão do Postgres amarrada à da extensão. **Evite** no primário, em serviço gerenciado que não as oferece e sem um teste de atualização do Postgres que inclua a extensão.
+
+### Degrau 3: DuckDB fora do banco
+
+O DuckDB é um banco colunar que roda dentro do processo, como o SQLite: uma biblioteca, sem servidor. Lê Parquet do S3, lê o Postgres por conexão (na 2.0, com um [otimizador que empurra a consulta para o servidor remoto](https://duckdb.org/2026/10/21/announcing-duckdb-200) em vez de puxar a tabela pela rede) e guarda num arquivo próprio. O caminho mais simples de analítica separada que existe em 2026 é um job noturno que exporta as tabelas do relatório para Parquet e um DuckDB que as consulta. Para 400 GB de dado em linha que viram algumas dezenas de GB em colunar comprimido, uma única máquina com memória generosa costuma responder agregados de uma tabela só em segundos a poucos minutos; com junções entre faturas, pagamentos e estornos, meça antes de prometer.
+
+Três cuidados. Um processo [escreve por arquivo](https://duckdb.org/docs/2.0/connect/concurrency.html) (vários processos só leem; escrever de vários exige o protocolo cliente-servidor da 2.0 ou o DuckLake, um formato de tabelas sobre arquivos Parquet que guarda os metadados num banco, aqui o Postgres), o que serve para um job de carga e muitos leitores, mas não para vários pipelines escrevendo ao mesmo tempo. A [versão 2.0](https://duckdb.org/2026/10/21/announcing-duckdb-200), de outubro de 2026, abre e grava os arquivos antigos, e as versões anteriores continuam lendo o que já existia. O que elas não leem é arquivo criado pela 2.0. Se o job recria o arquivo toda noite, a partir da atualização ele passa a gerar arquivos novos: atualize todos os leitores antes do escritor. O próprio anúncio recomenda testar num sistema-sombra antes. E a 2.0 trouxe um protocolo cliente-servidor (o Quack), mas o servidor escuta só na própria máquina por padrão; expor para a rede é decisão de segurança, não de configuração.
+
+A [MotherDuck](https://motherduck.com/product/pricing/) vende o DuckDB como serviço: plano Lite gratuito com 10 GB e 10 horas de computação por mês, plano Business a US$ 250 por mês mais uso (instância Standard a US$ 2,40 por hora ligada: 250 + 2,40 × 220 h + armazenamento ≈ US$ 780 por mês na carga da seção de custos; consultas pequenas no modo Pulse, cobrado por consulta, saem bem mais baratas).
+
+**Compra:** o menor número de peças possível para analítica separada. **Cobra:** um escritor por arquivo e um atraso que é o intervalo da exportação. **Evite** quando vários processos precisam escrever, quando o atraso aceito é de segundos ou quando dezenas de pessoas consultam ao mesmo tempo pelo mesmo servidor.
+
+### Degrau 4: ClickHouse
+
+Um servidor colunar de código aberto (licença Apache 2.0), feito para ingestão contínua e consultas de agregação em escala de bilhões de linhas. É o degrau certo quando o dado chega o tempo todo (eventos, logs, medições, cliques), quando muita gente consulta ao mesmo tempo, ou quando o produto mostra analítica ao cliente final (o painel de uso dentro do próprio SaaS). O artigo da [fatura de observabilidade](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/) mostrou o ClickHouse como saída de quem armazena telemetria em casa; o mecanismo é o mesmo aqui.
+
+Pode ser operado por você (cluster, réplicas, o serviço de coordenação entre elas, ZooKeeper ou ClickHouse Keeper, e backups) ou comprado como [ClickHouse Cloud](https://clickhouse.com/pricing), cobrado por unidade de computação (8 GiB e 2 vCPUs) por hora e por TB guardado. A empresa [comprou a PeerDB em julho de 2024](https://clickhouse.com/blog/clickhouse-welcomes-peerdb-adding-the-fastest-postgres-cdc-to-the-fastest-olap-database) e vende o CDC de Postgres como [ClickPipes](https://clickhouse.com/docs/products/cloud/reference/billing/clickpipes/clickpipes-for-cdc), com preço por GB replicado e por hora de computação.
+
+Sobre benchmark: o [ClickBench](https://github.com/ClickHouse/ClickBench), o placar mais citado, é mantido pelo time do ClickHouse, usa uma tabela só, com cerca de 100 milhões de linhas, e não tem junções. Serve para comparar varredura e agregação; não diz nada sobre a consulta do seu fechamento, que cruza faturas, pagamentos e estornos.
+
+**Compra:** ingestão contínua com consultas em segundos sobre bilhões de linhas, e concorrência de leitura. **Cobra:** tudo que a seção do colunar listou (update caro, duplicata até o merge, junção que pede desnormalização) e, se operado em casa, um sistema distribuído a mais com plantão. **Evite** para tabelas com muitos updates sem remodelar como eventos e para relatórios que vivem de junções grandes entre tabelas normalizadas.
+
+### Degrau 5: o data warehouse
+
+BigQuery, Snowflake e Redshift são bancos colunares gerenciados, com armazenamento separado da computação, feitos para um papel diferente do ClickHouse: ser o lugar onde dados de muitas fontes (o Postgres, o CRM, a ferramenta de pagamentos, as planilhas do financeiro) se encontram, com governança, controle de acesso por coluna e uma camada de transformação em SQL por cima. O caso de uso não é "consultar mais rápido"; é "muitos times fazendo perguntas que cruzam muitas fontes".
+
+O que mais diferencia os três, para quem decide, é **o que cada um cobra**:
+
+- **BigQuery sob demanda** [cobra por bytes processados](https://cloud.google.com/bigquery/pricing) nas colunas que a consulta lê: US$ 6,25 por TiB, com 1 TiB grátis por mês. `LIMIT` não reduz a conta; partição e agrupamento por data reduzem. Também vende capacidade reservada, cobrada por slot-hora (um slot é uma fatia de computação do BigQuery).
+- **Snowflake** cobra créditos enquanto o *warehouse* dele (o grupo de computação) está ligado: um X-Small consome 1 crédito por hora, e o crédito da edição Standard sai a [US$ 2](https://www.snowflake.com/pricing/pricing-guide/) na AWS US East, cobrado por segundo com mínimo de um minuto. Suspensão automática é a primeira configuração.
+- **Redshift Serverless** cobra [US$ 0,375 por RPU-hora](https://aws.amazon.com/redshift/pricing/) (unidade de processamento do Redshift, mínimo de 4), por segundo com mínimo de 60 segundos. O zero-ETL não tem taxa própria: paga-se o armazenamento, a computação e o tráfego entre zonas que ele gera.
+
+**Compra:** um lugar para todos os dados e todos os times, com transformação versionada. **Cobra:** o pipeline de cada fonte, uma ferramenta de transformação com ciclo de release próprio (o caso Canva conta esse preço) e um modelo de cobrança que pune consulta mal escrita. **Evite** como primeiro passo de um time pequeno com uma fonte só, e evite o modelo sob demanda sem limite de bytes por consulta.
+
+### Degrau 6: formatos abertos no armazenamento de objetos
+
+Parquet é o formato de arquivo colunar aberto; Iceberg (e seus vizinhos Delta e Hudi) é uma camada de tabela por cima de arquivos Parquet, que acrescenta transações, versões e evolução de esquema. Com os arquivos no S3 e um motor de consulta à parte (Athena, Trino, Spark, DuckDB, o próprio Snowflake ou BigQuery lendo tabelas externas), o dado deixa de pertencer a um fornecedor: troca-se o motor sem copiar o dado. O [Athena](https://aws.amazon.com/athena/pricing/) cobra US$ 5 por TB escaneado, e escaneado aqui é o byte guardado, já comprimido e só das colunas lidas.
+
+Esse é o desenho de quem tem volume e variedade grandes o bastante para que o armazenamento barato e a liberdade de motor paguem a operação de muitas peças. O caso Notion, abaixo, é o exemplo. Para um time de cinco pessoas com 400 GB, é o degrau mais barato no papel e o mais caro em gente. **Evite** enquanto ninguém do time souber operar compactação, versões e o catálogo das tabelas.
+
+## Três casos reais
+
+Três relatos de quem passou por isso, entre 2024 e 2026. Para cada um, o limite que quebrou, as alternativas descartadas, o preço aceito, como provaram antes de virar a chave, o que mudou depois e o que um time enxuto tira dali.
+
+### Canva: contagem de uso para pagar criadores (2024)
+
+O [post de abril de 2024](https://www.canva.dev/blog/engineering/scaling-to-count-billions/) conta o sistema que conta quantas vezes cada template, imagem ou vídeo de criadores é usado, base do pagamento deles. O limite: bilhões de eventos por mês, uso dobrando a cada 18 meses, o tamanho da instância do RDS MySQL dobrando a cada 8 a 10 meses, toda vez que faltava armazenamento, quase 500 GB de espaço livre (metade do que sobrava) consumidos em seis meses, e uma deduplicação que varria registro por registro, com ida e volta ao banco a cada um. Os incidentes chegavam a um ou mais por mês no pior período. A alternativa descartada foi mover tudo para o DynamoDB, que já recebia os eventos brutos: o processamento continuaria limitado pelas idas e voltas.
+
+A saída foi ELT: replicar os dados para o Snowflake e reescrever deduplicação e agregação como transformações em SQL com o DBT (ferramenta que roda transformações em SQL dentro do warehouse), descarregando o resultado de volta nos bancos dos serviços. O preço aceito: um serviço de transformação com ciclo de release próprio, que restringe mudanças de esquema, e uma descarga de volta ao RDS difícil de ajustar sem estrangulá-lo. O post não descreve como validaram nem o que veio depois. O resultado: agregação de bilhões de registros em minutos, pipeline de mais de um dia para menos de uma hora, metade do dado guardado a menos e incidentes a cada poucos meses. **Tradução:** a vitória não foi o Snowflake; foi trocar processamento linha a linha por SQL sobre o conjunto. Um time com cem vezes menos eventos faz a mesma troca num job SQL na réplica ou num DuckDB.
+
+### Notion: o data lake (2024)
+
+O [relato de julho de 2024](https://www.notion.com/blog/building-and-scaling-notions-data-lake) é o melhor contraexemplo de "warehouse resolve tudo".
+
+**O limite.** A tabela de blocos passou de 20 bilhões de linhas, no começo de 2021, para mais de 200 bilhões, crescendo dez vezes em três anos. A ingestão no Snowflake, por 480 conectores (um por fatia do banco, o fatiamento contado em [Sharding, parte 1](/blog/sharding-parte-1-fatiar-o-seu-banco/)), era lenta e cara porque, nas palavras do post, 90% das gravações do Notion são updates, e warehouses são otimizados para inserção. A travessia da árvore de permissões simplesmente estourava o tempo no Snowflake.
+
+**O que descartaram, em 2022.** Iceberg (não otimizado para muitos updates e sem consumidor nativo do Debezium), Delta Lake (a integração com Debezium não era aberta) e cópias completas periódicas (mais de 10 horas e cerca do dobro do custo).
+
+**O preço aceito.** Uma pilha de cinco peças: Debezium (o conector que lê o WAL do Postgres, tratado no [artigo de CDC](/blog/outbox-e-cdc/)), Kafka (a fila de eventos), Hudi (um formato de tabela sobre S3 feito para atualização), Spark (o motor de processamento em lote) e S3, com muito ajuste. Frescor de minutos a umas duas horas para a tabela grande, e uma arquitetura híbrida, mantendo o Snowflake para o que é inserção e dado já tratado.
+
+**Como provaram.** Protótipos e comparações, migração incremental dos conjuntos grandes e um processo de semeadura (exportação do RDS para o S3, depois reprodução do Kafka a partir do mesmo instante) que termina em até 24 horas.
+
+**O que mudou depois.** Economia líquida de mais de US$ 1 milhão em 2022, segundo o post pela migração de alguns conjuntos grandes, e ingestão de mais de um dia para minutos ou poucas horas. O Iceberg também mudou desde 2022: uma integração da AWS em prévia, do Aurora PostgreSQL para o S3 Tables, já grava updates e deletes em tabelas Iceberg v2, com arquivos de exclusão que nem todo motor lê. Na minha leitura, isso mostra que o formato passou a suportar o padrão, não que aguente 90% de updates em 200 bilhões de linhas.
+
+**Tradução.** Meça a fração de updates antes de escolher o destino. Quem tem 2 bilhões de linhas, e não 200 bilhões, não monta cinco peças; usa CDC gerenciado para um warehouse e guarda a lição.
+
+### Langfuse: do Postgres ao ClickHouse, e a correção dois anos depois (2024 e 2026)
+
+O Langfuse é uma ferramenta aberta de observabilidade de aplicações com modelos de linguagem, e o caso dele tem as duas metades que quase nunca aparecem juntas.
+
+**O limite.** No [post da versão 3](https://langfuse.com/blog/2024-12-langfuse-v3-infrastructure-evolution), de dezembro de 2024: no verão de 2023, picos de até 50 segundos na API de ingestão, 7 segundos na leitura de prompts durante ingestão alta, IOPS e CPU do Postgres esgotados com perda de eventos, e painéis lentos varrendo milhões de linhas com textos grandes.
+
+**O que descartaram.** Mais contêineres (os picos chegavam mais rápido que o autoscaling), Kafka (o post admite que podia servir melhor, mas Redis é fácil de auto-hospedar e mantinha menos peças) e ler o estado atual no ClickHouse antes de cada update (a configuração de consistência necessária era, nas palavras deles, "proibitivamente cara"). O `FINAL` entrou numa mistura de técnicas de deduplicação e, segundo o post, ajudou, mas trouxe outras surpresas, como mais recursos gastos em cada consulta.
+
+**O preço aceito.** Updates viraram inserções num `ReplacingMergeTree`, com muitas duplicatas nos primeiros minutos e horas, junções evitadas e quatro componentes a mais.
+
+**Como provaram.** Escrita dupla nos dois bancos e leituras lado a lado, com metas de p99 de 1 segundo para consultas da última semana. A leitura de prompts caiu de 7 segundos para 100 ms no p99 (o post fala em p95 num trecho e p99 em outro para o mesmo número de partida).
+
+**O que mudou depois.** Na [revisão de março de 2026](https://langfuse.com/blog/2026-03-10-simplify-langfuse-for-scale): o update via `ReplacingMergeTree` ficou caro na leitura conforme a escala cresceu, deduplicar exigia varrer bilhões de registros, clientes grandes só conseguiam ver poucos dias nos painéis, e o dado processado cresceu 19 vezes enquanto os nós cresceram 15. A correção foi mudar o modelo, não o motor: observações imutáveis numa tabela larga e desnormalizada, sem junções, com update leve só nas partes em que o volume de updates é administrável (o post cita marcações e publicação).
+
+**Tradução.** A migração para colunar funcionou, e mesmo assim o modelo de dados herdado do transacional (entidades que mudam) cobrou a conta dois anos depois. Antes de migrar, modele o que vai para o colunar como eventos que só se acrescentam.
+
+O padrão dos três: nenhum saiu do transacional por "volume" em abstrato. Saíram porque o processamento analítico estava ferindo o sistema que escreve (Canva, Langfuse) ou porque o destino anterior não aguentava a forma das mudanças (Notion). E dois dos três pagaram caro exatamente no update.
+
+## Como falha em produção
+
+**A réplica com feedback que incha o primário.** O relatório passa a terminar, e o primário passa a crescer. Sinal: tabelas quentes do primário crescendo em bytes sem crescer em linhas vivas, e `backend_xmin` antigo em `pg_stat_replication` (ou `xmin` antigo em `pg_replication_slots`, se a réplica usa slot).
+
+**O slot abandonado que enche o disco.** O pipeline é desligado e o slot fica; o alarme de WAL retido do [artigo de CDC](/blog/outbox-e-cdc/) é a defesa.
+
+**A mudança de esquema que quebra o caminho.** Uma migração renomeia uma coluna ou muda um tipo, o conector para ou a tabela entra em ressincronização, e o painel congela no valor de ontem sem erro visível. Sinal: idade do dado mais recente no destino. Meça isso como métrica, por tabela, com alarme no atraso aceito.
+
+**A contagem duplicada.** O relatório soma faturas antes do merge e conta a mesma fatura duas vezes, num erro de poucos por cento que ninguém percebe. A defesa é deduplicar na leitura nas janelas recentes, ou modelar como eventos imutáveis.
+
+**Dois números para a mesma pergunta.** O painel do financeiro diz uma receita, a tela do produto diz outra, e as duas estão "certas": uma conta estornos pela data do estorno, a outra pela data da fatura; uma está atrasada 40 minutos, a outra não. Esse é o modo de falha mais caro, porque corrói a confiança em todos os números. A defesa é o contrato: cada métrica com definição escrita, dono e atraso declarado.
+
+**A conta sob demanda que explode.** Alguém publica um painel que atualiza a cada minuto com uma consulta sem filtro de data sobre a tabela inteira. No BigQuery sob demanda, cada atualização paga a tabela toda. Sinal: bytes processados por consulta e por usuário. A defesa: tabelas particionadas exigindo filtro de partição e limite de bytes por consulta.
+
+**A atualização do DuckDB que deixa leitores cegos.** O job de carga atualiza para a 2.0 e passa a recriar o arquivo todo dia, agora no formato novo; o painel que ainda usa a 1.x deixa de abrir o arquivo. A defesa: atualizar todos os leitores antes do escritor.
+
+## Do tamanho do seu problema
+
+A mesma carga hipotética para seis opções, uma para cada forma de cobrança, para comparar ordem de grandeza. As premissas, que você deve trocar pelas suas:
+
+- O transacional é o `db.r7g.xlarge` do começo. As tabelas que os relatórios leem somam uns **300 GB lógicos** (não comprimidos) e, em formato colunar comprimido, suponha **60 GB** (compressão de 5 vezes; meça a sua, varia muito com o dado).
+- Cerca de **2.000 consultas por dia** de painéis e analistas. Com partição por data e só as colunas necessárias, cada uma lê em média 0,5 GB lógico: uns **30 TB lógicos por mês** (cerca de 6 TB comprimidos).
+- **50 GB por mês** de mudanças a replicar; computação ligada **220 horas por mês** (10 horas por dia útil) onde a cobrança é por tempo ligado; o ClickHouse com CDC entra com 730 horas porque a replicação contínua mantém o serviço e o conector acordados o mês todo.
+
+Preços de lista em dólar, sob demanda, us-east-1 (BigQuery em multi-região US; o Athena publica US$ 5/TB sem indicar região), lidos em dezembro de 2026, com os links nas seções acima; os do RDS pela Price List API da AWS, publicação de dezembro de 2026. O pipeline só entra quando tem preço publicado. Siglas da tabela: TiB (tebibyte, 2^40 bytes, uns 10% a mais que o TB), gp3 (o tipo de disco SSD padrão da AWS) e Single-AZ (uma só zona de disponibilidade, sem réplica de alta disponibilidade).
+
+| Opção | A variável que manda | Conta | Custo mensal |
+|---|---|---|---|
+| Réplica dedicada `db.r7g.xlarge` Single-AZ | Instância-hora e disco | 0,478 × 730 h + 500 GB gp3 × 0,115 | **~US$ 406** |
+| Parquet no S3 + Athena | Bytes comprimidos lidos | ~6 TB × US$ 5 + ~60 GB guardados | **~US$ 32**, sem o job que escreve os arquivos |
+| ClickHouse Cloud Basic, 1 unidade, com ClickPipes | Unidade-hora ligada | 0,21811 × 730 h + 0,06 TB × 25,30 + CDC (0,10 × 730 h + 50 GB × 0,20) | **~US$ 244** (+US$ 30 de carga inicial) |
+| Snowflake Standard, X-Small | Horas ligadas | 220 h × 1 crédito × 2 + 0,06 TB × 23 | **~US$ 441**, sem a replicação até lá |
+| Redshift Serverless, 8 RPU, zero-ETL | RPU-hora | 8 × 0,375 × 220 h + 60 GB × 0,024 | **~US$ 661**, mais tráfego entre zonas; exige versão suportada do RDS |
+| BigQuery sob demanda | Bytes lógicos lidos | Particionado: (27,3 TiB − 1) × 6,25 + ~6. Sem partição (5 GB por consulta): (272,9 TiB − 1) × 6,25 + ~6 | **~US$ 170** particionado; **~US$ 1.705** sem partição |
+
+A linha do ClickHouse Basic tem uma réplica só; com duas réplicas no plano Scale, a mesma carga sai por uns US$ 593. Três leituras dessa tabela, que valem mais que o ranking.
+
+**Na faixa de centenas de GB, o motor custa centenas de dólares, e o pipeline e as pessoas custam mais.** Entre as opções bem configuradas, a diferença é de algumas centenas de dólares por mês, pouco perto do custo de quem monta e opera o pipeline. O que pesa é quantas peças novas entram e quem as opera. Parquet no S3 com Athena é o mais barato na fatura e o que mais depende de gente; o ClickHouse Cloud com ClickPipes é um dos poucos com pipeline de preço publicado; o zero-ETL não tem taxa, mas amarra o destino.
+
+**Cada modelo de cobrança pune um erro diferente.** No BigQuery sob demanda, bytes lidos: a mesma carga custa dez vezes mais sem partição. No Snowflake e no Redshift Serverless, horas ligadas: um painel que atualiza a cada minuto mantém a computação ligada o dia inteiro. No ClickHouse Cloud, unidades e réplicas ligadas. No Athena, bytes comprimidos lidos. Escolher o fornecedor é escolher qual erro do seu time vai sair caro.
+
+**A conta muda de forma com a escala.** No BigQuery, 100 slots da edição Standard ligados o mês inteiro custam 0,04 × 100 × 730 = US$ 2.920; o sob demanda só passa disso acima de uns 467 TiB lidos por mês. É o tipo de virada que vale recalcular quando a fatura passar de alguns milhares de dólares, não antes.
+
+A opção mais simples que resolve, para a plataforma de cobrança do começo: degrau 0 (tabela de resumo mensal) mais uma réplica dedicada sem feedback para o fechamento, ou, se o time quer parar de ler as tabelas internas, um DuckDB consumindo uma exportação noturna em Parquet. A opção de escala: um warehouse alimentado por CDC, com tabelas publicadas por contrato (as faturas mudam de status, então é tabela com update); o ClickHouse entra para os eventos de cobrança, que só crescem, e para as faturas só depois de remodeladas como eventos.
+
+**Os sinais de troca, com número** (limiares meus, para calibrar com os seus dados):
+
+- **Do transacional para a réplica dedicada:** transação de leitura acima de 10 a 15 minutos no primário todo dia, ou qualquer `hot_standby_feedback` ligado na réplica de alta disponibilidade por causa de relatório.
+- **Da réplica para um colunar:** consultas analíticas acima de um minuto lendo mais dado do que cabe na memória da réplica, ou um atraso aceito menor que o atraso que a réplica acumula durante os relatórios.
+- **Do DuckDB para um servidor (ClickHouse, warehouse):** mais de um processo precisando escrever, atraso aceito de segundos ou dezenas de pessoas consultando ao mesmo tempo.
+- **Do ClickHouse para um modelo de eventos (ou para um lago com atualização):** fração de linhas atualizadas por dia, nas tabelas replicadas, acima de uns 10% (número meu, de partida; o único dado publicado perto disso é o do update leve do ClickHouse, pensado para até ~10% da tabela por comando, que é outra medida), ou consultas recentes gastando mais em deduplicar do que em agregar.
+- **Do ClickHouse ou do DuckDB para o warehouse:** a terceira fonte de dados que precisa ser cruzada com o transacional, ou o segundo time que precisa de controle de acesso por coluna.
+
+## Como decidir (visão staff)
+
+O sênior sabe que o colunar varre mais rápido. O staff decide quantos sistemas a empresa vai operar por causa de um relatório, e escreve o porquê.
+
+**Escreva o atraso aceito de cada relatório antes de escolher a ferramenta.** Três colunas numa planilha: relatório, atraso aceito, dono. "Fechamento: 24 horas, financeiro. Inadimplência: 15 minutos, cobrança. Minhas faturas: zero, produto." O que tiver zero não é analítica e fica no transacional. O que tiver horas cabe numa exportação. Só o que tiver minutos ou segundos justifica CDC.
+
+**Meça a forma da mudança, não só o volume.** A razão entre updates e inserts das tabelas que vão sair diz se o destino colunar vai sofrer. Com muitos updates, há três saídas, e todas cobram: remodelar como eventos que só se acrescentam (Langfuse em 2026), escolher um destino que faça atualização bem (Notion com Hudi) ou levar só fotos periódicas da tabela.
+
+**Trate o pipeline como sistema de produção.** Ele tem dono, alarme de atraso por tabela, alarme de WAL retido no slot e um plano para mudança de esquema. Mudança de esquema na origem é a falha mais comum; a defesa é publicar tabelas com contrato, como em [Cortar o banco compartilhado](/blog/cortar-o-banco-compartilhado/), e não replicar o esquema interno. Lembre também que o pipeline copia dado pessoal: o pedido de exclusão de um cliente, pela LGPD, precisa chegar ao destino, e isso é difícil em tabelas de eventos que só se acrescentam.
+
+**Prove antes de apostar.** Escolha as cinco consultas que mais doem, rode-as sobre uma cópia do dado no destino candidato e meça tempo e custo com o modelo de cobrança real (bytes lidos, horas ligadas, unidades). Depois rode os dois caminhos em paralelo por um ciclo de fechamento inteiro e compare os números linha a linha, como o Langfuse fez com escrita dupla e leitura lado a lado. Benchmark público não substitui esse teste.
+
+**Escolha o degrau mais curto que resolve e escreva o sinal do próximo.** A tentação, depois do incidente, é pular para o destino da empresa que você admira. A escada de [A bazuca e o carro básico](/blog/a-bazuca-e-o-carro-basico/) vale aqui: o primeiro destino é o que resolve com menos peças novas, e o documento de decisão traz o número que manda subir de degrau.
+
+Voltando à plataforma de cobrança: o problema nunca foi "o Postgres não aguenta analítica". Foi um relatório de 40 minutos refazendo 24 meses todo dia 1º, numa réplica configurada para outra coisa. Uma tabela de resumo mensal e uma réplica dedicada sem feedback resolvem o incidente nesta semana. A conversa sobre Snowflake ou ClickHouse fica para quando o segundo time pedir os mesmos dados com outra definição de receita, e aí a decisão certa começa pelo contrato, não pelo motor.
+
+## Para aprofundar
+
+- [Building and scaling Notion's data lake](https://www.notion.com/blog/building-and-scaling-notions-data-lake), Notion, 2024: o contraexemplo de warehouse com 90% de updates, com as alternativas descartadas.
+- [Langfuse v3 infrastructure evolution](https://langfuse.com/blog/2024-12-langfuse-v3-infrastructure-evolution), 2024, e [Simplify Langfuse for scale](https://langfuse.com/blog/2026-03-10-simplify-langfuse-for-scale), 2026: a migração para o ClickHouse e a correção do modelo dois anos depois.
+- [Scaling to Count Billions](https://www.canva.dev/blog/engineering/scaling-to-count-billions/), Canva, 2024: ELT trocando processamento linha a linha por SQL sobre o conjunto.
+- PostgreSQL: [Hot Standby](https://www.postgresql.org/docs/current/hot-standby.html) (conflitos, feedback e réplica para consultas longas).
+- ClickHouse: [índice esparso](https://clickhouse.com/docs/guides/best-practices/sparse-primary-indexes), [mutations](https://clickhouse.com/docs/guides/developer/mutations) e [update leve](https://clickhouse.com/docs/sql-reference/statements/update).
+- DuckDB: [anúncio da 2.0](https://duckdb.org/2026/10/21/announcing-duckdb-200) e [concorrência](https://duckdb.org/docs/2.0/connect/concurrency.html); [pg_duckdb](https://github.com/duckdb/pg_duckdb) e [pg_mooncake](https://github.com/Mooncake-Labs/pg_mooncake) (confira as versões antes de decidir: mudam todo mês).
+- AWS: limitações do zero-ETL [do RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/zero-etl.reqs-lims.html) e [do Aurora](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/zero-etl.reqs-lims.html).
+- Nesta casa: [Escalar o relacional](/blog/escalar-o-relacional/) (a réplica e o primário que incha), [Por dentro: B-tree, LSM e o preço de cada escrita](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) (VACUUM e transação longa), [Publicar sem perder: dual write, Outbox e CDC](/blog/outbox-e-cdc/) (o slot e o Debezium), [Cortar o banco compartilhado](/blog/cortar-o-banco-compartilhado/) (o contrato das tabelas publicadas) e [Postgres para quase tudo](/blog/postgres-para-quase-tudo/) (o que o Postgres cobre bem antes de um segundo sistema).

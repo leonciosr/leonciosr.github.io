@@ -55,6 +55,7 @@ items:
   - title: 'Transacional ou analítico: quando o relatório sai do banco principal'
     level: S+
     summary: OLTP e OLAP, armazenamento colunar, ClickHouse, DuckDB e o data warehouse.
+    slug: transacional-ou-analitico
   - title: 'Séries temporais, busca e grafo: os bancos de nicho'
     level: S+
     summary: Quando um banco especializado paga a operação extra.
