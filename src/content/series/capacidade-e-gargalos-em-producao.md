@@ -19,6 +19,7 @@ items:
   - title: 'Teste de carga que prevê alguma coisa'
     level: S+
     summary: 'Modelo aberto contra fechado, o teste que só mede cache quente e como achar o joelho da curva antes do pico real.'
+    slug: teste-de-carga-que-preve-alguma-coisa
   - title: 'Autoscaling na vida real: por que escalar por CPU chega atrasado'
     level: Staff
     summary: 'Tempo de subida, aquecimento, escalar por fila ou requisições em voo e quando o próprio autoscaler derruba o banco.'

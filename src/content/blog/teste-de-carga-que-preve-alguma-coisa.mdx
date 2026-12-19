@@ -1,0 +1,334 @@
+---
+title: 'Teste de carga que prevê alguma coisa'
+description: 'Por que o teste aprova 2.000 requisições por segundo e a produção cai a 900: o gerador fechado que obedece à Lei de Little, o cache quente, o dublê que responde em 5 ms, e como achar o joelho da curva em degraus medindo saturação, no laboratório e em produção.'
+date: 2026-12-19
+tags: ['Performance', 'Sistemas Distribuídos', 'Arquitetura', 'Testes']
+series: capacidade-e-gargalos-em-producao
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um exemplo hipotético, montado com peças que aparecem em muita empresa. Na sexta-feira, véspera de uma campanha, o time roda o teste de carga da API de catálogo e checkout. O roteiro tem 200 usuários virtuais, cada um repetindo busca, página de produto, carrinho e pagamento sem pausa. O relatório fecha verde: 2.000 requisições por segundo, p99 de 180 ms, nenhum erro. O dimensionamento da campanha previa pico de 1.200, então a conta parece ter folga de sobra.
+
+Na segunda-feira, às 10h, a campanha começa. Com 900 requisições por segundo (menos da metade do que o teste aprovou), o p99 passa de dois segundos, o pool de conexões para o serviço antifraude fica sem vaga, os clientes repetem as chamadas que estouram o tempo e a API começa a devolver erro. Ninguém mudou código desde sexta.
+
+Três coisas separavam o teste da segunda-feira, e nenhuma delas era a ferramenta. O roteiro sorteava produtos de uma lista de 500 itens, que viviam todos no cache; a campanha mandou gente para o catálogo inteiro. O antifraude, que é de outro time, foi trocado no ambiente de teste por um dublê (*stub*, um serviço falso que devolve uma resposta pronta) que respondia em 5 ms; o de verdade tem p99 perto de um segundo. E o gerador era fechado: cada usuário virtual só mandava a próxima requisição quando a anterior voltava, então, quando o sistema ficava lento, o gerador desacelerava junto e o relatório nunca via a fila.
+
+A ideia que este artigo defende é esta: **um teste de carga só prevê o pico se reproduzir três coisas da produção (como as requisições chegam, quanto cada uma custa de verdade e o que está atrás da aplicação) e se o resultado for lido como saturação em degraus, não como latência num ponto.** O produto de um bom teste não é um gráfico verde; é uma frase com número: "o sistema sustenta 800 requisições por segundo com p99 dentro do objetivo, o primeiro recurso a saturar é o pool do antifraude, e o pico previsto cabe (ou não cabe) com a folga para perder uma zona".
+
+O conceito de omissão coordenada, os números do `wrk2` e a diferença entre sistemas abertos e fechados na medição de latência estão em [Latência e vazão](/blog/latencia-e-vazao/). Aqui a gente parte de lá e vai para o desenho do teste. Os artigos anteriores desta série explicam os gargalos que o teste precisa conseguir enxergar: [concorrência sem teto](/blog/concorrencia-sem-teto-e-backpressure/), [pools que se esgotam em silêncio](/blog/pools-keep-alive-e-esgotamento-silencioso/) e a [Lei de Little no fan-out](/blog/latencia-de-cauda-fan-out-e-lei-de-little/).
+
+## O número que o gerador fechado reporta é consequência, não entrada
+
+Comece pelo gerador de carga, porque ele também é um sistema de filas e também obedece à Lei de Little. Ela diz que, em regime estável, o número médio de requisições em voo (L) é a taxa de chegada (λ, em requisições por segundo) vezes o tempo médio que cada uma passa no sistema (W): L = λ × W.
+
+Num gerador fechado, o número de requisições em voo é fixo: são os N usuários virtuais (os clientes simulados que a ferramenta mantém, cada um repetindo o roteiro). Se cada um espera a resposta (W) e depois uma pausa de "pensar" (Z, o *think time*), a taxa que o gerador consegue mandar é **λ = N ÷ (W + Z)**. No exemplo da sexta-feira, sem pausa e com média de 100 ms, 200 ÷ 0,1 = 2.000 requisições por segundo. O "2.000" do relatório não foi a carga pedida; foi a carga que a latência daquele dia permitiu. Se o serviço ficar lento e a média for a 400 ms, os mesmos 200 usuários mandam 200 ÷ 0,4 = 500 por segundo, e o relatório mostra um sistema que "aguentou 500 com p99 alto e nenhum erro". O gerador reduziu a carga exatamente quando o sistema pedia socorro.
+
+Na produção, ninguém espera o vizinho terminar para clicar. Os usuários de um site chegam de forma **aberta**: a taxa de chegada não depende do tempo de resposta. Se o serviço desacelera, as 2.000 chegadas por segundo continuam vindo, e a diferença entre o que chega e o que sai vira fila. No exemplo, um servidor com 200 vagas de trabalho a 400 ms escoa 500 por segundo; chegando 2.000, acumulam-se 1.500 por segundo. Para dar conta de 2.000 por segundo a 400 ms, a Lei de Little pediria 800 em voo; o servidor só tem 200 vagas, então não há regime estável, e o resto vira fila em algum buffer até estourar o tempo.
+
+<StepDiagram
+  caption="O mesmo serviço, quando fica lento, visto por um gerador fechado e por um aberto. O fechado obedece à Lei de Little e reduz a carga sozinho; o aberto mostra a fila que a produção vai ter."
+  steps={[
+    {
+      title: '1. Fechado, serviço saudável',
+      text: '200 usuários virtuais sem pausa e média de 100 ms: o gerador manda 200 ÷ 0,1 = 2.000 req/s. O relatório fica verde.',
+    },
+    {
+      title: '2. Fechado, serviço lento',
+      text: 'A média vai a 400 ms. Os mesmos 200 usuários só conseguem mandar 500 req/s. O relatório mostra p99 alto e nenhum erro, porque o gerador parou de pedir.',
+    },
+    {
+      title: '3. Aberto, serviço lento',
+      text: 'As chegadas não esperam respostas: 2.000 req/s continuam vindo. O serviço escoa 500; 1.500 por segundo vão para a fila. Little pede 800 em voo e os timeouts começam.',
+    },
+    {
+      title: '4. Aberto em degraus',
+      text: 'A taxa sobe em patamares. Em cada um, o contador em voo deve ficar estável. O primeiro degrau em que ele cresce durante o patamar marca a capacidade.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 270"
+    role="img"
+    aria-label="Diagrama em quatro passos: à esquerda um gerador de carga, à direita o serviço. No passo 1 o gerador fechado com 200 usuários manda 2.000 requisições por segundo a 100 milissegundos. No passo 2 o serviço fica a 400 milissegundos e o gerador fechado cai para 500 por segundo, com relatório sem erro. No passo 3 um gerador aberto mantém 2.000 por segundo, o serviço escoa 500 e a fila cresce 1.500 por segundo. No passo 4 o gerador aberto sobe a taxa em degraus e o joelho aparece quando o contador em voo cresce dentro do degrau."
+  >
+    <defs>
+      <marker
+        id="dg-arrow-tc"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="60" width="200" height="110" rx="6" />
+    <text class="dg-text" x="116" y="90" text-anchor="middle">Gerador de carga</text>
+    <path class="dg-line dg-line--thick" d="M216 115 L462 115" marker-end="url(#dg-arrow-tc)" />
+    <text class="dg-text" x="566" y="90" text-anchor="middle">Serviço</text>
+
+    <g data-to="1">
+      <text class="dg-text dg-text--mono" x="116" y="118" text-anchor="middle">fechado: 200 usuários</text>
+      <text class="dg-text dg-text--soft" x="116" y="144" text-anchor="middle">sem pausa</text>
+      <text class="dg-text dg-text--mono" x="339" y="103" text-anchor="middle">2.000 req/s</text>
+      <rect class="dg-box" x="466" y="60" width="200" height="110" rx="6" />
+      <text class="dg-text" x="566" y="90" text-anchor="middle">Serviço</text>
+      <text class="dg-text dg-text--mono" x="566" y="118" text-anchor="middle">média 100 ms</text>
+      <text class="dg-text dg-text--soft" x="566" y="144" text-anchor="middle">p99 180 ms</text>
+      <rect class="dg-box dg-box--ghost" x="16" y="196" width="650" height="52" rx="6" />
+      <text class="dg-text" x="341" y="227" text-anchor="middle">relatório: 2.000 req/s, p99 180 ms, verde</text>
+    </g>
+
+    <g data-from="2" data-to="2">
+      <text class="dg-text dg-text--mono" x="116" y="118" text-anchor="middle">fechado: 200 usuários</text>
+      <text class="dg-text dg-text--soft" x="116" y="144" text-anchor="middle">λ = N ÷ W</text>
+      <text class="dg-text dg-text--mono" x="339" y="103" text-anchor="middle">500 req/s</text>
+      <rect class="dg-box" x="466" y="60" width="200" height="110" rx="6" />
+      <text class="dg-text" x="566" y="90" text-anchor="middle">Serviço</text>
+      <text class="dg-text dg-text--mono" x="566" y="118" text-anchor="middle">média 400 ms</text>
+      <text class="dg-text dg-text--soft" x="566" y="144" text-anchor="middle">escoa 500 req/s</text>
+      <rect class="dg-box dg-box--ghost" x="16" y="196" width="650" height="52" rx="6" />
+      <text class="dg-text" x="341" y="227" text-anchor="middle">relatório: 500 req/s, p99 alto, nenhum erro</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <text class="dg-text dg-text--mono" x="116" y="118" text-anchor="middle">aberto: 2.000/s</text>
+      <text class="dg-text dg-text--soft" x="116" y="144" text-anchor="middle">não espera resposta</text>
+      <text class="dg-text dg-text--mono" x="339" y="103" text-anchor="middle">2.000 req/s</text>
+      <rect class="dg-box dg-box--solid" x="466" y="60" width="200" height="110" rx="6" />
+      <text class="dg-text dg-text--on" x="566" y="90" text-anchor="middle">Serviço lento</text>
+      <text class="dg-text dg-text--on" x="566" y="118" text-anchor="middle">média 400 ms</text>
+      <text class="dg-text dg-text--on" x="566" y="144" text-anchor="middle">escoa 500 req/s</text>
+      <rect class="dg-box dg-box--ghost" x="16" y="196" width="650" height="52" rx="6" />
+      <text class="dg-text" x="341" y="227" text-anchor="middle">fila: +1.500 req/s; Little pede 800 em voo; timeouts</text>
+    </g>
+
+    <g data-from="4">
+      <text class="dg-text dg-text--mono" x="116" y="118" text-anchor="middle">aberto em degraus</text>
+      <text class="dg-text dg-text--soft" x="116" y="144" text-anchor="middle">400, 600, 800, 900...</text>
+      <text class="dg-text dg-text--mono" x="339" y="103" text-anchor="middle">taxa fixa por degrau</text>
+      <rect class="dg-box" x="466" y="60" width="200" height="110" rx="6" />
+      <text class="dg-text" x="566" y="90" text-anchor="middle">Serviço</text>
+      <text class="dg-text dg-text--mono" x="566" y="118" text-anchor="middle">em voo por degrau</text>
+      <text class="dg-text dg-text--soft" x="566" y="144" text-anchor="middle">estável ou crescendo?</text>
+      <rect class="dg-box dg-box--ghost" x="16" y="196" width="650" height="52" rx="6" />
+      <text class="dg-text" x="341" y="227" text-anchor="middle">joelho: o primeiro degrau em que o contador em voo cresce</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### O marco de 2006 e o que ainda vale dele
+
+A diferença foi medida com cuidado num artigo de 2006, quando quase todos os geradores de carga eram fechados: [Open Versus Closed: A Cautionary Tale](https://www.usenix.org/legacy/event/nsdi06/tech/full_papers/schroeder/schroeder.pdf), de Bianca Schroeder, Adam Wierman e Mor Harchol-Balter. Os servidores e as cargas são de outra época; os princípios sobreviveram. Três importam para quem desenha teste hoje.
+
+O primeiro: para a mesma carga média, o tempo de resposta medido no modelo aberto pode ser uma ordem de grandeza maior que no fechado. O segundo: aumentar o número de usuários virtuais não resolve. O modelo fechado se aproxima do aberto à medida que N cresce, mas devagar; os autores ainda viam diferença significativa com mil usuários simultâneos. O terceiro, menos citado: a variabilidade do custo das requisições (a mistura de consultas leves e pesadas) pesa muito no modelo aberto e pouco no fechado. Um teste fechado esconde exatamente o efeito da requisição pesada que entra na fila na frente das leves, que é o que transforma um relatório lento ocasional em p99 ruim.
+
+O mesmo artigo propõe o modelo que descreve a maioria dos produtos: **parcialmente aberto**. As sessões chegam de forma aberta (ninguém combina horário para abrir o aplicativo), e dentro de cada sessão as requisições são sequenciais, com pausas. A regra de bolso deles: se uma sessão tem até umas cinco requisições, o sistema se comporta como aberto; com dez ou mais, se aproxima do fechado. Na prática, isso dá o desenho certo para quase todo teste de produto: **a taxa de chegada de sessões é a variável que você controla**, e cada sessão percorre a jornada com pausas realistas.
+
+### Retentativas deixam o sistema ainda mais aberto
+
+Há um detalhe que mesmo o teste aberto costuma perder. Marc Brooker, no [texto de 2023](https://brooker.co.za/blog/2023/05/10/open-closed/) que [Latência e vazão](/blog/latencia-e-vazao/) já usou, mostra o outro lado da omissão: a retentativa é uma chegada nova que não depende de nada ter terminado, e com ela a fila pode crescer sem limite mesmo longe dos 100% de utilização. Então até um gerador aberto subestima a produção se não repetir como o cliente real. O cliente real da sua API tem timeout e repete; o aplicativo móvel repete; o SDK do parceiro repete. Um teste cujo gerador desiste em 60 s e nunca repete mede um sistema mais gentil que o da produção. **Configure no gerador o mesmo timeout e a mesma política de retentativa dos clientes reais**, ou pelo menos rode um degrau com eles, para ver se o seu sistema entra no laço que o [primeiro artigo da série](/blog/concorrencia-sem-teto-e-backpressure/) chamou de falha metaestável.
+
+### O gerador também satura
+
+As ferramentas atuais oferecem os dois modelos, e o padrão de muitos roteiros ainda é o fechado. No k6, os executores `constant-arrival-rate` e `ramping-arrival-rate` são abertos, e a [documentação](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/) descreve o problema do fechado com o nome certo: quando o alvo fica lento, a taxa de chegada cai, o que a literatura chama de omissão coordenada. No Gatling, a [injeção aberta](https://docs.gatling.io/concepts/injection/) é definida em usuários que chegam por segundo (com degraus prontos), a fechada em usuários simultâneos, e as duas não se misturam no mesmo cenário. Até guias oficiais tropeçam: o roteiro de testes realistas da solução de carga distribuída da AWS, por exemplo, sugere converter o pico de sessões simultâneas em usuários virtuais, o que é concorrência fixa.
+
+O detalhe que separa quem usa a ferramenta de quem confia nela é que **o gerador aberto também pode virar fechado sem avisar**. Para manter a taxa, ele precisa ter usuários virtuais livres. Se o alvo fica lento, todos ficam presos esperando resposta e o gerador não tem com quem mandar a próxima. O k6 conta essas falhas na métrica [`dropped_iterations`](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/dropped-iterations/): iterações que deveriam ter começado e não começaram por falta de usuário livre. A documentação diz que, no começo do teste, isso costuma ser configuração (poucos usuários alocados); mais tarde, costuma ser o alvo ficando lento. Em qualquer caso, o degrau com iterações perdidas não mediu a carga que dizia medir. O mesmo vale para a CPU e a rede da máquina que gera a carga: um gerador a 95% de CPU atrasa os próprios envios e marca como lentidão do servidor um atraso que é dele. Na minha leitura, nenhum resultado de teste deveria ser aceito sem duas linhas no relatório: iterações perdidas e saturação do gerador.
+
+## Cache quente e dados de brinquedo: o custo que o teste inventa
+
+O segundo erro do exemplo não tem nada a ver com o modelo de chegada. O teste mediu requisições mais baratas que as da produção.
+
+A [documentação da AWS sobre cenários realistas](https://docs.aws.amazon.com/solutions/latest/performance-testing/designing-realistic-test-scenarios.html) diz de um jeito direto: se todos os usuários virtuais buscam o mesmo produto, você está testando o cache, não o sistema. E propõe um experimento barato que eu adotaria como rotina: rodar o mesmo teste com e sem dados variados e comparar o p99, para ver o quanto o cache estava escondendo.
+
+Faça a conta do exemplo. No teste, os 500 produtos sorteados ficavam no cache, com acerto de 98%: a 2.000 requisições por segundo, só 40 por segundo chegavam ao banco. Na campanha, o tráfego se espalhou pela cauda longa do catálogo (os milhares de produtos que quase ninguém vê, mas que somados recebem muita visita) e o acerto caiu para 80%: a 900 requisições por segundo, 180 por segundo chegavam ao banco. **Menos da metade do tráfego, mais de quatro vezes a carga no banco.** O teste não errou a capacidade da API; errou o custo médio de cada requisição.
+
+Quatro distorções aparecem quase sempre, e cada uma tem um remédio que não exige ferramenta nova:
+
+- **A distribuição das chaves.** O acesso real raramente é uniforme e raramente é concentrado em 500 itens: costuma ter uma cabeça muito acessada e uma cauda longa. O remédio é sortear as chaves a partir de uma amostra dos logs de produção, com a mesma proporção de repetição. Uma distribuição uniforme erra para o outro lado: esconde a chave quente que concentra tráfego numa partição, como o [artigo sobre DynamoDB](/blog/dynamodb-modelar-pelo-padrao-de-acesso/) mostra no teste de cinco minutos com chaves sintéticas bem distribuídas.
+- **O volume do banco.** Um banco de teste com 2% dos dados cabe inteiro na memória; o de produção, não. Consultas que passam pelo disco, índices que não cabem no cache do banco e planos de execução que mudam com o tamanho da tabela só aparecem com o volume real. O remédio barato é restaurar um *snapshot* recente (com dados pessoais mascarados) num banco do mesmo tamanho, só para a janela do teste.
+- **Cache frio.** A segunda-feira começa depois de um deploy no domingo, com caches vazios, pools sem conexões abertas e, em runtimes com compilação em tempo de execução, código ainda não otimizado. A mesma documentação da AWS recomenda descartar o aquecimento da análise, o que é correto para medir o estado estável; mas o pico também precisa de um degrau **sem** aquecimento, porque é assim que ele chega depois de uma entrega ou de uma queda do cache. Se o sistema só aguenta o pico com o cache quente, a capacidade dele é a do cache frio, com um prazo para esquentar.
+- **O caminho de escrita.** Roteiros que só leem são confortáveis porque não sujam nada. Mas o pagamento, o pedido e o estoque são escritas, com travas, índices e réplicas a atualizar. O remédio é escrever com clientes e lojas sintéticos marcados (um campo ou um prefixo que identifica dado de teste) e ter uma limpeza testada antes do teste, não depois.
+
+O caso da Shopify que veremos adiante tem a versão de escala dessa lição: no meio do programa de testes para a Black Friday de 2025, a empresa passou a simular o checkout de compradores autenticados, e isso expôs caminhos de limite de taxa que a navegação anônima nunca tocava. Requisição com o mesmo endereço, custo diferente.
+
+## Dublês e ambiente: o gargalo que você trocou por um stub
+
+O terceiro erro do exemplo é o mais traiçoeiro, porque nasce de uma decisão razoável. O antifraude é de outro time, cobra por consulta ou tem limite de uso, e ninguém quer derrubá-lo num teste. Então o ambiente ganha um dublê que responde em 5 ms.
+
+Releia a Lei de Little com isso em mente, com o desenho do exemplo à mesa: a API roda em 4 instâncias, só o pagamento (cerca de um terço das requisições) consulta o antifraude, e cada instância tem um pool de 12 conexões para ele. No pico planejado de 1.200 requisições por segundo, são 400 chamadas por segundo ao antifraude, 100 por instância. Com o dublê a 5 ms, isso ocupa meia conexão em voo, em média: o pool fica a 4% de uso e o teste passa com folga. Com o antifraude real, média de 150 ms e p99 perto de um segundo, a mesma taxa pede 100 × 0,15 = 15 conexões em voo por instância, mais do que as 12 que existem. Mesmo nos 900 da segunda-feira, são 75 chamadas por segundo por instância e umas 11 conexões ocupadas em média, de 12: 94% de uso, e a cauda de um segundo faz o resto. **O dublê com latência constante testa a sua aplicação num mundo em que a Lei de Little não se aplica às dependências.** Todos os gargalos do [artigo sobre pools](/blog/pools-keep-alive-e-esgotamento-silencioso/) moram justamente nessa fronteira.
+
+Isso não quer dizer que o dublê seja proibido. Quer dizer que ele precisa imitar o que importa para capacidade:
+
+- **A distribuição de latência real**, tirada dos rastreamentos de produção (mediana, p99 e a cauda), não um número fixo.
+- **Os limites do fornecedor**: cota por segundo, erro `429` quando passa dela, timeouts ocasionais. Se o terceiro limita a 100 consultas por segundo e o seu pico pede 180, o teste precisa mostrar isso.
+- **A degradação**: um degrau em que o dublê fica dez vezes mais lento, para ver se a sua aplicação isola a dependência (a antepara do [artigo sobre fan-out](/blog/latencia-de-cauda-fan-out-e-lei-de-little/)) ou se a lentidão dela vira indisponibilidade de tudo. A Shopify mantém o [Toxiproxy](https://github.com/Shopify/toxiproxy), uma ferramenta aberta para simular falhas de rede entre serviços, e cita injeção de latência e de falhas de rede entre as práticas dos ensaios de preparação para o pico.
+
+O que **não** pode ser dublê é o que é compartilhado e finito: o banco, o cache, o broker, o pooler. São esses os recursos que saturam primeiro, e trocá-los por versões menores ou falsas tira do teste justamente a pergunta que ele existe para responder.
+
+### Ambiente menor não se extrapola em linha reta
+
+O ambiente de homologação costuma ter um quarto das instâncias e um banco menor, e a tentação é multiplicar: "com 2 instâncias aguentou 500, então com 8 aguenta 2.000". Essa conta supõe que nada é compartilhado. O banco, o cache e qualquer recurso único não crescem com as instâncias da aplicação, e a vazão de um sistema com recursos compartilhados estaciona e depois cai à medida que a contenção cresce, como o [primeiro artigo da série](/blog/concorrencia-sem-teto-e-backpressure/) mostrou no colapso do *goodput*.
+
+Há duas medidas honestas que um ambiente menor permite. A primeira é a **capacidade por instância**: David Yanacek descreve, em [Using load shedding to avoid overload](https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/), um texto de 2019 da Amazon Builders' Library que continua sendo a referência sobre o tema, a técnica de manter a carga constante e ir **tirando servidores** do ambiente, o que aumenta a carga em cada um até achar o limite da instância isolada; ele mesmo avisa que isso não substitui o teste de ponta a ponta, porque as dependências também precisam ser exercitadas. A segunda é a **capacidade do recurso compartilhado**, testada à parte com a carga que a frota inteira vai gerar sobre ele. O número da frota sai do menor dos dois, nunca da multiplicação.
+
+## Achar o joelho: degraus, patamares e a Lei de Little como juíza
+
+Com o modelo de chegada, os dados e as dependências no lugar, falta a pergunta que o teste existe para responder: **qual é a maior taxa que o sistema sustenta com estabilidade?** A curva de latência contra carga é quase plana até certo ponto e depois sobe quase na vertical (a curva de utilização de [Latência e vazão](/blog/latencia-e-vazao/)). O ponto em que ela dobra é o **joelho**: dali para a frente, um pouco mais de carga compra muito mais espera.
+
+Um teste de rampa contínua (subir de 0 a 2.000 em dez minutos) é ruim para achar o joelho, por um motivo que a Lei de Little explica. Uma fila precisa de tempo para revelar que não é estável: se o sistema escoa 950 por segundo e chegam 1.000, o excesso é de 50 por segundo, e em trinta segundos de rampa são 1.500 requisições a mais, perdidas no ruído de uma carga que muda o tempo todo. Num patamar fixo de dez minutos, o contador de requisições em voo sobe até o teto que o timeout impõe e os timeouts viram rotina, e não há como não ver.
+
+O desenho que funciona é **em degraus**: taxa aberta fixa em cada patamar, patamares longos o bastante para o sistema chegar ao regime (na minha regra de bolso, alguns minutos depois do aquecimento, várias vezes o maior timeout do caminho e pelo menos um ciclo de qualquer coisa periódica, como expiração de cache ou coleta de lixo pesada), e degraus mais finos perto de onde você espera o joelho. Em cada degrau, anote a taxa oferecida, a taxa concluída com sucesso, os timeouts e erros, a latência média e o p99 e, o mais importante, o **contador de requisições em voo** no começo e no fim do patamar.
+
+Um exemplo hipotético, o mesmo serviço da abertura, agora com dados, cache e dependências realistas, em degraus de dez minutos:
+
+| Degrau (req/s oferecidas) | Concluídas com sucesso | Timeouts de 2 s (por segundo) | Latência média de todas | p99 de quem concluiu | Em voo (início → fim do degrau) | Espera por conexão no pool | Leitura |
+|---|---|---|---|---|---|---|---|
+| 400 | 400 | 0 | 25 ms | 90 ms | 10 → 10 | nenhuma | folga |
+| 600 | 600 | 0 | 25 ms | 120 ms | 15 → 15 | nenhuma | folga |
+| 800 | 798 | 2 | 33 ms | 260 ms | 25 → 27 (oscila) | rara | capacidade útil |
+| 900 | 890 | 10 | 65 ms | 900 ms | 52 → 64 | constante | joelho |
+| 1.000 | 950 no começo, caindo | 50 e subindo | crescendo | timeout | 80 → perto de 2.000 | sempre | acima da capacidade |
+
+Repare em como a Lei de Little julga cada linha, sempre com a latência **média** de todas as requisições, inclusive as que estouraram o timeout (a mediana não serve para a conta). No degrau de 400, a média de 25 ms dá L = 400 × 0,025 = 10, e o contador em voo confirma 10, do começo ao fim. No de 800, as 2 requisições por segundo que estouram o timeout passam 2 s lá dentro cada uma e puxam a média para cerca de 33 ms: L ≈ 800 × 0,033 ≈ 26, e o contador oscila entre 25 e 27 sem tendência. No de 900, as 10 por segundo que não concluem com sucesso são timeouts, que saem do contador depois de 2 s; elas sozinhas respondem por umas 20 requisições em voo, e a média de todas vai a uns 65 ms. Mesmo com essa válvula de saída, o contador passa de 52 para 64 durante o patamar: ele não está em regime. No de 1.000, cresce até o teto que o timeout impõe (1.000 por segundo × 2 s). **A regra que eu usaria: o joelho é o primeiro degrau em que o contador em voo cresce durante o patamar, mesmo que o p99 daquele momento ainda pareça aceitável.** Para não confundir ruído com fila, descarte os primeiros minutos de cada degrau e compare a segunda metade com a primeira: oscilação que volta é ruído (pausas de coleta de lixo, rajadas); subida que não volta é fila. O p99 é medido só sobre quem terminou; o contador em voo vê quem ainda está esperando.
+
+A partir daí, três decisões saem da tabela:
+
+**A capacidade útil não é o joelho.** É o último degrau estável com p99 dentro do objetivo: 800, no exemplo. Repare que esse número bate com a segunda-feira da abertura, que caiu a 900: com dados e dependências realistas, o teste teria previsto a queda. E o pico planejado de 1.200 simplesmente não cabe. A coluna da espera por conexão diz por quê: no degrau de 900 ela é constante, e a CPU não aparece em lugar nenhum da tabela. O gargalo é o pool do antifraude, e a conta fecha com o desenho do exemplo: 4 instâncias × 12 conexões = 48 conexões a 150 ms escoam 320 chamadas por segundo; com um terço das requisições passando pelo antifraude, isso dá um teto de umas 960 requisições por segundo para a API inteira. A 900, o pool está a 94%; a 1.000, passou do teto. Mover o joelho exige mexer no pool, no número de chamadas ao antifraude ou no número de instâncias, e qualquer uma das três só funciona se o antifraude aguentar mais chamadas simultâneas, o que é uma conversa com o time dono dele, não uma configuração. Depois de mexer, o número a comparar com o pico é o do teste repetido **com uma instância ou uma zona a menos**, porque é nessa condição que o pico precisa caber.
+
+**Passe do joelho de propósito.** Yanacek insiste em testar o serviço até quebrar e muito além disso. O que você quer ver no degrau de 1.000 (e no de 1.500, e no de 3.000) não é se ele aguenta, mas **como** ele não aguenta: o *goodput* vira um patamar, com o excesso rejeitado rápido, ou despenca para perto de zero com a CPU a 100%? Se despenca, o teste acabou de mostrar que o pico de segunda-feira não vai ser uma lentidão, vai ser uma queda, e o remédio está no [descarte de carga](/blog/concorrencia-sem-teto-e-backpressure/), não em mais máquinas.
+
+**Depois do teste curto, o longo.** Um teste de resistência (*soak*: horas num degrau perto da capacidade útil) acha o que degraus de dez minutos não acham: vazamento lento de memória ou de conexões, disco de log enchendo, um pool que perde conexões a cada reinício do banco, tarefas agendadas que coincidem com o pico.
+
+## O que medir para o teste prever o pico
+
+A maior parte dos relatórios de teste de carga mostra o que o gerador vê: requisições por segundo, latência e erros. É o lado de fora. Para o teste **prever** o pico, você precisa saber qual recurso está mais perto do limite e quanto falta, e isso só se mede do lado de dentro.
+
+O que eu colocaria no painel do teste, nesta ordem:
+
+1. **Saúde do gerador**: iterações perdidas, CPU e rede da máquina que gera. Se falhar aqui, nada abaixo vale.
+2. **O que o cliente vê**: taxa oferecida, taxa concluída com sucesso dentro do prazo do cliente (o *goodput*) e percentis, medidos do ponto de vista de quem chama, como Yanacek recomenda; eu ainda separaria os percentis de sucesso dos de erro.
+3. **Trabalho em voo e espera**: requisições em voo por rota, espera por conexão em cada pool (banco, HTTP para cada dependência), idade da mensagem mais velha em cada fila interna. É aqui que o joelho aparece primeiro.
+4. **Saturação dos recursos de software**: atraso do laço de eventos no Node.js, número de *goroutines* no Go, contenção de trava no banco, conexões abertas contra o teto do banco.
+5. **Saturação dos recursos físicos e do contêiner**: CPU, memória e, em contêineres com limite de CPU, o tempo em que o processo foi **estrangulado** (*throttled*) pelo limite, que piora a latência com a CPU média parecendo baixa.
+
+O formato do resultado importa tanto quanto as medidas. "O teste passou" não serve para nada daqui a três meses. A frase que serve é a da abertura: capacidade útil por instância, o recurso que satura primeiro, a folga que sobra no pico previsto e a condição em que o número foi medido (versão, volume de dados, taxa de acerto do cache, latência assumida de cada dependência). Quando qualquer uma dessas condições mudar, o número venceu.
+
+## Testar em produção: quando o laboratório não basta
+
+Há uma pergunta que nenhum ambiente de teste responde bem: e se o que você precisa reproduzir é a própria produção? O volume de dados que não cabe em nenhuma cópia, a mistura real de clientes, os limites de terceiros que só existem no contrato de produção, o failover entre regiões. Por isso as empresas com mais tráfego testam capacidade em produção, de três formas diferentes. Dois casos recentes ensinam mais pelo cuidado do que pela escala.
+
+### Shopify: carga sintética na produção, em ensaios marcados
+
+A Shopify contou em [How we prepare Shopify for BFCM (2025)](https://shopify.engineering/bfcm-readiness-2025) (novembro de 2025) como prepara a plataforma para a Black Friday e a Cyber Monday.
+
+- **Onde quebrou.** O pico de 2024 foi de 284 milhões de requisições por minuto na borda e 80 milhões nos servidores de aplicação. Em 2025, os dois primeiros testes de escala mostraram erros em operações centrais e a fila do checkout acumulando; o quarto, a 146 milhões de requisições por minuto e mais de 80 mil checkouts por minuto, bateu limites que dispararam um failover não planejado e revelaram problemas de prioridade no roteamento do tráfego de teste.
+- **O que não bastava.** O texto separa os testes de escala da plataforma inteira dos testes de carga por componente, que continuam existindo. Ele não lista alternativas descartadas; na minha leitura, o que os testes por componente não alcançam é exatamente o que quebrou: failover, roteamento entre regiões e limites de taxa no caminho autenticado.
+- **O preço.** Cinco testes grandes de abril a outubro, rodados à noite e, segundo o texto, coordenados com o YouTube, com risco real: o quarto teste provocou um failover que ninguém tinha planejado.
+- **Como provaram antes.** A ferramenta interna, o Genghis, roda jornadas roteirizadas (navegar, pôr no carrinho, pagar), a partir de três regiões do Google Cloud, com rampa gradual e rajadas de venda relâmpago por cima da carga de base. Os painéis são acompanhados ao vivo, com a opção de abortar. Os testes usaram a previsão de tráfego no percentil 90, e o último subiu para a do percentil 99, 200 milhões de requisições por minuto, e só o quinto, o ensaio geral, rodou em horário comercial.
+- **O que mudou depois.** O programa mudou no meio do caminho: o checkout autenticado entrou e expôs limites de taxa que a navegação anônima não tocava. E o ensaio virou rotina, com simulações bimestrais a 150% do pico do ano anterior.
+- **Para o seu tamanho.** Você não precisa de três regiões. Precisa da jornada autenticada, dos limites dos terceiros e de um degrau acima do pico previsto, com alguém olhando os painéis e autoridade para abortar.
+
+### Uber: tráfego real concentrado em menos instâncias
+
+A Uber descreveu em [Validating production failovers](https://www.uber.com/blog/validating-production-failovers/) (dezembro de 2026) o Muttloader, um sistema que testa a capacidade de cada serviço **sem gerar requisição sintética nenhuma**. Ele usa a malha de serviços da empresa para desviar tráfego real de algumas instâncias, o que aumenta a carga nas restantes, até um alvo (normalmente um percentual de CPU). Um controlador PID (o mesmo tipo de controle por realimentação de um termostato) ajusta o percentual desviado em passos, com tempo de imersão em cada um. É, na produção, a técnica de tirar servidores da frota que Yanacek descreve para o laboratório.
+
+- **Onde quebrou.** Em outubro de 2020, o failover de um cluster de banco de pedidos de entrega sobrecarregou a região que sobrou, e a mitigação virou outro incidente. No fim de 2025, os testes encontraram 39 serviços críticos que não aguentariam a carga de failover prevista para o fim de ano.
+- **O que foi descartado.** Carga sintética num ambiente de homologação. Os autores listam os motivos: o custo de montar ambientes com as dependências certas, a impossibilidade de manter milhares de serviços sincronizados entre homologação e produção, ferramentas que exigiam conhecimento amplo de infraestrutura, propriedades do tráfego real difíceis de simular (as variações ao longo do dia, a taxa de acerto do cache que flutua) e a dificuldade de garantir que requisições repetidas não tenham efeito colateral, sobretudo escritas. A conclusão deles é que, para validar o failover de verdade, era preciso testar em produção com tráfego real. Para um time enxuto a conta se inverte: um ambiente efêmero restaurado de *snapshot* é barato (a tabela adiante mostra quanto), mas só vale enquanto o banco, os dados e os dublês forem realistas, que é justamente o ponto em que a Uber desistiu de acompanhar.
+- **O preço.** Cobertura menor: só entram serviços que passam em critérios de elegibilidade (distribuição de capacidade, volume de tráfego estável, CPU que cresce junto com as requisições), e sistemas com estado, como camadas de armazenamento, ficam de fora. E o próprio Muttloader já causou um incidente, por um defeito entregue logo antes de um teste semanal.
+- **Como provam.** Critérios de aborto mais apertados que os alertas do próprio serviço, para parar antes de qualquer alerta disparar: latência da fila de processamento de requisições como sinal precoce de sobrecarga, CPU e memória do contêiner, latência comparada com uma linha de base calculada antes do teste, saída inesperada de processo. Também abortam por condição externa, como dependência degradada.
+- **O que mudou anos depois.** Em cerca de cinco anos, viraram dezenas de milhares de testes, perto de 2.000 por mês em quase 500 serviços. Os resultados passaram a alimentar o autoscaler, que trabalha com folgas menores porque o limite de cada serviço é medido, não suposto; os autores atribuem a isso mais de 125 mil núcleos devolvidos desde 2025.
+- **Para o seu tamanho.** A versão manual cabe em qualquer time com três instâncias atrás de um balanceador: no horário de pico, tire uma do balanceador por dez minutos, com um critério de volta escrito antes (por exemplo, espera no pool acima de zero por um minuto ou p99 acima do objetivo), e olhe a saturação das outras duas. É o ensaio mais barato de "perder uma zona" que existe.
+
+Repare no que os dois casos têm em comum: **o critério de aborto é decidido antes, e é mais sensível que o alerta.** Teste em produção sem esse botão é incidente com hora marcada.
+
+### Tráfego espelhado e dia de jogo
+
+As outras duas formas já têm artigos próprios no site, e aqui vale só o ângulo de capacidade. O **tráfego espelhado** (*shadow traffic*: copiar requisições reais para um sistema novo, que processa e descarta a resposta) é a melhor fonte de distribuição real de chaves e de custo por requisição para medir um sistema que ainda não está no ar; os cuidados com escrita duplicada e cobrança em dobro estão em [Escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/). O **dia de jogo** (*game day*, o ensaio marcado de uma falha, explicado em [Postmortems que ensinam](/blog/redis-postmortems-que-ensinam/)) é onde o teste de carga encontra a falha: a Shopify roda os dela com injeção de latência, falhas de rede e quebra proposital de cache (*cache-busting*) para criar padrões de carga realistas, porque o pico real raramente chega com todos os componentes saudáveis.
+
+Um cuidado de higiene vale para as três formas: marque o tráfego de teste (um cabeçalho e um atributo no rastreamento) e tire-o dos indicadores do objetivo de nível de serviço, como recomenda a Honeycomb em [Load testing with fidelity](https://www.honeycomb.io/blog/load-testing-with-fidelity) (2022). O objetivo mede a experiência dos usuários reais; o teste não pode nem inflar nem mascarar esse número.
+
+## Quando usar e quando evitar
+
+**Use sempre:**
+- **Modelo aberto ou parcialmente aberto** para qualquer serviço que recebe tráfego de usuários ou de outros sistemas que não esperam a sua resposta para mandar a próxima: taxa de chegada de sessões como variável de controle.
+- **Degraus com taxa fixa** e o contador em voo como critério de estabilidade.
+- **Saúde do gerador no relatório**: iterações perdidas e saturação da máquina que gera.
+- **Dados com a distribuição da produção** e pelo menos um degrau de cache frio.
+- **O resultado em forma de frase**: capacidade útil por instância, recurso que satura primeiro, folga no pico com uma zona a menos, condições da medida.
+
+**Use quando houver sinal:**
+- **Teste em produção** (carga sintética marcada ou concentração de tráfego real) quando o ambiente de teste não consegue reproduzir volume de dados, limites de terceiros ou failover, e houver critério de aborto automático.
+- **Tráfego espelhado** para medir a capacidade de um sistema novo com a mistura real de requisições antes da virada.
+- **Teste de resistência** quando o pico dura horas (campanha, fechamento mensal, evento ao vivo).
+
+**O modelo fechado tem lugar:**
+- Para testar um **consumidor de fila ou um trabalhador em lote com concorrência fixa**, o fechado é o modelo correto, porque é assim que o sistema funciona.
+- Para achar a **vazão máxima bruta** de um componente isolado (quanto ele processa no limite), sabendo que a latência medida assim não vale como previsão.
+
+**Evite:**
+- **Usuários virtuais sem pausa como meta de carga** para serviço de usuário final: as requisições por segundo do relatório são consequência da latência.
+- **Dublês com latência fixa** para dependências que já esgotaram pool em produção.
+- **Multiplicar o resultado de um ambiente menor** pelo número de instâncias da produção.
+- **Teste em produção sem critério de aborto mais sensível que os alertas** e sem dono acompanhando ao vivo.
+
+## Como falha em produção
+
+### 1. O teste que mediu o gerador
+
+O relatório mostra 2.000 requisições por segundo com p99 confortável, mas o gerador era fechado, ou era aberto e perdeu iterações em silêncio, ou estava a 95% de CPU. O teste mediu a capacidade do gerador de esperar, não a do sistema de atender. O sinal: a taxa alcançada no relatório é menor que a pedida, ou cai quando a latência sobe. Se a taxa alcançada não é um número que você escolheu, o teste não tinha modelo aberto.
+
+### 2. O cache que fez o teste passar
+
+O teste usa poucas chaves, o acerto do cache fica perto de 100% e o banco quase não aparece. Na produção, a cauda longa derruba o acerto, e o banco recebe várias vezes a carga prevista com menos tráfego total. O sinal: a taxa de acerto do cache no teste é muito maior que a da produção. Essa comparação deveria estar em toda revisão de teste de carga.
+
+### 3. O dublê que escondeu o pool
+
+A dependência foi trocada por um stub de 5 ms, o pool para ela nunca passou de 5% de uso no teste e fica sem vaga na primeira hora do pico. O sinal: o relatório do teste não mostra espera por conexão em nenhum pool, nunca. Um sistema real sem nenhuma espera em degrau nenhum, inclusive acima do joelho, está sendo testado sem as dependências reais.
+
+### 4. A capacidade multiplicada
+
+Homologação com duas instâncias aguentou 500, então a produção com oito "aguenta 2.000". O banco compartilhado satura em 1.100. O sinal: nenhum teste exercitou o banco, o cache ou o broker com a carga da frota inteira. O número da frota vem do menor entre a capacidade por instância vezes as instâncias e a capacidade do recurso compartilhado.
+
+### 5. O teste em produção que virou o incidente
+
+O teste aumenta a carga num horário em que o tráfego real também cresce, ou numa dependência que outro teste já está pressionando, ou o tráfego desviado não volta quando o teste termina. A própria Uber relata as duas últimas situações e construiu proteções para elas (coordenação para que testes simultâneos não se somem numa mesma cadeia de dependências, e um prazo de validade obrigatório para cada desvio de tráfego, com alerta para o time se algum expirar sem voltar). O sinal antecipado é processual: se ninguém sabe dizer qual é o critério de aborto e quem aperta o botão, o teste não está pronto.
+
+## Do tamanho do seu problema
+
+Preços sob demanda em `us-east-1`, nas tabelas do [AWS Fargate](https://aws.amazon.com/fargate/pricing/) e do [Amazon RDS para PostgreSQL](https://aws.amazon.com/rds/postgresql/pricing/) conferidas em dezembro de 2026. Uma task Graviton de 1 vCPU e 2 GB custa cerca de US$ 0,0395 por hora; uma de 4 vCPUs e 8 GB, cerca de US$ 0,158 por hora; um PostgreSQL `db.r7g.large` em uma zona, US$ 0,239 por hora.
+
+| Porte | O que fazer | Custo aproximado (dez/2026) | Sinal de troca |
+|---|---|---|---|
+| **Time enxuto** (um serviço principal, um banco, poucas instâncias) | Ferramenta aberta em modo de taxa de chegada; degraus com contador em voo; chaves sorteadas dos logs; banco restaurado de *snapshot* com dados mascarados; dublês com a latência e os limites reais; um degrau de cache frio; o ensaio de tirar uma instância do balanceador no pico. | Ambiente efêmero por uma tarde (8 h): 6 tasks de aplicação (US$ 1,90), banco `db.r7g.large`, com 16 GiB, do tamanho do de produção num sistema de porte médio (US$ 1,91) e 2 tasks de 4 vCPUs gerando carga (US$ 2,53): **cerca de US$ 6,30**, mais o disco do banco restaurado. Semanal, uns US$ 27 por mês. | Houve incidente de capacidade com o teste verde, ou o ambiente não consegue reproduzir volume de dados, limites de terceiros ou failover. |
+| **Escala intermediária** (dezenas de serviços, picos sazonais várias vezes o normal) | Teste de capacidade como critério de liberação antes de cada pico; ensaios em produção com carga sintética marcada, fora do horário de pico, com critério de aborto automático; dias de jogo combinando carga e falha. | A infraestrutura continua barata: aumentar a frota de 20 para 30 tasks por 4 horas em cinco ensaios custa uns **US$ 8**. O custo real é de **pessoas**: uma noite de várias equipes por ensaio e o risco de o ensaio virar incidente. | Como regra de bolso minha: o pico anual passa de umas três vezes o tráfego normal, o custo de cair nele é alto, e o dimensionamento manual de dezenas de serviços já não fecha antes da data. |
+| **Plataforma** (centenas de serviços) | Teste contínuo e automático de capacidade por serviço em produção, alimentando o autoscaler com o limite medido, no estilo do Muttloader. | **Um time de plataforma** para construir e manter, mais a disciplina de alertas confiáveis (a Uber relata que alerta ruidoso derruba a taxa de sucesso dos testes). | Só se paga quando a folga que você deixa de manter (por medir em vez de supor) vale mais que o time; a Uber fala em mais de 125 mil núcleos. |
+
+A coluna de custo traz a lição que eu levaria para qualquer conversa de orçamento: **em nuvem, a infraestrutura do teste de carga é o item mais barato da lista.** Uma tarde de ambiente realista, com um banco de produção desse porte, custa menos que um almoço. Com um banco maior, a conta sobe junto com a instância e o disco restaurado, e ficaram de fora o balanceador, o tráfego de rede e as operações de disco. Na mesma família de instâncias o preço por hora cresce na proporção do tamanho (o `db.r7g.xlarge` custa o dobro do `large`), então um banco quatro vezes maior leva a tarde para perto de US$ 12. O que custa é decidir que o teste precisa ser realista, conseguir o *snapshot* mascarado, convencer o outro time a fornecer a distribuição de latência do serviço dele e reservar uma noite para o ensaio em produção.
+
+## Como decidir (visão staff)
+
+**Onde olhar primeiro.** Diante de qualquer relatório de teste de carga, faça três perguntas antes de olhar a latência. A taxa foi escolhida ou alcançada (modelo aberto ou fechado, iterações perdidas)? O custo por requisição é o da produção (taxa de acerto do cache, volume do banco, dublês)? Qual recurso estava mais perto de saturar no degrau mais alto? Se ninguém sabe responder a terceira, o teste mediu a velocidade, não a capacidade. Nas entrevistas que conduzo, vejo muito candidato desenhar o sistema sem se perguntar como saberia se ele está saudável. Eu usaria "como você sabe que isso aguenta o pico?" como termômetro, na entrevista e na revisão de desenho: "fazemos teste de carga" é o começo da resposta, não o fim; o resto começa pelo modelo de chegada e termina no recurso que satura primeiro.
+
+**A alavanca simples feita cedo.** Coloque o contador de requisições em voo e a espera por conexão de cada pool na aplicação desde o primeiro dia. Eles custam quase nada, servem para o diagnóstico em produção (o tema do último artigo desta série) e transformam qualquer teste de carga, mesmo um modesto, em leitura de saturação. E escreva o resultado do teste como um número com condições, guardado junto com a decisão de capacidade, para que alguém perceba quando as condições mudarem.
+
+**Como provar antes de apostar.** Antes do pico que importa, faça dois ensaios que nenhum gerador substitui: um degrau acima do pico previsto com dados, cache e dependências realistas, passando do joelho de propósito para ver se o sistema rejeita rápido ou desmorona; e, em produção, a perda de uma instância ou de uma zona no horário de maior tráfego, com critério de aborto escrito antes. Se o primeiro mostra colapso em vez de patamar, a correção é descarte de carga, não mais máquinas. Se o segundo mostra que as instâncias restantes passam do joelho, a correção é folga, e o próximo artigo da série mostra por que esperar o autoscaler resolver no meio do pico costuma chegar atrasado.
+
+O sênior roda teste de carga antes do pico. O sênior maduro roda em modo aberto, com dados reais e degraus, e lê o contador em voo em vez do p99 do momento. O staff transforma isso em critério de liberação com número e condições, negocia com os outros times a latência real dos dublês e o ensaio em produção, e trata o critério de aborto como parte do desenho do teste, não como detalhe de execução.
+
+## Para aprofundar
+
+- Uber Engineering, [Validating production failovers](https://www.uber.com/blog/validating-production-failovers/) (dezembro de 2026): teste de capacidade em produção com tráfego real concentrado, controlador PID, critérios de aborto e o que cinco anos de testes devolveram em núcleos.
+- Shopify Engineering, [How we prepare Shopify for BFCM (2025)](https://shopify.engineering/bfcm-readiness-2025) (novembro de 2025): cinco testes de escala em produção, o failover não planejado e o checkout autenticado que mudou o programa.
+- Marc Brooker, [Open and Closed, Omission and Collapse](https://brooker.co.za/blog/2023/05/10/open-closed/) (2023): por que o modelo fechado subestima a cauda e como retentativas tornam o sistema mais aberto do que parece.
+- Documentação do k6, [Open and closed models](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/open-vs-closed/) e [Dropped iterations](https://grafana.com/docs/k6/latest/using-k6/scenarios/concepts/dropped-iterations/), e do Gatling, [Injection](https://docs.gatling.io/concepts/injection/) (documentação viva): como pedir taxa de chegada e como saber quando o gerador deixou de entregá-la.
+- AWS, [Designing Realistic Test Scenarios](https://docs.aws.amazon.com/solutions/latest/performance-testing/designing-realistic-test-scenarios.html) (documentação viva): dados variados, aquecimento e o experimento de rodar com e sem dados parametrizados; leia sabendo que a meta em usuários virtuais é modelo fechado.
+- David Yanacek, [Using load shedding to avoid overload](https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/) (Amazon Builders' Library, 2019, ainda a melhor síntese do tema): testar além do ponto de quebra, *goodput* em patamar e a técnica de tirar servidores da frota.
+- Liz Fong-Jones, [Load testing with fidelity](https://www.honeycomb.io/blog/load-testing-with-fidelity) (Honeycomb, 2022): marcar o tráfego de teste e tirá-lo dos objetivos de nível de serviço.
+- Bianca Schroeder, Adam Wierman e Mor Harchol-Balter, [Open Versus Closed: A Cautionary Tale](https://www.usenix.org/legacy/event/nsdi06/tech/full_papers/schroeder/schroeder.pdf) (NSDI, 2006): o marco que mediu a diferença entre os modelos e propôs o parcialmente aberto; leia pelos princípios, não pelos números da época.
