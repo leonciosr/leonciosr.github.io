@@ -59,6 +59,7 @@ items:
   - title: Como decidir a arquitetura multi-tenant
     level: Staff
     summary: 'As perguntas com número, a ordem de investimento e os sinais para revisar o modelo.'
+    slug: como-decidir-a-arquitetura-multi-tenant
 ---
 
 Quase todo SaaS nasce atendendo poucos clientes e um banco só, e a pergunta "como separo um cliente do outro?" fica para depois. Ela volta de três jeitos: um cliente grande deixa todos os outros lentos, um contrato pede dados num país ou numa infraestrutura dedicada, ou um dado de uma empresa aparece na tela de outra. Nos três, a resposta depende de decisões tomadas cedo e baratas de tomar cedo, como o identificador de tenant em cada linha, em cada chave de cache e em cada evento. Esta série percorre silo, pool e o meio-termo, o isolamento de dados do RLS ao banco por cliente, o vizinho barulhento, o custo e a cobrança por cliente, a entrada, a saída e a mudança de plano, e o que a conformidade pede de fato. Cada artigo mostra como o desenho falha em produção, com postmortems públicos, e qual sinal manda trocar de modelo.
