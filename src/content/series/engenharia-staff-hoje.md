@@ -25,6 +25,7 @@ items:
   - title: Priorização e ambiguidade
     level: S+
     summary: Escolher o que não fazer quando tudo parece urgente.
+    slug: priorizacao-e-ambiguidade
   - title: 'Conversas difíceis, parte 1: preparar, conduzir e escutar'
     level: S+
     summary: Dizer de frente o que costuma ser dito pelas costas.
