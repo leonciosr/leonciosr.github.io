@@ -70,6 +70,7 @@ items:
   - title: 'Persistência poliglota: quando dois bancos valem'
     level: Staff
     summary: O custo de sincronizar, a consistência entre eles e o banco que sobra.
+    slug: persistencia-poliglota
   - title: Como escolher o banco
     level: Staff
     summary: As perguntas com número e os sinais para revisar a escolha.

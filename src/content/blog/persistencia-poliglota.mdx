@@ -1,0 +1,354 @@
+---
+title: 'Persistência poliglota: quando dois bancos valem'
+description: 'Dois bancos custam mais que duas faturas: a transação que atravessa os dois, a restauração que não tem um ponto no tempo comum, a exclusão que precisa chegar às cópias e mais um plantão. As três formas de ter dois bancos, os padrões que os mantêm honestos, o segundo Postgres como opção barata e os casos de Instacart, Datadog e 37signals.'
+date: 2026-12-19
+tags: ['Bancos de Dados', 'Sistemas Distribuídos', 'Arquitetura', 'Custo']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético. Uma distribuidora de peças automotivas vende para seis mil oficinas e lojas por um portal B2B. Os pedidos, os clientes, o estoque e os preços negociados moram num Postgres gerenciado. O catálogo, com 400 mil peças, fichas técnicas e a tabela de compatibilidade (qual peça serve em qual veículo), mora num MongoDB: três anos atrás, o time de catálogo argumentou que cada fornecedor manda a ficha num formato diferente e que documento era o modelo natural. Um job lê o MongoDB e alimenta um OpenSearch, que serve a busca do portal. Três bancos, cada um escolhido com bons argumentos.
+
+Numa terça-feira, às 9h, uma importação de um fornecedor com o mapeamento errado sobrescreve a compatibilidade de 40 mil peças. O erro só é notado às 11h, quando as oficinas começam a reclamar que o filtro "serve no meu carro" mostra pastilha de freio de caminhão para um hatch. O plano parece simples: restaurar o MongoDB para 8h59. E é aí que a sala descobre o que comprou três anos antes. Entre 9h e 11h, o time de catálogo cadastrou 1.200 peças novas, legítimas, e o portal recebeu uns 1.700 pedidos, alguns deles com essas peças. Restaurar o catálogo para 8h59 apaga as peças novas, e os pedidos no Postgres passam a citar códigos que não existem. Não restaurar deixa 40 mil fichas erradas. E o OpenSearch, que recebeu as fichas corrompidas, precisa ser refeito de algum lugar, mas de qual?
+
+Ninguém fez nada errado na escolha do MongoDB, isoladamente. O erro foi não perceber o que muda quando dois bancos se citam. O conserto das 40 mil fichas seria quase o mesmo num banco só: restaurar uma cópia ao lado e corrigir por chave. O que some é a rede de proteção em volta: não há restauração que devolva o sistema inteiro a 8h59 (e, se houvesse, apagaria as vendas boas), nada impede um pedido de apontar para uma peça que não existe, e cada banco tem o seu relógio, o seu roteiro de restauração e a sua pessoa de plantão.
+
+A tese deste artigo:
+
+**Dois bancos valem quando cada dado tem um único dono e o segundo banco cabe numa de duas formas: ou ele é dono de uma parte que nunca precisa de transação nem de restauração conjunta com o primeiro, ou ele é uma cópia derivada que se reconstrói da fonte num tempo que você mediu. E valem só quando compram um ganho grande e medido (na forma de acesso, no isolamento de carga ou no custo) que o banco atual não entrega nem com os degraus baratos. O custo que ninguém orça não é a fatura do segundo banco; é a perda do ponto no tempo comum, que transforma cada erro, cada exclusão e cada restauração num trabalho de reconciliação. Quando o motivo some e esse custo fica, o segundo banco vira o banco que sobra, e consolidar costuma sair mais barato do que parece.**
+
+Este é o décimo sétimo artigo da série "Bancos de Dados para Quem Decide". Os custos da cópia derivada (sincronia, janela, reconstrução, plantão) já estão em [Postgres para quase tudo](/blog/postgres-para-quase-tudo/) e em [Séries temporais, busca e grafo](/blog/series-temporais-busca-e-grafo/); o mecanismo da sincronia (a escrita dupla; a outbox, que grava o evento na mesma transação do dado; e o CDC, a captura de mudanças a partir do log do banco) está em [Publicar sem perder](/blog/outbox-e-cdc/). Não repito nenhum dos três. Aqui o assunto é a decisão: que tipo de segundo banco você está criando, o que ele cobra além do que os outros artigos já mostraram, como mantê-lo honesto e quando desfazer. A convenção da série vale: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## Três formas de ter dois bancos
+
+"Persistência poliglota" virou nome para qualquer arquitetura com mais de um banco. O termo foi popularizado por Martin Fowler num texto de [novembro de 2011](https://martinfowler.com/bliki/PolyglotPersistence.html), no auge do movimento NoSQL, e vale a pena reler o que ele dizia, porque é mais cauteloso do que a fama: a opção relacional podia ser a certa, mas valia olhar as alternativas; isso viria com um custo em complexidade, já que cada tecnologia é mais uma interface para aprender a fundo; e o motivo para pagar era reduzir atrito de desenvolvimento ou lidar com dado intensivo, em projetos estratégicos. Ele também previa que o ponto único transacional da verdade (em tradução livre) perderia força, com a ressalva entre parênteses de que esse papel muitas vezes já era ilusório. É um texto de 2011, anterior ao JSONB, ao pgvector e a quase tudo que esta série discutiu; serve como marco, não como guia.
+
+O que o rótulo esconde é que existem três formas bem diferentes de ter dois bancos, e elas cobram contas diferentes.
+
+**Dono dividido.** Cada dado mora em um banco só. Os pedidos no Postgres, os arquivos no S3, a telemetria dos caminhões num segundo banco. Ninguém copia nada; o que existe são referências de um para o outro (o pedido cita o arquivo da nota fiscal, o painel cita o veículo). O que essa forma cobra é a fronteira: transação que precisaria atravessar os dois, chave estrangeira que nenhum banco impõe, restauração que não volta os dois juntos.
+
+**Cópia derivada.** Um banco é a fonte da verdade e o outro guarda uma projeção do mesmo dado, num formato que responde melhor a uma pergunta: o índice de busca, o banco analítico, o cache, o grafo de fraude. O que essa forma cobra é a sincronia: a janela de atraso, a reconstrução, a conferência. Em troca, ela tem uma propriedade preciosa: **pode ser jogada fora e refeita**. Se a cópia diverge, a fonte decide.
+
+**Dois donos do mesmo dado.** Os dois bancos aceitam escrita sobre a mesma entidade: o estoque é atualizado no Postgres pelo pedido e no MongoDB pela importação do fornecedor; o cadastro do cliente é editado no CRM e no banco do produto. Essa forma não tem fonte da verdade. Quando os dois discordam, ninguém sabe qual vale, e a resposta passa a depender de quem gravou por último, de qual relógio, de qual fuso. Na minha leitura, é a única das três que eu proibiria por padrão. Na minha leitura, ela raramente é escolhida de propósito: tende a aparecer quando uma cópia derivada ganha um formulário de edição "só para este caso".
+
+A distribuidora tem as três. O MongoDB do catálogo é **dono dividido** em relação aos pedidos (o pedido cita a peça por código). O OpenSearch é **cópia derivada** do MongoDB. E os preços de tabela, que o MongoDB recebe do fornecedor e o Postgres usa como base para o preço negociado de cada cliente, estão a um passo de virar **dois donos**: basta alguém decidir que a importação também atualiza o preço negociado "quando o fornecedor muda a tabela".
+
+A tabela abaixo resume onde cada forma cobra. Ela é o primeiro filtro de qualquer proposta de segundo banco: antes de discutir o motor, descubra em qual linha a proposta cai.
+
+| Forma | Transação entre os dois | Restauração | Sincronia | Se divergirem |
+|---|---|---|---|---|
+| Dono dividido | Não existe; vira saga ou estado pendente | Cada um no seu tempo; a fronteira precisa de conferência | Nenhuma, só referências | Referência órfã: quem aponta para o que não existe |
+| Cópia derivada | Não precisa; a cópia segue a fonte | Restaura-se a fonte e refaz-se a cópia | Outbox ou CDC, com atraso | A fonte vale; a cópia é refeita |
+| Dois donos | Não existe, e precisaria | Sem resposta certa | Nos dois sentidos, com conflito | Ninguém sabe qual vale |
+
+## O que o segundo banco cobra, além da fatura
+
+Os artigos vizinhos contaram o preço da cópia derivada. Quatro custos ficaram de fora, e são eles que aparecem na terça-feira da distribuidora.
+
+### A transação que atravessa os dois
+
+Dentro de um banco, "criar a peça e o pedido que a usa" é uma transação: ou os dois existem, ou nenhum. Com o catálogo no MongoDB e o pedido no Postgres, essa garantia acabou, e não há configuração que a traga de volta a um custo razoável.
+
+O Postgres até tem a peça para transação distribuída, o `PREPARE TRANSACTION` (a primeira fase do protocolo de duas fases, o 2PC, em que cada banco promete que vai confirmar antes de alguém confirmar de fato). A própria [documentação](https://www.postgresql.org/docs/current/sql-prepare-transaction.html) é direta: o comando não foi feito para uso em aplicações, e sim para um gerenciador externo de transações; uma transação preparada esquecida segura os locks, atrapalha o VACUUM (a limpeza de versões mortas de linha do Postgres) e, no extremo, pode levar o banco a parar para evitar o esgotamento dos identificadores de transação (o *wraparound*, que [Escalar o relacional](/blog/escalar-o-relacional/) mostra derrubando empresas). E a recomendação da página, para quem não tem esse gerenciador, é deixar o recurso desligado, com `max_prepared_transactions` em zero. O protocolo existe fora do Postgres (o padrão XA é suportado por vários bancos relacionais e filas), mas, até onde sei, MongoDB, OpenSearch e DynamoDB não expõem esse protocolo para participar de um 2PC com o Postgres. Na prática, entre os bancos deste artigo, a transação que atravessa os dois não existe a um custo que se justifique.
+
+O que existe no lugar são três desenhos, e cada um é uma decisão de produto antes de ser de engenharia:
+
+- **Escrever no dono primeiro e propagar.** A peça nasce no catálogo; o pedido só aceita peças que o portal já conhece. A ordem está no fluxo, e a propagação usa a outbox ou o CDC. Funciona quando existe uma ordem natural entre os dados.
+- **Estado pendente.** O pedido nasce como "aguardando confirmação do catálogo" e só vira "confirmado" quando a outra parte responde. É uma saga (uma sequência de passos locais, cada um com o seu desfazer), e o [artigo sobre coreografia e orquestração](/blog/coreografia-ou-orquestracao/) mostra quem é dono do fluxo quando um passo falha. O preço é um estado a mais que o usuário pode ver.
+- **Mover a fronteira.** Se dois dados precisam mesmo mudar juntos, atomicamente, com frequência, eles estão no banco errado. O [artigo sobre cortar o banco compartilhado](/blog/cortar-o-banco-compartilhado/) chega à mesma conclusão por outro caminho: transação entre domínios não tem substituto mecânico.
+
+O mesmo vale para as restrições que o banco impunha de graça. Unicidade do código da peça entre os dois bancos, chave estrangeira do pedido para a peça, uma regra de `CHECK` que olha os dois lados: nada disso atravessa a fronteira. Cada uma vira código, e código que alguém precisa lembrar de chamar.
+
+### O ponto no tempo comum
+
+Na minha leitura, este é o custo mais esquecido, e é o que pega a distribuidora. Com um banco só, "restaurar para 8h59" tem um significado único: o estado inteiro do sistema naquele instante. Com dois bancos que se citam, cada um tem a sua janela de restauração, o seu relógio e a sua granularidade:
+
+- O Postgres restaura para qualquer segundo da janela de retenção, e o RDS faz isso numa instância nova, como [Backup, PITR e o RPO que você promete](/blog/backup-pitr-e-o-rpo-que-voce-promete/) detalha. PITR (*point-in-time recovery*) é justamente essa restauração para um instante escolhido.
+- O DynamoDB também restaura para um segundo, sempre numa tabela nova, com janela de 1 a 35 dias (mesmo artigo).
+- O OpenSearch gerenciado da AWS tira [snapshots automáticos de hora em hora](https://docs.aws.amazon.com/opensearch-service/latest/developerguide/managedomains-snapshots.html), guarda até 336 deles por 14 dias, e a documentação os descreve como recurso para recuperar o cluster. Não existe "o índice às 8h59": existe o de uma hora atrás e o de duas.
+- O MongoDB Atlas só restaura para um instante com o backup contínuo, que é opcional e cobrado à parte (de US$ 35 a 54 por mês num M30 pequeno, pela conta de [JSONB ou MongoDB, parte 2](/blog/jsonb-ou-mongodb-parte-2/)); sem ele, o ponto é a hora do último snapshot. A restauração para 8h59 da distribuidora supõe que alguém ligou essa opção.
+
+Nenhum desses relógios conversa com os outros. Não há um botão que restaure o Postgres e o MongoDB para o mesmo instante, e mesmo que houvesse, ele desfaria os pedidos legítimos feitos depois do erro. O diagrama mostra o que a distribuidora encontra quando tenta.
+
+<StepDiagram
+  caption="Restaurar um de dois bancos que se citam: a cópia restaurada está certa sobre o passado e não conhece o que nasceu depois do erro. A recuperação vira reconciliação por chave, não um restore."
+  steps={[
+    { title: 'Dois bancos que se citam', text: 'O Postgres guarda os pedidos; o MongoDB guarda o catálogo. Cada pedido cita peças pelo código. Pedidos e peças novas chegam o dia todo.' },
+    { title: 'O erro', text: 'Às 9h, uma importação errada sobrescreve a compatibilidade de 40 mil peças. Até as 11h, o catálogo continua recebendo peças novas legítimas e o portal continua recebendo pedidos.' },
+    { title: 'Restaurar ao lado', text: 'O MongoDB é restaurado para 8h59 numa cópia separada. A cópia está certa sobre as fichas antigas e não conhece nada criado depois das 9h.' },
+    { title: 'A fronteira', text: 'Pedidos feitos depois das 9h citam peças que a cópia não tem. Devolver o catálogo de 8h59 por cima criaria pedidos órfãos; a saída é corrigir só as fichas afetadas, por chave, a partir da cópia.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 320" role="img" aria-label="Duas linhas do tempo horizontais, uma para o Postgres com pedidos e outra para o MongoDB com peças, das 8h às 11h. Uma linha tracejada vertical marca a importação errada às 9h. Abaixo da linha do MongoDB, uma caixa tracejada representa a cópia restaurada até 8h59. Setas tracejadas ligam pedidos feitos depois das 9h a peças criadas depois das 9h, que a cópia restaurada não tem.">
+    <defs>
+      <marker id="dg-arrow-poliglota" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <text class="dg-text" x="20" y="104">Postgres</text>
+    <path class="dg-line" d="M110 100 L620 100" />
+    <rect class="dg-box dg-box--solid" x="165" y="95" width="10" height="10" />
+    <rect class="dg-box dg-box--solid" x="230" y="95" width="10" height="10" />
+    <rect class="dg-box dg-box--solid" x="360" y="95" width="10" height="10" />
+    <rect class="dg-box dg-box--solid" x="430" y="95" width="10" height="10" />
+    <rect class="dg-box dg-box--solid" x="530" y="95" width="10" height="10" />
+
+    <text class="dg-text" x="20" y="184">MongoDB</text>
+    <path class="dg-line" d="M110 180 L620 180" />
+    <rect class="dg-box dg-box--solid" x="185" y="175" width="10" height="10" />
+    <rect class="dg-box dg-box--solid" x="250" y="175" width="10" height="10" />
+    <rect class="dg-box dg-box--solid" x="345" y="175" width="10" height="10" />
+    <rect class="dg-box dg-box--solid" x="405" y="175" width="10" height="10" />
+    <rect class="dg-box dg-box--solid" x="500" y="175" width="10" height="10" />
+
+    <text class="dg-text dg-text--mono" x="160" y="304" text-anchor="middle">8h</text>
+    <text class="dg-text dg-text--mono" x="300" y="304" text-anchor="middle">9h</text>
+    <text class="dg-text dg-text--mono" x="580" y="304" text-anchor="middle">11h</text>
+
+    <g data-from="2">
+      <path class="dg-line dg-line--dashed" d="M300 62 L300 284" />
+      <text class="dg-text dg-text--soft" x="300" y="48" text-anchor="middle">9h: importação errada</text>
+      <text class="dg-text dg-text--soft" x="470" y="204" text-anchor="middle">fichas erradas a partir daqui</text>
+    </g>
+
+    <g data-from="3">
+      <rect class="dg-box dg-box--ghost" x="112" y="218" width="184" height="38" rx="6" />
+      <text class="dg-text" x="204" y="242" text-anchor="middle">cópia até 8h59</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--dashed" d="M365 106 L352 172" marker-end="url(#dg-arrow-poliglota)" />
+      <path class="dg-line dg-line--dashed" d="M435 106 L412 172" marker-end="url(#dg-arrow-poliglota)" />
+      <text class="dg-text dg-text--soft" x="470" y="248" text-anchor="middle">pedidos depois das 9h citam</text>
+      <text class="dg-text dg-text--soft" x="470" y="268" text-anchor="middle">peças que a cópia não tem</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+A recuperação certa existe, mas é trabalho de engenharia, não um botão: restaurar o catálogo ao lado, comparar as 40 mil fichas afetadas, por código, entre a cópia de 8h59 e o banco atual, corrigir só elas, manter as 1.200 peças novas e reconstruir o índice de busca a partir do catálogo corrigido. Com um roteiro escrito e ensaiado, são horas. Sem roteiro, no calor do incidente, é a tarde inteira com gente escrevendo script de comparação pela primeira vez.
+
+Dois detalhes técnicos tornam isso pior do que parece. O primeiro: no Postgres, os slots de replicação (a marca de até onde o consumidor do CDC já leu o log) **não vêm junto com o backup**; o protocolo de backup base [copia o diretório dos slots vazio](https://www.postgresql.org/docs/current/protocol-replication.html). Se a saída for virar a aplicação para a instância restaurada (e não só copiar fichas por chave), é de esperar que o pipeline de CDC recomece do zero (a documentação do RDS não trata disso diretamente, então, num RDS restaurado, confira a visão `pg_replication_slots` antes de confiar no slot): slot novo, e uma leitura completa (o *snapshot*) para a cópia derivada. O Debezium (a ferramenta de CDC de código aberto mais usada com Postgres) tem um modo para isso, o `when_needed`, que [refaz o snapshot](https://debezium.io/documentation/reference/stable/connectors/postgresql.html) quando a posição gravada não existe mais no servidor, mas o tempo de refazer é seu. O segundo: uma exclusão feita depois do ponto de restauração **volta** com a restauração. Se um cliente pediu a eliminação dos dados às 10h e você restaura um dos bancos para 8h59, o dado dele reaparece naquele banco, e só naquele. O [livro de eliminações](/blog/lgpd-na-arquitetura-real-parte-1/) da série de privacidade existe para isso, e com dois bancos que se citam ele deixa de ser boa prática e passa a ser requisito.
+
+A consequência para o contrato: o RPO (*recovery point objective*, quanto dado você aceita perder) e o RTO (*recovery time objective*, quanto tempo você aceita ficar fora) do sistema não são os do melhor banco. São os do pior, mais o tempo de reconciliar a fronteira. Se esse número não está escrito, ele é desconhecido.
+
+### Mais um plantão, e mais uma competência
+
+O custo em gente aparece em duas camadas. A primeira é previsível: atualização de versão com prazo de fim de suporte, alerta próprio, credencial própria, regra de acesso própria, painel próprio, e alguém na escala que saiba o que fazer quando o alerta toca às três da manhã. [A bazuca e o carro básico](/blog/a-bazuca-e-o-carro-basico/) faz essa conta para qualquer componente novo, e ela vale aqui inteira.
+
+A segunda camada é a que se percebe tarde: **profundidade**. Operar um banco "bem o suficiente para o dia normal" é fácil com um serviço gerenciado. Operar o dia ruim exige saber como ele falha: o que o padrão de fábrica promete (o [segundo artigo sobre MongoDB](/blog/jsonb-ou-mongodb-parte-2/) mostra quantas configurações isso tem), como se comporta sob pressão de memória, como se restaura, quais métricas mentem. Num time de oito pessoas, é provável que o segundo banco tenha uma pessoa que conhece esse dia ruim, e ela tira férias. A pergunta honesta numa revisão de desenho não é "o time sabe usar o banco X?", e sim "quantas pessoas do plantão já restauraram o banco X, e quando foi a última vez?".
+
+### A sincronia, com o preço que ela tem
+
+O mecanismo está em [Publicar sem perder](/blog/outbox-e-cdc/), e não repito. O que importa para a decisão é que a sincronia é um sistema de produção com fatura e dono próprios: um relé por polling quase não custa máquina; um conector Debezium com Kafka custa centenas de dólares por mês antes de qualquer disco, como a seção de custo daquele artigo calcula, e custa mais em quem sabe quanto log o slot está segurando agora. Quando a proposta do segundo banco chega com o preço do banco e sem o preço do caminho até ele, ela chegou pela metade.
+
+## Os padrões que mantêm dois bancos honestos
+
+Se o segundo banco vale (as seções seguintes discutem quando), estes são os cinco hábitos que separam a convivência saudável da terça-feira da distribuidora. Nenhum é sofisticado. Todos são baratos de fazer no começo e caros de enxertar depois.
+
+### Um dono por dado, escrito
+
+O documento mais útil de uma arquitetura com dois bancos é uma tabela de poucas colunas: o dado, o banco que é dono dele, as cópias que existem, o atraso que cada cópia tolera e como cada cópia se reconstrói. Na distribuidora, ela ficaria assim:
+
+| Dado | Dono | Cópias | Atraso tolerado | Reconstrução |
+|---|---|---|---|---|
+| Pedido | Postgres | Banco analítico | 1 hora | Recarga a partir do Postgres |
+| Peça e compatibilidade | MongoDB | OpenSearch | 1 minuto | Reindexação completa a partir do MongoDB |
+| Preço de tabela | MongoDB | Postgres (para calcular o pedido) | 5 minutos | Recarga a partir do MongoDB |
+| Preço negociado | Postgres | nenhuma | n/a | n/a |
+
+Escrever a tabela já resolve metade do problema, porque ela obriga a responder a pergunta que ninguém fez: o preço de tabela que o Postgres guarda é cópia, e cópia não se edita. Qualquer tela que altere o preço de tabela no Postgres está criando um segundo dono. A regra que sai daí cabe numa frase: **toda escrita vai para o dono; toda cópia é só leitura, e o banco impõe isso**, com um usuário de banco sem permissão de escrita para quem lê a cópia, não com um combinado no Slack.
+
+### A mudança sai do dono pelo log
+
+Gravar nos dois bancos a partir da aplicação é o erro clássico, e o [artigo de outbox](/blog/outbox-e-cdc/) mostra as quatro janelas em que ele diverge. O padrão é a mudança sair do dono por uma outbox (a tabela de eventos gravada na mesma transação do dado) ou pelo CDC (a captura de mudanças a partir do log do banco), e chegar à cópia por um consumidor idempotente, que aguenta receber a mesma mudança duas vezes, como o [artigo sobre idempotência](/blog/idempotencia-e-deduplicacao/) detalha. Há um detalhe que pesa na decisão de banco: o dono precisa ter um log que se possa ler. O Postgres tem o WAL (o log de transações) e a replicação lógica; o MongoDB tem os *change streams*; o DynamoDB tem o Streams. Se o candidato a dono não tem, a sincronia vai ser um job de varredura por data de alteração, com as armadilhas que a Ironclad descreveu e que [Séries temporais, busca e grafo](/blog/series-temporais-busca-e-grafo/) conta.
+
+### Reconstruir a partir da fonte é rotina, não incidente
+
+Uma cópia derivada só é derivada de verdade se você consegue apagá-la e refazê-la. Isso tem um número: o tempo de reconstruir, que é o RTO da cópia. Ele precisa ser conhecido antes do dia em que precisar dele, e a forma barata de conhecê-lo é fazer a reconstrução **de propósito, com frequência**: a cada mudança de mapeamento do índice, a cada troca de versão, ou num ensaio trimestral.
+
+As ferramentas ajudam a fazer isso sem parar a sincronia. O Debezium tem o [snapshot incremental](https://debezium.io/documentation/reference/stable/connectors/postgresql.html): ele relê a tabela em pedaços (de 1.024 linhas, por padrão) enquanto continua transmitindo as mudanças, e usa marcas d'água para que uma linha alterada durante a releitura não sobrescreva a versão mais nova. Para um índice de busca, o padrão de gerações (construir o índice novo ao lado, conferir, trocar o apontamento) está desenhado passo a passo em [Séries temporais, busca e grafo](/blog/series-temporais-busca-e-grafo/).
+
+O sinal de que a cópia deixou de ser derivada é simples e assustador: alguém diz "não dá para reconstruir, porque tem dado lá que não está na fonte". Nesse dia, ela virou dona, e ninguém decidiu isso.
+
+### Reconciliar sempre, não só na migração
+
+Mesmo com outbox, CDC e consumidor idempotente, as cópias divergem: um evento venenoso descartado, um bug no mapeamento, uma correção manual feita direto na cópia, um conector que pulou uma janela durante um failover (a troca do banco principal para a réplica). A defesa é uma conferência periódica entre dono e cópia, permanente, com dono e alerta.
+
+O [artigo sobre escrita dupla e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/) desenha o motor de conferência de uma migração, com janela de carência para o atraso normal e a triagem das divergências em três tipos. Para dois bancos que vão conviver por anos, a versão barata é menor: contar e resumir **por balde**. Para cada cliente (ou cada dia, ou cada faixa de código), o dono e a cópia devolvem a quantidade de registros e um resumo (um hash) da combinação de chave e versão. Baldes iguais encerram a conversa; baldes diferentes são investigados linha a linha. Rodando toda madrugada, isso pega a divergência em horas, não no dia em que um cliente reclama.
+
+A métrica que importa não é "quantas linhas divergiram hoje", e sim **quantas divergências novas nascem por semana**. Se o job corrige sozinho toda noite e esse número não cai, o pipeline tem um defeito que a correção está escondendo.
+
+### Leitura que tolera atraso, e as que não toleram
+
+Toda leitura de uma cópia é uma leitura do passado. O trabalho é classificar as leituras do produto em duas listas e escrever as duas. Na distribuidora: a busca do portal pode ler o OpenSearch com até um minuto de atraso; a página de detalhe da peça, que o vendedor acabou de editar, não pode; o cálculo do preço no fechamento do pedido não pode, nunca.
+
+Para as que não podem, há três saídas, em ordem de custo: ler do dono (a mais simples e a mais esquecida); esperar a cópia alcançar a versão que o usuário acabou de gravar, com a versão devolvida na escrita e conferida na leitura; ou mostrar ao usuário que a mudança está a caminho. O [artigo sobre a tela que mente](/blog/consistencia-eventual-na-experiencia-do-usuario/) trata do lado do produto. Do lado da arquitetura, a regra é que **decisão de dinheiro, de estoque ou de permissão lê do dono**. Uma cópia atrasada que decide se o cliente pode comprar é a forma mais rápida de vender o que não existe.
+
+## Quando dois bancos valem
+
+Com o preço na mesa, os motivos que pagam um segundo banco cabem em três famílias. Em todas, o teste é o mesmo: **o ganho é grande o bastante para pagar um segundo plantão, e você consegue medir?** Dez por cento de melhora não paga.
+
+**A forma de acesso que o primeiro não atende.** Não "atende mal": não atende, nem depois dos degraus baratos (o índice certo, a consulta reescrita, a réplica de leitura). É o caso da busca que ranqueia por relevância com facetas (os filtros com contagem, como "marca" e "veículo") sobre milhões de documentos, da série temporal lida por anos agregados, do caminho de profundidade variável, como o [artigo dos bancos de nicho](/blog/series-temporais-busca-e-grafo/) detalha, e do relatório que varre bilhões de linhas, como em [Transacional ou analítico](/blog/transacional-ou-analitico/). A Datadog, num caso que conto adiante, tinha páginas que levavam uns 30 segundos e, segundo o post, passaram a levar cerca de 1 (a melhora é descrita como "até" 97%). Isso é ordem de grandeza.
+
+**O isolamento de carga.** Às vezes a forma de acesso é a mesma e o problema é a vizinhança. A telemetria que disputa disco e CPU com os pedidos, o relatório que segura o VACUUM, o cache que ocupa a memória que o banco usaria para as páginas mais lidas. Aqui o segundo banco não precisa ser de outro tipo; precisa ser **outro processo, em outra máquina**. Esse é o território do segundo Postgres, logo abaixo.
+
+**O custo.** Guardar dado frio em armazenamento de objetos em vez de disco de banco; guardar cache em disco em vez de memória; tirar do primário caro a carga que um banco mais barato atende. O caso da 37signals, adiante, é desse tipo, e na direção de tirar um motor, não de pôr.
+
+E três motivos que não pagam, embora apareçam em toda revisão de desenho:
+
+**A moda.** "As empresas grandes usam um banco para cada coisa." As empresas grandes têm um time para cada banco. O artigo sobre [como sistemas famosos começaram pequenos](/blog/como-sistemas-famosos-comecaram-pequenos/) mostra o caminho que elas fizeram até lá, e quase nenhum começou com cinco bancos.
+
+**O currículo.** A vontade de aprender uma tecnologia também é um motivo real, e é legítimo para um protótipo, um hackathon ou um sistema interno de baixo risco. Não é motivo para o banco que guarda o pedido do cliente. A forma madura de lidar com isso não é proibir; é perguntar, na revisão, qual é o número que o banco novo melhora, e deixar a resposta falar.
+
+**"Cada microsserviço escolhe o seu banco."** O padrão costuma ser citado como se exigisse isso, e não exige. A página do [padrão de banco por serviço](https://microservices.io/patterns/data/database-per-service.html), de Chris Richardson, lista três formas de manter os dados de um serviço privados, e a primeira é a mais leve: tabelas privadas por serviço, no mesmo servidor. A liberdade de usar o tipo de banco que melhor serve a cada um aparece como possibilidade, e a mesma página põe "Complexity of managing multiple SQL and NoSQL databases" entre os contras. Na minha leitura, o que o padrão pede é **dono** (nenhum serviço lê a tabela do outro), não **variedade**. Dez serviços com dez schemas num Postgres, cada um com o seu usuário, cumprem o padrão inteiro; dez serviços com seis motores diferentes cumprem o padrão e criam seis plantões.
+
+## O segundo Postgres: a opção poliglota barata
+
+Quando o motivo é isolamento, e às vezes quando é forma de acesso, existe uma opção que quase nunca aparece na proposta e quase sempre deveria: **um segundo banco do mesmo motor**. Foi a recomendação de [Séries temporais, busca e grafo](/blog/series-temporais-busca-e-grafo/) para a telemetria da transportadora: um Postgres separado do transacional, onde as posições nascem e de onde não precisam sair.
+
+O que ele compra é quase tudo que o segundo banco de outro tipo compraria em isolamento: outra máquina, outra memória, outro disco, outra janela de manutenção, outro tamanho de instância. E o que ele **não** cobra é a segunda competência: a mesma ferramenta de backup, o mesmo jeito de restaurar, os mesmos alertas, o mesmo driver, as mesmas métricas que o plantão já sabe ler. A pessoa que restaurou o primeiro Postgres sabe restaurar o segundo.
+
+Ele aparece em três formas, e a diferença entre elas importa:
+
+| Forma | O que é | Para que serve | O que cobra |
+|---|---|---|---|
+| Réplica de leitura | Cópia física do mesmo banco | Tirar leitura pesada do primário | Mesmo esquema e mesmos índices; atraso; não aceita escrita nem índice próprio |
+| Postgres dono de um domínio | Instância separada, com dados que nascem nela | Isolar uma carga inteira (telemetria, auditoria, eventos) | Tudo do dono dividido: sem transação nem restauração conjunta com o primeiro |
+| Postgres alimentado por replicação lógica | Cópia de tabelas escolhidas, com índices e extensões próprios | Uma forma de acesso diferente sobre o mesmo dado (busca, relatório) | Tudo da cópia derivada; a replicação lógica não leva DDL (os comandos que mudam o esquema) nem atualiza sequências |
+
+Na terceira forma, a [documentação da replicação lógica](https://www.postgresql.org/docs/current/logical-replication-restrictions.html) lista as limitações que viram trabalho: o esquema e os comandos de DDL (os que criam ou alteram tabelas e colunas) não são replicados (uma coluna nova na origem quebra a replicação até ela existir no destino, e a própria doc sugere aplicar as mudanças aditivas primeiro no destino); as sequências não acompanham as mudanças, o que só importa se você pretende promover a cópia um dia; e objetos grandes não viajam. É a mesma disciplina de contrato de esquema que qualquer CDC exige, só que com as ferramentas que o time já conhece. O ParadeDB rodando como réplica lógica de um RDS, descrito no artigo de nicho, é esse desenho com um motor de busca dentro.
+
+A forma mais esquecida é a do meio. Muita proposta de "precisamos de um banco de séries temporais" ou "precisamos de um banco para os eventos" é, na verdade, um pedido de isolamento. Se o dado nasce lá, não é consultado junto com o resto em tempo real e tem retenção própria, um segundo Postgres dono do domínio resolve com uma fração do risco. Os custos da fronteira continuam (o painel que precisa do nome do cliente junto da telemetria faz a junção na aplicação ou numa cópia pequena), mas o custo da segunda competência some.
+
+O segundo Postgres para de servir quando a forma de acesso muda de natureza: quando o que o produto precisa é relevância com BM25 (o cálculo clássico de ranqueamento por texto) e facetas, compressão colunar de 10 a 20 vezes sobre anos de dado, ou milhões de escritas por segundo espalhadas em várias regiões. Aí o motor importa, e os artigos de nicho, de analítico e de Cassandra mostram o que muda. Antes disso, o mesmo motor em outra máquina costuma ser a resposta.
+
+## Três casos, nos dois sentidos
+
+### Instacart: consolidar porque os dois sistemas discordavam (2025)
+
+Em [maio de 2025](https://company.instacart.com/tech-innovation/how-instacart-built-a-modern-search-infrastructure-on-postgres), a Instacart contou como juntou a busca por texto e a busca semântica num só banco. A parte que interessa aqui é o desenho de antes, que é poliglota no sentido exato deste artigo. O texto já morava num Postgres fatiado, depois de ter saído do Elasticsearch: o modelo desnormalizado e as escritas parciais constantes de preço e estoque pesavam no cluster, e corrigir dado errado podia levar dias. Os vetores moravam num serviço à parte, sobre o FAISS (a biblioteca de busca por vizinhos próximos da Meta). Cada busca consultava os dois em paralelo e juntava os resultados na aplicação.
+
+**O limite.** Não foi um número de latência; foi a cópia. O post diz, em tradução livre, que guardar os dados em dois sistemas e mantê-los sincronizados levou a inconsistências. Além disso, como o FAISS não filtrava por atributo na hora da busca, a aplicação pedia resultados demais de cada lado para ter o bastante depois de filtrar e unir, e mesmo assim perdia documentos relevantes. E havia um índice separado por varejista, centenas deles para manter.
+
+**O que descartaram.** Um banco vetorial dedicado (o post cita Milvus, Pinecone e LanceDB) ao lado de um motor de texto, com a união na aplicação: o desenho que já tinham, com outro fornecedor. A avaliação deles é que esse caminho serve quando o conjunto recuperado é pequeno, da ordem de dezenas de milhares.
+
+**O preço aceito.** Ficar com o pgvector (a extensão de busca por vetores do Postgres), que na avaliação deles foi um pouco mais lento que o FAISS nos maiores varejistas, e continuar operando Postgres fatiado, uma escolha que o time justifica porque o texto já saía do Postgres e porque a experiência operacional com ele (maior que com o Elasticsearch, segundo o post) vem com um banco que, nas palavras do post, tende a falhar de formas previsíveis.
+
+**Como provaram.** Um protótipo em escala de laboratório com tráfego que imitava o de produção, avaliação offline comparando os dois motores (o pgvector teve recall melhor) e um teste A/B em produção: as buscas sem resultado caíram 6%. Sobre a migração do texto, o post relata escrita 10 vezes menor com o modelo normalizado e busca cerca de duas vezes mais rápida.
+
+**O que mudou depois.** Não há revisão pública até dezembro de 2026, e o post não traz custo em dólar.
+
+**A tradução para um time enxuto.** A Instacart tem bilhões de itens e um time capaz de operar Postgres fatiado; o caminho dela não é o barato. O que se traduz é o diagnóstico: o segundo sistema não foi removido por ser caro ou lento, mas porque **dois sistemas consultados juntos para a mesma resposta** precisam concordar, e não concordavam. Se a sua busca junta resultados de dois bancos na aplicação, você tem esse problema em miniatura.
+
+### Datadog: separar porque a forma de acesso era outra (2025)
+
+Em [novembro de 2025](https://www.datadoghq.com/blog/engineering/cdc-replication-search/), a Datadog descreveu a separação que, entre os relatos recentes, traz o ganho mais bem medido. (É outro post da empresa, diferente do que [Cortar o banco compartilhado](/blog/cortar-o-banco-compartilhado/) usa.)
+
+**O limite, com número.** Páginas do produto liam de um Postgres compartilhado e, no começo, carregavam em menos de 100 ms. Com o crescimento, a página de resumo de métricas de uma organização juntava 82 mil métricas ativas com 817 mil configurações a cada consulta, e o p90 (o tempo que 90 de cada 100 carregamentos cumprem) chegou perto de 7 segundos; cada filtro aplicado disparava outra consulta cara. Os sinais apareceram quando várias organizações passaram de 50 mil métricas. A frase que resume o diagnóstico, em tradução livre: busca em tempo real com filtros por faceta é uma carga fundamentalmente diferente da transacional.
+
+**O que consideraram antes.** Ajustar a ordem das junções, índices compostos e heurísticas por tamanho de tabela (o post lista as três, sem detalhar a medição de cada uma), com a escala vertical citada como limite de retorno decrescente do Postgres; e, para a cópia, a replicação síncrona, recusada por latência e complexidade.
+
+**O preço aceito.** Replicação assíncrona, com atraso em torno de 500 ms e a aceitação explícita de dado um pouco atrasado durante falhas. Uma cadeia de peças (Debezium lendo o log do Postgres, Kafka no meio, Elasticsearch no destino, com os dados desnormalizados no caminho). E uma disciplina de esquema que vale mais que as peças: um sistema que analisa cada migração antes de ela ser aplicada e barra as arriscadas (o exemplo do post é tornar uma coluna obrigatória), e um registro de esquemas que exige compatibilidade com os consumidores antigos.
+
+**Como provaram.** O post não descreve a virada (se houve leitura em sombra, liberação por porcentagem ou comparação de resultados). Relata o resultado: latência de busca até 87% menor e carregamento de página até 97% menor, de uns 30 segundos para cerca de 1.
+
+**O que mudou depois.** O pipeline virou uma plataforma interna de replicação para vários times, com provisionamento automatizado, e passou a servir também Postgres para Postgres (usado para desmontar o banco compartilhado), Postgres para tabelas Iceberg (um formato aberto de tabelas analíticas em arquivos) de analítica, Cassandra e Kafka entre regiões. Na minha leitura, isso derrubou o custo marginal das cópias seguintes, porque a parte cara, a disciplina do pipeline, já existia.
+
+**A tradução para um time enxuto.** Três coisas. O motivo passou no teste de ordem de grandeza (até 97% menos tempo de carregamento) depois de os degraus baratos terem sido considerados: o post lista ordem de junção, índices compostos e heurísticas por tamanho de tabela, mas não detalha a medição de cada um. A cópia é derivada pura, com o Postgres como dono. E o investimento que tornou a cópia segura não foi o Elasticsearch: foi barrar a migração de esquema que quebraria o caminho. Um time de cinco pessoas não monta uma plataforma de replicação; mas pode ter uma regra no CI que barra `DROP COLUMN` e mudança de tipo nas tabelas que alimentam a cópia.
+
+### 37signals: trocar o motor especializado pelo SQL (2023 e 2024)
+
+O caso que vai na direção menos esperada. Em [outubro de 2023](https://dev.37signals.com/solid-cache/), a 37signals contou que tirou o cache de fragmentos de HTML do Basecamp do Redis e levou para um banco SQL em disco, com uma biblioteca própria, o Solid Cache. A biblioteca pode usar o banco principal da aplicação, um banco próprio ou vários.
+
+**O limite.** O cache em memória era pequeno para o tanto que o Basecamp depende de cache de fragmentos, e memória é cara.
+
+**O preço aceito.** Cada leitura ficou cerca de 40% mais lenta que no Redis. O argumento do post é que o acesso à memória é só uma parte do tempo de uma operação de cache (rede, serialização e compressão também contam) e que o banco serve muitas leituras da própria memória.
+
+**O que ganharam.** Um cache cerca de seis vezes maior, que guarda meses em vez de dias, por um custo de armazenamento uns 80% menor; e o p95 das requisições (o tempo que 95 de cada 100 cumprem) caiu de 375 para 225 ms depois da troca.
+
+**Como provaram.** O post não descreve liberação gradual.
+
+**O que mudou depois.** Em [novembro de 2024](https://rubyonrails.org/2024/11/7/rails-8-no-paas-required), o anúncio do Rails 8 apresentou o Solid Cache, o Solid Queue (fila) e o Solid Cable (mensagens em tempo real) como adaptadores sobre o próprio banco, o caminho para rodar sem Redis. Segundo o anúncio, o cache do Basecamp tinha 10 TB e 60 dias de retenção, e o HEY rodava 20 milhões de jobs por dia no Solid Queue.
+
+**A tradução para um time enxuto.** O viés precisa ser dito: a 37signals defende simplicidade em público e tem interesse em que o Rails a reflita. Mesmo assim, o caso ensina duas coisas para este artigo. O motivo é custo, com número (memória contra disco, uns 80% a menos de armazenamento) e com preço declarado (leitura mais lenta). E a escolha foi trocar um motor especializado por armazenamento SQL. O post não diz se o cache do Basecamp vive no banco principal ou num banco próprio (a biblioteca aceita os dois, e também fatiado), então não dá para afirmar que é um segundo banco do mesmo motor. A leitura para este artigo é mais modesta: antes de pôr um motor novo ao lado do banco, pergunte se o tipo de banco que você já opera cumpre a função por uma fração do custo.
+
+A [Capacities](https://capacities.io/blog/migration-to-postgres), que saiu de um banco de grafo para o Postgres em janeiro de 2026 com o banco passando a custar um décimo, completa o quadro e está contada, com as seis perguntas, em [Séries temporais, busca e grafo](/blog/series-temporais-busca-e-grafo/). O fio comum aos casos de consolidação é que o segundo sistema não saiu por ser ruim. Saiu porque o motivo que o trouxe deixou de existir ou porque manter os dois concordando custava mais do que ele entregava.
+
+## Como falha em produção
+
+**A restauração de um só.** É a terça-feira da distribuidora. O erro num banco é corrigido por restauração, e a fronteira com o outro quebra: pedidos que citam peças que não existem mais, ou uma cópia derivada reconstruída a partir de um dono que voltou no tempo. Sinal: não há roteiro escrito para restaurar cada banco que diga o que fazer com os outros. Defesa: restaurar sempre ao lado, corrigir por chave, e ensaiar o roteiro uma vez por semestre com os dois bancos.
+
+**A exclusão que volta.** Um dos bancos é restaurado para antes de um pedido de eliminação, e o dado reaparece só nele. Ninguém percebe, porque o outro banco está certo. Sinal: o processo de eliminação apaga nos bancos, mas não registra o pedido num lugar que sobreviva à restauração. Defesa: o livro de eliminações, reaplicado depois de toda restauração.
+
+**A cópia que virou dona.** Alguém criou uma tela que edita o índice de busca direto ("só para corrigir o título daquele produto"), ou um job de correção grava na cópia. Na próxima reconstrução, a correção some; ou pior, ninguém reconstrói mais, porque "tem dado lá que não está na fonte". Sinal: um usuário de banco com permissão de escrita na cópia que não é o do pipeline. Defesa: permissão de leitura para todos os outros, imposta pelo banco.
+
+**Os dois donos que ninguém declarou.** O preço de tabela atualizado pela importação e pela tela comercial, em bancos diferentes, com o último a gravar vencendo. A divergência aparece como reclamação de cliente, semanas depois. Sinal: um dado que aparece em duas linhas da tabela de donos, ou em nenhuma. Defesa: a tabela de donos revisada a cada funcionalidade que grava num dado que já existe.
+
+**A reconciliação que corrige em silêncio.** O job noturno conserta as divergências e ninguém olha o número. O pipeline tem um bug que perde 0,1% das mudanças, e o job esconde há meses. Sinal: o número de divergências novas por semana não cai. Defesa: alerta sobre a tendência, não sobre o total, e cada correção automática registrada com a causa provável.
+
+**A mudança de esquema que para o caminho.** Uma coluna renomeada no dono, a replicação lógica ou o conector param, e a cópia congela no valor de ontem sem erro visível para o usuário. Sinal: idade do registro mais novo na cópia. Defesa: a regra da Datadog em versão pequena, uma checagem no CI para as tabelas que alimentam cópias.
+
+**O banco que sobra.** O time que escolheu o segundo banco mudou de área. O motivo (a busca que ia ser central, o modelo de grafo, o formato do fornecedor) mudou ou sumiu. O banco continua lá, com uma versão que perde suporte no ano que vem, um plantão que ninguém quer e uma pessoa que sabe restaurá-lo. Ninguém propõe tirá-lo porque "está funcionando". Sinal: perguntar ao time qual pergunta do produto só aquele banco responde, e ouvir silêncio. Defesa: cada segundo banco entra com a pergunta e o número que o justificaram escritos, e essa linha é revisada uma vez por ano.
+
+## Do tamanho do seu problema
+
+Preços de lista em dólar, sob demanda, us-east-1, da tabela da série tirada da [lista oficial de preços da AWS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.json) em 11 de dezembro de 2026 e da [página de preços do MongoDB Atlas](https://www.mongodb.com/pricing), atualizada em 18 de dezembro de 2026 já com os reajustes de janeiro e fevereiro de 2027; o OpenSearch de produção vem de [Postgres para quase tudo](/blog/postgres-para-quase-tudo/) e o CDC com Kafka de [Publicar sem perder](/blog/outbox-e-cdc/), com a mesma base. Mês de 730 horas. Ordens de grandeza; em São Paulo a conta sobe. Single-AZ quer dizer uma zona só, sem réplica de alta disponibilidade; Multi-AZ, com a réplica de espera em outra zona.
+
+| Peça | Opção | Por mês (aprox.) |
+|---|---|---|
+| Segundo Postgres, dono de um domínio | RDS `db.r7g.large` Single-AZ + 100 GB gp3 | US$ 186 |
+| Segundo Postgres, com alta disponibilidade | O mesmo em Multi-AZ | US$ 372 |
+| Réplica de leitura | Mesma classe, Single-AZ + 100 GB | US$ 186 |
+| Banco de documentos gerenciado | MongoDB Atlas M30 (conjunto de réplicas padrão do Atlas, 40 GB incluídos, sem backup contínuo), a US$ 0,58/h | US$ 423 |
+| Busca de produção | OpenSearch 3 × `r7g.large.search` + disco | US$ 426 |
+| Caminho de sincronia, simples | Outbox com relé por polling nas máquinas existentes | perto de zero, mais o trabalho de escrever o relé |
+| Caminho de sincronia, CDC com Kafka | Debezium no MSK Connect (1 MCU, a unidade de capacidade do serviço) + três brokers `kafka.m7g.large` | US$ 530 a 610 antes de disco |
+
+As contas: 0,239 × 730 + 100 × 0,115 = 186; 0,478 × 730 + 100 × 0,23 = 372; 0,58 × 730 = 423. A linha da réplica de leitura usa a mesma conta da primeira. O Atlas está sem backup contínuo, e nenhuma das duas linhas inclui transferência de dados; no Atlas, o backup contínuo do M30 pequeno somaria de US$ 35 a 54 por mês, pela conta de [JSONB ou MongoDB, parte 2](/blog/jsonb-ou-mongodb-parte-2/).
+
+Três leituras.
+
+**Na distribuidora, o segundo e o terceiro banco custam uns US$ 850 por mês** (Atlas e OpenSearch), mais o job de sincronia. Mas a pergunta útil não é se US$ 850 cabe no orçamento; é o que cada um compra. O OpenSearch compra a busca do portal: para uma distribuidora de peças, achar a pastilha certa pelo código do fabricante, pelo modelo do carro ou por um pedaço do nome é o produto. No exemplo, suponha que o time mediu: a busca com `tsvector` e trigramas (os recursos de busca por texto do próprio Postgres), numa réplica dedicada, passou dos 300 ms de p95 nos termos mais buscados (o limiar de [Séries temporais, busca e grafo](/blog/series-temporais-busca-e-grafo/)), e a relevância com facetas de compatibilidade parou de melhorar. Com esse número na mesa, ele passa no teste; sem ele, com 400 mil peças, o primeiro passo seria medir o Postgres. O MongoDB compra a flexibilidade de ficha por fornecedor, que o [artigo sobre JSONB](/blog/jsonb-ou-mongodb-parte-1/) mostra caber numa coluna `jsonb` ao lado das colunas fixas, com validação. E custa a terça-feira inteira. Ele não passa.
+
+**A opção mais simples que resolve:** um banco dono, um banco derivado. O catálogo volta para o Postgres (peça e compatibilidade em tabelas, a ficha do fornecedor em `jsonb`), a importação passa a ser uma transação no mesmo banco dos pedidos, o OpenSearch passa a ser alimentado pelo Postgres por outbox, e a restauração volta a ter um ponto no tempo único. Isso não torna a terça-feira indolor: corrigir as 40 mil fichas por chave, a partir de uma cópia restaurada ao lado, continua sendo o caminho certo. A diferença é que a correção acontece dentro de um banco, com as chaves estrangeiras impedindo que um pedido fique apontando para uma peça que não existe, e que, no pior caso, uma restauração completa devolve um estado coerente do sistema inteiro (perdendo o que veio depois, mas sem órfãos); o índice de busca é reconstruído a partir dele. Economia na fatura de uns US$ 423 por mês, menos algum disco a mais no Postgres; economia em gente, um plantão e uma competência. O custo é uma migração com escrita dupla e conferência, que [Escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/) desenha, e algumas semanas do time de catálogo.
+
+**A opção de escala:** se o catálogo crescer para dezenas de milhões de peças com importações contínuas de centenas de fornecedores, a importação pode ganhar o seu próprio Postgres (dono das fichas cruas, que chegam e são validadas) e publicar para o banco principal só o que foi aprovado. É dono dividido com uma fronteira escolhida, com o mesmo motor nos dois lados. Só depois disso, e com um número que mostre o motor como limite, um banco de outro tipo volta à mesa.
+
+**Os sinais de troca, com número** (os cortes são meus, para calibrar com os seus dados):
+
+- **Para criar o segundo banco, por forma de acesso:** a pergunta crítica fica pelo menos dez vezes acima do orçamento de latência ou de custo depois dos degraus baratos (índice, reescrita, réplica dedicada), medidos e escritos.
+- **Para criar o segundo banco, por isolamento:** uma carga ocupa mais de uns 20% a 30% da CPU ou do disco do primário no pico, ou domina o tempo de backup e restauração, e uma réplica de leitura não resolve porque a carga escreve. Aqui o primeiro candidato é o segundo Postgres.
+- **Para criar o segundo banco, por custo:** a diferença é de pelo menos três a cinco vezes no custo de guardar ou servir aquele dado, contra o custo de operar mais um sistema, contado em horas de gente.
+- **Para consolidar:** ninguém consegue dizer qual pergunta do produto só aquele banco responde; ou a reconstrução da cópia nunca foi feita e ninguém sabe quanto leva; ou só uma pessoa do plantão já restaurou aquele banco; ou a conferência entre os dois exige correção manual todo mês. Dois desses sinais juntos, na minha leitura, já pedem um plano de saída.
+
+## Como decidir (visão staff)
+
+O sênior sabe que o OpenSearch ranqueia melhor que o Postgres e que o MongoDB guarda documento com naturalidade. O staff decide quantos donos de dado a empresa vai ter pelos próximos cinco anos, e o que acontece na primeira restauração.
+
+**Classifique a proposta antes de discutir o motor.** Dono dividido, cópia derivada ou dois donos. A mesma tecnologia cai em linhas diferentes conforme o desenho: um OpenSearch alimentado por CDC é cópia; um OpenSearch em que o time de conteúdo edita direto é dono. Proposta que não sabe dizer em qual linha cai não está pronta para revisão; proposta que cai em "dois donos" precisa de um motivo excepcional e de uma regra de conflito escrita.
+
+**Exija a tabela de donos junto do desenho.** Dado, dono, cópias, atraso tolerado, reconstrução. Ela cabe numa página e responde metade das perguntas da revisão. E ela é o artefato que sobrevive à saída de quem desenhou.
+
+**Peça o roteiro da restauração, não o backup.** "Os dois têm backup" é uma resposta sobre configuração. A pergunta é: se o segundo banco precisar voltar para uma hora atrás, o que acontece com as referências do primeiro, com as cópias derivadas e com as eliminações feitas nesse intervalo? Se a resposta é "nunca pensamos nisso", o RPO do sistema é desconhecido, e é o RPO do sistema que está no contrato.
+
+**Prove o ganho do lado de quem consulta, e prove a reconstrução.** As cinco consultas que justificam o banco novo, rodadas sobre uma cópia do dado real, medidas na aplicação, contra os degraus baratos já tentados no banco atual. E, antes de entrar em produção, uma reconstrução completa da cópia, cronometrada. Se o ganho não é grande e medido (nos cortes da seção anterior) ou a reconstrução não tem número, o banco novo ainda não ganhou a vaga.
+
+**Prefira o mesmo motor até o motor ser o limite.** Isolamento se compra com outra instância; forma de acesso, às vezes, com uma extensão ou uma réplica lógica. Um motor diferente entra quando o número mostra que o problema é o motor, e entra um de cada vez. Na distribuidora, a resposta não é "zero bancos além do Postgres": é um dono e uma cópia de busca (que passa no teste, se a medição da busca for a suposta acima) e um banco a menos, que não passava.
+
+**Revise o segundo banco uma vez por ano, com a linha original na mão.** A pergunta que o justificou ainda existe? O ganho ainda é grande e medido? Quem sabe restaurá-lo? O banco que sobra não é um erro de escolha; é uma escolha que ninguém revisou. Consolidar com escrita dupla, leitura comparada e virada por módulo, como a Capacities fez, custa semanas. Manter um segundo banco sem motivo custa todas as terças-feiras ruins dos próximos anos.
+
+Voltando à distribuidora: o erro da importação teria custado uma tarde em qualquer arquitetura; o que os dois bancos acrescentaram foi o risco de pedido órfão, um segundo roteiro de restauração e uma cópia de busca para refazer a partir de um dono que já tinha mudado. Foi o preço de uma decisão razoável que ninguém classificou. O MongoDB entrou como "o banco certo para documento" e era, na verdade, um dono dividido, com referências cruzadas e sem roteiro de restauração. O OpenSearch, que ninguém questionou, era o único dos dois que passaria no teste, desde que alguém medisse a busca no Postgres antes. Dois bancos valem. Dois bancos que se citam, sem um número que os justifique, quase nunca.
+
+## Para aprofundar
+
+- [Replication redefined: How we built a low-latency, multi-tenant data replication platform](https://www.datadoghq.com/blog/engineering/cdc-replication-search/), Datadog, 2025: a separação que pagou, com o contrato de esquema que a tornou segura.
+- [How Instacart Built a Modern Search Infrastructure on Postgres](https://company.instacart.com/tech-innovation/how-instacart-built-a-modern-search-infrastructure-on-postgres), Instacart, 2025: dois sistemas de recuperação que discordavam, e a consolidação.
+- [Solid Cache](https://dev.37signals.com/solid-cache/), 37signals, 2023, e o [anúncio do Rails 8](https://rubyonrails.org/2024/11/7/rails-8-no-paas-required), 2024: trocar memória por disco, ficando no mesmo motor.
+- [Scaling Capacities: why we swapped Dgraph for PostgreSQL](https://capacities.io/blog/migration-to-postgres), Capacities, 2026: consolidação com escrita dupla e virada por módulo.
+- [Database per service](https://microservices.io/patterns/data/database-per-service.html), Chris Richardson: as três formas de dados privados por serviço, e os contras.
+- [Debezium PostgreSQL connector](https://debezium.io/documentation/reference/stable/connectors/postgresql.html), documentação viva: snapshot incremental e o modo `when_needed`.
+- [Logical replication restrictions](https://www.postgresql.org/docs/current/logical-replication-restrictions.html), documentação do PostgreSQL: o que a replicação lógica não leva.
+- [PolyglotPersistence](https://martinfowler.com/bliki/PolyglotPersistence.html), Martin Fowler, 2011: o texto que deu nome à ideia, como marco histórico.
