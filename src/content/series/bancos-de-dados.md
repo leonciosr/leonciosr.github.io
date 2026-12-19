@@ -62,6 +62,7 @@ items:
   - title: 'Backup, PITR e o RPO que você promete'
     level: S+
     summary: Restaurar de verdade, RPO e RTO e o teste que quase ninguém faz.
+    slug: backup-pitr-e-o-rpo-que-voce-promete
   - title: 'Banco gerenciado: RDS, Aurora, serverless e a conta'
     level: Staff
     summary: IOPS, armazenamento, réplicas, Neon e Supabase e o penhasco de custo.

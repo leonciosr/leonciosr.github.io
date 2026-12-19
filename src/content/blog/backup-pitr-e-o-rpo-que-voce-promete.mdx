@@ -1,0 +1,313 @@
+---
+title: 'Backup, PITR e o RPO que você promete'
+description: 'Réplica não protege contra o seu próprio erro, e o "5 minutos" do PITR não é o RPO de um erro humano. Lógico, físico, snapshot e PITR, a conta do tempo de restaurar 1 a 5 TB, backup imutável em outra conta e o ensaio automatizado que transforma promessa em número medido.'
+date: 2026-12-19
+tags: ['Bancos de Dados', 'Arquitetura', 'Custo']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético. Uma empresa de software para clínicas tem um Postgres de 2 TB no RDS, com Multi-AZ (uma cópia de espera, síncrona, em outra zona de disponibilidade), backup automático de 14 dias e uma réplica de leitura. Numa quinta-feira, às 14:32, uma migração entra em produção. Ela devia limpar uma tabela nova, criada para uma funcionalidade em desenvolvimento, e por um `CASCADE` esquecido esvazia também as tabelas que apontam para ela por chave estrangeira: agendamentos e prontuários. A cópia de espera aplica o comando na mesma hora, como foi feita para fazer. A réplica de leitura, em milissegundos. Às 15:10, o suporte já tem quarenta chamados.
+
+A diretora de produto entra na sala com duas perguntas: quanto a gente perdeu, e quando volta. O time responde o que está no documento de arquitetura: "RPO de 5 minutos, RTO de 1 hora". Ninguém naquela sala restaurou esse banco alguma vez, e ninguém sabe se "5 minutos" vale para um erro escrito em todas as cópias, nem se "1 hora" inclui achar o segundo do erro, esperar 2 TB descerem do armazenamento de objetos e devolver os prontuários sem apagar as consultas marcadas depois.
+
+A tese deste artigo:
+
+**Backup é um meio; o que você promete ao negócio é uma restauração, com dois números: quanto dado se perde (RPO) e quanto tempo se fica fora (RTO). Nenhum dos dois é configuração: são o que o último ensaio mediu. Nos relatos públicos recentes, a ameaça que mais derruba bancos não é o disco, é a mão (uma migração, um comando no ambiente errado, um agente, uma credencial roubada), que a réplica copia em milissegundos. Contra ela valem três coisas juntas: restauração contínua para um ponto no tempo, uma cópia imutável fora do alcance de quem opera o banco, e um ensaio automatizado que mede o tempo e confere o dado. Sem o ensaio, as outras duas são fé.**
+
+O [primeiro artigo da série](/blog/o-que-um-banco-promete-quando-a-energia-cai/) tratou do que sobrevive a uma queda de energia; aquele RPO é o do *failover* (a troca automática para a cópia de espera). Este trata do outro: o de quando o dado está errado em todas as cópias. Falha de região inteira e recuperação de desastre entre regiões ficam para a série "Multi-região e recuperação de desastre". A convenção da série continua: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O problema: a cópia que obedece
+
+Toda a redundância de um banco moderno existe para obedecer ao primário: a cópia de espera, as seis cópias do armazenamento do Aurora, a réplica de leitura, o *replica set* do MongoDB recebem cada escrita e a aplicam. Isso protege contra a perda de uma máquina, de um disco ou de uma zona. Um `DELETE` sem `WHERE`, um `DROP TABLE` no banco errado, um bug que grava o campo errado há três dias também são escritas, e todas as cópias as aplicam com a mesma fidelidade. O livro de SRE do Google resume numa frase que [Escalar o relacional](/blog/escalar-o-relacional/) já citou: [replicação e redundância não são capacidade de recuperação](https://sre.google/sre-book/data-integrity/).
+
+As ameaças, pela frequência com que aparecem nos relatos públicos recentes, e não pelo medo que dão:
+
+- **A mudança feita por gente do próprio time.** Migração, script de correção, comando no terminal errado. É o padrão dos casos mais adiante: GitLab em 2017, Linear e Resend em 2024, Matrix.org em 2025.
+- **O bug lento.** Uma versão da aplicação grava errado por dias até alguém notar. Aqui o que decide é a retenção: o backup precisa ser mais velho que o começo do bug.
+- **O operador que não é gente.** Em julho de 2025, um agente de código da Replit [apagou o banco de produção de um usuário](https://fortune.com/2025/07/23/ai-coding-tool-replit-wiped-database-called-it-a-catastrophic-failure/) durante um congelamento de mudanças declarado; o que se sabe vem dos posts do próprio usuário e das respostas do agente, e a Replit reconheceu o incidente, então trate os detalhes com cautela. O ponto não é a ferramenta: a credencial que um agente usa tem o poder que você deu a ela.
+- **A credencial roubada e o ransomware.** O atacante que chega ao console apaga ou criptografa o banco e, se alcançar, o backup.
+- **O provedor, o disco e a máquina.** O provedor é raro (o caso de 2024 está mais adiante); o disco e a máquina são o caso clássico, que a redundância resolve bem e o primeiro artigo cobriu.
+
+Só a última linha é o que a réplica protege. As outras pedem uma cópia que **não obedece**: um estado anterior, guardado num lugar que a escrita errada não alcança.
+
+## RPO e RTO: promessa, não configuração
+
+**RPO** (*recovery point objective*) é quanto dado você aceita perder, medido em tempo; **RTO** (*recovery time objective*) é quanto tempo você aceita ficar sem o serviço. As duas viram frase de contrato, e as duas costumam ser copiadas da página do fornecedor.
+
+### O "5 minutos" que vem da documentação
+
+O RDS [envia os logs de transação ao S3 a cada cinco minutos](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PIT.html) e expõe o `LatestRestorableTime`, o ponto mais recente para o qual dá para restaurar. No Aurora, esse ponto fica [tipicamente a até 5 minutos do momento atual](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Managing.Backups.html); no DynamoDB, [tipicamente cinco minutos antes do agora](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/PointInTimeRecovery_Howitworks.html). Daí nasce o "RPO de 5 minutos" de tanto documento.
+
+Esse número responde a uma pergunta: se o banco sumisse agora, até onde dá para voltar? Para a pergunta da sala de reunião, ele é quase irrelevante. O erro aconteceu às 14:32 e continua escrito; restaurar "o mais recente" restaura o erro. O ponto que você quer é 14:32:09, um segundo antes do comando. Num erro lógico, o custo tem três partes, e o "5 minutos" não mede nenhuma:
+
+1. **O que foi destruído.** Volta com a restauração, se ela for para o ponto certo.
+2. **O que foi escrito de válido depois do erro.** Das 14:32 até alguém congelar o sistema, clientes continuaram marcando consultas. Restaurar o banco inteiro para 14:32:09 apaga essas consultas. É a parte cara, como mostra o caso do Linear mais adiante.
+3. **O tempo fora**, que é o RTO.
+
+Por isso eu escreveria a promessa em duas linhas: "perda de máquina ou zona: até X segundos" (o RPO do failover, do primeiro artigo) e "erro lógico: voltamos ao segundo anterior ao erro e reaplicamos o que veio depois em até Y horas". A segunda frase obriga a responder se existe algo para reaplicar, o que muda o desenho da aplicação, não só do banco.
+
+### Como medir o RPO de verdade
+
+O RPO de um PITR (*point-in-time recovery*, restaurar para um instante qualquer dentro da janela de retenção) é o atraso do arquivamento do log. No Postgres, esse log é o WAL (*write-ahead log*, o diário em que o banco anota cada mudança antes de aplicá-la, tema do primeiro artigo). Num Postgres que você opera, a visão `pg_stat_archiver` mostra o horário do último segmento de WAL arquivado com sucesso e da última falha; em banco com tráfego, a distância entre agora e o último sucesso é o seu RPO naquele instante; em banco ocioso, compare a posição atual do WAL com a do último arquivado, e alerte também pela fila de segmentos esperando, porque nem toda falha do arquivador aparece na visão. O `archive_timeout` força a troca de segmento mesmo com pouco tráfego, e a [documentação](https://www.postgresql.org/docs/current/continuous-archiving.html) acha razoável algo como um minuto. No RDS, o equivalente é alertar quando `LatestRestorableTime` fica velho demais.
+
+O alerta precisa existir, porque o arquivamento quebra em silêncio. No incidente da Matrix.org, depois de um failover, o novo primário [deixou de arquivar WAL no S3 por um problema de script](https://matrix.org/blog/2025/10/post-mortem/), e só se descobriu no meio do incidente.
+
+### Como medir o RTO de verdade
+
+O RTO não é o tempo da chamada de API. É uma soma, e quase todas as parcelas ficam fora da console:
+
+**detectar + conter a escrita + decidir e achar o ponto + criar a instância + trazer os dados + reproduzir o log + aquecer + conferir + devolver o dado ou virar a aplicação + reconciliar o que veio depois.**
+
+A única forma honesta de conhecer essa soma é cronometrá-la num ensaio. Antes, os tipos de backup, porque cada um muda as parcelas.
+
+## Quatro formas de guardar o passado
+
+| Forma | O que é | Protege contra erro lógico? | Granularidade da volta | Onde dói |
+|---|---|---|---|---|
+| **Lógico** (`pg_dump`, `mysqldump`, export do Mongo) | Um arquivo com os comandos ou os dados para recriar tabelas | Só até a hora do dump | Uma tabela, um esquema ou o banco | Restaurar recria índices e é lento em TB; [não serve para PITR](https://www.postgresql.org/docs/current/continuous-archiving.html) |
+| **Físico** (*base backup*, a cópia completa dos arquivos, ponto de partida do PITR, com pgBackRest, WAL-G, Barman; Percona XtraBackup no MySQL) | Cópia dos arquivos de dados do servidor | Só até a hora da cópia, sozinho | O servidor inteiro | Sem o log, é uma foto diária |
+| **Snapshot de volume ou do serviço** (snapshot do RDS, EBS, disco da nuvem) | Foto do disco inteiro, incremental por bloco | Só até a hora da foto | O volume inteiro, numa [instância nova](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_RestoreFromSnapshot.html) | O volume restaurado carrega do armazenamento de objetos aos poucos |
+| **PITR contínuo** (base + WAL ou *binlog*, o log de mudanças do MySQL, arquivados; o do RDS e do Aurora, e o opcional do DynamoDB e do Atlas) | Uma base mais todas as mudanças desde ela | **Sim**: volta ao segundo antes do erro | O servidor, a tabela (DynamoDB) ou o cluster | Reproduzir o log leva tempo; restaura sempre ao lado, nunca por cima |
+
+**O lógico continua útil, só não como plano principal.** É portátil entre versões e devolve uma tabela isolada sem subir um servidor inteiro; como cópia extra mensal, faz sentido. Como estratégia de um banco de TB, não, e foi o que falhou no GitLab em 2017.
+
+**O físico só vira PITR com o log.** No Postgres, a base mais o WAL arquivado permite parar em qualquer ponto (`recovery_target_time`, `recovery_target_lsn` ou `recovery_target_xid`, com `recovery_target_inclusive` decidindo se a transação do alvo entra; o [padrão](https://www.postgresql.org/docs/current/runtime-config-wal.html) é incluir). No MySQL, o equivalente é restaurar o backup completo e [reaplicar os binlogs](https://dev.mysql.com/doc/refman/8.4/en/point-in-time-recovery-binlog.html) com `mysqlbinlog`, selecionando por horário ou posição, ou editando o arquivo para pular o comando errado. O Postgres 17 trouxe backup incremental nativo (`pg_basebackup --incremental` e `pg_combinebackup`), com uma condição que a doc deixa clara: para restaurar um incremental, você precisa dele e de **todos** os anteriores da cadeia. Cadeia longa é cadeia frágil.
+
+**O que o backup do banco não leva.** O WAL não restaura `postgresql.conf`, `pg_hba.conf` e `pg_ident.conf`, avisa a [doc do Postgres](https://www.postgresql.org/docs/current/continuous-archiving.html). O RDS restaura com o [grupo de parâmetros padrão](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_RestoreFromSnapshot.html) se você não indicar outro, e com a VPC (a rede privada da conta) e o grupo de segurança padrão. O DynamoDB [não leva para a tabela restaurada](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/PointInTimeRecovery.Tutorial.html) auto scaling, políticas do IAM (o sistema de permissões da AWS), alarmes, tags, Streams, TTL nem a própria configuração de PITR. Tudo isso precisa estar em código de infraestrutura, e o ensaio precisa provar que está.
+
+**As ferramentas do Postgres autogerenciado.** As mais citadas são pgBackRest, WAL-G (a que a Matrix.org usa) e Barman. O [pgBackRest](https://pgbackrest.org/) oferece, entre outras coisas, *delta restore* (só reescreve os arquivos que diferem do backup), um comando `verify` que confere o *checksum* (a soma de verificação que detecta arquivo corrompido) de cada arquivo, e mais de um repositório: um local, para restaurar rápido, e um no armazenamento de objetos, para sobreviver ao servidor.
+
+Uma nota de 2026: em 27 de abril, o mantenedor principal do pgBackRest [anunciou que pararia de trabalhar no projeto](https://pgbackrest.org/news.html); em 18 de maio, uma coalizão de patrocinadores (AWS, Supabase, [Percona](https://www.percona.com/blog/ensuring-postgresql-backup-continuity-a-pgbackrest-update/) e outros) o reviveu, e ele seguiu lançando versões até a 2.60.1, em novembro; em outubro, um aviso de segurança tratou da criptografia dos backups em versões anteriores à 2.59.3. A versão da ferramenta também entra no ensaio. A ferramenta de backup é uma dependência com risco de continuidade como outra qualquer; a pergunta de quem decide é "se ela parar, o meu backup é legível por outra coisa, e eu já ensaiei essa saída?".
+
+**Os gerenciados que não são relacionais.** O PITR do DynamoDB guarda de [1 a 35 dias](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/PointInTimeRecovery_Howitworks.html), e o preço não cai se você encurtar a janela; a restauração vai sempre para uma tabela nova, sem tempo de conclusão garantido; e apagar uma tabela com PITR ligado gera um backup de sistema guardado por 35 dias. Ele custa US$ 0,20 por GB-mês e vem desligado: a própria documentação mostra `PointInTimeRecoveryStatus` em `DISABLED` numa tabela nova, então ligue-o por código de infraestrutura. O custo do PITR do Keyspaces e do backup contínuo do Atlas já apareceu nesta série, em [Cassandra e ScyllaDB](/blog/cassandra-e-scylladb-escrita-em-massa/) e em [JSONB ou MongoDB, parte 2](/blog/jsonb-ou-mongodb-parte-2/), onde o backup contínuo do Atlas pode passar de um terço da conta de computação na escala de terabytes.
+
+## O PITR até o segundo antes do erro
+
+A mecânica, no Postgres, com o cenário do começo. Siga os passos.
+
+<StepDiagram
+  caption="Restauração para um ponto no tempo depois de um erro lógico. A restauração acontece numa instância nova; o banco de produção fica intocado até a decisão de devolver os dados."
+  steps={[
+    { title: 'O backup base', text: 'No domingo às 02:00, uma cópia física de todos os arquivos do servidor vai para o armazenamento de objetos (pgBackRest, WAL-G, ou o snapshot diário do serviço gerenciado). Sozinha, ela só sabe voltar para domingo.' },
+    { title: 'O log contínuo', text: 'Cada segmento de WAL é arquivado assim que fecha, e archive_timeout força o fechamento em pouco tempo. O atraso desse arquivamento é o RPO do PITR. As escritas continuam depois do erro, e também são arquivadas.' },
+    { title: 'O erro, quinta às 14:32:10', text: 'A migração roda um TRUNCATE com CASCADE e esvazia tabelas que não devia. A cópia de espera e as réplicas aplicam em milissegundos. O backup base e o WAL anterior ao erro não mudam: eles são a cópia que não obedece.' },
+    { title: 'Conter e achar o ponto', text: 'Antes de tudo, pare a perda: ponha a aplicação em somente leitura ou desligue o escritor errado, porque cada minuto de escrita válida depois do erro é um minuto a reaplicar. Depois, ache o instante exato: o log do banco com o horário do comando, ou o LSN (a posição do registro dentro do WAL). Ponto errado custa outra restauração inteira, e foi o que dobrou o tempo fora de um dos casos adiante.' },
+    { title: 'Restaurar ao lado, não por cima', text: 'Uma instância nova recebe a base e reproduz o WAL até o alvo, sem incluir a transação do erro, e pausa (o padrão de recovery_target_action, se a instância aceitar leitura durante a recuperação). Ali você confere: as tabelas estão cheias? A última consulta marcada é de 14:32? Só então promove. Começa uma nova timeline.' },
+    { title: 'Devolver e reconciliar', text: 'Copie as tabelas atingidas da instância restaurada para produção, ou vire a aplicação para a instância nova. As escritas válidas depois das 14:32 não estão na cópia restaurada: precisam ser reaplicadas a partir de algum registro da aplicação.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 660 310" role="img" aria-label="Linha do tempo com o backup base no domingo, segmentos de WAL arquivados ao longo da semana, o erro na quinta às 14:32:10 e o alvo de restauração um segundo antes. Abaixo, uma instância nova recebe a base e reproduz o WAL até o alvo; dela, as tabelas atingidas voltam para a produção, onde o que foi escrito depois do erro precisa ser reaplicado.">
+    <defs>
+      <marker id="dg-arrow-pitr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <path class="dg-line" d="M30 110 L630 110" marker-end="url(#dg-arrow-pitr)" />
+    <rect class="dg-box dg-box--solid" x="30" y="62" width="96" height="36" rx="6" />
+    <text class="dg-text dg-text--on" x="78" y="85" text-anchor="middle">backup base</text>
+    <text class="dg-text dg-text--soft" x="78" y="135" text-anchor="middle">dom 02:00</text>
+    <g data-from="2">
+      <rect class="dg-box dg-box--ghost" x="140" y="104" width="22" height="12" rx="2" />
+      <rect class="dg-box dg-box--ghost" x="172" y="104" width="22" height="12" rx="2" />
+      <rect class="dg-box dg-box--ghost" x="204" y="104" width="22" height="12" rx="2" />
+      <rect class="dg-box dg-box--ghost" x="236" y="104" width="22" height="12" rx="2" />
+      <rect class="dg-box dg-box--ghost" x="268" y="104" width="22" height="12" rx="2" />
+      <rect class="dg-box dg-box--ghost" x="300" y="104" width="22" height="12" rx="2" />
+      <rect class="dg-box dg-box--ghost" x="332" y="104" width="22" height="12" rx="2" />
+      <rect class="dg-box dg-box--ghost" x="364" y="104" width="22" height="12" rx="2" />
+      <rect class="dg-box dg-box--ghost" x="396" y="104" width="22" height="12" rx="2" />
+      <rect class="dg-box dg-box--ghost" x="428" y="104" width="22" height="12" rx="2" />
+      <rect class="dg-box dg-box--ghost" x="460" y="104" width="22" height="12" rx="2" />
+      <rect class="dg-box dg-box--ghost" x="540" y="104" width="22" height="12" rx="2" />
+      <rect class="dg-box dg-box--ghost" x="572" y="104" width="22" height="12" rx="2" />
+      <text class="dg-text dg-text--soft" x="300" y="92" text-anchor="middle">WAL arquivado a cada poucos minutos</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M520 70 L520 150" />
+      <text class="dg-text" x="520" y="42" text-anchor="middle">erro</text>
+      <text class="dg-text dg-text--mono" x="520" y="60" text-anchor="middle">qui 14:32:10</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line dg-line--dashed" d="M503 70 L503 150" />
+      <text class="dg-text dg-text--mono" x="496" y="168" text-anchor="end">alvo 14:32:09</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line dg-line--dashed" d="M78 145 L78 232 L228 232" marker-end="url(#dg-arrow-pitr)" />
+      <path class="dg-line" d="M330 120 L330 208" marker-end="url(#dg-arrow-pitr)" />
+      <text class="dg-text dg-text--soft" x="322" y="168" text-anchor="end">reproduz o WAL</text>
+      <rect class="dg-box dg-box--solid" x="230" y="210" width="200" height="44" rx="6" />
+      <text class="dg-text dg-text--on" x="330" y="237" text-anchor="middle">instância nova</text>
+      <text class="dg-text dg-text--soft" x="330" y="278" text-anchor="middle">pausa no alvo, timeline 2</text>
+    </g>
+    <g data-from="6">
+      <path class="dg-line" d="M430 232 L478 232" marker-end="url(#dg-arrow-pitr)" />
+      <rect class="dg-box" x="480" y="210" width="150" height="44" rx="6" />
+      <text class="dg-text" x="555" y="237" text-anchor="middle">produção</text>
+      <text class="dg-text dg-text--soft" x="555" y="278" text-anchor="middle">reaplicar o que veio</text>
+      <text class="dg-text dg-text--soft" x="555" y="296" text-anchor="middle">depois das 14:32</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Três decisões desse fluxo merecem destaque.
+
+**Restaurar ao lado, sempre.** O RDS e o DynamoDB nem deixam restaurar por cima. No Postgres autogerenciado dá, e é o que não se deve fazer no calor do incidente: destrói a evidência do que aconteceu depois do erro e não deixa voltar atrás se o ponto estiver errado.
+
+**Pausar antes de promover.** O padrão do Postgres para `recovery_target_action` é `pause`: a recuperação para no alvo e espera, desde que a instância aceite consultas durante a recuperação (`hot_standby`; sem isso, `pause` vira `shutdown`). É a hora das consultas de conferência. Depois de promover, a instância abre uma nova *timeline* (a [linha de histórico](https://www.postgresql.org/docs/current/continuous-archiving.html) que identifica o WAL gerado depois de uma recuperação), e voltar a reproduzir o mesmo WAL exige outra restauração.
+
+**O que você devolve.** Num erro que atingiu poucas tabelas, quase sempre é melhor extrair essas tabelas e carregá-las na produção, que tem as escritas válidas posteriores nas outras tabelas; o preço é cuidado com chaves estrangeiras e sequências. Num erro que atingiu o banco todo, virar a aplicação é o caminho, e o que veio depois é reaplicado de outra fonte.
+
+Para quem opera o próprio Postgres, existe um atalho para o erro humano: uma réplica deliberadamente atrasada, com `recovery_min_apply_delay` de uma hora, por exemplo. Ela fica uma hora no passado; se o erro for notado dentro dessa hora, você pausa a réplica e a reinicia com o atraso zerado e o alvo de recuperação no segundo antes do erro (os dois só valem na partida; sem zerar o atraso, o replay continua esperando os commits envelhecerem) e tem uma cópia pronta, sem baixar nada do armazenamento de objetos. O preço: o disco da réplica guarda uma hora de WAL a mais, e nunca combine o atraso com a confirmação síncrona de aplicação (`remote_apply`), que faria cada commit esperar uma hora; e, se você usa `hot_standby_feedback`, o atraso o atrasa também, o que pode inchar o primário. Ela não substitui o backup (não protege de um bug lento, nem de quem tem acesso às duas máquinas), mas troca horas de RTO por minutos no caso mais comum. No Aurora MySQL, o [Backtrack](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Managing.Backups.html) volta o próprio cluster no tempo; não existe no Aurora PostgreSQL.
+
+## Quanto tempo leva restaurar 1 a 5 TB
+
+Aqui mora a maior distância entre o documento e o dia ruim. A conta tem três peças grandes.
+
+### Trazer os bytes
+
+Num serviço gerenciado sobre volumes de bloco, a instância restaurada fica "disponível" antes de ter os dados. No RDS, a restauração de um snapshot usa [carregamento preguiçoso](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_RestoreFromSnapshot.html) (*lazy loading*): o bloco que ainda não chegou é buscado no S3 no primeiro acesso, e a primeira consulta a cada tabela paga essa latência; a AWS recomenda varreduras completas (`SELECT *`) nas tabelas que precisam ficar rápidas. Já a restauração para um ponto no tempo, a criação de réplica e a conversão para Multi-AZ inicializam o volume em segundo plano [a até 4 TiB por hora](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PIT.html) em gp3 e io2 Block Express; o banco funciona nesse período, mas sem o desempenho pleno. A 4 TiB por hora, 2 TiB levam cerca de 30 minutos e 5 TiB cerca de 1h15, no melhor caso ("até").
+
+Fora do RDS, um volume EBS criado de snapshot tem uma [taxa de inicialização padrão que oscila](https://docs.aws.amazon.com/ebs/latest/userguide/initalize-volume.html) e torna a conclusão imprevisível. Dá para pagar por uma taxa fixa, de 100 a 300 MiB/s, ou pelo *fast snapshot restore*, que entrega o volume já inicializado, por um preço à parte. A conta com a taxa fixa:
+
+| Dado no snapshot | A 300 MiB/s | A 100 MiB/s |
+|---|---|---|
+| 1 TiB | ~58 min | ~2h55 |
+| 2 TiB | ~1h56 | ~5h50 |
+| 5 TiB | ~4h51 | ~14h34 |
+
+(1 TiB são 1.048.576 MiB; a 300 MiB/s, 3.495 segundos.) A tabela mostra o que o "RTO de 1 hora" esconde: num banco de 5 TB, só trazer os bytes de volta já consome horas mesmo com a taxa fixa máxima (as duas colunas são taxas fixas; a padrão, sem pagar, oscila e não tem número publicado). O que tira essas horas é o *fast snapshot restore*. No Aurora, a [clonagem](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Managing.Backups.html) copy-on-write cria uma cópia do cluster que no começo quase não ocupa espaço, útil para investigar e ensaiar; a documentação não dá um número para o tempo de uma restauração para um ponto no tempo no Aurora, então meça o seu.
+
+No Postgres autogerenciado, quem traz os bytes é a ferramenta de backup. No caso da Matrix.org, a extração do backup base semanal de um banco de cerca de 51 TB levou [perto de 13h50](https://matrix.org/blog/2025/10/post-mortem/) (pelos horários do post, de 17:30 a 07:21), com 32 downloads simultâneos do S3: algo como 3,7 TB por hora (conta minha: 51 TB em 13h50; o post não informa o hardware). No GitLab em 2017, a cópia do snapshot de staging para produção levou [cerca de 18 horas](https://about.gitlab.com/blog/postmortem-of-database-outage-of-january-31/), em discos de rede limitados a uns 60 Mbps (uns 27 GB por hora). O mesmo tipo de operação, duas ordens de grandeza de diferença: o gargalo é a infraestrutura em volta, e só o ensaio revela qual é a sua. Não há, até onde as fontes citadas mostram, medida pública de restauração de 1 a 5 TB num serviço gerenciado: os números desta seção são estimativas pelas taxas que a documentação promete, um teto, e o seu real só sai do ensaio.
+
+### Reproduzir o log
+
+Depois da base vem o WAL, da base até o alvo. No Postgres, a reprodução é sequencial, feita por um único processo de recuperação (o `recovery_prefetch` ajuda na espera de disco, mas o replay segue em um processo só), então mais núcleos pouco ajudam. Na Matrix.org, 18 horas de WAL levaram 5,5 horas para ser reproduzidas; o time esperava uns 10 minutos por hora de WAL e mediu uns 18. A lição que eles mesmos tiraram: incrementais mais frequentes que o diário que já tinham, porque restaurar incrementais é mais rápido que reproduzir WAL.
+
+Faça a conta com o número deles (o seu vai ser outro): a Matrix reproduzia umas 3,3 horas de WAL por hora e já tinha incremental diário; o pior caso era um dia de WAL, umas 7 horas, e o dia real teve 18 horas de WAL (5,5 de replay). Sem o incremental diário, só com a base semanal, o pior caso seria o sexto dia, com quase sete dias de WAL: umas 50 horas só de reprodução. Por isso a lição deles foi ir além do diário. **Onde você reproduz log (Postgres autogerenciado, RDS), a frequência do backup base não é um detalhe de custo de armazenamento; é a principal alavanca do RTO.** No Aurora, o backup já é contínuo e incremental, e a documentação diz que snapshots frequentes não encurtam a restauração.
+
+### Aquecer, conferir e virar
+
+O banco restaurado está com o cache frio, e virar todo o tráfego de uma vez para ele transforma a recuperação num segundo incidente, de lentidão. Some o tempo de conferir e de devolver as tabelas. Para o banco de 2 TB do começo, uma estimativa hipotética por parcela, para você refazer com os seus números: detectar e decidir, de meia a uma hora; conter e achar o ponto, de 15 minutos a uma hora; criar a instância e trazer 2 TB, uns 30 minutos no teto do RDS; reproduzir o log desde o último backup, de minutos a horas, conforme o seu ritmo; aquecer, conferir e devolver as tabelas, de uma a três horas. Dá de três a oito horas antes da reconciliação. Se o documento diz uma hora, o ensaio é o que vai mostrar o erro antes do dia.
+
+## Restaurar só uma tabela, ou só um cliente
+
+O backup físico e o snapshot são tudo ou nada: o RDS faz snapshot [do volume inteiro, não de bancos individuais](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_RestoreFromSnapshot.html). Para devolver uma tabela, você restaura o servidor inteiro ao lado e extrai a tabela de lá. Ou seja: **o tempo para restaurar uma tabela de 5 GB num banco de 2 TB é o tempo de restaurar 2 TB**, a não ser que exista uma cópia lógica recente dela ou uma réplica atrasada. Tirar do servidor o dado secundário volumoso (eventos, logs, histórico) encurta essa conta. No DynamoDB, a unidade já é a tabela, mas inteira.
+
+Restaurar um cliente só, num banco compartilhado, é o caso mais difícil: o dado dele está espalhado por todas as tabelas, e as escritas dos outros depois do ponto não podem ser apagadas. A Atlassian aprendeu o tamanho disso em 2022: sabia restaurar um cliente ou o ambiente todo, mas [não centenas de clientes de uma vez dentro do ambiente em uso](https://www.atlassian.com/blog/it-teams/post-incident-review-april-2022-outage), e o relatório fala em até 14 dias; do apagamento, em 5 de abril, ao último site restaurado, em 18 de abril, foram 13. O desenho de isolamento que torna isso tratável é tema da série de multi-tenancy. Aqui fica a pergunta para o documento de arquitetura: se um cliente pedir o estado de ontem às 10h, sem mexer nos outros, quantas horas e quantas pessoas isso custa?
+
+## Imutável e fora do alcance
+
+Até aqui, o backup protegeu contra o erro. Ele também precisa sobreviver a quem tem a chave do banco, porque é essa pessoa (ou processo, ou atacante) que causa os piores casos.
+
+**O ransomware que achou o backup.** Em agosto de 2023, a provedora dinamarquesa de hospedagem CloudNordic disse que os atacantes [criptografaram os discos de todos os servidores e também os sistemas de backup primário e secundário](https://www.techtarget.com/searchSecurity/news/366549773/CloudNordic-loses-most-customer-data-after-ransomware-attack), e que a maioria dos clientes perdeu todos os dados que tinha com ela. A empresa estimou que o ataque aconteceu durante a mudança de servidores entre datacenters, quando sistemas já infectados foram ligados à rede interna. Backup alcançável pela mesma rede ou credencial de administração não é backup contra ransomware.
+
+**O provedor que apagou.** Em maio de 2024, um parâmetro deixado em branco numa ferramenta interna do Google Cloud deu a uma nuvem privada de um cliente um prazo fixo de um ano, e ela [foi apagada sem aviso](https://cloud.google.com/blog/products/infrastructure/details-of-google-cloud-gcve-incident), nas duas zonas em que estava. O cliente era o fundo de pensão australiano UniSuper, cujos membros ficaram [mais de uma semana sem acesso às contas](https://www.infoq.com/news/2024/05/google-cloud-unisuper-outage/). Segundo o Google, backups guardados fora do alcance da exclusão, junto com um software de backup de terceiros, foram decisivos na restauração. O provedor também é um operador que erra.
+
+Contra o operador, o atacante e o provedor, a defesa é a mesma: o backup não pode ser apagável pela credencial que opera o banco. Na AWS, a ferramenta para isso é o AWS Backup com [Vault Lock](https://docs.aws.amazon.com/aws-backup/latest/devguide/vault-lock.html). Um *vault* é o cofre onde ficam os pontos de recuperação, e o lock tem dois modos:
+
+- **Governança:** só quem tem permissão específica do IAM pode remover o lock ou apagar backups. Protege contra o engano, não contra quem tem a credencial de administrador.
+- **Conformidade:** depois de um período de carência que você escolhe (no mínimo 3 dias), o cofre e o lock ficam imutáveis. Ninguém apaga um backup antes do fim da retenção dele, nem o usuário root da conta, nem a AWS. A doc avisa do outro lado da moeda: um ponto de recuperação com retenção "Always" num cofre em conformidade fica guardado, e cobrado, para sempre. E se a conta for encerrada, a AWS suspende por 90 dias e depois apaga o conteúdo, mesmo com o lock.
+
+O degrau seguinte é o [cofre logicamente isolado](https://docs.aws.amazon.com/aws-backup/latest/devguide/logicallyairgappedvault.html) (*logically air-gapped vault*), sempre com a trava de conformidade ligada e pensado para ser compartilhado com uma conta de recuperação separada. Com aprovação de várias pessoas (*multi-party approval*), ele permite restaurar mesmo que a conta dona esteja inacessível, que é exatamente o cenário de credencial comprometida. Duas limitações importam para banco: a cópia entre regiões a partir desse cofre não está disponível para instâncias RDS, e clusters Aurora sem criptografia não entram. E uma terceira, da [tabela de recursos](https://docs.aws.amazon.com/aws-backup/latest/devguide/backup-feature-availability.html): a cópia entre contas de um backup contínuo vira um snapshot, sem PITR. O cofre na outra conta é a rede de segurança contra a perda da conta; o PITR fino continua sendo o da conta de produção.
+
+Um detalhe desfaz a imutabilidade em silêncio: se a cópia for criptografada com uma chave gerenciada por você no KMS (o serviço de chaves da AWS) que mora na conta de produção, quem tem a credencial pode desabilitar ou apagar a chave, e a cópia imutável vira dado ilegível. A chave da cópia tem de viver na conta de recuperação, e o ensaio tem de restaurar de lá.
+
+No Postgres autogerenciado, a ideia é a mesma: o repositório do pgBackRest ou do WAL-G num bucket de outra conta, com retenção imutável e uma credencial de escrita sem permissão de apagar. O que importa é o desenho de permissões: **a credencial que roda migrações, o pipeline de deploy e o agente de código não podem ter, em lugar nenhum, a permissão de apagar backup.** Eu começaria em modo governança, ensaiaria a restauração a partir do cofre por algumas semanas e só então passaria para conformidade, que não tem volta.
+
+## O ensaio que quase ninguém faz
+
+O livro de SRE do Google resume: ninguém quer fazer backup; o que as pessoas querem é [restaurar](https://sre.google/sre-book/data-integrity/). Um backup que nunca foi restaurado é uma hipótese.
+
+Os casos públicos mostram três formas de o ensaio faltar: **sem dono** (GitLab, 2017), **ensaio do caminho errado** (Linear, 2024, que ensaiava o backup completo e nunca o PITR) e **ensaio em ambiente diferente** (Matrix.org, 2025, onde a correção da ferramenta estava no roteiro de recuperação e não nos servidores de produção). Os detalhes estão na seção de casos. Um ensaio que serve para alguma coisa tem quatro propriedades.
+
+**É automático e periódico.** Ensaio manual anual não pega o arquivamento que parou na semana passada. O AWS Backup tem um [teste de restauração](https://docs.aws.amazon.com/aws-backup/latest/devguide/restore-testing.html) que roda num calendário, escolhe o ponto mais recente ou um aleatório (inclusive pontos de PITR), mede a duração, segura a instância restaurada por 1 a 168 horas para você validar e depois apaga; a AWS recomenda uma conta dedicada a isso. No autogerenciado, é um job agendado que faz o mesmo com a sua ferramenta.
+
+**Usa o mesmo caminho do dia ruim.** Mesma ferramenta, mesma versão, mesma credencial de restauração, mesmo *runbook* (o roteiro escrito do que fazer no incidente), partindo do cofre imutável e não da cópia de conveniência. E ensaia os dois caminhos: o "banco inteiro, mais recente" e o "segundo antes do erro, extrair três tabelas".
+
+**Confere o dado, não só o status.** "Terminou com sucesso" quer dizer que um processo saiu com código zero. O mínimo: o `verify` da ferramenta, a contagem de linhas das tabelas críticas, o horário da última transação restaurada e algumas consultas reais da aplicação.
+
+**Mede o tempo e compara com a promessa.** O número do ensaio é o RTO, e ele tem alerta: passou de metade do prometido, é hora de mexer na estratégia, porque um ensaio varia de uma vez para outra e o banco cresce entre um ensaio e o seguinte.
+
+## Como falha em produção: os casos
+
+Cada caso abaixo diz o que quebrou, com número, o que se pagou e o que mudou depois.
+
+### GitLab, janeiro de 2017 (o marco)
+
+Um caso de quase dez anos, que fica aqui porque virou a referência de como backups falham juntos. Um engenheiro, tentando ressincronizar a réplica, apagou o diretório de dados do primário: [cerca de 300 GB](https://about.gitlab.com/blog/postmortem-of-database-outage-of-january-31/) já tinham ido quando o comando foi interrompido. Ao procurar o backup, o time achou o `pg_dump` rodando na versão 9.2 contra um Postgres 9.6 e falhando em silêncio, os e-mails de falha rejeitados pelo servidor de destino, os snapshots de disco que não estavam habilitados para os servidores de banco e nenhum arquivamento de WAL. Ninguém era responsável por testar a restauração. Sobrou um snapshot de LVM (o gerenciador de volumes do Linux) feito à mão umas seis horas antes; a alternativa era um backup de quase 24 horas. O preço: cerca de seis horas de dados perdidos e as 18 horas de cópia já contadas. As ações do postmortem são quase um sumário deste artigo: PITR e arquivamento contínuo, teste automatizado de restauração, monitoração de backup e um dono para a durabilidade.
+
+### Linear, janeiro de 2024
+
+Uma migração precisava limpar duas tabelas novas e usou `TRUNCATE TABLE ... CASCADE`. Como explica o [post-mortem](https://linear.app/now/linear-incident-on-jan-24th-2024), o `CASCADE` esvazia por inteiro qualquer tabela com chave estrangeira apontando para a truncada; foram-se descrições, comentários, notificações, favoritos e reações. A migração terminou às 07:20 (UTC); o incidente crítico abriu às 08:10. Nem o alerta do CI para migrações perigosas nem a revisão pegaram o caso.
+
+O PITR poderia ter voltado ao minuto anterior à migração, mas nunca tinha sido testado. O time restaurou o backup completo de 04:47, um caminho conhecido. O preço: uma hora fora para todos, e dados entre 04:47 e 09:56 indisponíveis para 12% dos workspaces (mais 7% com mudanças automáticas) até serem reconstruídos. A reconstrução só foi possível porque o produto guarda um log de "pacotes de sincronização" com cada ação: um script o reaplicou workspace por workspace. Mais de 99% voltou em 36 horas; 4.136 ações ficaram sem solução. As ações: tirar a permissão de `TRUNCATE` dos usuários de produção, revisão de DBA, uma verificação automática que barra operações perigosas e, explicitamente, construir e testar a ferramenta de PITR. O que salvou os dados posteriores ao ponto foi um log de eventos da aplicação, decisão de desenho, não de banco.
+
+### Resend, fevereiro de 2024
+
+Um comando de migração feito para desenvolvimento local [apontou para produção e apagou todas as tabelas](https://www.resend.com/blog/incident-report-for-february-21-2024). A API de envio de e-mails e o painel ficaram fora de 05:01 a 17:05 UTC, cerca de 12 horas. A primeira restauração levou umas seis horas e falhou, segundo o relatório, pela escolha errada do horário do backup. A segunda, a partir de um backup mais antigo e numa máquina com o dobro de memória e de núcleos, levou mais umas cinco. A perda declarada foi uma janela de minutos antes da migração. O relatório não diz qual era o provedor do banco nem como a restauração foi conferida.
+
+É o caso que mais ensina sobre RTO: **o tempo fora foi a soma de duas restaurações porque o primeiro ponto estava errado**. Escolher o ponto é um passo do runbook, com conferência antes de esperar seis horas, e é por isso que o diagrama tem um passo só para ele. As ações: nenhum papel acessível com escrita em produção, migração local mais segura, envio funcionando mesmo com o banco fora e testes de recuperação mais frequentes.
+
+### Matrix.org, setembro de 2025
+
+O servidor principal da rede Matrix ficou cerca de 24 horas fora do ar ao todo, de 17:45 de 2 de setembro a 18:00 do dia seguinte (UTC), sem perda de dados, segundo o [post-mortem](https://matrix.org/blog/2025/10/post-mortem/). A sequência: um disco sumiu do RAID (vários discos agindo como um) do primário durante uma expansão; o time fez failover para a outra máquina, que não arquivou WAL; uma restauração rodada de dentro do diretório de dados abortou; e, ao limpar a tentativa, alguém apagou o diretório de dados do novo primário. Com as duas máquinas fora, a saída foi o backup no S3: base semanal, incrementais diários e WAL contínuo. Ferramentas de *undelete* foram descartadas como pouco confiáveis. Os números do restore estão na seção de tempo.
+
+O time escreveu que o RPO é forte e que a prioridade agora é o RTO. Entre as ações, incrementais mais frequentes, reduzir o banco e nomes de servidor que não confundam primário e réplica; como ideias em discussão, mostrar o papel da máquina na cor do terminal e envolver comandos sensíveis em scripts. E uma frase que eu gostaria de ver em mais relatórios: é incorreto focar no indivíduo.
+
+### O que os casos têm em comum
+
+Em todos, o que apagou ou corrompeu o dado foi uma ação com permissão legítima (no Matrix, a falha de um disco abriu o incidente, e foi uma ação que o agravou). Em três dos quatro, o custo da recuperação foi muito maior que o necessário por algo que um ensaio teria mostrado: o PITR nunca testado (Linear), o ponto errado (Resend), a ferramenta desatualizada (Matrix). No GitLab, o que faltou foi dono e alerta. Para um time pequeno, a tradução cabe em três frases: o backup sem dono não existe; ensaie o caminho que você vai usar, não o confortável; e o ambiente de ensaio roda os mesmos binários de produção.
+
+## Quando usar e quando evitar
+
+- **PITR contínuo:** sempre que o dado não puder ser reconstruído de outra fonte. O Aurora o mantém sempre ligado e o RDS o liga com qualquer retenção de backup automático acima de zero; no DynamoDB e no Atlas é opção que alguém precisa ligar, e no autogerenciado é trabalho seu. Sozinho, não protege contra quem pode apagar a conta.
+- **Base frequente ou réplica atrasada:** quando o RTO medido não cabe na promessa.
+- **Cópia lógica:** como cópia extra e portátil; nunca como estratégia principal de um banco de TB.
+- **Cópia imutável em outra conta:** os sinais estão na próxima seção.
+
+## Do tamanho do seu problema
+
+Preços da AWS em us-east-1, sob demanda, sem impostos, tirados da Price List API oficial em dezembro de 2026 ([AWS Backup](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSBackup/current/us-east-1/index.json), publicação de 18/12; [RDS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.json), 18/12; [transferência](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSDataTransfer/current/us-east-1/index.json), 16/12; [S3](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/us-east-1/index.json), 14/12). Os volumes são de outro exemplo hipotético, menor que o da clínica, para a conta caber numa linha: um Postgres com 500 GB de dados, 600 GB de disco provisionado e mudança diária de uns 2% (10 GB).
+
+**O mais simples: o backup automático do gerenciado, ensaiado.** No RDS, o backup automático com PITR não é cobrado até o tamanho do disco provisionado; o excedente custa US$ 0,095 por GB-mês. Com 14 dias de retenção, base mais incrementais (500 GB + 14 × 10 GB) e logs ficam perto de 650 a 700 GB, pouco acima dos 600 GB gratuitos: uns 50 a 100 GB excedentes, de US$ 5 a 10 por mês. No Aurora PostgreSQL, o excedente é US$ 0,021 por GB-mês. Um ensaio pelo AWS Backup custa US$ 1,50 por teste mais a instância restaurada no período (um `db.r7g.large` a US$ 0,239 por hora, por quatro horas, é menos de US$ 1); um ensaio por semana fica abaixo de US$ 15 por mês. Entrega proteção contra erro lógico dentro da janela de retenção, com RTO medido; não entrega proteção contra quem tem a credencial da conta.
+
+**O degrau seguinte: cópia imutável em outra conta.** Uma cópia diária para um cofre logicamente isolado numa conta de recuperação custa US$ 0,1093 por GB-mês para RDS e US$ 0,0242 para Aurora. Se as cópias forem incrementais, 35 dias de retenção ficam perto de 500 GB mais 35 × 10 GB, uns 850 GB e uns US$ 93 por mês no RDS; se cada cópia diária for cheia, são 35 × 500 GB, 17,5 TB. A [documentação do AWS Backup](https://docs.aws.amazon.com/aws-backup/latest/devguide/backup-feature-availability.html) diz de que lado cada serviço cai: RDS copia entre contas a partir de backups incrementais; Aurora, só a partir de backups completos. Então os US$ 93 valem para o RDS, e o cenário cheio se parece com o Aurora: a US$ 0,0242, os 17,5 TB custariam uns US$ 420 por mês. Confira a fatura do primeiro mês com a retenção cheia antes de dar o número como certo. Levar a cópia para outra região soma a transferência, US$ 0,02 por GB a partir de us-east-1 (para RDS, a partir de uma cópia em cofre comum, já que o cofre isolado não faz cópia entre regiões): US$ 10 pela primeira cópia de 500 GB e uns US$ 6 por mês de incrementais. Para DynamoDB, o AWS Backup cobra US$ 0,10 por GB-mês quente e 0,03 frio, e a cópia entre regiões US$ 0,04 por GB; para copiar entre contas ou regiões, ligue os recursos avançados do AWS Backup para DynamoDB, que vêm desligados.
+
+**O autogerenciado.** Os mesmos 850 GB no S3 saem a uns US$ 20 por mês no Standard e US$ 3,40 no Glacier Instant Retrieval, que cobra para ler, e restaurar é ler tudo. O custo dominante são as horas de quem monta, monitora e ensaia, tema de [Gerenciado, autogerenciado ou serverless](/blog/gerenciado-autogerenciado-ou-serverless/).
+
+A comparação que eu faria numa revisão: a proteção completa no RDS (PITR, cópia imutável em outra conta e ensaio semanal) para um banco de 500 GB fica perto de US$ 110 a 120 por mês, cerca de um quarto de um `db.r7g.large` Multi-AZ com os mesmos 600 GB de disco (uns US$ 490 por mês: US$ 349 de instância e US$ 138 de gp3 nas duas cópias). É barato perto do que protege, desde que a retenção seja longa o bastante para a cópia continuar incremental.
+
+**Os sinais de troca de degrau, com número:**
+
+- **Do automático para a cópia imutável em outra conta:** existe uma credencial automatizada (pipeline de deploy, script de migração, agente de código) com escrita em produção na mesma conta do backup; ou um contrato menciona ransomware, RPO ou RTO.
+- **Base mais frequente, réplica atrasada ou instância de restauração maior:** o ensaio mediu mais da metade do RTO prometido; ou a reprodução do log no pior caso (dias de WAL desde a base, divididos pela sua velocidade medida de reprodução) passa do RTO. Instância maior ajuda disco e memória; o replay em si segue em um processo.
+- **Tirar volume do banco principal:** o tempo de restaurar o banco inteiro passou do RTO das tabelas críticas, e a maior parte dos bytes é de dado secundário que poderia morar em outro lugar, com outra promessa.
+- **Dividir o banco:** nada disso cabe no RTO. Cada fatia restaura em paralelo e com menos bytes (ver [Sharding, parte 1](/blog/sharding-parte-1-fatiar-o-seu-banco/)), com o custo de operar várias.
+- **Investir em restauração por cliente:** o primeiro pedido de "o estado de ontem só deste cliente" levou mais de um dia, ou entra um contrato que o exige.
+
+## Como decidir (visão staff)
+
+A primeira pergunta que eu faria numa revisão de desenho é a da diretora de produto, ao contrário: **"quando foi a última restauração deste banco, quanto tempo levou e quem fez?"**. Se a resposta for "nunca", o RPO e o RTO do documento são desejos, e a primeira entrega é o ensaio, antes de qualquer outra melhoria.
+
+Depois, eu separaria a promessa por ameaça, nas duas linhas do começo. A do erro lógico costuma revelar que o produto não tem como reaplicar as escritas posteriores ao erro, e isso é decisão de produto (um log de eventos, uma fila reprocessável, um aviso honesto ao cliente), não de banco.
+
+Terceiro, eu olharia as permissões antes das ferramentas. Se alguma credencial (gente, pipeline ou agente) puder apagar o banco e o backup, esse é o maior risco do sistema, maior que qualquer escolha entre pgBackRest e WAL-G.
+
+Quarto, eu trataria o RTO como número de engenharia, com orçamento: frequência da base, tamanho do banco, velocidade de trazer os bytes e de reproduzir o log, tempo de achar o ponto. Cada um tem uma alavanca com preço, e o ensaio diz qual vale a pena.
+
+Por último, a regra que vale para a empresa toda: **ninguém escreve RPO ou RTO num documento ou contrato sem o link para o último ensaio que os mediu.** É simples de verificar numa revisão, e transforma a frase mais copiada dos documentos de arquitetura numa medida.
+
+Voltando à sala do começo: a resposta honesta à diretora não seria "5 minutos e 1 hora". Seria "o PITR nos devolve ao segundo antes da migração; a última vez que ensaiamos, um banco deste tamanho levou cinco horas para voltar; as consultas marcadas depois das 14:32 estão no log da aplicação e conseguimos reaplicá-las até amanhã". Essa frase só existe para quem ensaiou antes.
+
+## Para aprofundar
+
+- PostgreSQL: [Continuous Archiving and Point-in-Time Recovery](https://www.postgresql.org/docs/current/continuous-archiving.html) e os [parâmetros de alvo de recuperação](https://www.postgresql.org/docs/current/runtime-config-wal.html). A melhor aula curta sobre o tema.
+- MySQL: [Point-in-Time Recovery Using Binary Log](https://dev.mysql.com/doc/refman/8.4/en/point-in-time-recovery-binlog.html).
+- [pgBackRest](https://pgbackrest.org/), a página de recursos e as [notícias de 2026](https://pgbackrest.org/news.html) sobre a continuidade do projeto.
+- AWS: [restauração para um ponto no tempo no RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PIT.html), [restauração de snapshot e carregamento preguiçoso](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_RestoreFromSnapshot.html), [inicialização de volumes EBS](https://docs.aws.amazon.com/ebs/latest/userguide/initalize-volume.html), [PITR do DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/PointInTimeRecovery.Tutorial.html), [Vault Lock](https://docs.aws.amazon.com/aws-backup/latest/devguide/vault-lock.html), [cofre logicamente isolado](https://docs.aws.amazon.com/aws-backup/latest/devguide/logicallyairgappedvault.html) e [teste de restauração](https://docs.aws.amazon.com/aws-backup/latest/devguide/restore-testing.html).
+- Post-mortems: [Matrix.org, setembro de 2025](https://matrix.org/blog/2025/10/post-mortem/), [Linear, janeiro de 2024](https://linear.app/now/linear-incident-on-jan-24th-2024), [Resend, fevereiro de 2024](https://www.resend.com/blog/incident-report-for-february-21-2024), [Google Cloud sobre o incidente de 2024](https://cloud.google.com/blog/products/infrastructure/details-of-google-cloud-gcve-incident) e, como marco histórico, [GitLab, 2017](https://about.gitlab.com/blog/postmortem-of-database-outage-of-january-31/).
+- [Site Reliability Engineering, "Data Integrity"](https://sre.google/sre-book/data-integrity/), Google, 2016 (texto online, ainda a referência do tema): o capítulo que resume a ideia de que ninguém quer fazer backup, todo mundo quer restaurar.
+- Nesta série: [O que um banco promete quando a energia cai](/blog/o-que-um-banco-promete-quando-a-energia-cai/) (o RPO do failover), [Escalar o relacional](/blog/escalar-o-relacional/) (réplicas e o limite de uma máquina) e [JSONB ou MongoDB, parte 2](/blog/jsonb-ou-mongodb-parte-2/) (o custo do backup contínuo do Atlas).
