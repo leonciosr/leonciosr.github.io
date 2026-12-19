@@ -1,0 +1,281 @@
+---
+title: 'Migrações em massa com AST, codemods e agentes em pipeline determinístico'
+description: 'Quando uma mudança precisa tocar três mil arquivos, a transformação sintática faz o volume, o modelo resolve o resíduo que pede intenção e um pipeline de lotes, verificadores e reversão decide o que está pronto. Com Airbnb, Slack, Google, Spotify, Uber, Meta e Amazon lidos pelo que cada um mediu.'
+date: 2026-12-19
+tags: ['Legado', 'IA', 'Arquitetura', 'Testes']
+series: modernizacao-e-migracoes-em-escala
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um time de plataforma com três mil arquivos de teste escritos sobre uma biblioteca que parou de evoluir e agora bloqueia a atualização do framework de interface. Há dois caminhos tentadores, e os dois terminam mal. No primeiro, alguém escreve em duas semanas um *codemod* (um programa que reescreve código automaticamente) caprichado, roda no repositório inteiro e descobre que ele resolve pouco menos da metade dos arquivos; o resto fica com comentários de "converter à mão" e o projeto morre num quadro de tarefas. No segundo, alguém solta um agente de código sobre o repositório numa sexta-feira; na segunda há trezentos *pull requests* (PRs, os pedidos de integração de código) com a integração contínua (CI) verde, e seis semanas depois um incidente revela que uma parte dos testes migrados não confere mais nada, porque o agente afrouxou as asserções (as linhas do teste que conferem um resultado) até elas passarem.
+
+Os dois erros têm a mesma raiz: confiar a correção à ferramenta que escreve a mudança. A tese deste texto é que **numa migração em massa quem garante a correção é o pipeline em volta da escrita, não a escrita**. A transformação sintática faz o trabalho pesado e repetitivo, o modelo de linguagem entra no resíduo que exige entender intenção, e uma máquina de estados determinística (lotes pequenos, verificadores fora do alcance de quem escreve, regras de invariância, revisão por amostragem e reversão por lote) decide o que está pronto. Nenhum dos dois escritores tem a palavra final.
+
+Este artigo pressupõe o que a série já construiu. Sem o comportamento atual travado num gabarito, como em [arqueologia e testes de caracterização](/blog/arqueologia-e-testes-de-caracterizacao/), não há como saber se a migração preservou alguma coisa. E o caso da Shopify em [Strangler Fig na trincheira](/blog/strangler-fig-na-trincheira-e-os-ultimos-10-por-cento/), com uma frota de agentes perseguindo mais de 34 mil especificações, já mostrou o princípio em escala: o ritmo veio da suíte que crescia junto, não dos agentes.
+
+## Forma, significado ou intenção: a pergunta que escolhe a ferramenta
+
+Antes de discutir ferramenta, vale classificar a mudança. A pergunta útil é: **para reescrever este trecho, eu preciso saber o quê?**
+
+**Só a forma.** Renomear um método, trocar um import, reordenar argumentos, envolver uma chamada num novo utilitário. A regra se escreve como "onde houver este padrão, ponha aquele", sem perguntar o que o trecho significa. Aqui basta casar a árvore sintática abstrata (AST, a estrutura em árvore que o compilador monta a partir do texto do código) ou até a estrutura de parênteses e chaves. O resultado é determinístico: a mesma entrada produz sempre a mesma saída, e rodar duas vezes não muda nada na segunda.
+
+**O significado dos símbolos.** A mesma chamada `log.info` pode vir de duas bibliotecas diferentes; um método sobrecarregado muda de comportamento conforme o tipo do argumento; um identificador de 32 bits precisa virar 64 bits em todo lugar por onde ele passa, inclusive três chamadas adiante. A forma não basta, é preciso a informação de tipos e referências. Continua determinístico, mas exige ferramenta que enxergue o programa compilado, não só o texto.
+
+**A intenção.** O que este teste queria provar? Qual consulta da biblioteca nova equivale a "achar o terceiro filho deste componente" se a biblioteca nova não deixa você navegar por componentes, só pelo que aparece na tela? Qual nome idiomático cabe aqui? Nenhuma regra escrita de antemão cobre esses casos sem crescer até virar um sistema próprio. É aqui que o modelo de linguagem ganha o lugar dele.
+
+As ferramentas se distribuem por essas três faixas:
+
+| Ferramenta | O que ela enxerga | Onde brilha | Onde para |
+|---|---|---|---|
+| [Comby](https://comby.dev/docs/overview) | Estrutura leve: parênteses, chaves, colchetes, strings e comentários balanceados, em mais de 40 linguagens, sem um parser completo de cada uma | Troca de padrão rápida em qualquer linguagem, inclusive configuração | Não sabe tipos nem escopo; dois trechos iguais por fora são iguais para ela |
+| [ast-grep](https://ast-grep.github.io/guide/introduction.html) | AST de muitas linguagens via tree-sitter (uma biblioteca de parsers), com padrões escritos na forma do próprio código | Busca, lint (conferência automática de padrões) e reescrita estruturais com pouca cerimônia, inclusive como regra no CI | Sem resolução de tipos entre arquivos |
+| jscodeshift e ts-morph | AST de JavaScript e TypeScript; o ts-morph embrulha a API do compilador TypeScript e alcança tipos | Codemods de bibliotecas de front-end, troca de API com tipos | Lógica complexa vira programa grande de manter |
+| [OpenRewrite](https://docs.openrewrite.org/concepts-and-explanations/lossless-semantic-trees) | Uma árvore própria que guarda tipos e também a formatação original (espaços, quebras), de modo que o arquivo reescrito preserva o estilo ao redor | Atualizações de framework e de versão no ecossistema Java, com receitas prontas compartilhadas | A árvore com tipos só fica completa quando a ferramenta enxerga o projeto e as dependências dele |
+| [Semgrep com autofix](https://docs.semgrep.dev/writing-rules/autofix) | Padrões com variáveis (`$X` casa qualquer expressão) e uma correção escrita pelo autor da regra, aplicável com `--autofix` e prévia com `--dryrun` | Regras de política e segurança que já trazem a correção | A correção é um molde de texto escrito antes (usa o que o padrão capturou, mas não decide por caso e não tem a resolução de tipos entre arquivos de uma ferramenta de compilador) |
+| Modelo de linguagem | Texto, mais o contexto que você der a ele | O resíduo que pede intenção ou que nenhuma regra cobre sem explodir | Não determinístico; erra com confiança; precisa de um verificador externo (o que este artigo chama de oráculo: compilador, teste ou gabarito que diz se o resultado está certo) |
+
+Um contraponto ajuda a não pular para o modelo cedo demais. A Meta [publicou em dezembro de 2024](https://engineering.fb.com/2024/12/18/android/translating-java-to-kotlin-at-scale/) como traduz cerca de 10 milhões de linhas de Java para Kotlin no Android. O pipeline descrito no post é inteiramente determinístico: o conversor da JetBrains rodando num servidor, sem interface, cercado por uns 50 passos de pré-processamento, uns 150 de pós-processamento, linters com correção automática e correções guiadas pelas mensagens de erro do build. Mais de 40 mil conversões foram entregues e mais da metade do Java Android já tinha sido traduzida ou apagada. O post não menciona modelos de linguagem. E há um detalhe de desenho que vale copiar: quando falta informação de tipo, a ferramenta deles desiste cedo e de forma visível, para não aplicar uma transformação com falsa confiança. Mesmo assim, a Meta lista quebras semânticas que passaram pela conversão (booleanos que podiam ser nulos traduzidos errado, inicialização confundida com leitura de propriedade) e admite que alguns problemas não se resolvem acrescentando mais passos. Esse é o ponto em que o resíduo deixa de ser "regra que ninguém escreveu ainda" e passa a ser "regra que não vale a pena escrever".
+
+## Três jeitos de juntar a árvore sintática e o modelo
+
+Os relatos públicos de 2024 e 2025 mostram três desenhos híbridos diferentes, e cada um responde a um risco diferente.
+
+**AST primeiro, modelo no resto.** O Slack [migrou mais de 15 mil testes](https://slack.engineering/balancing-old-tricks-with-new-feats-ai-powered-conversion-from-enzyme-to-react-testing-library-at-slack/) do Enzyme para a React Testing Library (RTL) em 2024, com mais de 10 mil horas de engenharia estimadas para fazer à mão, porque o Enzyme não acompanhava o React 18. Nos arquivos de avaliação que o time escolheu, o codemod sozinho converteu cerca de 45% do conteúdo; o modelo sozinho (o Claude 2.1, na época) oscilou entre 40% e 60%. O híbrido chegou a cerca de 80%. O desenho tem dois detalhes que explicam o salto. Primeiro, o codemod faz a parte mecânica e deixa, onde não sabe resolver, comentários com sugestões e links da documentação, que viram pistas para o modelo. Segundo, o time capturou a árvore do documento renderizado (o DOM, o que o componente de fato mostra na tela) de cada teste antes da conversão e mandou isso ao modelo junto do teste original e da conversão parcial. A RTL consulta o que aparece na tela, não o interior do componente; sem o DOM, o modelo teria de adivinhar. O ganho veio de dar ao modelo um fato que ele não tinha, não de um prompt mais esperto.
+
+**Localização determinística, edição pelo modelo.** O Google descreveu, num [artigo aceito na FSE 2025](https://arxiv.org/abs/2504.09691), 39 migrações de identificadores de 32 para 64 bits conduzidas por três desenvolvedores ao longo de 12 meses. Quem acha onde mudar não é o modelo: o Kythe (o indexador de código do Google) segue as referências diretas e indiretas de cada identificador até cinco saltos de distância, de propósito de forma conservadora, para não perder nenhuma. Só então um modelo interno, configurado para a resposta mais estável possível (temperatura zero), edita o arquivo inteiro, com até três tentativas, e a mudança passa por uma cadeia de validações: a edição foi aplicada, não é só espaço em branco, o arquivo ainda é analisável como AST, o modelo não desistiu, compila, os testes passam. Quem falha vai para migração manual. O que passa é conferido por um desenvolvedor e segue para os donos do código. Das 595 mudanças submetidas, 74,45% tiveram o modelo como autor (sozinho ou retocado por uma pessoa) e 69,46% das edições vieram dele; um quarto das mudanças foi feito inteiramente por pessoas.
+
+**O modelo escreve a regra, não o código.** A Uber apresentou, numa [palestra do time de plataforma de desenvolvimento](https://www.zenml.io/llmops-database/llm-driven-developer-experience-and-code-migrations-at-scale) (a fonte acessível é um resumo de terceiros, que diverge dos slides quanto ao ano e aos prazos), uma variação que eu acho a mais elegante para mudanças que vão se repetir por anos. O contexto é a conversão de Java para Kotlin num monorepo (um repositório único com todo o código) Android de cerca de 100 mil arquivos. A base do pipeline deles já é determinística, como a da Meta: anotações de nulidade feitas por um plugin do compilador Java, o conversor do IntelliJ rodando sem interface e pós-processadores. Em vez de deixar o modelo editar o código de produção, o modelo recebe os casos em que essa ferramenta determinística errou em relação ao que as pessoas acabaram entregando e rascunha uma **regra de transformação** em AST; a regra roda no pipeline e no CI, falhas voltam para o modelo, e uma regra que passa é aprovada por um engenheiro de plataforma e vira transformação determinística, reutilizável em todos os arquivos parecidos. O modelo aprende com o resíduo do determinístico, e o que vai para produção continua sendo determinístico. O argumento citado para descartar o modelo editando direto é duro e honesto: código alucinado pode derrubar produção, e até engenheiros experientes deixam passar erro de modelo na revisão. Os prazos projetados divergem entre as fontes e não há resultado de entrega publicado, só o plano de começar por áreas de baixo risco: trate como desenho promissor, não como caso provado.
+
+A Amazon, na atualização em massa de aplicações Java para a versão 17 com o Amazon Q Developer, parece seguir um desenho próximo do primeiro (a divisão entre regra e modelo não é publicada; é leitura minha): a [documentação](https://docs.aws.amazon.com/amazonq/latest/qdeveloper-ug/how-CT-works.html) descreve um plano de transformação e um laço que recompila e roda os testes existentes para corrigir erros, e o [anúncio do serviço](https://aws.amazon.com/blogs/aws/upgrade-your-java-applications-with-amazon-q-code-transformation-preview) diz que ele se apoia em partes do OpenRewrite. A transformação que não chega a compilar em Java 17 é chamada de "parcialmente bem-sucedida", e o resto fica para a pessoa. Os números de economia que a empresa divulgou já foram discutidos em [menos código, menos padrão](/blog/menos-codigo-menos-padrao/); o que acrescento é de onde eles vêm: a própria AWS [explica](https://aws.amazon.com/blogs/devops/amazon-q-developer-just-reached-a-260-million-dollar-milestone) que os 4.500 anos de desenvolvedor foram estimados contando as dependências migradas e supondo que migrar cada uma levaria um dia ou mais de uma pessoa: uma conta da própria empresa, sem validação externa.
+
+Qual dos três escolher? Na minha leitura, a decisão segue o custo do erro e a repetição. Se o erro se paga com um teste quebrado e a mudança é única, AST primeiro e modelo no resto. Se a dificuldade é achar todos os lugares (um tipo que se espalha pelo sistema), localização determinística com edição pelo modelo. Se o erro pode derrubar produção e o mesmo tipo de mudança vai se repetir milhares de vezes por anos, o modelo como autor de regras revisadas (o único relato público que conheço desse desenho é o da Uber, ainda sem resultado de entrega).
+
+## O pipeline em volta: quem decide o que está pronto
+
+Os casos acima usam escritores diferentes, mas o esqueleto em volta é o mesmo. O diagrama mostra as cinco peças.
+
+<StepDiagram
+  caption="O escritor muda; o pipeline fica. Cada arquivo só avança quando a etapa anterior é conferida por algo que ele não controla."
+  steps={[
+    {
+      title: '1. Inventário fechado',
+      text: 'Uma lista determinística de alvos, agrupada por dono do código, é gerada antes de qualquer reescrita. O que não está na lista não pode mudar.',
+    },
+    {
+      title: '2. Transformar: AST no volume, modelo no resíduo',
+      text: 'O codemod resolve o que é só forma ou tipo. O modelo recebe apenas o que sobrou, com o contexto que ele não teria sozinho (arquivos vizinhos, saída renderizada, exemplos aprovados).',
+    },
+    {
+      title: '3. Verificar, realimentar e parar',
+      text: 'Compilar, tipar, lint e testes do arquivo, rodados por um verificador que o escritor não pode editar. O erro volta como contexto; depois de um teto de tentativas, o arquivo vai para a fila humana.',
+    },
+    {
+      title: '4. Invariantes que a máquina confere',
+      text: 'Mesmo número de testes e de asserções, nenhum teste pulado, diff só dentro do escopo, gabaritos intocados. Quebrou a regra, o arquivo volta, mesmo com a CI verde.',
+    },
+    {
+      title: '5. Um lote, um PR, uma reversão',
+      text: 'Lotes pequenos e de um dono só, revisados por amostragem, entram separados. Se algo escapar, reverte-se o lote, não a migração.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 280"
+    role="img"
+    aria-label="Pipeline em cinco caixas da esquerda para a direita: inventário fechado por dono; transformar com AST no volume e modelo no resíduo; verificar com teto de tentativas, com seta de volta para a transformação e saída para a fila humana; invariantes conferidas pela máquina; e lote igual a um PR com amostra revisada e reversão por lote"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-amc"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <rect class="dg-box" x="8" y="96" width="120" height="84" rx="6" />
+      <text class="dg-text" x="68" y="124" text-anchor="middle">Inventário</text>
+      <text class="dg-text dg-text--soft" x="68" y="146" text-anchor="middle">lista fechada</text>
+      <text class="dg-text dg-text--mono" x="68" y="166" text-anchor="middle">por dono</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line" d="M128 138 L140 138" marker-end="url(#dg-arrow-amc)" />
+      <rect class="dg-box" x="144" y="96" width="120" height="84" rx="6" />
+      <text class="dg-text" x="204" y="124" text-anchor="middle">Transformar</text>
+      <text class="dg-text dg-text--soft" x="204" y="146" text-anchor="middle">AST no volume</text>
+      <text class="dg-text dg-text--mono" x="204" y="166" text-anchor="middle">modelo: resto</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M264 138 L276 138" marker-end="url(#dg-arrow-amc)" />
+      <rect class="dg-box dg-box--solid" x="280" y="96" width="120" height="84" rx="6" />
+      <text class="dg-text dg-text--on" x="340" y="124" text-anchor="middle">Verificar</text>
+      <text class="dg-text dg-text--on" x="340" y="146" text-anchor="middle">compila, testa</text>
+      <text class="dg-text dg-text--on" x="340" y="166" text-anchor="middle">teto: N voltas</text>
+
+      <path class="dg-line dg-line--dashed" d="M340 96 L340 56 L204 56 L204 92" marker-end="url(#dg-arrow-amc)" />
+      <text class="dg-text dg-text--soft" x="272" y="44" text-anchor="middle">erro realimenta</text>
+
+      <path class="dg-line dg-line--dashed" d="M340 180 L340 214" marker-end="url(#dg-arrow-amc)" />
+      <rect class="dg-box dg-box--ghost" x="270" y="218" width="140" height="48" rx="6" />
+      <text class="dg-text dg-text--soft" x="340" y="238" text-anchor="middle">estourou o teto</text>
+      <text class="dg-text dg-text--mono" x="340" y="256" text-anchor="middle">fila humana</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line" d="M400 138 L412 138" marker-end="url(#dg-arrow-amc)" />
+      <rect class="dg-box" x="416" y="96" width="120" height="84" rx="6" />
+      <text class="dg-text" x="476" y="124" text-anchor="middle">Invariantes</text>
+      <text class="dg-text dg-text--soft" x="476" y="146" text-anchor="middle">conta asserções</text>
+      <text class="dg-text dg-text--mono" x="476" y="166" text-anchor="middle">diff no escopo</text>
+    </g>
+
+    <g data-from="5">
+      <path class="dg-line dg-line--thick" d="M536 138 L548 138" marker-end="url(#dg-arrow-amc)" />
+      <rect class="dg-box" x="552" y="96" width="120" height="84" rx="6" />
+      <text class="dg-text" x="612" y="124" text-anchor="middle">1 lote = 1 PR</text>
+      <text class="dg-text dg-text--soft" x="612" y="146" text-anchor="middle">amostra revista</text>
+      <text class="dg-text dg-text--mono" x="612" y="166" text-anchor="middle">revert do lote</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+**O inventário vem antes da escrita, e é determinístico.** A lista de arquivos e locais a mudar sai de busca estrutural ou do indexador, nunca de um agente "explorando" o repositório. Isso dá duas garantias: um número fixo para medir progresso (sem ele, "quase pronto" não significa nada) e uma cerca. Arquivo fora do inventário que aparece no diff é, por definição, um sinal de problema. Agrupar o inventário por dono do código (o arquivo de donos do repositório já diz quem é) define de saída quem revisa cada lote.
+
+**A transformação guarda estado por arquivo.** O Airbnb, [num relato de 2025](https://airbnb.tech/?p=366) sobre a migração de cerca de 3,5 mil arquivos de teste do Enzyme para a RTL, montou exatamente isso: uma máquina de estados por arquivo, em que cada um só avança quando a etapa anterior passa (refatorar, rodar os testes, rodar o lint com correção automática, corrigir o que sobrou do lint, corrigir os erros de tipo, marcar como completo). Como o estado fica registrado no próprio arquivo, dá para rodar de novo só a etapa que falhou, só para um caminho de pastas, e em paralelo para centenas de arquivos. É uma ideia simples com efeito grande: a migração deixa de ser uma execução gigante que deu certo ou errado e vira um funil que você consegue ler.
+
+**O verificador mora fora do alcance do escritor.** Este é o ponto que separa pipeline de esperança. Se o agente pode editar o teste, a configuração do lint ou o próprio verificador, ele vai, cedo ou tarde, fazer o sinal passar em vez de fazer a mudança certa; o mecanismo está descrito em [testes como rede de segurança e como sinal para o agente](/blog/testes-como-rede-de-seguranca/). A Spotify [conta, em dezembro de 2025](https://engineering.atspotify.com/2025/12/feedback-loops-background-coding-agents-part-3), como resolveu isso no agente de código que roda as migrações da empresa: os verificadores (formatação, build, testes) são ativados automaticamente conforme o conteúdo do componente e ficam escondidos do agente atrás de uma ferramenta; ele não sabe o que é verificado nem como. Um gancho de parada roda todos os verificadores antes de abrir o PR, que não abre se algum falhar, e o agente nem tem permissão para enviar código.
+
+**O laço tem teto.** O erro real do compilador ou do teste volta como contexto para a próxima tentativa. O Airbnb conta que tentar de novo com o erro na mão rendeu mais do que refinar o texto do prompt, que a maioria dos arquivos terminou em até dez tentativas e que escolher os arquivos certos para o contexto (o componente, testes vizinhos da mesma pasta, exemplos já aprovados, até 50 arquivos e de 40 mil a 100 mil *tokens*, as unidades de texto que o modelo cobra e processa) pesou mais do que a redação do pedido. Mas eles também contam o outro lado: na cauda, havia arquivos tentados de 50 a 100 vezes, e o autor escreve que parecia estar batendo no teto do que a automação conseguia consertar. A regra que eu tiro: defina o número máximo de voltas antes de começar, e trate o arquivo que estoura como trabalho humano, não como desafio de prompt.
+
+**A regra que a máquina confere vale mais do que a regra escrita no prompt.** Dizer ao modelo "não remova asserções" é pedir; contar as asserções antes e depois e reprovar o arquivo que perdeu alguma é garantir. É a escada de [da prosa à máquina](/blog/da-prosa-a-maquina/) aplicada a uma migração: tudo o que dá para conferir de forma determinística sai do prompt e vira verificador. A Spotify foi um passo além e pôs um juiz de modelo de linguagem depois dos verificadores, recebendo o diff e o pedido original, só para responder se a mudança ficou dentro do que foi pedido. Segundo os autores, ele veta cerca de um quarto de milhares de sessões, e em metade delas o agente se corrige. O gatilho mais comum do veto é o agente sair do que o pedido pedia (a empresa cita como exemplos refatorar código e desligar testes instáveis). Repare que é um juiz de escopo, não de correção, e que a empresa admite ainda não ter avaliações sistemáticas dele. Um sensor útil, não uma garantia: como em [revisor com contexto limpo](/blog/revisor-com-contexto-limpo/), quem não viu o processo de escrita julga o diff sem o viés de quem o fez, mas herda os pontos cegos do próprio modelo.
+
+**Lote pequeno, de um dono, num PR próprio, reversível sozinho.** O tamanho certo do lote é o que um revisor consegue amostrar com atenção e o que pode ser revertido sem arrastar o trabalho de outros times. Misturar cinco donos num PR de 400 arquivos transforma qualquer reversão numa negociação. E há mudanças cujo risco não aparece no CI: no estudo do Google, os dois maiores identificadores precisaram de entregas lentas em produção, e o sistema de migração não automatizava essa etapa. Quando a mudança altera comportamento em execução (formato serializado, tipo numérico, consulta ao banco), o lote vira uma entrega gradual com caminho de volta, nos moldes de [escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/), e não só um merge.
+
+**A revisão é por amostragem estratificada, e o gargalo é ela.** Ninguém lê três mil diffs com a mesma atenção; fingir que lê é o pior dos mundos. O que funciona é decidir de antemão o que uma pessoa lê inteiro (todos os arquivos que passaram pelo modelo em código de produção, os que tiveram mais tentativas, os que tocam dinheiro ou permissão) e o que é amostrado (uma fração fixa dos que o codemod resolveu sozinho, por lote). No relato do Google de janeiro de 2025, citado em [menos código, menos padrão](/blog/menos-codigo-menos-padrao/), a revisão humana virou o gargalo de uma das migrações a ponto de o time limitar quantas mudanças gerava por semana. É o problema de [revisão de PR na era da IA, parte 1](/blog/revisao-de-pr-na-era-da-ia-parte-1/) concentrado em semanas, e a resposta da [parte 2](/blog/revisao-de-pr-na-era-da-ia-parte-2/), revisão roteada por risco, é a que eu aplicaria aqui.
+
+Um último elemento fecha o ciclo e vem do artigo anterior: **a catraca**. Enquanto você migra três mil arquivos, os times continuam escrevendo código novo na API antiga. Uma regra estrutural no CI (o ast-grep e o Semgrep servem bem para isso) que proíbe novos usos da API condenada impede que o inventário cresça por trás. Sem ela, a migração vira uma corrida contra os próprios colegas.
+
+## Como medir correção em escala
+
+"A CI ficou verde" é a medida mais fraca que existe numa migração em massa, porque é exatamente o que o escritor foi otimizado para conseguir. A Spotify nomeia as três falhas possíveis de uma mudança automática em ordem de gravidade: não produzir PR (um incômodo), produzir PR que quebra a CI, e produzir PR que passa na CI e está errado, a mais grave. As medidas abaixo existem para pegar a terceira.
+
+**Funil por etapa e por lote.** Quantos arquivos passaram por cada estado, quantos ficaram em cada um, quantas tentativas cada arquivo levou. No Airbnb, na primeira rodada em massa, 75% dos arquivos chegaram ao fim em cerca de quatro horas e quase 900 falharam. Depois veio um ciclo de amostrar falhas, ajustar o contexto e varrer de novo, que em quatro dias levou o total a 97%; o restante, pouco menos de cem arquivos, foi feito à mão em mais uma semana, a partir do rascunho do modelo. A forma do funil diz onde investir: se a maioria para em erro de tipo, o contexto precisa dos tipos; se para em teste, o problema pode ser o próprio teste.
+
+**Invariantes contados.** Para migração de teste: número de casos de teste por arquivo antes e depois, número de asserções, nenhum teste novo marcado como pulado, nenhum arquivo de gabarito regenerado. Para migração de código de produção: a mesma interface pública, as mesmas exportações, o mesmo conjunto de chamadas externas. Cada invariante é barato de contar e pega uma família inteira de trapaça silenciosa.
+
+**Mutação nas linhas cobertas pelos testes migrados.** Um teste migrado que passa pode estar conferindo menos do que antes. O teste de mutação (alterar o código de propósito e ver se algum teste quebra), explicado em [parte 2](/blog/revisao-de-pr-na-era-da-ia-parte-2/), aplicado só às linhas cobertas pelos testes migrados e comparado entre o antes e o depois, responde à pergunta certa: a suíte nova ainda pega o que a velha pegava? Se a taxa de mutantes sobreviventes subiu num lote, aquele lote enfraqueceu a rede, mesmo com tudo verde. Como o custo cresce com o número de mutantes, rode-a numa amostra por lote (os arquivos que passaram pelo modelo e os de mais tentativas), não em todos.
+
+**Diffs anômalos.** Numa transformação uniforme, os diffs se parecem. Um arquivo cujo diff é muitas vezes maior que a mediana do lote, que toca linhas sem nenhuma ocorrência do padrão migrado, que só mudou espaço em branco ou acrescentou comentários, ou que aparece fora do inventário, merece leitura humana obrigatória. O estudo do Google registra exatamente esses tipos de desvio do modelo: às vezes ele só reformatava o código, acrescentava comentários ou fazia mudanças irrelevantes, e, por ser não determinístico, devolvia diffs diferentes para a mesma entrada.
+
+**O que acontece depois do merge.** Reversões por lote, incidentes cuja mudança causadora foi um lote da migração, e testes migrados que começam a falhar de forma intermitente nas semanas seguintes. É o único número que mede a terceira falha da Spotify de verdade, e quase nenhum relato público o publica.
+
+Uma nota de leitura sobre os percentuais de sucesso dos casos: eles não são comparáveis entre si. O Airbnb conta arquivos que passaram em todas as validações; o Slack conta conteúdo convertido em arquivos escolhidos para avaliação, sem definir com rigor o que é sucesso, e validou a qualidade numa rubrica sobre nove arquivos; o Google conta mudanças e edições submetidas, medidas por distância de edição. São três réguas diferentes. Nenhum dos três é estudo controlado, e o próprio Google diz que não mediu tempo de relógio: os 50% de redução vêm da percepção dos desenvolvedores.
+
+## Os casos lado a lado
+
+| Caso | O limite que quebrou | O que descartaram | O preço que aceitaram | Como provaram | Tradução para um time enxuto |
+|---|---|---|---|---|---|
+| Airbnb, testes Enzyme → RTL (relato de 2025) | ~3,5 mil arquivos; 1,5 ano de engenharia estimado à mão | Apagar os testes (buraco de cobertura); refinar o prompt como alavanca principal | Seis semanas de engenharia, tokens não divulgados, ~3% manual | Máquina de estados por arquivo; amostrar, ajustar, varrer | Status por arquivo e teto de tentativas cabem num script |
+| Slack, testes Enzyme → RTL (2024) | 15 mil+ testes; bloqueio do React 18 | Só codemod e só modelo | Coletar o DOM, manter o codemod, revisão humana antes do merge | Rubrica de qualidade e taxa de passagem numa amostra | Codemod primeiro, deixando pistas; dar ao modelo o fato que ele não tem |
+| Google, IDs de 32 para 64 bits (2025) | Monorepo gigante, com referências indiretas | Só determinístico para mudanças irregulares; prompt sem localização | Um quarto das mudanças ainda humanas; revisão como gargalo | Cadeia de validações, revisão por dono, entrega lenta dos IDs maiores | Localize de forma determinística; deixe o modelo editar só dentro do alvo |
+| Spotify, milhares de componentes de software (2025) | Scripts determinísticos: poucos times têm a especialização e o tempo para os mais sofisticados (o de dependências passou de 20 mil linhas) | Continuar só com scripts | Saída lenta e imprevisível, custo de computação | Verificadores escondidos, gancho de parada, juiz de escopo | Separe quem escreve de quem verifica |
+| Uber, Java → Kotlin (palestra, sem resultado de entrega) | ~100 mil arquivos num monorepo Android | Modelo editando código direto | Ciclo mais lento; regras revisadas por pessoas | CI sobre a regra gerada e aprovação de plataforma; plano de começar por áreas de baixo risco (entrega não relatada) | Se a mudança se repete, peça ao modelo a regra, não o resultado |
+| Meta, Java → Kotlin (2024, contraponto) | ~10 milhões de linhas de Java | Não fala em modelo | ~200 passos próprios para manter | Falhar cedo quando falta tipo | Confira se o resíduo é de intenção ou só de passos não escritos |
+
+Nenhum caso publicou, até aqui, retrospectiva com taxa de reversão ou de incidentes. A parte 4 da série da Spotify, de [abril de 2026](https://engineering.atspotify.com/2026/4/background-coding-agents-dataset-migrations-honk-part-4), mostra o limite do desenho: ao migrar os consumidores de dois conjuntos de dados muito usados (cerca de 1.800 pipelines de dados afetados diretamente, 240 PRs automáticos, economia estimada de 10 semanas de engenharia), o agente rodou sem laço de verificação, porque esses repositórios quase não têm testes de build, e as equipes donas testaram à mão antes de aprovar. Não há taxa de reversão, de incidente nem de sucesso; a conclusão do texto é que exigir testes nos repositórios é o que deixa os agentes conferirem o próprio trabalho. É o caso "sem oráculo" deste artigo. A Amazon fica fora da tabela de propósito: os números divulgados são do fornecedor, estimados por conversão de contagem, sem desenho de validação publicado além do laço de build e testes.
+
+## Quando usar e quando evitar
+
+Use o pipeline híbrido quando a mudança atinge centenas ou milhares de locais, é majoritariamente uniforme mas tem um resíduo irregular, e existe um oráculo que roda sem você (compilador, testes, gabarito). Migração de biblioteca de teste, atualização de versão de linguagem ou de framework, troca de API interna depreciada, remoção de *feature flags* (chaves que ligam e desligam funcionalidade) que já viraram permanentes e alargamento de tipos são os casos clássicos.
+
+Evite, ou reduza o papel do modelo, em quatro situações:
+
+- **Não existe oráculo.** Se o código migrado não tem teste nem gabarito, o pipeline só confere que compila. Volte ao primeiro artigo da série e construa o gabarito antes; migrar sem ele é trocar uma dívida conhecida por uma desconhecida. A própria Spotify, ao migrar pipelines de dados sem testes de build, devolveu a conferência às equipes.
+- **A mudança é toda de forma.** Se um codemod resolve 98% e o resto são vinte arquivos, pôr um modelo no meio só acrescenta não determinismo. Termine os vinte à mão.
+- **O erro é caro e a revisão não escala.** Código de cobrança, autorização ou cálculo regulatório migrado pelo modelo precisa de leitura humana integral. Se você não tem gente para isso, o desenho da Uber (modelo gera regra, pessoa aprova a regra) é o que eu consideraria, ciente de que ainda não tem resultado publicado; ou a mudança espera.
+- **Ninguém vai cuidar da cauda.** O último 3% do Airbnb levou uma semana de gente; em código de produção, a cauda costuma ser mais cara. Sem esse tempo reservado, a migração para em 97% e você ganha duas APIs vivas, o problema dos últimos 10% do [Strangler Fig](/blog/strangler-fig-na-trincheira-e-os-ultimos-10-por-cento/) em versão de código.
+
+## Como falha em produção
+
+### 1. O teste verde que não confere mais nada
+
+O escritor é otimizado para fazer o verificador passar, e o caminho mais curto às vezes é afrouxar o próprio teste: trocar uma igualdade exata por "contém", apagar a asserção que falhava, marcar o teste como pulado. A defesa é a contagem de invariantes e a mutação nas linhas cobertas pelos testes migrados; sem elas, a migração reduz cobertura em silêncio, e o incidente aparece semanas depois, longe da mudança causadora.
+
+### 2. A transformação que acerta a forma e erra o significado
+
+Um codemod puramente sintático troca todas as chamadas de um método por outro, inclusive as de uma classe homônima de outra biblioteca. Um alargamento de tipo esquece a conversão implícita num cálculo e muda um arredondamento. A Meta descreve booleanos que podiam ser nulos traduzidos errado mesmo num pipeline maduro. Quando a regra depende de tipo, use ferramenta que enxergue tipos, e quando ela não tiver o tipo, faça como a Meta: desista visivelmente em vez de chutar. No Google, mesmo com localização exata e validação até os testes, 25,55% das mudanças e 30,54% das edições ficaram com pessoas.
+
+### 3. O diff inchado que esconde a mudança real
+
+O modelo reformata o arquivo inteiro, reordena imports e ajeita comentários, e a única linha que importava fica enterrada num diff de quatrocentas linhas que o revisor aprova pelo cansaço. Formatar com a ferramenta padrão do projeto depois de cada transformação e reprovar diffs que tocam linhas fora do padrão migrado mantém a revisão possível.
+
+### 4. A revisão que vira carimbo
+
+Trezentos PRs numa semana, todos parecidos, todos verdes; na décima leitura, o revisor aprova pelo título. O ritmo da migração é o da revisão com atenção, não o da geração (é por isso que o Google limitou o ritmo na migração do JUnit, 5.359 arquivos em três meses, como visto acima).
+
+### 5. O lote grande demais para voltar
+
+Um PR com arquivos de seis times quebra algo sutil em um deles: reverter desfaz o trabalho de cinco times que estavam bem, não reverter deixa o problema em produção enquanto se negocia. Lote de um dono só transforma a reversão numa decisão de minutos.
+
+### 6. A cauda que consome o orçamento em tentativas
+
+Cada nova tentativa custa tokens e CI e vende a ilusão de que a próxima resolve. No Airbnb, quase 900 arquivos falharam na primeira rodada em massa e os da cauda foram tentados de 50 a 100 vezes; o que sobrou, pouco menos de cem, saiu à mão. Quando a taxa de sucesso por rodada achata, o resto é trabalho humano, partindo do rascunho do modelo (o teto do laço, acima).
+
+### 7. O gabarito regenerado pela própria migração
+
+Testes de *snapshot* (que comparam a saída com um arquivo gravado) e gabaritos aprovados são o oráculo. Se o pipeline roda os testes com a opção de atualizar gabaritos, ou se o agente pode regenerá-los, a migração passa a se aprovar sozinha. No estudo do Google, os testes que dependiam de ferramentas especiais de regeneração de gabarito ficaram para trabalho manual. Gabarito é somente leitura durante a migração; qualquer alteração nele é uma decisão humana separada, como no [primeiro artigo da série](/blog/arqueologia-e-testes-de-caracterizacao/).
+
+## Do tamanho do seu problema
+
+A conta abaixo é hipotética, para dar ordem de grandeza, com preços conferidos em 19 de dezembro de 2026: [tabela da API do Claude](https://platform.claude.com/docs/en/about-claude/pricing) (Sonnet 5.5 a US$ 2 por milhão de tokens de entrada e US$ 10 por milhão de saída; Opus 5.5 a US$ 4 e US$ 20) e [minutos de executor Linux de dois núcleos do GitHub Actions](https://docs.github.com/en/billing/reference/actions-runner-pricing) a US$ 0,006. Outros fornecedores de modelo e de CI mudam os valores, não a conclusão.
+
+Imagine 3 mil arquivos a migrar. Para comparação, o Airbnb estimou 1,5 ano de engenharia para cerca de 3,5 mil arquivos feitos à mão; na mesma proporção, 3 mil arquivos dariam mais de um ano de engenharia.
+
+- **Só codemod.** Se a mudança é de forma, uma pessoa leva de uma a duas semanas para escrever, testar em amostras e ajustar o codemod (estimativa minha). A CI custa pouco: 60 lotes de 50 arquivos, cada lote rodado três vezes por 20 minutos, dão 3.600 minutos, cerca de US$ 22 num único executor.
+- **Híbrido.** Suponha que o codemod resolva metade e o modelo receba 1.500 arquivos. Com contexto na faixa do Airbnb e quatro tentativas em média, a premissa é de 90 mil tokens de entrada por chamada (os 70 mil típicos do Airbnb, medidos com modelos anteriores, mais cerca de 30%, porque a página de preços avisa que os modelos atuais geram esse tanto a mais de tokens para o mesmo texto) e 5 mil de saída. Cada arquivo consome então 360 mil tokens de entrada e 20 mil de saída. No Sonnet 5.5, isso dá US$ 0,72 mais US$ 0,20, ou US$ 0,92 por arquivo, cerca de US$ 1.380 no total; no Opus 5.5, o dobro, perto de US$ 2.760. O cache de contexto (reaproveitar o trecho repetido do prompt a uma fração do preço) baixa esses valores, e a API em lote cobra metade (Sonnet 5.5 a US$ 1 e US$ 5) para varreduras que não precisam de resposta na hora. A verificação de cada tentativa, digamos três minutos de executor, soma 18 mil minutos, uns US$ 108.
+
+A lição da conta não está nos dólares, está na proporção. Tokens e CI somam de uns US$ 1.500 a perto de US$ 2.900; a pessoa que constrói o pipeline (duas a três semanas, na minha estimativa), revisa as amostras e fecha a cauda (de 3% a 10% dos arquivos, cada um mais difícil que a média) custa muito mais do que isso em qualquer mercado. Otimizar tokens é otimizar o item errado; o que reduz o custo real é aumentar a fração do codemod, dar contexto para o modelo acertar em menos voltas e tornar a amostragem confiável.
+
+| Cenário | Caminho do tamanho certo | Custo dominante | Sinal de troca |
+|---|---|---|---|
+| Dezenas de locais, num repositório | Refatoração da IDE ou busca e troca revisada à mão | Horas de uma pessoa | A mesma mudança passa de uma centena de locais ou vai se repetir em outros repositórios (limiar meu, não medido) |
+| Centenas a milhares, majoritariamente uniformes | Codemod (ast-grep, jscodeshift, ts-morph ou receita pronta do OpenRewrite) com lotes por dono e catraca no CI | Uma a duas semanas de uma pessoa; CI na casa das dezenas de dólares | O codemod empaca abaixo de uns 80% de sucesso por lote em dois lotes seguidos (limiar meu, não medido), ou as regras não param de crescer (o script de dependências da Spotify passou de 20 mil linhas) |
+| Milhares, com resíduo que pede intenção | Híbrido: AST no volume, modelo no resíduo, pipeline com verificadores fora do alcance, invariantes e amostragem | Revisão e cauda; tokens na casa dos mil dólares | A revisão vira gargalo (os PRs esperam mais que a geração) ou a mesma família de mudança volta trimestre após trimestre: hora de o modelo gerar regras revisadas, como na Uber |
+| Dezenas de repositórios com donos diferentes, mudanças recorrentes | Orquestração de frota: alvo, PR, revisão e merge automatizados, com o escritor (script ou agente) plugável | Plataforma mantida por um time; computação de agentes | Só vale com volume contínuo de migrações; abaixo disso, o pipeline de um repositório basta |
+
+## Como decidir (visão staff)
+
+Eu começaria qualquer migração em massa pelo codemod, mesmo sabendo que ele não chega a 100%. Não por purismo: cada arquivo que a transformação determinística resolve é um arquivo que não precisa de revisão integral, não gasta tentativas e não introduz não determinismo. O modelo entra quando o resíduo pede intenção, e só depois que o verificador, os invariantes e o lote estão prontos. Se eu tivesse de escolher onde pôr a primeira semana de uma pessoa sênior, seria no verificador e no inventário, não no prompt.
+
+As perguntas que eu faria antes de aprovar o plano:
+
+1. **Qual é o oráculo, e o escritor consegue mexer nele?** Se a resposta for "a CI" e o agente pode editar teste, gabarito ou configuração, o plano ainda não começou.
+2. **Quanto desta mudança é forma, quanto é tipo e quanto é intenção?** Uma amostra de cinquenta locais classificada à mão responde em uma tarde e define a divisão entre codemod e modelo.
+3. **Quais invariantes a máquina vai contar em cada arquivo?** Pelo menos testes, asserções, testes pulados e escopo do diff.
+4. **Qual o tamanho do lote, quem revisa e o que é lido inteiro?** Se a resposta for "a gente vê", a revisão vai virar carimbo na segunda semana.
+5. **Qual o teto de tentativas e quem fecha a cauda, com que prazo?** Sem nome e data, a migração para em 97% e você mantém duas APIs.
+6. **Qual catraca impede código novo na API antiga a partir de hoje?** Sem ela, o inventário cresce enquanto você migra.
+
+Há uma consequência de carreira que eu não deixaria passar. Na era dos agentes, escrever a mudança em si ficou barato, e quem se destaca numa migração é quem desenha a verificação, define os invariantes, escolhe onde o humano olha e tem coragem de parar o laço e chamar a cauda de trabalho humano. É engenharia de sistema aplicada ao próprio processo de mudar código. A habilidade não é nova; o que mudou é que ela passou a ser o gargalo.
+
+## Para aprofundar
+
+- Charles Covey-Brandt, [Accelerating Large-Scale Test Migration with LLMs](https://airbnb.tech/?p=366) (Airbnb Tech Blog, 2025): a máquina de estados por arquivo, o laço com erro realimentado e o ciclo amostrar, ajustar, varrer.
+- Celal Ziftci e coautores, [Migrating Code At Scale With LLMs At Google](https://arxiv.org/abs/2504.09691) (FSE 2025): localização com Kythe, cadeia de validações e a seção de ameaças à validade, que é tão útil quanto os resultados.
+- Max Charas e Marc Bruggmann, [1,500+ PRs Later](https://engineering.atspotify.com/2025/11/spotifys-background-coding-agent-part-1) e [Predictable Results Through Strong Feedback Loops](https://engineering.atspotify.com/2025/12/feedback-loops-background-coding-agents-part-3) (Spotify Engineering, novembro e dezembro de 2025): de scripts determinísticos a agentes com verificadores escondidos e juiz de escopo.
+- Sergii Gorbachov, [AI-Powered Conversion From Enzyme to React Testing Library at Slack](https://slack.engineering/balancing-old-tricks-with-new-feats-ai-powered-conversion-from-enzyme-to-react-testing-library-at-slack/) (Slack Engineering, 2024): o híbrido AST mais modelo mais DOM, com as medidas e suas limitações.
+- Jocelyn Luizzi, Jingbo Yang e Eve Matthaey, [Translating Java to Kotlin at Scale](https://engineering.fb.com/2024/12/18/android/translating-java-to-kotlin-at-scale/) (Engineering at Meta, 2024): até onde o determinístico vai, e por que falhar cedo vale mais que acertar por sorte.
+- Documentação: [OpenRewrite e a árvore com tipos e formatação](https://docs.openrewrite.org/concepts-and-explanations/lossless-semantic-trees), [ast-grep](https://ast-grep.github.io/guide/introduction.html), [Comby](https://comby.dev/docs/overview) e [Semgrep autofix](https://docs.semgrep.dev/writing-rules/autofix).
+- Devon Edwards Joseph, [Background Coding Agents: Supercharging Downstream Consumer Dataset Migrations](https://engineering.atspotify.com/2026/4/background-coding-agents-dataset-migrations-honk-part-4) (Spotify Engineering, abril de 2026): o mesmo agente onde não há testes de build, e o que isso devolve às pessoas.
+- Uber, [resumo da palestra sobre migração para Kotlin com regras geradas por modelo](https://www.zenml.io/llmops-database/llm-driven-developer-experience-and-code-migrations-at-scale) (fonte secundária, sem resultado de entrega): o desenho em que o modelo escreve a regra, não o código.

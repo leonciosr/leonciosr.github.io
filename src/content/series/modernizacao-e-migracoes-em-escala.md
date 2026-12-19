@@ -23,6 +23,7 @@ items:
   - title: 'Migrações em massa com AST, codemods e agentes em pipeline determinístico'
     level: S+
     summary: 'Onde a transformação sintática faz o trabalho pesado, onde o modelo entra e quais travas garantem milhares de arquivos alterados.'
+    slug: migracoes-em-massa-com-ast-codemods-e-agentes
   - title: 'Como fatiar uma migração de anos entregando valor por trimestre'
     level: Staff
     summary: 'Por que projetos de reescrita longa são cancelados na metade e como amarrar cada etapa a risco reduzido ou velocidade ganha.'
