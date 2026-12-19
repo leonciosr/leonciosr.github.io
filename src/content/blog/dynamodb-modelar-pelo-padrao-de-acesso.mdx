@@ -1,0 +1,338 @@
+---
+title: 'DynamoDB: modelar pelo padrão de acesso'
+description: 'No DynamoDB a chave é o único índice que vem de graça: cada pergunta prevista sai em milissegundos e por centavos, e cada pergunta nova cobra em índice, varredura ou migração. Partição quente, tabela única, índices, transações e a conta de dezembro de 2026.'
+date: 2026-12-19
+tags: ['Bancos de Dados', 'Arquitetura', 'Custo', 'System Design']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um aplicativo de delivery de comida (o cenário e os números são hipotéticos). O time escolheu o DynamoDB, o banco chave-valor gerenciado da AWS, por bons motivos: o tráfego vai de quase nada às três da tarde a um pico violento no jantar de sexta, ninguém quer operar servidor de banco e as perguntas que o aplicativo faz são poucas e claras. Buscar o pedido pelo identificador, listar os pedidos de um cliente, mostrar à cozinha os pedidos abertos do restaurante, listar as corridas do entregador no dia. Seis meses depois, o produto está no ar, rápido e barato.
+
+Aí chegam três demandas na mesma semana. O financeiro quer "todos os pedidos cancelados da semana, por cidade". O marketing lança uma promoção nacional de um prato a preço simbólico, e o estoque desse prato vira um único registro disputado por centenas de pedidos por segundo. E o restaurante parceiro quer buscar pedidos "pelo nome do prato". Nenhuma das três perguntas estava na lista. A primeira vira uma varredura da tabela inteira, a segunda estrangula a escrita numa partição só, e a terceira não tem resposta barata.
+
+Nada disso é defeito do DynamoDB. É o contrato dele, escrito com todas as letras na [documentação de modelagem](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-general-nosql-design.html): no relacional você normaliza e descobre as consultas depois; aqui você não deveria desenhar o esquema antes de saber quais perguntas ele vai responder. A tese deste artigo:
+
+**No DynamoDB o esquema é a lista de perguntas. Cada pergunta prevista sai em milissegundos e por uma fração de centavo; cada pergunta nova cobra em índice, varredura ou migração, e esse custo é mais de engenharia do que de fatura. O banco é excelente quando a lista é curta e estável e o tráfego oscila. Antes de escolher, escreva a lista; antes de modelar, pergunte quanto vai custar a próxima pergunta que ninguém previu.**
+
+O artigo [SQL ou NoSQL: a pergunta errada](/blog/sql-ou-nosql-a-pergunta-errada/) mostrou que o padrão de acesso é o eixo que mais separa os bancos. Aqui o eixo vira prática: como a chave funciona por dentro, onde ela quebra, o que a "tabela única" promete e o que ela cobra, e quanto custa cada decisão em dólar e em semanas.
+
+## A chave é o índice, e o único que vem de graça
+
+Toda tabela do DynamoDB tem uma chave primária de um ou dois atributos. O primeiro é a **chave de partição** (*partition key*, PK): o banco calcula um hash dela e usa o resultado para decidir em qual partição (um pedaço da tabela, guardado em servidores próprios e replicado) o item mora. O segundo, opcional, é a **chave de ordenação** (*sort key*, SK): dentro de uma mesma chave de partição, os itens ficam guardados em ordem dela. O conjunto de itens com a mesma chave de partição se chama **coleção de itens** (*item collection*).
+
+Disso saem só três jeitos de ler:
+
+- `GetItem`: um item, pela chave completa. O caso mais barato.
+- `Query`: os itens de uma coleção, com condição opcional sobre a chave de ordenação (igual, maior, entre, começa com). Como a coleção está em ordem, a leitura é uma faixa contígua, em uma partição.
+- `Scan`: a tabela inteira, partição por partição. É cobrado por tudo o que lê.
+
+O diagrama mostra o caminho de um item e as duas perguntas que importam: a que a chave responde e a que ela não responde.
+
+<StepDiagram
+  caption="Como a chave decide onde o item mora e o que custa cada pergunta. Os valores são do exemplo hipotético do delivery."
+  steps={[
+    { title: 'O item chega com as duas chaves', text: 'Um pedido do restaurante 42 é gravado com a chave de partição rest#42 e a chave de ordenação formada pelo horário e pelo número do pedido.' },
+    { title: 'O hash da chave de partição escolhe a partição', text: 'O banco não olha a chave de ordenação para decidir o endereço. Todos os itens de rest#42 vão para a mesma partição, e cada partição aguenta no máximo 1.000 unidades de escrita e 3.000 de leitura por segundo.' },
+    { title: 'Dentro da partição, tudo em ordem', text: 'Os itens da coleção rest#42 ficam ordenados pela chave de ordenação. Outras coleções (rest#77) podem dividir a mesma partição.' },
+    { title: 'A pergunta prevista: uma faixa contígua', text: 'Os pedidos do restaurante 42 entre 20h e 21h são uma Query: uma partição, uma faixa em ordem, custo proporcional ao que volta.' },
+    { title: 'A pergunta não prevista: ler tudo', text: 'Os pedidos cancelados da cidade não têm chave. A resposta é um Scan, que passa por todas as partições e cobra por todos os itens lidos, inclusive os que o filtro descarta.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 230" role="img" aria-label="Um item com chave de partição rest#42 passa pelo hash e vai para a partição 1, onde os itens ficam ordenados pela chave de ordenação; uma Query lê uma faixa contígua de três itens nessa partição, enquanto um Scan sem a chave de partição lê as três partições">
+    <defs>
+      <marker id="dg-arrow-ddb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text dg-text--soft" x="10" y="13">novo pedido</text>
+    <rect class="dg-box dg-box--solid" x="10" y="20" width="150" height="60" rx="6" />
+    <text class="dg-text dg-text--on dg-text--mono" x="22" y="45">PK  rest#42</text>
+    <text class="dg-text dg-text--on dg-text--mono" x="22" y="67">SK  20:15 p981</text>
+    <g data-from="2">
+      <path class="dg-line" d="M160 50 L198 50" marker-end="url(#dg-arrow-ddb)" />
+      <rect class="dg-box" x="200" y="30" width="76" height="40" rx="6" />
+      <text class="dg-text" x="238" y="55" text-anchor="middle">hash(PK)</text>
+      <path class="dg-line" d="M276 50 L308 50" marker-end="url(#dg-arrow-ddb)" />
+      <rect class="dg-box dg-box--solid" x="310" y="25" width="90" height="50" rx="6" />
+      <text class="dg-text dg-text--on" x="355" y="55" text-anchor="middle">Partição 1</text>
+      <rect class="dg-box" x="310" y="95" width="90" height="50" rx="6" />
+      <text class="dg-text" x="355" y="125" text-anchor="middle">Partição 2</text>
+      <rect class="dg-box" x="310" y="165" width="90" height="50" rx="6" />
+      <text class="dg-text" x="355" y="195" text-anchor="middle">Partição 3</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line dg-line--dashed" d="M400 50 L436 50" />
+      <text class="dg-text dg-text--soft" x="440" y="30">Partição 1, em ordem de SK</text>
+      <rect class="dg-box" x="440" y="40" width="188" height="22" rx="4" />
+      <text class="dg-text dg-text--mono" x="448" y="55">rest#42 19:58 p970</text>
+      <rect class="dg-box dg-box--solid" x="440" y="66" width="188" height="22" rx="4" />
+      <text class="dg-text dg-text--on dg-text--mono" x="448" y="81">rest#42 20:15 p981</text>
+      <rect class="dg-box" x="440" y="92" width="188" height="22" rx="4" />
+      <text class="dg-text dg-text--mono" x="448" y="107">rest#42 20:31 p990</text>
+      <rect class="dg-box" x="440" y="118" width="188" height="22" rx="4" />
+      <text class="dg-text dg-text--mono" x="448" y="133">rest#42 20:47 p996</text>
+      <rect class="dg-box dg-box--ghost" x="440" y="144" width="188" height="22" rx="4" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="448" y="159">rest#77 18:10 p402</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M634 66 L634 140" />
+      <text class="dg-text" x="440" y="190">Query de 20h a 21h:</text>
+      <text class="dg-text dg-text--soft" x="440" y="210">uma partição, uma faixa</text>
+    </g>
+    <g data-from="5">
+      <rect class="dg-box" x="10" y="150" width="150" height="40" rx="6" />
+      <text class="dg-text" x="85" y="175" text-anchor="middle">Sem a PK: Scan</text>
+      <path class="dg-line dg-line--dashed" d="M160 162 L308 62" marker-end="url(#dg-arrow-ddb)" />
+      <path class="dg-line dg-line--dashed" d="M160 170 L308 125" marker-end="url(#dg-arrow-ddb)" />
+      <path class="dg-line dg-line--dashed" d="M160 178 L308 190" marker-end="url(#dg-arrow-ddb)" />
+      <text class="dg-text dg-text--soft" x="10" y="216">lê todas as partições, paga tudo</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Duas consequências decidem quase tudo o que vem depois.
+
+**A unidade de cobrança é o tamanho, não a requisição.** Uma unidade de escrita cobre um item de até 1 KB; uma unidade de leitura cobre uma leitura forte de até 4 KB, ou duas eventuais ([documentação](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/on-demand-capacity-mode.html)). Um pedido de 2 KB custa duas unidades para gravar, e cada atualização de status regrava o item inteiro e custa de novo. O tamanho máximo de um item é 400 KB ([limites do serviço](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Constraints.html)). O pedido que embute o histórico inteiro de mudanças de status cresce, encarece cada escrita e um dia bate no teto.
+
+**A chave de ordenação é a ordem das colunas de um índice composto.** Quem leu [Índices de verdade e o plano de execução](/blog/indices-e-o-plano-de-execucao/) reconhece a regra: a consulta usa a chave da esquerda para a direita, igualdade primeiro e faixa no fim. A diferença é que no Postgres o planejador escolhe entre vários índices e, no pior caso, varre a tabela por você. No DynamoDB não há planejador: ou a pergunta casa com uma chave, ou você escolhe a varredura explicitamente e paga por ela.
+
+E o filtro não salva. O `Query` aceita uma expressão de filtro, mas a [documentação](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Query.FilterExpression.html) é clara: o filtro é aplicado depois da leitura, a requisição consome a mesma capacidade com ou sem ele, e o limite de 1 MB por resposta vale antes do filtro. Filtrar 50 itens de uma coleção de 10 mil é pagar por 10 mil.
+
+## Modelar é escrever a lista de perguntas
+
+O método que a própria AWS ensina, e que eu seguiria, começa longe do console: uma tabela com cada pergunta que a aplicação faz, a frequência e o formato da chave. Para o delivery hipotético, antes das três demandas novas:
+
+| # | Pergunta | Pico (hipotético) | Onde mora | Chave |
+|---|---|---|---|---|
+| 1 | Pedido pelo identificador (acompanhar a entrega) | 2.000 leituras/s | Tabela `pedidos` | PK `pedido_id` |
+| 2 | Pedidos de um cliente, mais recentes primeiro | 300 leituras/s | Índice global `por_cliente` | PK `cliente_id`, SK `criado_em` |
+| 3 | Pedidos abertos de um restaurante (tela da cozinha) | 500 leituras/s | Índice global esparso `abertos` | PK `restaurante_id`, SK `aberto_desde` (atributo que só existe enquanto o pedido está aberto) |
+| 4 | Corridas de um entregador no dia | 100 leituras/s | Índice global `por_entregador` | PK `entregador_id` e `dia`, SK `criado_em` |
+| 5 | Criar o pedido e baixar o estoque do prato | 200 escritas/s | Transação em `pedidos` e `estoque` | as chaves dos dois itens |
+
+Três escolhas da tabela merecem comentário, porque são as que o sênior acerta e o pleno erra.
+
+**O índice esparso.** A linha 3 usa um truque que a [documentação dos índices globais](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/GSI.html) descreve de passagem: um item sem o atributo da chave do índice não entra no índice. Se o atributo `aberto_desde` (a chave de ordenação do índice da cozinha) só existe enquanto o pedido está aberto e é removido na entrega, o índice guarda apenas os pedidos em andamento, e a tela lê uma coleção pequena em vez de filtrar o histórico do restaurante. O detalhe que faz o truque funcionar: o atributo precisa ser chave do índice. Um atributo comum, como um `aberto: sim`, mesmo projetado no índice, não o deixa esparso, porque o item entra sempre que as chaves do índice existem, e `restaurante_id` e `criado_em` existem em todo pedido.
+
+**A chave de vários atributos.** A linha 4 teria, até o ano passado, uma chave sintética: um atributo extra com `entregador_id` e `dia` concatenados num texto, preenchido em todo item. Desde [novembro de 2025](https://aws.amazon.com/about-aws/whats-new/2025/11/amazon-dynamodb-multi-attribute-composite-keys-global-secondary-indexes), um índice global aceita até quatro atributos na chave de partição e quatro na de ordenação, sem custo extra. A regra de consulta é a do índice composto: todos os atributos da partição por igualdade, os da ordenação da esquerda para a direita, sem pular, e a condição de faixa só no último. Isso parece detalhe e não é: a chave sintética exigia regravar a tabela inteira para criar um índice novo; a de vários atributos usa o que já está lá. Voltamos a isso no custo de mudar.
+
+**A transação na linha 5.** Ela existe, e tem letra miúda (seção própria, mais adiante). Por ora, note que ela toca um item de estoque que todos os pedidos do prato disputam. É ali que a promoção vai doer.
+
+A lista também mostra o que **não** está nela: nenhuma pergunta do tipo "todos os pedidos com tal característica", nenhum relatório, nenhuma busca por texto. Se o produto vive dessas perguntas, a lista já respondeu se o DynamoDB é o banco certo. O artigo-mapa propõe a régua: uns cinco padrões estáveis por chave tornam o DynamoDB viável; trinta telas com filtros que mudam todo mês fazem o relacional absorver de graça o que aqui vira índice, desnormalização ou varredura.
+
+## A partição quente: o que mudou e o que não mudou
+
+Cada partição entrega no máximo 3.000 unidades de leitura e 1.000 de escrita por segundo ([documentação](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html)). O limite é por partição, mas o efeito prático é por chave: tudo o que tem a mesma chave de partição mora junto. E o tamanho do item entra na conta: a própria AWS dá o exemplo de um item de 20 KB, que consome cinco unidades por leitura forte, e por isso aguenta só 600 leituras fortes por segundo.
+
+Muito do que se lê sobre partição quente está velho, e vale separar.
+
+**O que mudou.** Por muito tempo, a capacidade de uma tabela provisionada era repartida entre as partições, e uma chave muito acessada obrigava a aumentar a capacidade da tabela inteira. Em [maio de 2019](https://aws.amazon.com/pt/about-aws/whats-new/2019/05/amazon-dynamodb-adaptive-capacity-is-now-instant/) a capacidade adaptativa passou a reagir na hora e, em [novembro do mesmo ano](https://aws.amazon.com/about-aws/whats-new/2019/11/amazon-dynamodb-adaptive-capacity-now-handles-imbalanced-workloads-better-by-isolating-frequently-accessed-items-automatically), a isolar itens muito acessados. Hoje a [capacidade adaptativa](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/burst-adaptive-capacity.html) funciona de forma automática e instantânea, sem custo e sem configuração: a partição que recebe mais tráfego ganha mais capacidade, desde que a tabela tenha capacidade total para isso, e itens muito acessados são separados em partições diferentes. No limite, um item muito quente pode ficar sozinho numa partição. Além disso, a tabela guarda até cinco minutos de capacidade não usada para absorver picos curtos (o *burst*), embora a documentação avise que o banco pode consumir essa reserva em manutenção, sem aviso. Conselhos de 2017 sobre superdimensionar a tabela por causa de uma chave descrevem um banco que não existe mais.
+
+**O que não mudou.** Primeiro, o teto: isolar um item numa partição só dá a ele a partição inteira, 1.000 escritas e 3.000 leituras por segundo, e nada além disso. Segundo, o tempo: a divisão de uma partição por excesso de carga (*split for heat*) não é imediata. Num [teste publicado pela AWS em janeiro de 2023](https://www.amazonaws.cn/en/blog-selection/part-2-scaling-dynamodb-how-partitions-hot-keys-and-split-for-heat-impact-performance/), uma tabela sob demanda com uma chave só dobrou a vazão em uns 10 minutos e só estabilizou perto de uma hora; com mais de 200 chaves, o pico veio aos 45 minutos. Os autores avisam, em tradução livre, para não supor que os primeiros cinco minutos mostram o que se verá depois de uma hora. Terceiro, as exceções: a divisão dentro de uma coleção não acontece se a tabela tem índice local (LSI, explicado adiante), e pode não acontecer se as escritas seguem uma chave de ordenação que só cresce, porque toda escrita nova cairia na metade de cima de qualquer jeito.
+
+Agora a promoção do delivery, com números hipotéticos. O prato a preço simbólico recebe 600 pedidos por segundo no pico, e cada pedido baixa o estoque numa transação. A escrita transacional custa duas unidades por KB (uma para preparar, outra para confirmar), então o item de estoque recebe 1.200 unidades de escrita por segundo. Nenhuma capacidade adaptativa resolve: o item já é a partição inteira, e a partição para em 1.000. Pior, centenas de transações disputando o mesmo item entram em conflito, e as que perdem são canceladas.
+
+O remédio é parar de ter um item só. Três jeitos, do mais simples ao mais trabalhoso:
+
+- **Fatiar o contador.** O estoque de 100 mil unidades vira dez itens de 10 mil (`estoque#0` a `estoque#9`), e cada pedido escolhe um ao acaso; se o escolhido zerou, tenta outro. São 120 unidades por item no pico, longe do teto e com dez vezes menos disputa. A AWS chama isso de [fatiamento de escrita](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-sharding.html) (*write sharding*). O preço: saber o total exige ler os dez.
+- **Reservar em lotes.** Cada instância do serviço de pedidos reserva 500 unidades de estoque de uma vez e as distribui na memória, como o buffer de IDs de [um artigo anterior](/blog/redis-buffer-de-ids/). A escrita no item cai na proporção do lote. O preço: estoque reservado e não vendido quando uma instância morre, que precisa de devolução.
+- **Tirar o contador do caminho síncrono.** Aceitar o pedido com uma verificação aproximada e conciliar depois. Só serve se vender um pouco além do estoque for tolerável, e isso é decisão de produto, não de banco.
+
+O mesmo teto vale para a leitura, com outro remédio. O prato da promoção é aberto por todo cliente que entra no aplicativo, e a chave dele recebe as leituras de todos; com item grande o teto cai depressa (os 600 por segundo do item de 20 KB). Dá para gravar cópias do item com chaves diferentes e espalhar a leitura entre elas, mas o remédio usual é tirar a leitura do banco, com um cache na frente, seja o DAX (o cache em memória que a AWS faz para o DynamoDB) ou um Redis. O preço é servir um dado um pouco velho e ter mais uma peça para operar.
+
+A mesma intuição vale para filas e tópicos, e está em [Ordenação, partições e chave](/blog/ordenacao-particoes-e-chave/): a chave que decide a distribuição decide também quem disputa com quem.
+
+**Onde olhar primeiro.** O DynamoDB estrangula (*throttles*) a requisição que passa do limite e devolve um erro que o SDK repete sozinho algumas vezes; o usuário vê latência antes de ver erro. As métricas de estrangulamento no CloudWatch dizem que algo passou do limite, e o [CloudWatch Contributor Insights](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/contributorinsights_HowItWorks.html) diz quais chaves mais recebem tráfego e quais mais são estranguladas. Há um modo que só registra as chaves estranguladas, em que os eventos só são cobrados quando há estrangulamento (a tarifa fixa mensal por regra criada continua), indicado para ficar ligado o tempo todo; a AWS também recomenda ligá-lo antes de criar índices em tabelas importantes. Sem ele, a investigação de partição quente vira adivinhação. Uma exceção importa: o estrangulamento de escrita causado por um índice global sem capacidade não aparece no gráfico de chaves mais estranguladas. Para esse caso, olhe o gráfico de chaves mais acessadas do próprio índice (que exige o modo completo, o que registra acessos e estrangulamentos) e as métricas de estrangulamento do índice no CloudWatch.
+
+## O teto do modelo, medido pela própria AWS
+
+Vale olhar o outro extremo para calibrar. No Prime Day de 2026, de 23 a 26 de junho, a AWS diz que o DynamoDB atendeu mais de 59 trilhões de requisições dos sistemas da Amazon, com pico de 192 milhões de requisições por segundo e respostas na casa de milissegundos de um dígito ([AWS News Blog, outubro de 2026](https://aws.amazon.com/blogs/aws/all-the-numbers-amazon-prime-day-2026-powered-by-aws/)). Em 2025 o pico tinha sido 151 milhões.
+
+Dois cuidados com esse número. É a AWS medindo a si mesma, num texto de divulgação. E ele prova o teto do modelo quando a chave distribui bem a carga, com times que modelam pelo padrão de acesso há mais de uma década; não diz nada sobre a sua chave. A conclusão útil é a inversa da que costuma circular: o DynamoDB quase nunca é o limite de escala de um produto; a chave é.
+
+## Tabela única: a técnica, a moda e a crítica
+
+Nenhum tema do DynamoDB gera tanta discussão quanto o *single-table design*, ou tabela única: guardar entidades diferentes (cliente, pedido, item do pedido, endereço) na mesma tabela, com chaves genéricas (`PK`, `SK`) e prefixos que dizem o tipo (`CLIENTE#123`, `PEDIDO#2026-12-19#981`).
+
+A razão é uma só, e Alex DeBrie, o autor do texto mais citado sobre o assunto, a escreveu em [fevereiro de 2020](https://www.alexdebrie.com/posts/dynamodb-single-table/): buscar itens de tipos diferentes numa única requisição. Se o cliente e os seus dez pedidos mais recentes ficam na mesma coleção, um `Query` traz os dois, o que no relacional seria uma junção. É uma junção pré-calculada, gravada na forma da chave. O argumento é parente do documento embutido no MongoDB, com uma diferença que vale entender. [A parte 1 de JSONB ou MongoDB](/blog/jsonb-ou-mongodb-parte-1/) diz para perguntar o que muda junto, não o que é lido junto, porque lá a unidade é o documento: tudo o que está dentro dele é regravado a cada mudança. Na coleção do DynamoDB, cliente e pedidos são itens separados, cada um com a própria escrita; juntá-los na mesma chave de partição economiza leitura sem amarrar a escrita. Por isso aqui o critério de leitura é legítimo, e o de escrita continua valendo dentro de cada item: o pedido que embute o histórico de status cresce e encarece toda atualização, como vimos acima.
+
+A técnica virou moda, e moda tem sempre a mesma doença: o "quando usar" se perde e sobra o "sempre". A crítica não precisa vir de fora: está no próprio texto de DeBrie, de 2020, e na documentação atual da AWS, e há uma terceira conta a fazer, a de quando o ganho aparece.
+
+**O próprio DeBrie, no mesmo texto de 2020, já listava os contras.** A curva de aprendizado; a dificuldade de acomodar padrões de acesso novos; e a exportação para análise, porque a tabela única precisa ser "desmontada" antes de virar uma planilha. Ele dizia para evitar a técnica em aplicação nova em que a agilidade do time importa mais que o desempenho (e com GraphQL), e listava entre os custos a dificuldade de acomodar perguntas novas e a análise de dados. E deixava uma frase que muita gente pulou: com a cobrança sob demanda, a tabela única não economiza dinheiro.
+
+**A documentação da AWS dá duas recomendações.** A página de [boas práticas de desenho de tabela](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-table-design.html) recomenda, em tradução livre, manter o número de tabelas no mínimo e, na maioria dos casos, considerar uma tabela só. A página de [fundamentos de modelagem](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/data-modeling-foundations.html), mais detalhada, põe as duas opções lado a lado e lista desvantagens concretas da tabela única: o backup é tudo ou nada; a chave de criptografia é a mesma para tudo, o que atrapalha produto com vários clientes (*multi-tenant*) que exigem chaves próprias; a classe de armazenamento mais barata para dado pouco acessado (*Infrequent Access*) rende menos quando histórico e dado quente dividem a tabela; o fluxo de mudanças (o DynamoDB Streams) entrega a mudança de todas as entidades, mesmo para quem só quer uma; GraphQL (a linguagem de consulta de APIs, em que cada campo vira uma leitura independente) e os mapeadores de objeto dos SDKs ficam mais difíceis. E conclui que, se os padrões de acesso não precisam consultar várias entidades juntas, várias tabelas são uma abordagem boa e suficiente.
+
+**A conta do ganho.** O ganho da tabela única aparece numa situação específica: a mesma requisição precisa de entidades diferentes, com muita frequência, e cada milissegundo e cada meia unidade de leitura importam. A própria página de fundamentos quantifica: um `Query` que traz dois itens somando menos de 4 KB custa meia unidade de leitura eventual; duas consultas separadas custam uma. É uma economia real numa carga como a da Amazon. Numa carga de dezenas de requisições por segundo, é ruído, e o preço (chaves que ninguém entende sem um mapa, análise que exige desmontar a tabela, um time novo que leva semanas para mexer com segurança) é pago todos os dias.
+
+A minha leitura: **a tabela única é uma otimização de leitura para coleções de itens lidos juntos, não um ponto de partida.** Comece com uma tabela por agregado (o conjunto de dados que muda junto e tem um dono, como o pedido com os seus itens), modele cada uma pelo padrão de acesso, e junte entidades na mesma coleção quando houver uma pergunta frequente que as leia juntas e um número que mostre o ganho. E, quando juntar, junte dentro de um serviço: uma tabela que vários times compartilham faz da mudança de chave de um a quebra do outro.
+
+Repare que a crítica não é ao DynamoDB nem à modelagem pelo padrão de acesso. É à transformação de uma técnica de otimização em identidade. Modelar pelo padrão de acesso continua sendo obrigatório nas duas abordagens.
+
+## Índices secundários: a cópia que cobra cada escrita
+
+Quando uma pergunta precisa de outra chave, o DynamoDB oferece duas ferramentas, com contratos bem diferentes.
+
+**O índice secundário global** (*global secondary index*, GSI) é uma cópia de parte da tabela, organizada por outra chave de partição e de ordenação. O nome "índice" engana: ele tem partições próprias, capacidade própria e as mesmas regras de partição quente. A [documentação](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/GSI.html) diz o essencial:
+
+- **É sempre eventual.** A tabela atualiza o índice de forma assíncrona, em geral em menos de um segundo, e mais devagar em falhas raras. Não existe leitura forte num GSI. A tela "meus pedidos", servida pelo índice `por_cliente`, pode não mostrar o pedido que o cliente acabou de fazer; [Consistência por operação](/blog/consistencia-por-operacao/) trata isso como regra de desenho, e [Consistência eventual na experiência do usuário](/blog/consistencia-eventual-na-experiencia-do-usuario/) mostra como a interface esconde a janela (devolver o pedido criado na própria resposta e juntá-lo à lista, por exemplo).
+- **Cada escrita na tabela é cobrada de novo em cada índice afetado.** Se a mudança altera o valor da chave do índice, são duas escritas no índice: apagar a entrada velha e gravar a nova. No índice esparso da cozinha, o pedido entra no índice (uma escrita) quando recebe `aberto_desde` e sai dele (outra escrita, para apagar a entrada) quando o atributo é removido na entrega.
+- **Um índice sem capacidade estrangula a tabela.** No modo provisionado, se um GSI não tem capacidade de escrita suficiente, a escrita na tabela é estrangulada. A AWS recomenda dar a cada índice capacidade de escrita igual ou maior que a da tabela. Um índice esquecido com capacidade baixa derruba a escrita de um sistema que parecia saudável.
+- **A projeção decide o custo.** Ao criar o índice, você escolhe o que copiar: só as chaves, alguns atributos ou o item inteiro. Projetar tudo dobra o armazenamento e faz cada escrita grande pagar de novo; projetar pouco obriga a voltar à tabela para buscar o resto.
+
+O paralelo com o relacional é direto e está em [Por dentro: B-tree, LSM e o preço de cada escrita](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/): cada índice é uma conta que toda escrita paga. A diferença é que, no DynamoDB, a conta aparece na fatura linha por linha.
+
+**O índice secundário local** (*local secondary index*, LSI) mantém a mesma chave de partição da tabela com outra chave de ordenação. Ele permite leitura forte, o que o GSI não permite. Em troca, cobra três restrições que costumam aparecer tarde ([documentação](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/LSI.html)): só pode ser criado junto com a tabela; limita cada coleção (tabela mais índices, para um mesmo valor de chave de partição) a 10 GB, e a escrita que passa disso falha; e prende cada coleção numa partição só, o que impede a divisão por calor que vimos acima. A recomendação da própria AWS para coleções que podem crescer sem limite é usar GSI. Na prática, eu só criaria um LSI com a leitura forte na lista de perguntas e uma estimativa escrita de que nenhuma coleção chega perto de 10 GB.
+
+## Transações: existem, e têm fronteira
+
+O DynamoDB tem transação desde 2018, e ela é útil: criar o pedido e baixar o estoque, ou garantir unicidade (gravar o pedido e, na mesma transação, um item com o e-mail como chave, com condição de que ele ainda não exista). A [documentação](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis.html) traz a letra miúda:
+
+| Regra | O que significa no desenho |
+|---|---|
+| Até 100 ações e 4 MB por transação, na mesma conta e região | Não serve para "atualizar todos os pedidos do restaurante". A própria AWS diz para não usar transação em carga em massa. |
+| Cada item é lido ou escrito duas vezes (preparar e confirmar) | O custo de capacidade dobra. Na carga de referência, se todas as escritas fossem transacionais, a fatura de escrita dobraria. |
+| A capacidade é consumida mesmo quando a transação é cancelada | Conflito e condição falsa custam como sucesso. Uma promoção com muita disputa paga pelas tentativas perdidas. |
+| Conflito com outra transação em curso cancela com `TransactionCanceledException`, que o SDK não repete | A aplicação precisa decidir: repetir com espera aleatória, devolver erro ao usuário ou mudar o desenho para não disputar o mesmo item. |
+| Não funciona sobre índices | A condição precisa usar a chave da tabela. |
+| Índices globais, streams e backups recebem as mudanças aos poucos, sem atomicidade | Quem lê o índice ou consome o stream pode ver metade de uma transação por alguns instantes. |
+| Em tabelas globais (replicadas entre regiões), a garantia vale só na região em que a escrita foi feita | Outra região pode ver a transação parcialmente aplicada enquanto ela replica. |
+| Token de idempotência válido por 10 minutos | Repetir com o mesmo token dentro da janela não duplica; depois dela, é uma transação nova. |
+
+A recomendação mais útil da página é de modelagem: se um conjunto de atributos é atualizado junto em vários itens, considere juntar esses atributos num item só. Em outras palavras, a melhor transação é a que o modelo tornou desnecessária, porque a atualização condicional de um item só já é atômica e custa metade.
+
+## Sob demanda ou provisionado: a conta, com preços de dezembro de 2026
+
+O DynamoDB cobra de dois jeitos. No **sob demanda** (*on-demand*), você paga por requisição. No **provisionado**, você reserva unidades de leitura e escrita por hora e pode ligar o ajuste automático (*auto scaling*), que sobe e desce a capacidade mirando uma ocupação-alvo.
+
+A AWS hoje chama o sob demanda de [padrão recomendado](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/on-demand-capacity-mode.html), e há bons motivos: não exige prever nada, não cobra capacidade parada e acompanha picos. Mas a recomendação é sobre simplicidade, não sobre preço, e o leitor precisa saber como ele escala:
+
+- uma tabela sob demanda nova sustenta até 4.000 escritas e 12.000 leituras por segundo;
+- ela acomoda na hora até o dobro do maior pico anterior; passar do dobro em menos de 30 minutos pode estrangular;
+- para um evento previsível (a sexta de promoção, o lançamento), a AWS recomenda pré-aquecer a tabela com o recurso de *warm throughput* ou espaçar o crescimento;
+- há um teto padrão de 40.000 unidades por tabela, que se aumenta por pedido;
+- dá para configurar uma vazão máxima por tabela e por índice, que é o freio contra a conta que dispara (um laço de repetição com defeito, um robô raspando a API).
+
+Os preços abaixo saíram da lista oficial de preços da AWS (a [Price List API](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonDynamoDB/current/us-east-1/index.csv), publicação de 10 de dezembro de 2026, consultada em 19 de dezembro de 2026, e a [mesma lista para São Paulo](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonDynamoDB/current/sa-east-1/index.csv)), classe de tabela padrão, sem impostos:
+
+| Item | us-east-1 (Virgínia) | sa-east-1 (São Paulo) |
+|---|---|---|
+| Sob demanda: milhão de escritas (até 1 KB cada) | US$ 0,625 | US$ 0,9375 |
+| Sob demanda: milhão de leituras fortes (até 4 KB cada; eventual conta metade) | US$ 0,125 | US$ 0,1875 |
+| Provisionado: unidade de escrita por hora | US$ 0,00065 | US$ 0,000975 |
+| Provisionado: unidade de leitura por hora | US$ 0,00013 | US$ 0,000195 |
+| Armazenamento, por GB-mês acima de 25 GB gratuitos | US$ 0,25 | US$ 0,375 |
+| Reserva de 1 ano, unidade de escrita | US$ 1,50 adiantado + 0,000128/h | US$ 2,25 adiantado + 0,000193/h |
+| Reserva de 1 ano, unidade de leitura | US$ 0,30 adiantado + 0,000025/h | US$ 0,45 adiantado + 0,000038/h |
+
+Duas contas resolvem a maioria das discussões.
+
+**O ponto de virada entre os modos.** Uma unidade de escrita provisionada custa US$ 0,00065 por hora e comporta 3.600 escritas nessa hora. As mesmas 3.600 escritas sob demanda custam US$ 0,00225, ou 3,46 vezes mais. A razão é a mesma para leitura e a mesma em São Paulo. Logo, o sob demanda só sai mais barato que o provisionado se a ocupação média da capacidade provisionada ficasse abaixo de uns 29% (1 ÷ 3,46). Tráfego com picos curtos e vales longos (o delivery às três da tarde) favorece o sob demanda; tráfego constante favorece o provisionado. Cuidado com tutoriais antigos: até outubro de 2024 o sob demanda custava o dobro, e a AWS [cortou o preço pela metade em novembro de 2024](https://aws.amazon.com/about-aws/whats-new/2024/11/amazon-dynamo-db-reduces-prices-on-demand-throughput-global-tables); comparações feitas antes disso põem o ponto de virada em outro lugar.
+
+**A reserva.** Com a capacidade provisionada estável por um ano, a reserva corta o preço por unidade em cerca de 54% (conta minha: na Virgínia, US$ 1,50 diluído em 8.760 horas mais US$ 0,000128 dá uns US$ 0,00030 por hora, contra US$ 0,00065; a leitura dá proporção parecida). É dinheiro na mesa para tabela madura e veneno para tabela cujo tráfego ainda não se conhece. Ela se compra em blocos de 100 unidades, por um ano (ou três, em poucas regiões), só vale para a classe de tabela padrão numa região só e é paga em parte adiantada ([página de preços do provisionado](https://aws.amazon.com/dynamodb/pricing/provisioned/)). Quem não quer se amarrar a uma tabela tem os *Database Savings Plans*, um compromisso de gasto por um ano, flexível entre serviços de banco e regiões, que a AWS diz render até 18% no sob demanda e até 12% no provisionado e que não se soma à reserva na mesma capacidade. Na carga de referência, o sob demanda forte com 18% de desconto cai para uns US$ 410 na Virgínia: um degrau intermediário para quem conhece o gasto, mas não o formato do tráfego. O raciocínio geral sobre compromisso de um a três anos está em [Gerenciado, autogerenciado ou serverless](/blog/gerenciado-autogerenciado-ou-serverless/).
+
+Um detalhe que pega quem estuda pelo nível gratuito: as 25 unidades de leitura e de escrita gratuitas valem só no modo provisionado; o sob demanda paga desde a primeira requisição (os 25 GB de armazenamento valem nos dois, segundo a [página de preços](https://aws.amazon.com/dynamodb/pricing/on-demand/)).
+
+## A pergunta que ninguém previu, e o custo de mudar depois
+
+Voltemos às três demandas do começo. Cada uma pede uma ferramenta diferente, e a ordem abaixo é a que eu seguiria, da mais barata à mais cara.
+
+**1. Cabe numa coleção que já existe?** Se a pergunta nova é "os pedidos abertos do restaurante que são de retirada no balcão", ela cabe na coleção do índice `abertos`, com um filtro. O filtro paga pela coleção inteira, mas a coleção é pequena (só pedidos abertos). Sem custo de mudança.
+
+**2. Cabe num índice global novo?** "Pedidos de um restaurante por prato" pode virar um índice com o restaurante e o prato na chave de partição e a data na de ordenação. Criar um GSI numa tabela existente é uma operação online: a tabela segue disponível e a AWS [não cobra a leitura](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/GSI.OnlineOps.html) que preenche o índice. Para uma tabela de 50 GB com itens de 1 KB (uns 52 milhões de itens), gravar uma entrada de até 1 KB por item custaria uns US$ 33 sob demanda na Virgínia; é um teto meu, supondo que as escritas fossem cobradas como comuns: a documentação atual diz que a leitura usa capacidade interna e não é cobrada, e que as métricas de escrita consumida do índice mostram zero durante o preenchimento, mas não afirma com todas as letras que a escrita é gratuita. O dinheiro é pouco. O que pesa é o tempo de construção, que cresce com a tabela, e o risco: uma chave de índice mal distribuída pode estrangular a escrita da tabela durante o preenchimento, e a própria AWS recomenda criar o índice no horário de menor tráfego e estar pronto para cancelar. Antes da chave de vários atributos, ainda havia uma etapa: regravar a tabela inteira para preencher a chave sintética. Desde novembro de 2025, se a pergunta nova se expressa com atributos que já existem, essa etapa sumiu.
+
+Dois limites para não esquecer: são 20 índices globais por tabela na cota padrão, e cada um cobra cada escrita que o afeta. Uma tabela que ganha um índice por trimestre está contando, em dólar, que o produto ainda descobre as próprias perguntas.
+
+**3. É análise, não operação?** "Todos os cancelados da semana, por cidade" não é pergunta de aplicação; é de relatório. A tentação é um `Scan` agendado. Faça a conta: varrer uma tabela de 50 GB com leitura eventual consome uns 6,6 milhões de unidades de leitura, ou uns US$ 0,82 sob demanda na Virgínia. Barato uma vez. Se um painel faz essa varredura a cada minuto, são 43.800 varreduras por mês e uns US$ 35.900 (US$ 53.800 em São Paulo). No modo provisionado o custo aparece de outro jeito: com 1.000 unidades de leitura, a mesma varredura levaria quase duas horas usando toda a capacidade que a produção precisa. O caminho certo é tirar a análise da tabela: exportar para o S3 (o armazenamento de arquivos da AWS) e consultar lá, ou usar a [integração zero-ETL com o Redshift](https://aws.amazon.com/about-aws/whats-new/2024/10/amazon-dynamodb-zero-etl-integration-redshift) (o banco analítico da AWS, que recebe as mudanças da tabela sem que você monte um processo de carga), disponível desde outubro de 2024. O artigo "Transacional ou analítico" desta série trata dessa fronteira.
+
+**4. Muda a chave da própria tabela?** Não existe alterar a chave primária de uma tabela do DynamoDB. A mudança é tabela nova: copiar tudo, gravar nas duas durante a transição, comparar, virar a leitura, desligar a velha. É o roteiro de [Escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/). A fatura de copiar 50 GB é de dezenas de dólares; a conta real é de semanas de engenharia e do risco de divergência no meio do caminho.
+
+**5. A lista de perguntas mudou de natureza?** Às vezes a conclusão é que o banco certo era outro, e o caso público mais recente que encontrei é bom justamente por ser pequeno. Em [agosto de 2026](https://bhoos.games/blog/migrating-from-dynamodb-to-postgresql/), a Bhoos Games, estúdio do jogo de cartas Callbreak Legend, contou por que tirou os dados de usuário do DynamoDB. O limite que quebrou não foi de escala: com mais de 20 milhões de itens de usuário (muitos de contas mortas, segundo o próprio texto) e nenhum índice além do identificador, qualquer pergunta de negócio, como a distribuição do saldo de diamantes entre os jogadores, era lenta e cara; os nomes de campo ainda eram códigos curtos (`$a$1` significava diamantes) que só a aplicação entendia. O time descartou parar o servidor para copiar tudo de uma vez e fez uma migração preguiçosa: a cada requisição, se o usuário ainda não estava no Postgres, o servidor copiava os dados dele na hora, e voltava ao DynamoDB se algo falhasse. Antes de ligar em produção, testaram a migração no servidor de desenvolvimento e, durante ela, acompanharam a contagem de usuários já migrados. O preço aceito foi operar o próprio Postgres numa instância EC2 (servidor virtual da AWS), com réplica, e escrever uma camada de compatibilidade (um *shim*, a peça que traduz as chamadas antigas para o banco novo) com o mesmo padrão em todos os endpoints; o post não diz por quanto tempo ela ficou. O texto é honesto sobre o que deu errado: não gravaram no DynamoDB uma marca de "já migrado" por usuário, o que complicou os casos de borda, e um erro de lógica na rota de exclusão de conta deu recursos infinitos a jogadores, achado depois pelos logs. Para um time enxuto, a tradução é dupla: se o produto ainda descobre as perguntas, a chave por identificador vira dívida; e migração preguiçosa precisa de marca explícita por item e de teste das rotas que apagam.
+
+O caso oposto, do relacional para o DynamoDB pelos motivos certos (mudança de esquema de seis semanas, tabela perto do limite de disco, leitura quase sempre por identificador), é o do Canva, contado em [SQL ou NoSQL](/blog/sql-ou-nosql-a-pergunta-errada/). Lidos juntos, os dois casos dizem a mesma coisa: quem decide é a lista de perguntas.
+
+## Quando usar e quando evitar
+
+| Situação | DynamoDB se paga | DynamoDB cobra caro |
+|---|---|---|
+| Padrões de acesso | Poucos, por chave, estáveis por anos | O produto inventa filtro novo todo mês |
+| Tráfego | Oscila muito, com vales longos (sob demanda), ou é enorme e bem distribuído | Constante e moderado, onde uma instância relacional fica parada barata |
+| Relatórios | Ficam fora, num destino analítico | Fazem parte do produto e mudam toda semana |
+| Transações | Curtas, em poucos itens, com chave conhecida | Largas, variadas, com regra de negócio que atravessa muitos registros |
+| Operação | Ninguém quer operar banco, e o time aceita modelar com disciplina | O time não tem quem domine a modelagem, e a tabela vira um depósito |
+| Chave natural | Distribui bem (usuário, pedido, dispositivo) | Concentra (um contador global, um evento que todos acessam, uma data) |
+
+## Como falha em produção
+
+- **A promoção que mora num item.** Um contador global (estoque, ingressos restantes, curtidas de um post famoso) recebe mais de 1.000 escritas por segundo. A capacidade adaptativa isola o item e para no teto; as transações que disputam o item se cancelam e cobram mesmo assim.
+- **O índice esquecido que derruba a escrita.** No provisionado, um GSI criado com capacidade de escrita baixa estrangula a tabela. O alarme olha a tabela e não o índice, e o painel de chaves estranguladas do Contributor Insights também não mostra esse caso.
+- **O teste de carga de cinco minutos.** O time testa, vê estrangulamento e superdimensiona; ou testa com chaves sintéticas bem distribuídas e não vê a chave quente que a produção terá. A divisão por calor leva de minutos a quase uma hora, e a distribuição de chaves do teste precisa ser a da produção.
+- **O pico que passa do dobro.** A tabela sob demanda que nunca passou de 2.000 escritas por segundo recebe 6.000 no lançamento, em dez minutos. Sem pré-aquecimento, estrangula justo no momento que importa.
+- **O relatório que virou `Scan`.** Uma tela interna faz varredura agendada. A fatura cresce com a frequência do painel, e, no provisionado, a varredura come a capacidade da produção.
+- **O filtro como economia falsa.** O `Query` com filtro parece consulta e é cobrado como leitura da coleção inteira; com coleção grande, a resposta volta paginada a cada 1 MB lido, com poucos itens úteis por página.
+- **O item que cresce até 400 KB.** O pedido que embute o histórico de status ou a lista de mensagens de um chat cresce, encarece cada escrita e, um dia, a escrita falha.
+- **O LSI que trava em 10 GB.** A coleção de um cliente grande passa do limite e as escritas daquele cliente falham, só daquele cliente, o que torna o incidente difícil de achar.
+- **A tela que lê do índice o que acabou de escrever.** O pedido criado não aparece em "meus pedidos" porque o GSI ainda não recebeu a cópia. O usuário cria de novo.
+- **A conta sob demanda que dispara.** Um laço de repetição com defeito ou um robô transforma requisições em fatura sem estrangular nada, porque o sob demanda acompanha. A vazão máxima por tabela é o freio que quase ninguém configura.
+- **A tabela única que ninguém entende.** Chaves como `GSI2PK` e prefixos sem documentação. Cada mudança exige a pessoa que desenhou o modelo; quando ela sai, a tabela congela.
+
+## Do tamanho do seu problema
+
+**A opção mais simples que resolve a maioria:** se você ainda não tem uma lista de perguntas estável, não use o DynamoDB como banco principal; um Postgres gerenciado absorve as perguntas que o produto vai inventar, como o artigo-mapa da série argumenta. Se a lista é curta e estável, ou se a parte do sistema em questão é claramente por chave (sessões, carrinhos, estado de dispositivos, idempotência), o DynamoDB simples resolve: uma tabela por agregado, sob demanda com vazão máxima configurada enquanto o tráfego é desconhecido, Contributor Insights ligado nas tabelas importantes e nenhum `Scan` no caminho do usuário.
+
+**A conta, na carga de referência da série** (100 escritas por segundo de 1 KB, 1.000 leituras por segundo de 4 KB, 50 GB guardados, mês de 730 horas; preços da tabela acima):
+
+| Opção | us-east-1 | sa-east-1 |
+|---|---|---|
+| Sob demanda, leitura forte | uns US$ 499 | uns US$ 749 |
+| Sob demanda, leitura eventual | uns US$ 335 | uns US$ 502 |
+| Provisionado com ajuste automático mirando 70%, leitura forte | uns US$ 210 | uns US$ 314 |
+| O mesmo, com reserva de 1 ano cobrindo essa capacidade (valor mensal diluído; o adiantado é de uns US$ 640 na Virgínia e uns US$ 960 em São Paulo) | uns US$ 99 | uns US$ 150 |
+| Somar, por GSI que recebe toda escrita (entrada até 1 KB) | +US$ 164 sob demanda, +US$ 68 provisionado | +US$ 246 e +US$ 102 |
+| Somar, se toda escrita for transacional (sob demanda) | +US$ 164 | +US$ 246 |
+| Para comparar: RDS PostgreSQL Multi-AZ `db.r7g.large` com 100 GB (a Virgínia vem do artigo-mapa; São Paulo, da lista de preços do RDS de 18 de dezembro de 2026) | uns US$ 372 | uns US$ 599 |
+
+As contas, na Virgínia: 262,8 milhões de escritas por mês custam US$ 164,25; 2.628 milhões de leituras fortes, US$ 328,50 (eventuais, metade); 25 GB pagos de armazenamento, US$ 6,25. No provisionado, 100 unidades de escrita e 1.000 de leitura custam US$ 142,35 por mês a 100% de uso; mirando 70%, US$ 203,36, mais o armazenamento. A reserva multiplica a parte de escrita por 0,46 e a de leitura por 0,455. Em São Paulo, todos os preços são 1,5 vez os da Virgínia. Ignorei a franquia gratuita de capacidade, que é pequena nessa carga, e o armazenamento dos índices, que depende da projeção.
+
+Três leituras da tabela. O provisionado com reserva custa um quinto do sob demanda forte, mas só existe para quem conhece o próprio tráfego. Cada índice global sob demanda custa um terço da fatura base: a quarta pergunta que vira índice pesa mais que a escolha entre leitura forte e eventual. E o RDS fica no meio hoje, mas não cresce com a carga até precisar de outra instância, enquanto o DynamoDB cresce em linha reta (com dez vezes a carga, o sob demanda forte vai a uns US$ 4.930 na Virgínia, como o artigo-mapa mostrou).
+
+**A opção de escala:** a mesma modelagem, com provisionado e reserva para a base estável, pré-aquecimento antes de eventos, contadores fatiados onde houver disputa, tabela única só nas coleções em que um número mostrou o ganho, e a análise fora da tabela, por exportação ou integração com o banco analítico (o *data warehouse*).
+
+**Os sinais de troca, com número** (os cortes são meus; ajuste ao seu caso):
+
+- a ocupação média do provisionado ficaria abaixo de 29%: volte para o sob demanda; acima disso por um mês inteiro, vá para o provisionado; estável por um trimestre, considere a reserva;
+- a tabela ganhou mais de um índice global novo por trimestre em dois trimestres seguidos: o produto está descobrindo perguntas, e a próxima conversa é se esta parte deveria estar num banco relacional;
+- qualquer `Scan` aparece no caminho de uma requisição de usuário, ou a fatura de leitura de relatórios passa a de leitura da aplicação: a análise precisa sair da tabela;
+- eventos de estrangulamento concentrados em poucas chaves no Contributor Insights, durante mais de uns minutos: a chave precisa ser fatiada;
+- a fatura mensal por requisição passa a de uma instância relacional equivalente por três meses seguidos, com tráfego constante: recalcule a escolha com a ficha do artigo-mapa.
+
+## Como decidir (visão staff)
+
+O sênior modela uma tabela correta para a lista de perguntas que recebeu. O staff cuida da lista: de quem a escreve, de quanto custa mudá-la e de como provar que a chave aguenta antes do dia em que precisa aguentar.
+
+**A lista de perguntas é um contrato, e entra no design doc.** Cada pergunta com a chave, o pico esperado e o dono. Quando alguém pede uma pergunta nova, ela entra na lista com a resposta a "onde mora" (coleção existente, índice novo, destino analítico, outra tabela) e o custo em dólar e em semanas. Sem a lista, o DynamoDB acumula índices, filtros e varreduras até alguém dizer que "o DynamoDB não serve", quando o que não serviu foi a ausência de contrato.
+
+**Pergunte o preço da próxima pergunta antes de escolher o banco.** O argumento a favor do DynamoDB costuma ser o custo e a operação de hoje. O argumento que falta é o custo da mudança: no relacional, uma pergunta nova é um índice criado sem parar a escrita; no DynamoDB, pode ser um índice novo, uma exportação ou uma tabela nova com escrita dupla. Se o produto está nos primeiros dois anos e o time ainda descobre o que o usuário quer, esse custo se repete muitas vezes, e o relacional ganha mesmo sendo mais caro por requisição.
+
+**Prove a chave antes de apostar nela.** O teste que importa usa a distribuição de chaves real (ou a de um dia de pico gravado), dura mais de uma hora e inclui o evento que concentra carga (a promoção, o lançamento). Ligue o Contributor Insights no teste e na produção. Antes de um evento previsível, pré-aqueça. É a mesma disciplina de [provar antes de apostar](/blog/escrita-dupla-trafego-espelhado-e-batimento/) de qualquer migração, aplicada à chave.
+
+**Trate a tabela única como otimização com dono e número.** Na revisão de desenho, a pergunta não é "é tabela única?", e sim "qual requisição frequente lê estas entidades juntas, e quanto ela economiza?". Sem resposta, várias tabelas. Com resposta, a coleção junta, documentada, dentro de um serviço só.
+
+**Mantenha a saída barata.** O caso da Bhoos só foi possível porque todas as rotas passavam por um servidor que podia ganhar uma camada de compatibilidade; o do Canva, porque o acesso à mídia estava concentrado num serviço. Uma camada de acesso a dados por agregado, com nomes de atributo legíveis, é o que transforma "trocar de banco" de reescrita em projeto.
+
+**Leia a recomendação junto com o incentivo.** A AWS recomenda o sob demanda por padrão e, numa página, a tabela única; em outra, as várias tabelas. Nada disso é má-fé: são textos de épocas e públicos diferentes, e a AWS recebe nos dois modos. O trabalho do staff é separar o fato verificável (o preço por unidade, o teto por partição, o tempo da divisão por calor) da conclusão, e tirar a conclusão com a carga do próprio sistema.
+
+Voltando ao delivery do começo: o banco não estava errado. Faltava a lista de perguntas tratada como contrato. Com ela, o relatório do financeiro teria ido para um destino analítico no primeiro dia, a promoção teria chegado com o contador fatiado e um teste de uma hora com a chave real, e a busca por prato teria sido discutida com o preço na mesa: um índice novo, se a pergunta for estável, ou um mecanismo de busca, se for texto livre.
+
+## Para aprofundar
+
+- [Data modeling foundations in DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/data-modeling-foundations.html), AWS. A comparação mais honesta entre tabela única e várias tabelas, com as desvantagens listadas.
+- [Scaling DynamoDB: how partitions, hot keys, and split for heat impact performance (parte 2)](https://www.amazonaws.cn/en/blog-selection/part-2-scaling-dynamodb-how-partitions-hot-keys-and-split-for-heat-impact-performance/), Jason Hunter e Vivek Natarajan, AWS, janeiro de 2023. Medições de quanto tempo a divisão por calor leva, com os casos em que ela não ajuda.
+- [Using Global Secondary Indexes](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/GSI.html), AWS, inclusive a seção sobre chaves de vários atributos (novembro de 2025).
+- [DynamoDB burst and adaptive capacity](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/burst-adaptive-capacity.html) e [on-demand capacity mode](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/on-demand-capacity-mode.html), AWS. O que a capacidade adaptativa faz hoje e como o sob demanda escala.
+- [Amazon DynamoDB Transactions: how it works](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis.html), AWS. Custo, conflitos e a fronteira entre regiões.
+- [Migrating from DynamoDB to PostgreSQL](https://bhoos.games/blog/migrating-from-dynamodb-to-postgresql/), Bhoos Games, agosto de 2026. Uma saída pequena, contada com os erros.
+- [The What, Why, and When of Single-Table Design](https://www.alexdebrie.com/posts/dynamodb-single-table/), Alex DeBrie, 2020. O texto que popularizou a técnica; leia pelos contras, que envelheceram melhor que a moda.
+- [SQL ou NoSQL: a pergunta errada](/blog/sql-ou-nosql-a-pergunta-errada/) e [Consistência por operação, não por banco](/blog/consistencia-por-operacao/), neste blog.

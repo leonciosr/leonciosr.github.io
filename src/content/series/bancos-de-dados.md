@@ -39,6 +39,7 @@ items:
   - title: 'DynamoDB: modelar pelo padrão de acesso'
     level: S+
     summary: Chave de partição, tabela única, partição quente e a conta por requisição.
+    slug: dynamodb-modelar-pelo-padrao-de-acesso
   - title: 'Cassandra e ScyllaDB: escrita em massa e o que se perde'
     level: S+
     summary: Wide-column, quórum, tombstones e quando a troca vale.
