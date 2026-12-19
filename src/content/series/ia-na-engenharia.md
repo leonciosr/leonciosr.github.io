@@ -51,9 +51,11 @@ items:
   - title: 'Contexto apodrece: manutenção, conflito e precedência'
     level: S+
     summary: Arquivo completo contra arquivo atual, e regras que brigam entre si.
+    slug: contexto-apodrece
   - title: O arquivo de contexto é código executável
     level: Staff
     summary: Segurança, segredos e a trifeta letal no dia a dia do agente.
+    slug: contexto-e-codigo-executavel
   - title: Quando não usar IA
     level: S+
     summary: Velocidade percebida contra medida, e a tarefa em que verificar custa mais que fazer.
