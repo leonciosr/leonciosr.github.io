@@ -1,0 +1,310 @@
+---
+title: 'Autoscaling na vida real: por que escalar por CPU chega atrasado'
+description: 'A conta do atraso entre o pico e a réplica nova servindo rápido, onde mora o atraso (no laço, não na CPU), por que CPU é sinal limitado e às vezes errado, por que trocar de sinal acerta a decisão mas não compra tempo, e como o próprio autoscaler derruba o banco na subida e corta conexões na descida.'
+date: 2026-12-19
+tags: ['Performance', 'Sistemas Distribuídos', 'Arquitetura', 'Custo']
+series: capacidade-e-gargalos-em-producao
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um exemplo hipotético, montado com peças comuns. Uma API de pedidos em Node.js roda em seis pods num cluster Kubernetes, com o autoscaler horizontal (o HPA, *Horizontal Pod Autoscaler*, que ajusta o número de réplicas) configurado para manter a CPU média em 60%. Às 20h, o aplicativo manda uma notificação para toda a base com um cupom. O tráfego sai de 400 requisições por segundo para 900 em noventa segundos. O teste de carga do mês passado, feito do jeito certo, mediu 100 requisições por segundo de capacidade útil por pod. A conta parece fechar: o autoscaler existe exatamente para isso.
+
+O que acontece é outra coisa. Durante quase três minutos a API devolve timeouts. Quando os pods novos finalmente ficam prontos, o banco recebe de uma vez as conexões de todos eles, cada um com o cache local vazio, e a latência do banco sobe justo quando a frota deveria estar se recuperando. Às 20h25, com o tráfego de volta ao normal, o autoscaler remove os pods extras, e uma rajada de erros 502 aparece no balanceador sem nenhuma exceção no log da aplicação. No pós-incidente, o gráfico de CPU cruza os 60% a tempo, mas entre decidir, achar máquina, puxar a imagem e aquecer passam uns três minutos, e a CPU só chega perto de 100% depois de os clientes já estarem recebendo timeout.
+
+A tese deste artigo é que **autoscaling reativo é um sistema de controle com atraso de minutos, e ele protege a média da tarde, não a rampa do pico.** A rampa é paga com folga já ligada (mínimo de réplicas, agenda, previsão); o autoscaler só cobre o crescimento mais lento que o tempo de reação dele. Trocar a métrica, com o mesmo alvo, não compra tempo nessa rampa; o que a troca compra é decidir certo, e o que compra tempo é folga, inclusive a que mora num alvo mais baixo. Por isso o controle precisa de três coisas que a configuração padrão não traz: um sinal que meça **demanda**, e não só o sofrimento que a CPU mostra, um teto de réplicas tirado da conta do recurso compartilhado, e uma descida tão cuidadosa quanto a subida.
+
+O artigo de [teste de carga](/blog/teste-de-carga-que-preve-alguma-coisa/) desta série entregou o número que o autoscaler precisa (a capacidade útil por instância e o recurso que satura primeiro). O de [concorrência sem teto](/blog/concorrencia-sem-teto-e-backpressure/) mostrou como o descarte de carga pode cegar um autoscaler por CPU. Aqui a gente junta as duas pontas e olha o autoscaler como ele é: um laço de realimentação com atrasos que se somam.
+
+## A conta do atraso: do pico ao pod que serve rápido
+
+Quem configura um HPA costuma imaginar que a réplica nova aparece quando a métrica passa do alvo. Entre a primeira requisição a mais e a réplica nova servindo na velocidade normal há uma fila de etapas, e cada uma tem um tempo próprio. Algumas vêm de valores padrão documentados; outras dependem do seu sistema e você só descobre medindo.
+
+**1. Coletar a métrica.** O [metrics-server](https://github.com/kubernetes-sigs/metrics-server), que alimenta o HPA com CPU e memória, coleta a cada 15 segundos. Métricas personalizadas que passam por Prometheus têm o próprio intervalo de coleta, mais a janela da consulta (a média dos últimos 30 segundos ou de 1 minuto, por exemplo). O [KEDA](https://keda.sh/docs/latest/reference/scaledobject-spec/), o escalonador guiado por eventos do Kubernetes, consulta cada fonte a cada 30 segundos por padrão.
+
+**2. Decidir.** O [laço do HPA](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/) roda a cada 15 segundos, compara a média com o alvo e ignora diferenças dentro de uma tolerância de 10%. A métrica tem de passar do alvo, ser coletada, entrar numa média e ser lida numa rodada do laço. No exemplo, isso dá uns 30 segundos depois de a CPU cruzar os 60%, e ela só cruza quando o tráfego já subiu um bom pedaço. Para manter a conta redonda, o exemplo ignora a tolerância. Com ela, o gatilho real fica perto de 66% de CPU (528 req/s, t ≈ 23 s) e a decisão perto de t ≈ 53 s: o HPA continua pedindo 9 pods, mas tudo o que vem depois anda uns 8 segundos e o déficit cresce uns 2.400 pedidos.
+
+**3. Achar lugar.** Se os nós atuais têm espaço, o pod é agendado em segundos. Se não têm, entra o autoscaler de nós. O [Cluster Autoscaler](https://github.com/kubernetes/autoscaler/blob/master/cluster-autoscaler/FAQ.md) reavalia o cluster a cada 10 segundos e promete pedir o nó em até 30 segundos em clusters com menos de 100 nós (5, em média), mas o próprio documento avisa que o tempo de a nuvem entregar a máquina não está nessa conta. Subir a máquina, juntar ao cluster e ficar pronta costuma levar dezenas de segundos a alguns minutos, conforme a nuvem, a imagem do sistema e o que roda na partida.
+
+**4. Puxar a imagem e iniciar o processo.** Uma imagem de algumas centenas de megabytes num nó novo, sem nada em cache, leva de segundos a dezenas de segundos. Depois vem a partida do runtime e a sonda de prontidão (*readiness probe*, a verificação que diz ao Kubernetes quando o pod pode receber tráfego).
+
+**5. Aquecer.** O pod pronto ainda não é um pod rápido. O cache local está vazio, o pool de conexões ainda está abrindo, o compilador sob demanda (JIT, *just-in-time*, que otimiza o código mais executado enquanto o programa roda, na JVM e no V8 do Node.js) ainda não otimizou o caminho quente. Nos primeiros minutos, a capacidade dele é uma fração da capacidade útil medida no teste.
+
+Some tudo com números plausíveis para o exemplo da abertura, marcando o que é padrão documentado e o que é suposição:
+
+| Etapa | No exemplo | De onde vem o número |
+|---|---|---|
+| CPU cruza 60% | t = 14 s | conta: a 480 req/s, cada pod passa de 80 req/s (no exemplo, 100 req/s por pod custam 75% de CPU) |
+| Pico passa da capacidade útil (600 req/s) | t = 36 s | conta: 6 pods × 100 req/s |
+| HPA decide subir | t ≈ 45 s | coleta de 15 s + laço de 15 s, padrões documentados |
+| Nó novo pronto | t ≈ 105 s | suposição: 60 s para a máquina ficar pronta |
+| Imagem puxada e pods prontos | t ≈ 135 s | suposição: 20 s de imagem e 10 s de partida |
+| Pods aquecidos | t ≈ 195 s | suposição: 1 minuto até a capacidade útil |
+
+Entre t = 36 s e t ≈ 195 s, a demanda fica acima do que a frota consegue servir com folga. Somando a diferença ao longo desses quase três minutos (o triângulo da rampa, o patamar de 300 req/s a mais e a meia capacidade dos pods frios), são **cerca de 26 mil requisições acima da capacidade útil**. Elas não somem: viram fila, timeout e retentativa, e as retentativas somam carga justo nesse intervalo. A conta acompanha só a primeira leva de decisões; depois de t = 135 s o HPA ainda subiria a frota em degraus até 12 pods (75% de CPU contra o alvo de 60%), mas essa segunda leva chega quando a frota de 9 já está quase quente e não muda o déficit que importa.
+
+<StepDiagram
+  caption="Exemplo hipotético: a demanda sobe de 400 para 900 req/s em 90 s e a capacidade útil só alcança perto de 200 s. A área entre as duas linhas é o que o autoscaler reativo não cobre."
+  steps={[
+    {
+      title: '1. A rampa',
+      text: 'O tráfego sai de 400 para 900 req/s em 90 segundos. A frota de 6 pods serve 600 req/s com qualidade; a partir de t = 36 s a demanda passa disso.',
+    },
+    {
+      title: '2. A decisão',
+      text: 'A CPU cruzou 60% aos 14 s, mas a coleta de 15 s e o laço de 15 s do HPA levam a decisão para perto de t = 45 s. Nesse momento a rampa já está na metade (650 req/s, 81% de CPU), e o HPA pede 9 pods, 3 a mais.',
+    },
+    {
+      title: '3. Nó, imagem e partida',
+      text: 'Sem espaço nos nós, o pod espera uma máquina nova, a imagem e a sonda de prontidão. No exemplo, os pods ficam prontos perto de t = 135 s, servindo mais ou menos metade do que servirão quentes.',
+    },
+    {
+      title: '4. Aquecimento',
+      text: 'Cache local vazio, pool abrindo e JIT frio. A capacidade útil da frota nova só chega a 900 req/s perto de t = 195 s, e com 9 pods a 75% de CPU o HPA ainda pediria mais 3.',
+    },
+    {
+      title: '5. O que o autoscaler não cobriu',
+      text: 'A área entre demanda e capacidade soma cerca de 26 mil requisições acima da capacidade útil. Só folga já ligada antes das 20h cobre essa área.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 300"
+    role="img"
+    aria-label="Gráfico de linhas com o tempo de 0 a 240 segundos no eixo horizontal e requisições por segundo no vertical. A demanda sobe de 400 para 900 em 90 segundos e fica estável. A capacidade útil fica em 600 até 135 segundos, sobe para 750 quando os pods novos ficam prontos e alcança 900 perto de 195 segundos. Marcas verticais em 45 segundos (decisão do HPA), 135 segundos (pods prontos) e 195 segundos (pods quentes). A área entre as duas linhas, de 36 a 195 segundos, é destacada como déficit."
+  >
+    <path class="dg-line" d="M60 260 L640 260" />
+    <path class="dg-line" d="M60 260 L60 30" />
+    <text class="dg-text dg-text--mono" x="52" y="176" text-anchor="end">400</text>
+    <text class="dg-text dg-text--mono" x="52" y="132" text-anchor="end">600</text>
+    <text class="dg-text dg-text--mono" x="52" y="66" text-anchor="end">900</text>
+    <text class="dg-text dg-text--mono" x="60" y="278" text-anchor="middle">0 s</text>
+    <text class="dg-text dg-text--mono" x="640" y="278" text-anchor="end">240 s</text>
+
+    <path class="dg-line dg-line--thick" d="M60 172 L278 62 L640 62" />
+    <text class="dg-text" x="636" y="52" text-anchor="end">demanda</text>
+
+    <path class="dg-line dg-line--dashed" d="M60 128 L386 128" />
+    <text class="dg-text dg-text--soft" x="400" y="150">capacidade útil</text>
+
+    <g data-to="2">
+      <path class="dg-line dg-line--dashed" d="M386 128 L640 128" />
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line dg-line--dashed" d="M169 260 L169 40" />
+      <text class="dg-text dg-text--mono" x="169" y="294" text-anchor="middle">decide 45 s</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--dashed" d="M386 260 L386 40" />
+      <text class="dg-text dg-text--mono" x="386" y="294" text-anchor="middle">prontos 135 s</text>
+      <path class="dg-line dg-line--dashed" d="M386 128 L386 95 L531 62 L640 62" />
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--dashed" d="M531 260 L531 40" />
+      <text class="dg-text dg-text--mono" x="531" y="294" text-anchor="middle">quentes 195 s</text>
+    </g>
+
+    <g data-from="5">
+      <polygon class="dg-box dg-box--ghost" points="147,128 278,62 531,62 386,95 386,128" />
+      <text class="dg-text dg-text--mono" x="300" y="104" text-anchor="middle">≈ 26 mil req acima</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O diagrama mostra a regra que eu tiraria disso, e ela não depende de ferramenta: **a capacidade ligada precisa cobrir a demanda atual mais o quanto a demanda cresce durante o tempo de reação do autoscaler.** Se a demanda pode crescer 500 req/s em 90 segundos e o seu tempo até capacidade é de três minutos, nenhum ajuste fino do HPA resolve: o crescimento inteiro precisa estar coberto por folga antes das 20h. O autoscaler reativo continua útil, mas para outra coisa: acompanhar o crescimento lento da tarde, devolver máquinas de madrugada e corrigir a previsão quando ela erra.
+
+Dois números dessa conta não estão em documentação nenhuma: quanto tempo o **seu** nó leva para ficar pronto e quanto tempo o **seu** pod leva para ficar quente. É por isso que o tempo até capacidade precisa ser medido, como qualquer outro limite do sistema (mais sobre isso em "Como decidir").
+
+Esta conta também não diz que trocar de sinal resolve. No exemplo, trocar a CPU pela taxa de requisições por réplica, com o alvo no mesmo ponto, não adiantaria um segundo da rampa: a 80 req/s por pod a CPU passa de 60%, então os dois sinais cruzam juntos. O que ganha alguns segundos é pôr o alvo de taxa mais baixo (70 req/s por pod cruza aos 420 req/s totais, uns 11 segundos antes; contando a tolerância de 10% dos dois lados, o gatilho real vira 77 req/s por pod, em t ≈ 11 s, contra t ≈ 23 s da CPU, uns 12 segundos antes), e isso já é folga, não troca de sinal. O ganho de um sinal de demanda, que a próxima seção defende, é de **correção** (ele continua certo quando a CPU mente), não de velocidade. E ele pode até ser mais lento. Na AWS, o rastreamento de alvo (*target tracking*, a política que mantém uma métrica perto de um valor escolhido) [avalia as métricas agregadas em 1 minuto](https://docs.aws.amazon.com/autoscaling/application/userguide/target-tracking-scaling-policy-overview.html), e no ECS só CPU e memória ganharam [versão de 20 segundos](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/target-tracking-faster-auto-scaling.html); a contagem de requisições por alvo do balanceador continua no minuto. No Kubernetes, uma taxa vinda do Prometheus soma o intervalo de coleta e a janela da consulta. Escolher o sinal pela correção é a decisão certa, desde que a velocidade que ele não tem seja paga com folga.
+
+## CPU é sinal limitado e, às vezes, sinal errado
+
+A CPU virou o sinal padrão porque vem de graça. Mas ela tem quatro defeitos para decidir escala, e os quatro aparecem em produção.
+
+**É consequência, não causa, e é média.** A CPU responde ao trabalho que já entrou, depois de coletada e transformada em média; a taxa de chegada também é reativa, então o atraso do laço pesa igual com qualquer sinal. Num serviço que satura por CPU, ela ainda funciona como sinal de tendência, só que atrasada pelas etapas 1 e 2. Num pico em degrau (notificação, abertura de venda, início de transmissão), o atraso é quase todo o problema.
+
+**É enganosa quando o gargalo é espera.** Num serviço que passa a maior parte do tempo esperando banco, cache ou outra API, a CPU de cada pod fica baixa mesmo no joelho da curva. No exemplo do [artigo de teste de carga](/blog/teste-de-carga-que-preve-alguma-coisa/), o gargalo era o pool de conexões para o antifraude, e a CPU não aparecia em nenhuma linha da tabela. Se a capacidade útil do pod acontece a 45% de CPU, um alvo de 60% **nunca dispara**: o serviço chega ao joelho, as requisições começam a esperar conexão, e o autoscaler acha que está tudo tranquilo. O marco do sinal invertido é o [incidente da Slack em janeiro de 2021](https://slack.engineering/slacks-outage-on-january-4th-2021/): com a rede perdendo pacotes, as threads passaram a esperar, a CPU **caiu** e o autoscaler removeu servidores; logo depois a utilização de threads subiu e o sistema tentou adicionar 1.200 servidores em quatorze minutos. A espera derrubou um sinal e disparou o outro.
+
+**É uma porcentagem do pedido, não da máquina.** O HPA calcula a utilização sobre o *request* do contêiner (a reserva de CPU declarada no pod). Se o contêiner também tem um *limit* (o teto de CPU), o kernel aplica esse teto em janelas de 100 ms: gastou a cota da janela, o processo espera a próxima. Esse estrangulamento (*throttling*) acontece em rajadas curtas que a média de um minuto não mostra. Uma pré-publicação de outubro de 2025, de pesquisadores da UIUC e da IBM, [mediu o efeito](https://arxiv.org/html/2510.10747v1): pôr limite em 1 de 19 pods de uma aplicação de teste, sem que o limite chegasse a reduzir o uso real de CPU, piorou a cauda de ponta a ponta em 5 vezes; com limite, subir o alvo do autoscaler de 60% para 70% quadruplicou o tempo até o serviço voltar ao objetivo de latência. A Uber já tinha descrito o mecanismo em 2022, num [marco sobre o tema](https://www.uber.com/blog/avoiding-cpu-throttling-in-a-containerized-environment/). Para quem roda Go, a [versão 1.25](https://go.dev/doc/go1.25) (agosto de 2025) passou a ajustar o número de threads de execução (`GOMAXPROCS`) ao limite de CPU do contêiner, o que reduz o estrangulamento autoinfligido.
+
+**Fica baixa justamente quando você corta carga.** O [artigo de concorrência](/blog/concorrencia-sem-teto-e-backpressure/) mostrou o descarte que segura a CPU abaixo do alvo e impede a escala. A Netflix tratou isso de forma explícita no descarte por prioridade dentro de cada serviço: segundo um engenheiro da empresa, na [cobertura da InfoQ de novembro de 2024](https://www.infoq.com/news/2024/11/netflix-load-shedding/), o corte só começa depois de a CPU atingir o alvo do autoscaling, para que o sinal de subir continue ativo. Há um corolário menos óbvio: **o sinal de escala precisa contar a demanda oferecida, não a atendida.** Uma métrica "requisições processadas por pod" emitida pela própria aplicação para de crescer quando o portão de admissão começa a recusar; a contagem de requisições que o balanceador encaminha inclui as recusadas e continua subindo.
+
+## Escolher o sinal: demanda e ocupação têm papéis diferentes
+
+A pergunta útil não é "qual métrica a ferramenta suporta", é **"este número sobe porque chegou mais trabalho, ou porque o trabalho ficou mais lento?"**. As duas coisas pedem respostas diferentes, e nenhum sinal sozinho distingue uma da outra.
+
+A Lei de Little, que o [artigo de latência de cauda](/blog/latencia-de-cauda-fan-out-e-lei-de-little/) usou como instrumento de diagnóstico, mostra por quê. Requisições em voo (L) são a taxa de chegada (λ) vezes o tempo de permanência (W). Se o banco fica lento e W dobra, as requisições em voo dobram sem nenhum usuário a mais, e um autoscaler que escala por elas sobe réplicas. O dano não vem de "mais trabalho": com a mesma taxa de chegada, o total em voo no sistema (λ × W) é o mesmo, tenha a frota 6 ou 12 pods; o que muda é onde ele fica. Com os pools dos pods antigos cheios, parte dele espera vaga dentro da aplicação e não chega ao banco. O dano vem de três outras coisas, e pesa se o banco já está no limite: os pools dos pods novos soltam essa fila de uma vez contra o banco; as conexões mínimas e as partidas frias se somam; e as retentativas de quem esperou demais entram junto.
+
+O inverso também morde. Com W dobrado, a capacidade útil de cada pod em requisições por segundo cai à metade (o pool que servia 100 req/s a 50 ms serve 50 a 100 ms). Um alvo de taxa calibrado no teste de carga fica calmo, porque a taxa não mudou, enquanto os pods saturam por dentro.
+
+Por isso eu dividiria os papéis em vez de eleger um vencedor. **Requisições em voo medem ocupação**: são o melhor sinal de diagnóstico, a base do descarte de carga e o sinal certo de escala onde a concorrência por instância é a própria capacidade. **Taxa por réplica mede demanda**: é o melhor sinal primário para escalar uma API síncrona, desde que o alvo seja revisto quando a latência das dependências mudar e que o teto de réplicas venha da conta do banco, e lembrando que a taxa que o balanceador vê já inclui as retentativas: com a dependência lenta, cada timeout vira requisição nova e a taxa sobe sem usuário a mais, por isso o orçamento de retentativas e o teto fazem parte do sinal. Quando a ocupação sobe com a taxa parada, a resposta certa não é mais réplicas, é olhar a dependência (e, se ela não voltar, descartar).
+
+| Sinal | Mede | Bom para | Armadilha |
+|---|---|---|---|
+| **Taxa oferecida por réplica** (requisições que o balanceador encaminha por alvo, ou por pod via Prometheus) | Demanda (λ) | API síncrona com capacidade útil medida por instância: o alvo é uma fração dela | Fica calma quando a dependência fica lenta e o pod satura por dentro; inclui as retentativas, então sobe sem usuário novo quando os timeouts viram requisição de novo; exige teste de carga atualizado; tem o próprio atraso de coleta (1 minuto na AWS) |
+| **Requisições em voo ou concorrência por instância** | Ocupação (λ × W) | Diagnóstico, descarte de carga, e escala onde cada requisição ocupa a instância (concorrência fixa por instância, inferência) | Sobe com a lentidão da dependência e solta contra ela as filas presas nos pools |
+| **Tamanho ou idade da fila** | Trabalho acumulado | Consumidores assíncronos | Escalar consumidores contra um gargalo que não é o consumidor |
+| **CPU** | Sofrimento local | Rede de segurança em serviço que satura por CPU | Consequência e média, cega a espera, distorcida por limite e por descarte |
+| **Agenda e previsão** | Demanda futura conhecida | Picos com hora marcada ou padrão diário e semanal | Não vê o pico que não está no histórico |
+
+**Taxa por réplica é o sinal primário que eu escolheria para APIs síncronas.** O alvo sai direto do teste de carga: se a capacidade útil é 100 req/s por pod, um alvo de 70 deixa 30% de folga por pod para absorver a rampa enquanto o resto da frota não chega. Na AWS, o rastreamento de alvo do ECS e dos grupos de EC2 aceita a contagem de requisições por alvo do balanceador como métrica pronta; no Kubernetes, o caminho comum é expor a taxa via Prometheus e escalar com o KEDA ou um adaptador de métricas. O HPA aceita várias métricas e fica com a que pede mais réplicas, então dá para manter CPU como rede de segurança ao lado.
+
+**Concorrência por instância é a escolha das plataformas gerenciadas, e nelas ela é coerente.** No [Cloud Run](https://docs.cloud.google.com/run/docs/about-instance-autoscaling), você declara quantas requisições simultâneas cada instância aceita; a concorrência é, literalmente, a capacidade da instância, e medir ocupação é medir quanto dela sobra. O padrão é mirar 60% da concorrência máxima e 60% de CPU, usando para a concorrência a maior entre as médias de 1 e de 10 minutos; quando não há instância livre, a requisição espera até o maior entre 3,5 vezes o tempo médio de partida e 10 segundos, e depois recebe 429 (o código HTTP de "muitas requisições"). A mesma documentação recomenda limitar o máximo de instâncias para não sobrecarregar os serviços de apoio, que é a conta do banco com outro nome. O [Knative](https://knative.dev/docs/serving/autoscaling/kpa-specific/), projeto aberto de serviços sob demanda sobre Kubernetes, segue a mesma lógica e acrescenta um "modo pânico": janela de 6 segundos em vez de 60 quando o tráfego chega ao dobro do que a frota atende.
+
+**Fila é o sinal natural de consumidores, e o [artigo sobre retentativa, DLQ e backpressure já mostrou o limite](/blog/falhas-retry-dlq-e-backpressure/)**: escalar consumidores só ajuda quando o gargalo é o consumidor. Um detalhe do KEDA repete a lição desta seção: o escalonador de SQS (a fila gerenciada da AWS) mira [5 mensagens por pod por padrão](https://keda.sh/docs/latest/scalers/aws-sqs/) e conta as mensagens em processamento junto com as visíveis, o que evita derrubar consumidores no meio do trabalho, mas faz a fila parecer maior quando o processamento fica lento: ocupação contada como demanda. E o KEDA só decide sozinho a passagem de zero para uma réplica; de uma para N, quem escala é o HPA que ele cria.
+
+**Funções sob demanda têm o próprio limite de velocidade.** A Lambda escala cada função a [até 1.000 ambientes de execução a cada 10 segundos](https://docs.aws.amazon.com/lambda/latest/dg/scaling-behavior.html) (regra de [dezembro de 2023](https://aws.amazon.com/about-aws/whats-new/2023/12/aws-lambda-functions-scale-up)), e o excesso volta como 429. A escala é rápida, mas cada ambiente novo é uma partida a frio; a resposta da AWS é a [concorrência provisionada](https://docs.aws.amazon.com/lambda/latest/dg/provisioned-concurrency.html), ambientes inicializados antes de chegar requisição. Se ela seguir um alvo de utilização, a documentação avisa que a rajada precisa durar pelo menos 3 minutos e somar 3 pontos de dados para disparar. Para pico de notificação, agenda ganha.
+
+**Agenda e previsão cobrem o que o reativo nunca vai cobrir.** Se você sabe que às 20h sai a notificação, o mínimo de réplicas às 19h55 é uma linha de configuração (uma regra agendada no ECS, um escalonador cron no KEDA). Para padrões diários e semanais sem hora marcada, a [escala preditiva do ECS](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/predictive-auto-scaling.html) precisa de pelo menos 24 horas de histórico (o ideal são duas semanas), prevê as próximas 48 horas hora a hora e pode subir antes da hora prevista para dar tempo de partida. Ela começa em modo só previsão, para você comparar com o real antes de ligar, e não reduz réplicas sozinha, então trabalha junto de uma política reativa.
+
+## A forma da curva: o comportamento do HPA
+
+Na versão 2 da API, o HPA ganhou o bloco `behavior`, que define quão rápido ele sobe e desce. Os padrões, segundo a [documentação](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/), são:
+
+| Direção | Janela de estabilização | Política padrão |
+|---|---|---|
+| Subida | nenhuma (sobe na hora) | o maior entre dobrar a frota e somar 4 pods, a cada 15 s |
+| Descida | 300 s (usa a maior recomendação dos últimos 5 minutos) | pode baixar até o mínimo a cada 15 s (100% das réplicas atuais) |
+
+Três comportamentos menos conhecidos mudam a leitura desses padrões.
+
+**Pods que ainda não ficaram prontos contam como 0% na subida por CPU.** O HPA trata pods recém-criados como não prontos durante a partida (com uma janela de 5 minutos para a CPU de inicialização, configurável só no cluster inteiro) e, ao calcular a subida, supõe que eles consomem zero. Segundo a documentação, o efeito é amortecer a subida; na prática, enquanto os pods da primeira leva não ficam prontos, a próxima decisão tende a pedir menos do que o pico pede, e a frota chega ao tamanho certo em degraus.
+
+**A tolerância de 10% agora é sua.** Desde o Kubernetes 1.33 (primeiro como recurso experimental, estável na 1.37) dá para defini-la por HPA, separada para subida e descida. Em frotas grandes, 10% são muitos pods; menor na subida e maior na descida deixa o controle nervoso para cima e calmo para baixo.
+
+**A descida padrão é rápida demais depois da janela.** Passados os 5 minutos, o padrão permite remover todo o excedente de uma vez. Depois de um pico curto, isso derruba a frota inteira de volta em segundos, e qualquer erro na contagem (um pico secundário, uma métrica atrasada) volta a precisar de pods frios. Na minha leitura, a configuração sensata para APIs é a assimétrica: subida agressiva em porcentagem, descida limitada a uma fração pequena da frota por minuto. Manter pods extras por mais dez minutos custa centavos; subir de novo custa a conta do começo do artigo.
+
+O último campo que importa é o mais esquecido: **o número máximo de réplicas**. Ele não é um limite de orçamento. É a resposta à pergunta "quantas réplicas o banco, o cache e as APIs de terceiros aguentam ao mesmo tempo?", e é o assunto da seção depois da próxima.
+
+## Nós: Cluster Autoscaler, Karpenter e a folga que ninguém vê
+
+O HPA cria pods; alguém precisa criar máquinas. O **Cluster Autoscaler** trabalha com grupos de nós pré-definidos: vê pods sem lugar e aumenta o grupo certo. O **Karpenter**, projeto aberto criado na AWS e hoje também usado em outras nuvens, olha os pods sem lugar e escolhe a máquina que serve para eles, sem grupo fixo.
+
+A diferença aparece no tempo e no desperdício. A Yelp contou em [dezembro de 2024](https://engineeringblog.yelp.com/2024/12/revisiting-compute-scaling.html) por que trocou o Clusterman, o autoscaler de nós feito em casa, pelo Karpenter. O Clusterman trabalhava com uma meta de ocupação dos nós, e a meta obrigava a escolher entre dois males: baixa, o cluster ficava estável e caro; alta, ele apagava nós cujos pods logo voltavam a ser necessários, num ciclo de subir e descer. O laço rodava no mínimo a cada minuto, e, preso a grupos de máquinas, atendia mal pods que pediam um tipo específico de instância. O Cluster Autoscaler ficou de fora porque exige máquinas idênticas em cada grupo, o que não combinava com a variedade de cargas deles.
+
+O preço da troca foi concreto. Os nós não migram de um modelo para o outro, então foram substituídos aos poucos, reduzindo os grupos antigos e deixando o Karpenter repor a capacidade, com orçamentos de interrupção (*Pod Disruption Budgets*, o limite de pods de um serviço que podem ser removidos ao mesmo tempo) em todas as cargas e um painel lado a lado de custo, pods sem lugar, tempo de agendamento e erros. Suposições erradas da ferramenta sobre disco e reservas do kubelet (o agente que roda em cada nó e inicia e para os contêineres) deixaram algumas cargas sem lugar até ajustes e uma versão nova. E o Karpenter não tem reserva nativa de folga: eles passaram a rodar pods fictícios de baixa prioridade só para ocupar espaço. Em troca, o Karpenter reage a pods sem lugar em alguns segundos, a eficiência de gasto melhorou 25% em média pela métrica deles, e na semana da Black Friday a falta de máquinas spot (capacidade ociosa da nuvem, mais barata, que a nuvem pode retomar) foi coberta pela troca automática para máquinas sob demanda (preço cheio, sem retomada), sem ninguém mexer à mão. Para um time enxuto, a lição não é trocar de autoscaler de nós; é saber quanto tempo o seu nó novo leva e manter folga explícita do tamanho da rampa.
+
+A Salesforce fez o mesmo movimento em mais de mil clusters, entre meados de 2025 e o início de 2026; segundo a [cobertura da InfoQ](https://www.infoq.com/news/2026/01/salesforce-eks-karpenter), a latência de escala caiu de minutos para segundos, com economia inicial de cerca de 5%, e a cobertura cita três tropeços: orçamentos de interrupção mal configurados travando a troca de nós, o empacotamento de pods do Karpenter (juntar pods em menos máquinas para economizar) precisando de ajuste para não interromper aplicações de réplica única, e limites de tamanho de rótulos que quebraram automações. Um autoscaler de nós que economiza mexe em pods o tempo todo, e o serviço precisa aguentar ser movido.
+
+O recado comum aos dois casos é que **velocidade de nó não elimina a necessidade de folga**. A folga é o que cobre a etapa 3 inteira. O [FAQ do Cluster Autoscaler](https://github.com/kubernetes/autoscaler/blob/master/cluster-autoscaler/FAQ.md) documenta uma técnica parecida com a da Yelp: pods "pause" (que não fazem nada) com prioridade negativa, ocupando espaço. Quando um pod de verdade precisa de lugar, o agendador expulsa um pause na hora, o pod real sobe num nó que já existe, e o pause expulso fica sem lugar e dispara um nó novo em segundo plano. Você paga pela folga, mas a primeira leva da rampa não espera máquina.
+
+## Quando o autoscaler derruba o banco
+
+A multiplicação réplicas × pool por réplica já foi feita nesta série, nos artigos sobre [pools de conexão](/blog/pools-keep-alive-e-esgotamento-silencioso/) e [concorrência](/blog/concorrencia-sem-teto-e-backpressure/), e em [escalar o relacional](/blog/escalar-o-relacional/). O que falta é a dinâmica: o banco não sofre só com o número final de réplicas, sofre com o **jeito** como elas chegam.
+
+**A tempestade de partida.** Cada pod novo abre o pool mínimo de conexões na partida, com handshake TLS e autenticação para cada uma. Dez pods subindo ao mesmo tempo, com pool mínimo de 10, são cem autenticações num banco que já está recebendo o pico. Ao mesmo tempo, cada pod novo tem o cache local vazio: as leituras que os pods antigos respondiam da memória agora vão ao banco. A frota cresce 50% e a carga no banco pode crescer mais que isso, justamente nos minutos em que ele está mais apertado. Se o banco fica lento, a partida dos pods demora, a sonda de prontidão falha, o Kubernetes reinicia o pod e a partida recomeça, abrindo conexões de novo.
+
+Um ciclo parecido aparece num postmortem franco da PostHog sobre [quatro incidentes do serviço de feature flags em outubro de 2025](https://posthog.com/handbook/company/post-mortems/2025-10-21-feature-flags-recurring-outages.md). O autoscaler nem aparece no texto: em 28 de outubro, foi um deploy sem relação com o serviço que reiniciou os pods. A causa listada foi a mesma do incidente de 21 de outubro, quando a CPU passou de 90%: nós pequenos demais para os pedidos de CPU dos pods. Os pods novos não conseguiram abrir a conexão com o Postgres dentro do timeout de partida de 20 segundos, entraram em ciclo de reinício, e cerca de 34% das requisições nos Estados Unidos falharam por pouco mais de duas horas, até a frota ser levada a zero e religada aos poucos. Uma semana antes, retentativas sem limite no proxy entre balanceador e serviço tinham multiplicado as requisições simultâneas. A correção foi menos pods, cada um com mais CPU, limite de retentativas, alerta de CPU a 80% por 5 minutos e timeouts maiores (o texto não diz quais); sonda de prontidão que valida dependências, liberação progressiva e teste de carga ficaram como pendências, porque, nas palavras do texto, os padrões de sobrecarga só apareceram com tráfego de produção.
+
+Tome o caso como analogia, não como prova. Ele mostra uma metade da tempestade de partida, pods subindo sob CPU escassa e reiniciando em ciclo; a outra metade, o banco apertado pelas conexões novas, o postmortem não mostra. O que ele ensina para autoscaling é direto: o timeout de partida e a sonda de prontidão precisam ser medidos com a máquina cheia, porque é nessa condição que o autoscaler cria pods.
+
+Três defesas resolvem quase tudo, e nenhuma é cara.
+
+**O máximo de réplicas sai da conta do banco.** O número que vai no `maxReplicas` é o menor entre o que o orçamento aceita e o que o banco aguenta, já com o intermediário de conexões no meio, se houver. Se o banco aguenta 40 consultas ativas saudáveis e cada pod pode ter 5, o máximo é 8, e qualquer coisa acima disso exige mudar o pool, pôr um pooler transacional (um intermediário que reaproveita as conexões do banco entre transações, tema do [artigo de pools](/blog/pools-keep-alive-e-esgotamento-silencioso/)) ou aceitar que o pico vai ser servido com descarte. Se o banco do exemplo da abertura fosse esse, 8 réplicas somariam 800 req/s de capacidade útil, abaixo dos 900 do pico: o resto precisaria ser descartado na porta, e seria essa conta, não o HPA, que decidiria o que acontece às 20h. Um teto honesto faz o sistema recusar o excesso na porta em vez de derrubar o banco para todos.
+
+**A partida abre devagar e só se declara pronta quente.** Pool mínimo pequeno, crescendo sob demanda; abertura de conexões com espaçamento aleatório entre pods; sonda de prontidão que só passa depois que o pool abriu e o cache mais quente foi carregado. Do lado do balanceador, o *slow start* do [ALB](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-target-group-attributes.html) (*Application Load Balancer*, o balanceador HTTP da AWS) aumenta linearmente o tráfego enviado a um alvo novo durante um período configurável, o que dá ao pod tempo de aquecer sob carga crescente. Ele tem uma limitação documentada: não funciona junto com o algoritmo de menor número de requisições pendentes nem com o aleatório ponderado.
+
+**As retentativas têm orçamento.** Toda partida lenta gera timeout, e todo timeout sem orçamento de retentativa vira mais carga exatamente no banco que está apertado. O mecanismo e o remédio estão no artigo de [concorrência](/blog/concorrencia-sem-teto-e-backpressure/); aqui o ponto é que um autoscaler subindo pods frios é o momento em que mais retentativas são disparadas.
+
+## A descida que corta conexões
+
+A subida recebe toda a atenção; a descida produz os erros mais difíceis de explicar, porque acontecem com o tráfego já normal e não deixam rastro na aplicação.
+
+Quando o Kubernetes remove um pod, duas coisas começam [ao mesmo tempo](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/): o kubelet roda o gancho `preStop`, se houver, e depois manda o sinal de término ao processo, com 30 segundos de graça por padrão; e o plano de controle marca o pod como saindo nos registros de endereços do serviço. Quem distribui tráfego (o kube-proxy em cada nó, o controlador de entrada, ou *ingress*, que roteia o tráfego externo para os serviços, o balanceador da nuvem) fica sabendo da saída com algum atraso, cada um no seu ritmo. Se o processo encerra assim que recebe o sinal, as requisições que ainda chegam nesse intervalo batem numa porta fechada.
+
+Com balanceador externo apontando direto para os pods, o descompasso tem números. No ALB, o alvo removido entra em dreno e o balanceador espera **300 segundos por padrão** antes de concluir a remoção; a [documentação](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-target-group-attributes.html) avisa que, se o alvo fechar a conexão antes disso, o cliente recebe um erro 5xx. Um pod com 30 segundos de graça diante de um balanceador que drena por 300 encerra requisições e conexões que o balanceador ainda considera em andamento (sem nenhuma em andamento, o balanceador conclui a remoção na hora). Soma-se a janela entre o sinal de término e o fim do envio de requisições novas ao pod. É o 502 das 20h25 da abertura.
+
+Conexões longas pioram o quadro. WebSocket, streams de gRPC e conexões HTTP mantidas por clientes internos (o tema do [artigo de pools](/blog/pools-keep-alive-e-esgotamento-silencioso/)) não migram: são cortadas, e todos os clientes daquele pod reconectam ao mesmo tempo nos pods que sobraram, que recebem uma rajada de handshakes no exato momento em que o autoscaler decidiu que eles tinham folga demais.
+
+O desenho que evita isso é conhecido e barato: uma pausa curta no `preStop` para dar tempo de a notícia da saída se espalhar; o servidor parando de aceitar conexões novas e terminando as que estão em andamento depois do sinal; um prazo de graça maior que essa soma; o atraso de remoção do balanceador ajustado para caber nele; e conexões longas com reconexão espaçada e aleatória no cliente. E a descida lenta da seção sobre o HPA reduz quantos pods passam por isso de uma vez. O mesmo vale quando quem remove o pod é o autoscaler de nós consolidando máquinas: o orçamento de interrupção limita quantos saem juntos, e o serviço precisa estar pronto para ser movido a qualquer hora.
+
+## Quando o pico é maior que a folga: a divisão de trabalho
+
+A Netflix expôs essa divisão na QCon San Francisco de 2025, segundo a [cobertura da InfoQ](https://www.infoq.com/news/2025/11/netflix-prioritized-loadshedding): o autoscaling é lento demais para um pico súbito (lançamento de conteúdo), e superdimensionar a frota para o pico teórico é caro demais. A saída que eles descrevem são duas folgas por serviço, uma de sucesso (quanto o serviço aguenta acima da base sem piorar a latência) e uma de falha (capacidade reservada para recusar o excesso sem derrubar o resto), e descarte por prioridade dentro de cada serviço (no exemplo da cobertura, o tráfego não crítico começa a ser descartado a 60% de CPU e o crítico a 80%). Para um time enxuto, três coisas cabem: o descarte começa acima do alvo de escala, existem ao menos duas classes de prioridade, e a folga para evento conhecido é ligada antes do evento.
+
+O desenho se resume numa frase: **o autoscaler cobre o crescimento lento, a folga cobre a rampa e o descarte por prioridade cobre o que passa das duas.** Nenhuma das três peças funciona sozinha, e é essa divisão de trabalho que eu levaria para qualquer revisão de capacidade.
+
+## Quando usar e quando evitar
+
+**Use sempre:**
+- **Mínimo de réplicas calculado**, não chutado: a demanda da hora mais o crescimento possível durante o tempo até capacidade, dividido pela capacidade útil por réplica.
+- **Máximo de réplicas tirado da conta do recurso compartilhado**, revisto a cada mudança de pool ou de banco.
+- **Descida mais lenta que a subida**, com dreno de conexões testado.
+- **Sonda de prontidão que só passa com o pod quente**, e timeout de partida medido sob carga.
+- **Agenda para todo pico com hora marcada** (notificação, campanha, fechamento mensal, início de transmissão).
+
+**Evite:**
+- **CPU como sinal único** em serviço cujo gargalo é espera de banco, cache ou outra API.
+- **Requisições em voo como sinal único de escala** de API síncrona cuja capacidade não é a concorrência por instância: elas sobem quando a dependência fica lenta, e as réplicas novas soltam contra ela as filas presas nos pools.
+- **Limite de CPU apertado** junto de escala por CPU, sem olhar o tempo estrangulado.
+- **Escalar a zero** serviço síncrono que recebe tráfego de usuário, se a partida a frio passa do prazo que o usuário tolera.
+- **Confiar no autoscaler para o pico de um evento conhecido.**
+
+## Como falha em produção
+
+### 1. O alvo que nunca é atingido
+
+O serviço espera banco e satura no pool a 45% de CPU, com alvo de 60%. O autoscaler nunca sobe, o serviço degrada com a frota mínima e o painel de CPU mostra uma curva tranquila. O sinal: no pior momento do último incidente, a CPU média estava abaixo do alvo e a espera por conexão no pool estava acima de zero. Correção: escalar pela taxa por réplica calibrada no teste de carga.
+
+### 2. O autoscaler que sobe contra o banco lento
+
+Escala por requisições em voo ou por fila contando mensagens em processamento. O banco fica lento por um motivo próprio (uma consulta nova, uma manutenção), as requisições em voo dobram sem tráfego a mais, o autoscaler dobra a frota, as filas presas nos pools antigos se soltam contra o banco, as conexões mínimas dos pods novos se somam e o banco cai. O sinal: o número de réplicas sobe num horário em que a taxa de usuários está estável (confira a taxa líquida de retentativas: se só ela subiu, o sinal de demanda foi contaminado). Correção: sinal de demanda como primário, orçamento de retentativas para que ele não conte a mesma requisição várias vezes, máximo de réplicas pela conta do banco, e um alerta para "réplicas subindo com λ estável".
+
+### 3. A tempestade de partida
+
+Uma subida grande cria dezenas de pods ao mesmo tempo, cada um abrindo o pool mínimo e com cache vazio. O banco recebe uma rajada de autenticações e de leituras, fica lento, os pods não passam na sonda de prontidão a tempo e reiniciam. O sinal: picos de conexões novas por segundo no banco coincidindo com eventos de escala, e pods reiniciando durante a subida. Correção: pool mínimo pequeno, abertura espaçada, *slow start* no balanceador, timeout de partida medido sob carga.
+
+### 4. A descida que gera 502
+
+Depois do pico, o HPA remove um terço da frota (3 de 9 pods) em segundos. O balanceador ainda manda tráfego e mantém conexões com os pods que estão saindo; o processo encerra em 30 segundos e o cliente recebe 5xx. O sinal: erros 502 ou 504 no balanceador alinhados com eventos de descida, sem exceção no log da aplicação. Correção: `preStop` com pausa, dreno no servidor, prazo de graça e atraso de remoção do balanceador compatíveis, descida limitada por minuto.
+
+### 5. O teto que nunca foi exercitado
+
+O máximo de réplicas está em 60, mas a frota nunca passou de 20. No primeiro evento grande, o autoscaler pede 60 e descobre o que ninguém testou: cota de instâncias da conta, endereços IP da sub-rede, limite do serviço de provisionamento, a conexão número 600 no banco. A Slack, em 2021, descobriu o limite de arquivos abertos do próprio provisionamento ao pedir 1.200 servidores. O sinal: o máximo configurado está muito acima do maior valor já observado e não há teste que tenha chegado perto dele. Correção: tratar o máximo como uma capacidade a provar, no mesmo ensaio que prova o pico.
+
+## Do tamanho do seu problema
+
+Preços sob demanda em `us-east-1`, conferidos em **dezembro de 2026**: tasks do [AWS Fargate](https://aws.amazon.com/fargate/pricing/) em ARM (Graviton) a US$ 0,03238 por vCPU-hora e US$ 0,00356 por GB-hora, o que dá uns US$ 0,0395 por hora (cerca de US$ 28,84 por mês) para uma task de 1 vCPU e 2 GB; e concorrência provisionada da [Lambda](https://aws.amazon.com/lambda/pricing/) a US$ 0,0000041667 por GB-segundo (cerca de US$ 10,95 por mês para cada ambiente de 1 GB mantido ligado, sem contar a duração das execuções). Trate como ordem de grandeza.
+
+Com os números do exemplo (seis tasks, capacidade útil de 100 req/s cada, pico diário de 900 req/s às 20h, e um banco que aguenta 12 tasks):
+
+| Porte | O que fazer | Custo aproximado (dez/2026) | Sinal de troca |
+|---|---|---|---|
+| **Time enxuto** (um serviço principal, poucas réplicas, picos com hora conhecida) | Mínimo de réplicas calculado; regra agendada que sobe de 6 para 12 tasks das 19h50 às 23h50; escala reativa pela taxa por réplica com CPU ao lado; máximo pela conta do banco; descida lenta e dreno testado. | Agenda: 6 tasks extras por 4 horas por dia, **cerca de US$ 28 por mês**. Folga permanente equivalente: **cerca de US$ 173 por mês**. Folga de 50% para perder uma zona em três: 3 tasks extras, **uns US$ 87 por mês**. | Quando o crescimento possível durante o tempo até capacidade passa da folga ligada: no exemplo, 500 req/s em 90 s contra 3 minutos de reação pedem 5 tasks de folga ligadas antes do pico. Se picos desse tamanho chegam sem hora marcada (a agenda só cobre os com hora), é hora da próxima linha. |
+| **Escala intermediária** (dezenas de serviços, padrões diários e semanais, Kubernetes) | Previsão (escala preditiva ou cron por histórico) somada à reativa; pods de reserva de baixa prioridade do tamanho da rampa; Karpenter ou equivalente; *slow start* no balanceador; alertas para réplicas subindo com taxa de chegada estável. | Pods de reserva do tamanho da rampa do exemplo (500 req/s, 5 tasks de 1 vCPU e 2 GB): **cerca de US$ 144 por mês** por pool de nós. Funções: 50 ambientes de 1 GB provisionados o dia todo, **cerca de US$ 548 por mês**; só nas 4 horas de pico, **uns US$ 90**. | Como ponto de partida meu, a medir no seu caso: quando a folga ligada fora do pico passa de um terço da frota média. Abaixo disso, ela costuma caber na folga para perder uma zona, que você já paga por resiliência; acima, previsão e agenda começam a pagar o trabalho de mantê-las. |
+| **Plataforma** (centenas de serviços, eventos de massa) | Capacidade medida continuamente por serviço alimentando o autoscaler, folgas de sucesso e de falha por cluster, descarte por prioridade em todos os serviços, ensaios antes de cada evento. | **Um time de plataforma** e um programa de ensaios. | Só se paga quando a folga que o time elimina passa do custo anual dele: 300 serviços com uns US$ 150 por mês de folga cada somam cerca de US$ 540 mil por ano, a ordem de grandeza de um time pequeno de plataforma. Abaixo disso, folga explícita por serviço sai mais barata. |
+
+O 12 da agenda sai da regra do artigo. O pico pede 9 tasks de capacidade útil, e as 3 a mais são margem, dentro do teto de 12 que o banco aguenta. É o teto, não o alvo, que define o máximo: com o alvo de 70 req/s por pod, o pico pediria umas 13 réplicas, uma a mais do que o banco suporta. A margem também não cobre tudo: com 12 tasks em três zonas, perder uma zona no pico deixa 8, ou 800 req/s, e os 100 restantes precisam ser descartados na porta. Uma agenda de 6 para 9 custaria uns US$ 14 por mês, metade, mas deixaria o pico sem margem nenhuma.
+
+A conta que importa não é "folga custa caro". É **folga contra atraso**. No exemplo, a agenda custa uns US$ 28 por mês e remove os quase três minutos de timeouts de toda noite de notificação, com as retentativas e o banco apertado que vêm junto. A folga permanente custa seis vezes mais e protege também do pico sem hora. E a folga para perder uma zona (a da [Builders' Library sobre estabilidade estática](https://aws.amazon.com/builders-library/static-stability-using-availability-zones/): 50% a mais em três zonas, sem depender do plano de controle no dia da falha) cobre a rampa nos dias em que nenhuma zona cai; num pico com uma zona fora, a mesma folga é gasta duas vezes, e aceitar essa coincidência é uma decisão de risco, não um desconto. Antes de pagar por previsão, confira se a folga que você já paga por resiliência não resolve o pico.
+
+## Como decidir (visão staff)
+
+**Onde olhar primeiro.** Diante de um autoscaler, eu faria três perguntas antes de olhar a configuração. Qual é o tempo até capacidade, da métrica ao pod quente, e alguém já mediu? Qual é a rampa mais rápida que o serviço já viu, em requisições por segundo por minuto? E qual métrica estava acima do alvo no pior momento do último incidente? Compare o crescimento que cabe no tempo até capacidade (a rampa vezes esse tempo, limitado ao crescimento total do pico) com a folga total ligada, em requisições por segundo. No exemplo, uma rampa de 333 req/s por minuto vezes 3 minutos daria 1.000, limitados aos 500 do pico, contra 200 de folga (600 de capacidade útil menos 400 de demanda). Se o crescimento passa da folga, o autoscaler vai chegar atrasado no próximo pico, e nenhuma mudança de alvo resolve. Se no pior momento a CPU estava abaixo do alvo, o sinal está errado, não o número.
+
+**A alavanca simples feita cedo.** Três linhas no documento de capacidade do serviço: o mínimo de réplicas com a conta que o justifica, o máximo com a conta do banco que o limita, e a descida com o dreno que a protege. Elas custam uma conversa e evitam os modos de falha 1, 2, 4 e 5. Junto delas, uma regra agendada para cada pico com hora marcada, que é a otimização de capacidade mais barata que existe.
+
+**Como provar antes de apostar.** O teste de carga em degraus do [artigo anterior](/blog/teste-de-carga-que-preve-alguma-coisa/) mede quanto a frota aguenta. Falta um teste que meça **quanto tempo a frota leva para crescer**: com o autoscaler ligado e a frota no mínimo, aplique um degrau do tamanho da rampa real (de 400 para 900 em 90 segundos, no exemplo) e cronometre, a partir do degrau, quando a decisão sai, quando os nós ficam prontos, quando os pods passam na sonda e quando o p99 (o tempo abaixo do qual ficam 99% das requisições) volta ao objetivo. Repita com o cluster sem nó livre, que é o pior caso. Faça também o degrau inverso, para ver a descida, e observe o banco durante os dois. É um ensaio de uma tarde, e ele transforma "o autoscaler cuida disso" num número com condições.
+
+Na minha leitura, a maior parte das discussões sobre autoscaling começa pela ferramenta (HPA, KEDA, Karpenter, preditivo) e devia começar pela rampa. Eu desconfio de qualquer configuração de autoscaling que não venha acompanhada do tempo até capacidade medido e da conta do banco escrita ao lado.
+
+O sênior configura o HPA com um alvo de CPU razoável e testa que ele sobe. O sênior maduro troca o sinal pelo de demanda, calibrado no teste de carga, põe o máximo de réplicas na conta do banco e testa a descida. O staff mede o tempo até capacidade, decide com os times de produto quais picos têm hora marcada, divide o trabalho entre folga, autoscaler e descarte, e transforma isso em critério de revisão para todo serviço que vai ao ar.
+
+## Para aprofundar
+
+- Kubernetes, [Horizontal Pod Autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/) (documentação viva): o algoritmo, os pods não prontos contados como zero, a tolerância configurável e os padrões de subida e descida.
+- Yelp Engineering, [Revisiting compute scaling](https://engineeringblog.yelp.com/2024/12/revisiting-compute-scaling.html) (dezembro de 2024): a troca de autoscaler de nós, por que o Cluster Autoscaler não servia, os pods fictícios de reserva e a migração gradual.
+- PostHog, [Feature flags recurring outages](https://posthog.com/handbook/company/post-mortems/2025-10-21-feature-flags-recurring-outages.md) (outubro de 2025): nós pequenos demais, pods que não conectam ao banco no prazo de partida e retentativas sem limite, num postmortem franco.
+- InfoQ, [cobertura da palestra da Netflix na QCon SF 2025](https://www.infoq.com/news/2025/11/netflix-prioritized-loadshedding) (novembro de 2025) e [cobertura de 2024 sobre o descarte por prioridade](https://www.infoq.com/news/2024/11/netflix-load-shedding/): folgas de sucesso e de falha e o descarte que só começa acima do alvo de escala.
+- Google Cloud, [Cloud Run instance autoscaling](https://docs.cloud.google.com/run/docs/about-instance-autoscaling) (documentação viva): escala por concorrência e CPU, janelas de 1 e 10 minutos, espera por instância e o 429.
+- AWS, [Lambda scaling behavior](https://docs.aws.amazon.com/lambda/latest/dg/scaling-behavior.html), [provisioned concurrency](https://docs.aws.amazon.com/lambda/latest/dg/provisioned-concurrency.html) e [ECS predictive scaling](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/predictive-auto-scaling.html) (documentação viva): velocidade de escala, ambientes pré-inicializados e previsão com modo só previsão.
+- KEDA, [ScaledObject](https://keda.sh/docs/latest/reference/scaledobject-spec/) e [escalonador de SQS](https://keda.sh/docs/latest/scalers/aws-sqs/) (documentação viva): o que o KEDA decide e o que delega ao HPA, e a contagem de mensagens em processamento.
+- Chirag Shetty e colegas, [CPU-Limits kill Performance](https://arxiv.org/html/2510.10747v1) (arXiv, outubro de 2025, pré-publicação): estrangulamento por limite de CPU, a cauda e a interação com o autoscaler.
+- Kubernetes, [Cluster Autoscaler FAQ](https://github.com/kubernetes/autoscaler/blob/master/cluster-autoscaler/FAQ.md) (documentação viva): tempos de decisão e a técnica de folga com pods de baixa prioridade.
+- Laura Nolan, [Slack's Outage on January 4th 2021](https://slack.engineering/slacks-outage-on-january-4th-2021/) (Slack, 2021): marco do sinal que cai quando a rede piora e do teto de escala que nunca foi exercitado.
+- Mike Furr e Becky Weiss, [Static stability using Availability Zones](https://aws.amazon.com/builders-library/static-stability-using-availability-zones/) (Amazon Builders' Library): marco sobre folga ligada em vez de escala na emergência.

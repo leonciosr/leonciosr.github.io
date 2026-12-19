@@ -23,6 +23,7 @@ items:
   - title: 'Autoscaling na vida real: por que escalar por CPU chega atrasado'
     level: Staff
     summary: 'Tempo de subida, aquecimento, escalar por fila ou requisições em voo e quando o próprio autoscaler derruba o banco.'
+    slug: autoscaling-na-vida-real
   - title: 'Diagnóstico sob fogo: onde olhar nos primeiros 15 minutos'
     level: Staff
     summary: 'Separar saturação, contenção e dependência lenta sem sair reiniciando pod nem dobrando instância no escuro.'
