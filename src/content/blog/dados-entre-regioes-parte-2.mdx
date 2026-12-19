@@ -1,0 +1,333 @@
+---
+title: 'Dados entre regiões, parte 2: consenso geográfico e o preço da consistência'
+description: 'Nos bancos que replicam por consenso entre regiões, RPO zero exige que cada escrita espere outra região e que três regiões participem do voto. De São Paulo, isso custa uns 114 ms por commit (medições públicas; o piso físico é 77 ms), a escrita parada quando a rede entre os continentes cai e, nos bancos gerenciados da AWS e do Google, São Paulo não vota. Quando vale, quando não vale e o desenho misto que põe no consenso só o que não pode se perder (preços de dezembro de 2026).'
+date: 2026-12-19
+tags: ['System Design', 'Bancos de Dados', 'Sistemas Distribuídos', 'Arquitetura']
+series: multi-regiao-e-dr
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético, na mesma varejista online dos artigos anteriores. A [primeira parte](/blog/dados-entre-regioes-parte-1/) terminou com a revisão do runbook do pagamento quase em paz: o atraso da réplica foi medido no pior momento, a chave de escrita cerca São Paulo, os pedidos da janela ficam "em confirmação" por até 24 horas e, no fim do prazo, cada um está confirmado ou estornado. A pessoa do financeiro leu tudo e voltou à [tabela de números por capacidade](/blog/rpo-e-rto-por-capacidade/), assinada meses antes. Na linha "pagar um pedido", a coluna de RPO (quanto dado se aceita perder) diz "zero para pedido pago". A pergunta dela é justa: "o que vocês entregaram é zero com reconciliação. Quanto custa o zero de verdade?".
+
+O time de plataforma volta com três propostas. Uma pessoa sugere tornar síncrona a réplica do Postgres na Virgínia. Outra quer migrar o pedido para o Aurora DSQL "multi-região", que promete perda zero. A terceira leu sobre as tabelas globais do DynamoDB com consistência forte e acha que resolvem só o pagamento. Ninguém sabe dizer quanto cada uma acrescenta ao checkout, nem o que acontece com as vendas quando o cabo entre o Brasil e os Estados Unidos fica lento numa tarde qualquer.
+
+A tese deste artigo:
+
+**RPO zero entre regiões não é uma configuração de réplica; é uma regra de confirmação: nenhuma escrita é dada como feita antes de existir fora da região que pode cair. Essa regra tem três preços que nenhum produto elimina. Toda escrita espera pelo menos uma ida e volta até a outra região (de São Paulo, uns 114 ms até a Virgínia, contra poucos milissegundos hoje); são precisos três participantes para continuar escrevendo quando um some, porque com dois a perda de qualquer um para tudo; e, quando a rede entre as regiões falha, o lado isolado para de aceitar escritas mesmo estando saudável. Para quem está no Brasil há um quarto preço: em dezembro de 2026, nenhum banco gerenciado da AWS ou do Google que replique por consenso entre regiões deixa São Paulo votar. Por isso o consenso entre regiões vale para pouco dado (o dinheiro, o saldo, o estoque que não pode faltar, a identidade), e o desenho que funciona é misto: só o fato que não pode se perder passa pelo voto, numa escrita só, e o resto continua assíncrono, com a reconciliação da parte 1.**
+
+Este é o segundo de dois artigos sobre dados entre regiões. A troca de tráfego, as células e o ensaio com pessoas e calendário têm artigo próprio mais adiante na série; qual segunda região faz mais sentido a partir do Brasil, e o que muda quando o dado sai do país, também. Aqui o Brasil entra só como conta de latência. Como nos artigos anteriores, o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O que RPO zero exige de verdade
+
+A frase "RPO zero" parece pedir uma réplica melhor. Ela pede outra coisa: mudar o momento em que o banco diz "confirmado". Hoje, na varejista, o Postgres em São Paulo confirma o pedido quando o registro está no disco local (e, com o Multi-AZ, na cópia de outra zona da mesma região). A réplica da Virgínia recebe depois. Na [réplica de leitura do RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReadRepl.html), a cópia é sempre assíncrona, e todo o trabalho da parte 1 existe por causa disso.
+
+Para o RPO ser zero contra a perda de São Paulo, a ordem se inverte: o banco só responde "confirmado" depois que a escrita chegou a algum lugar fora de São Paulo e esse lugar avisou que a guardou. Daí saem duas consequências que nenhum desenho contorna.
+
+**A primeira é de física.** A confirmação precisa ir e voltar. Uma escrita que sobrevive à perda de São Paulo tem de existir fora de São Paulo antes do "sim", e a notícia de que existe precisa voltar. Não importa o algoritmo, o fornecedor ou o nome do recurso: o piso da latência de cada commit é a ida e volta até a cópia mais próxima fora da região.
+
+**A segunda é de aritmética.** Com duas cópias, uma em cada região, a confirmação síncrona tem um defeito sério: se a Virgínia some, São Paulo não consegue mais confirmar nada, porque a regra pede a Virgínia. O sistema fica entre parar de vender e voltar a confirmar sem a Virgínia, e a segunda escolha devolve a janela de perda exatamente no momento ruim, que é a lição da parte 1. A [Simulação comentada](/blog/simulacao-comentada/) mostra o mesmo preço num Postgres operado pelo próprio time: com a réplica síncrona obrigatória na região B, se B cai, o cadastro para até alguém retirar a exigência.
+
+A saída é a do [consenso por maioria](/blog/consistencia-por-operacao/): três participantes, e a escrita vale quando dois a guardaram. Perder qualquer um deles deixa dois, que ainda são maioria. E o terceiro não precisa ser uma cópia completa. Tanto o DynamoDB quanto o Aurora DSQL oferecem uma **testemunha**: uma região que guarda o registro das escritas (o log), criptografado, sem tabela, sem endereço para a aplicação e sem as chaves para ler o conteúdo, e que existe para desempatar e para segurar a escrita quando uma das duas cópias some. No DynamoDB, a testemunha [não paga escrita replicada, armazenamento nem transferência](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrsc.html); no DSQL, [não consome armazenamento, e a perda dela não afeta a disponibilidade](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/disaster-recovery-resiliency.html), só pode aumentar a latência das escritas até ela voltar.
+
+Esse último detalhe ensina como o voto funciona na prática, e esta leitura é minha: o commit espera a primeira confirmação que completa a maioria, não a mais lenta. Com três regiões, isso quer dizer esperar a mais próxima das outras duas. Se a testemunha estiver mais perto que a outra cópia, é ela que completa a maioria, e perdê-la deixa a escrita esperando a cópia mais distante; se estiver mais longe, como Oregon ao lado de um par Virgínia e Ohio, a perda dela provavelmente nem aparece na latência.
+
+Resumindo o que "zero" exige, antes de qualquer produto: três participantes em pelo menos três regiões, a espera de uma ida e volta até o mais próximo deles em toda escrita, e uma regra que impede o lado que ficou sozinho de confirmar. A terceira parte é a mesma cerca da parte 1, agora embutida no protocolo: quem não tem maioria não escreve, sem ninguém precisar virar chave nenhuma.
+
+## A conta da latência a partir de São Paulo
+
+### As idas e voltas que importam
+
+Os números abaixo são tempos típicos de ida e volta (o tempo de um pacote ir e a resposta voltar, em milissegundos) entre as regiões que aparecem nas propostas do time, medidos por terceiros. A âncora oficial é a mediana publicada pelo Azure para o trecho equivalente.
+
+| Trecho | Medido (CloudPing, percentil não declarado) | Piso físico | Fonte |
+|---|---|---|---|
+| São Paulo e Virgínia (`sa-east-1` e `us-east-1`) | ~114 ms | ~77 ms | [CloudPing](https://www.cloudping.co/), medição de terceiros sem método declarado; o Azure mede [118 ms](https://learn.microsoft.com/en-us/azure/networking/azure-network-latency) entre Brazil South e East US (mediana de 30 dias até 30/07/2026) |
+| São Paulo e Ohio (`us-east-2`) | ~123 ms | ~80 ms | CloudPing |
+| Virgínia e Ohio | ~13 ms | ~5 ms | CloudPing |
+| São Paulo e Oregon (`us-west-2`) | ~175 a 186 ms, conforme o sentido | ~107 ms | CloudPing |
+
+O piso físico é conta minha: a distância em linha reta (uns 7.660 km de São Paulo ao norte da Virgínia, uns 8.000 km até Columbus, em Ohio, uns 480 km entre Virgínia e Ohio), ida e volta, com a luz andando uns 200 km por milissegundo na fibra. Nos trechos longos, o medido fica de 50% a 75% acima do piso (114 contra 77, 123 contra 80, 175 a 186 contra 107), porque o cabo não vai em linha reta e cada equipamento no caminho cobra; no trecho curto, entre Virgínia e Ohio, o equipamento pesa mais (13 contra 5). É a mesma ordem de grandeza que o [artigo sobre SQL distribuído](/blog/sharding-parte-2-sql-distribuido/) usou (uns 77 ms de piso), e não melhora com dinheiro.
+
+Duas coisas saltam da tabela. A primeira: entre Virgínia e Ohio, o consenso é barato, uns 13 ms; é por isso que os exemplos de documentação dos fornecedores parecem inofensivos. A segunda: qualquer coisa que envolva São Paulo e os Estados Unidos custa perto de dez vezes isso. E esses tempos típicos escondem a cauda. Numa rota intercontinental, o p99 (a ida e volta mais lenta de cada cem) é maior que a mediana, e a [latência de cauda](/blog/latencia-de-cauda-fan-out-e-lei-de-little/) de quem espera várias respostas em sequência piora junto.
+
+### Quantas idas e voltas cada sistema cobra por commit
+
+A pergunta certa para cada produto não é "é rápido?", e sim "quem precisa responder antes do sim, e onde está a minha aplicação em relação a ele?". O que as documentações dizem, em dezembro de 2026:
+
+| Sistema | Quem precisa confirmar | Ida e volta entre regiões por commit |
+|---|---|---|
+| Postgres com réplica síncrona em outra região | A réplica exigida (ou a primeira de um conjunto, se configurado assim) | 1, até a réplica exigida mais próxima |
+| Aurora DSQL multi-região | A escrita é [confirmada de forma síncrona entre as regiões ativas](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/disaster-recovery-resiliency.html); a coordenação acontece só no commit, não a cada comando | 1 no commit; cada comando anterior é local à região do endereço usado |
+| DynamoDB global tables com consistência forte (MRSC, a sigla da AWS para consistência forte entre várias regiões) | A mudança é replicada [a pelo menos uma outra região participante](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrsc.html) antes da resposta | 1 por escrita (e por leitura forte) |
+| Spanner multi-região | Um [quórum de escrita](https://docs.cloud.google.com/spanner/docs/instance-configurations) (o número mínimo de réplicas que precisam confirmar) com uma réplica da região líder e duas das outras quatro réplicas com voto | 1, da região líder até a mais próxima com voto; mais a ida até a líder, se a aplicação não estiver nela |
+| CockroachDB com meta de sobreviver à perda de região | Maioria de cinco cópias, espalhadas 2, 2 e 1 em três regiões | [Pelo menos a ida e volta até a região mais próxima](https://docs.cockroachlabs.com/docs/stable/multiregion-survival-goals) |
+| Azure Cosmos DB com consistência forte | [Todas as regiões da conta](https://learn.microsoft.com/en-us/azure/cosmos-db/consistency-levels), no caso normal | A documentação dá o teto: duas vezes a ida e volta entre as duas regiões mais distantes, mais 10 ms, no p99 |
+| YugabyteDB síncrono em três regiões | A [maioria das cópias de cada fatia](https://docs.yugabyte.com/stable/explore/multi-region-deployments/synchronous-replication-ysql/), com o líder fixado numa região preferida | 1, do líder até a cópia mais próxima |
+
+A coluna da direita parece igual em quase todas as linhas: uma ida e volta. O que muda é **até onde** e **de onde parte**. E aqui o Brasil tem um problema próprio.
+
+### Onde São Paulo pode votar
+
+Para a ida e volta ser só uma, a aplicação precisa estar perto de quem lidera a escrita. Se a varejista atende do Brasil, a aplicação roda em São Paulo, e o ideal seria São Paulo como uma das três regiões do voto. Em dezembro de 2026, a situação é esta:
+
+- **Aurora DSQL:** existe em São Paulo [desde 11 de maio de 2026](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/release-notes.html), mas só como cluster de uma região. A [lista de regiões que aceitam cluster multi-região](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/what-is-aurora-dsql.html) tem América do Norte, Europa e Ásia-Pacífico; São Paulo não está nela.
+- **DynamoDB com MRSC:** a [lista de 15 regiões](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrsc.html) não inclui `sa-east-1`.
+- **Spanner:** São Paulo aparece [só em configuração regional](https://docs.cloud.google.com/spanner/docs/instance-configurations); nenhuma configuração multi-região ou de duas regiões a inclui, nem como réplica de leitura opcional.
+- **CockroachDB Cloud:** o plano Advanced oferece [São Paulo na AWS e no Google](https://docs.cockroachlabs.com/docs/cockroachcloud/regions); os planos Standard e Basic não têm região na América do Sul. Autogerenciado, roda onde você tiver máquina.
+- **Azure Cosmos DB:** Brazil South pode participar de uma conta com consistência forte. A documentação [bloqueia por padrão contas fortes com regiões a mais de 8.000 km](https://learn.microsoft.com/en-us/azure/cosmos-db/consistency-levels) por causa da latência; pela minha conta de distância em linha reta, São Paulo e Virgínia ficam pouco abaixo disso, e São Paulo e Texas ou Iowa, um pouco acima, o que exigiria pedido ao suporte.
+- **YugabyteDB:** autogerenciado, roda onde você tiver máquina, inclusive em São Paulo; o serviço gerenciado tem lista própria de regiões, a conferir na semana da decisão.
+
+Isso produz dois desenhos muito diferentes, com a mesma etiqueta de "multi-região com RPO zero":
+
+**Consenso longe da aplicação.** O voto acontece entre Virgínia, Ohio e Oregon (DSQL, DynamoDB) ou entre regiões americanas do Google (Spanner), e a aplicação, em São Paulo, fala com ele pela rede. O commit em si é barato (uns 13 ms entre Virgínia e Ohio), mas **cada comando** da aplicação atravessa os 114 ms. A proteção é real: perder qualquer região americana não perde nada, e perder São Paulo não perde nada porque o dado nunca esteve só lá. Mas o checkout passa a morar, para efeito de latência, na Virgínia.
+
+**Consenso com São Paulo votando.** O voto acontece entre São Paulo, Virgínia e Ohio (CockroachDB, YugabyteDB). A aplicação fala com um líder em São Paulo, as leituras são locais, e só o commit espera a ida e volta até a Virgínia, a mais próxima das outras duas. É o desenho que a física permite de melhor, e é o que exige sair do banco gerenciado padrão das duas maiores nuvens.
+
+O Cosmos DB também deixa São Paulo participar, mas não nesse desenho: no modo forte, a escrita espera todas as regiões da conta, e o quórum dinâmico (que tira do voto uma região lenta) só existe com três regiões ou mais. Com Brazil South e uma região na Virgínia, o commit paga o teto de duas idas e voltas, e a perda de qualquer uma das duas para a escrita, a regra dos dois participantes vista acima.
+
+### O checkout que faz seis escritas em sequência
+
+Para ver o que isso faz com um usuário, um exemplo hipotético de checkout da varejista: 20 comandos ao banco, dos quais 6 escrevem (o pedido, os itens, a reserva de estoque, o registro da cobrança, a mensagem da tabela de saída de eventos e a mudança de status). Hoje, com o Postgres na mesma região, isso custa poucos milissegundos de banco. As contas abaixo somam só a rede entre regiões, pelos tempos típicos da tabela, sem contar conexão, criptografia, fila nem a cauda; são piso, não estimativa, e contam o BEGIN e o COMMIT como parte dos 20 comandos.
+
+| Desenho | Como a aplicação conversa | Rede entre regiões somada ao checkout |
+|---|---|---|
+| Hoje: Postgres em SP, réplica assíncrona | Tudo local | ~0 |
+| Postgres em SP com réplica síncrona na Virgínia | Cada escrita no seu próprio commit (*autocommit*) | 6 × 114 ≈ 680 ms |
+| Idem | As 6 escritas numa transação só | ~114 ms |
+| Consenso nos EUA (DSQL em Virgínia e Ohio), aplicação em SP | 20 comandos, um por vez | 20 × 114 ≈ 2,3 s, mais ~13 ms do commit |
+| Idem | Um único comando que faz tudo dentro do banco (um procedimento chamado com `CALL`) | ~114 + 13 ≈ 127 ms |
+| Consenso com SP votando (líder em SP), uma transação | Leituras locais, commit espera a Virgínia | ~114 ms |
+| Cosmos DB forte em SP e Virgínia | 6 escritas em sequência, cada uma com o teto da documentação | até 6 × (2 × 118 + 10) ≈ 1,5 s no p99 |
+
+A tabela tem uma lição que vale mais que qualquer escolha de produto: **o formato da conversa decide mais do que o banco**. A mesma regra de RPO zero custa 2,3 segundos ou 127 ms no mesmo produto, conforme a aplicação mande um comando por vez ou entregue o trabalho inteiro num pedido só. O [artigo sobre SQL distribuído](/blog/sharding-parte-2-sql-distribuido/) chegou à mesma conclusão por outro caminho: o primeiro trabalho de uma migração dessas é enxugar a conversa, não trocar a string de conexão. O DSQL ganhou [PL/pgSQL em novembro de 2026](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/release-notes.html), e é isso que torna possível a linha do `CALL`: PL/pgSQL é a linguagem de procedimentos do Postgres, que roda vários passos dentro do banco numa chamada só.
+
+Há ainda o custo que a tabela não mostra: o retry. Bancos com controle otimista, como o DSQL, devolvem erro de serialização (o 40001) quando duas transações disputam a mesma linha, e a aplicação repete tudo. Em São Paulo falando com a Virgínia, cada repetição paga de novo todas as idas e voltas. Um checkout de 127 ms que precisa de duas tentativas numa promoção disputada vira 254 ms; o de 2,3 s vira 4,6 s.
+
+O diagrama abaixo mostra o caso que a física favorece, com São Paulo votando, e o que acontece quando a rede ou a região falham. O desenho que eu recomendo mais adiante deixa São Paulo fora do voto, mas a lógica da maioria é a mesma.
+
+<StepDiagram
+  caption="Consenso entre três regiões com o líder em São Paulo. A escrita vale quando duas das três a guardaram, então o commit espera a resposta mais rápida entre Virgínia e Ohio. Na partição, o lado sem maioria para de escrever; na perda de São Paulo, as outras duas seguem sem perder nada."
+  steps={[
+    { title: 'O commit', text: 'O checkout grava em São Paulo, onde está o líder. A escrita vai em paralelo para a Virgínia (uns 114 ms de ida e volta) e para Ohio (uns 123 ms). Entre Virgínia e Ohio, uns 13 ms.' },
+    { title: 'A maioria responde', text: 'São Paulo e a primeira que confirmar formam dois de três. O commit sai em uns 114 ms, a ida e volta até a Virgínia: esse é o piso de toda escrita, não importa o produto. Ohio confirma logo depois e não muda nada.' },
+    { title: 'A partição', text: 'A rede entre o Brasil e os Estados Unidos cai, com as três regiões vivas. São Paulo fica sozinho, sem maioria, e recusa escritas, mesmo saudável. Virgínia e Ohio são dois de três e podem continuar. É a consistência cobrando a disponibilidade.' },
+    { title: 'A perda de São Paulo', text: 'Se São Paulo some de vez, Virgínia e Ohio já têm toda escrita confirmada. Um deles assume a liderança e o commit passa a custar uns 13 ms. RPO zero no dado que está no voto, sem corte T (o último ponto que chegou à réplica, como na parte 1), sem cerca manual, sem reconciliação.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 340" role="img" aria-label="Três caixas de região. São Paulo à esquerda, como líder onde roda o checkout; Virgínia no alto à direita; Ohio embaixo à direita, como réplica ou testemunha. Setas saem de São Paulo para a Virgínia, marcada com cerca de 114 milissegundos de ida e volta, e para Ohio, cerca de 123. Uma linha tracejada liga Virgínia e Ohio, com cerca de 13 milissegundos. No estado final, uma nota diz que, sem São Paulo, Virgínia e Ohio seguem com RPO zero.">
+    <defs>
+      <marker id="dg-arrow-dados2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="30" y="190" width="200" height="74" rx="8" />
+    <text class="dg-text" x="130" y="222" text-anchor="middle">São Paulo</text>
+    <text class="dg-text dg-text--soft" x="130" y="246" text-anchor="middle">líder, checkout</text>
+    <rect class="dg-box" x="450" y="30" width="200" height="74" rx="8" />
+    <text class="dg-text" x="550" y="62" text-anchor="middle">Virgínia</text>
+    <text class="dg-text dg-text--soft" x="550" y="86" text-anchor="middle">réplica</text>
+    <rect class="dg-box" x="450" y="236" width="200" height="74" rx="8" />
+    <text class="dg-text" x="550" y="268" text-anchor="middle">Ohio</text>
+    <text class="dg-text dg-text--soft" x="550" y="292" text-anchor="middle">réplica ou testemunha</text>
+    <line class="dg-line dg-line--dashed" x1="550" y1="106" x2="550" y2="234" />
+    <text class="dg-text dg-text--soft dg-text--mono" x="562" y="160">13 ms</text>
+    <g data-from="1">
+      <line class="dg-line" x1="232" y1="200" x2="446" y2="86" marker-end="url(#dg-arrow-dados2)" />
+      <line class="dg-line" x1="232" y1="244" x2="446" y2="268" marker-end="url(#dg-arrow-dados2)" />
+      <text class="dg-text dg-text--mono" x="300" y="130" text-anchor="middle">114 ms</text>
+      <text class="dg-text dg-text--mono" x="340" y="286" text-anchor="middle">123 ms</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text" x="30" y="326">Dois de três: commit em uns 114 ms</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <line class="dg-line dg-line--thick" x1="392" y1="20" x2="392" y2="320" />
+      <text class="dg-text dg-text--soft" x="400" y="174">rede cortada</text>
+      <text class="dg-text" x="562" y="196">seguem</text>
+      <text class="dg-text" x="30" y="326">Sem maioria: recusa escrita</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--soft" x="130" y="178" text-anchor="middle">fora</text>
+      <text class="dg-text" x="30" y="326">Sem São Paulo: Virgínia e Ohio seguem, RPO zero</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O último passo é o argumento a favor do consenso, e é forte: a troca de região deixa de ser um procedimento. Não há corte T para anotar, primária antiga para cercar nem escritas órfãs para reconciliar, porque não existe escrita confirmada que só uma região tenha. Tudo o que a parte 1 ensinou a fazer à mão, o protocolo faz por construção. O resto do artigo é sobre o que isso custa.
+
+## O que se perde além dos milissegundos
+
+### A disponibilidade na partição
+
+O terceiro passo do diagrama é o teorema CAP (a sigla, em inglês, de consistência, disponibilidade e tolerância a partição de rede) na forma que importa: quando a rede se divide, um sistema escolhe entre responder ou ficar consistente, e quem escolheu consistência para de escrever do lado que não tem maioria. O PACELC, a versão de Daniel Abadi que o [artigo sobre consistência por operação](/blog/consistencia-por-operacao/) explica, acrescenta a metade que pesa todo dia: mesmo sem partição, consistência custa latência, e esse é o assunto da seção anterior.
+
+As documentações dizem isso sem rodeio. No DynamoDB com MRSC, uma réplica que não consegue falar com pelo menos uma outra região participante [só serve leituras eventualmente consistentes](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrsc.html): escrita e leitura forte falham. E, quando a região volta, as escritas nela falham com erro de servidor até ela se atualizar.
+
+Na varejista, a rede ruim já tem um custo desde a parte 1: a escrita de São Paulo depende de uma chave que mora na Virgínia, e, se a leitura dela falhar por mais que o prazo, São Paulo para de escrever. O consenso acrescenta a esse caminho o voto de cada escrita protegida, e, se a chave também passar a morar na tabela votada, a mesma dependência pesa nas duas coisas. O [artigo sobre o custo de cada nove](/blog/o-custo-de-cada-nove/) dá o raciocínio para pensar nisso: um serviço não fica mais disponível que a interseção das suas dependências críticas, e o consenso entre regiões põe a rede intercontinental no caminho de toda escrita protegida. A troca só vale se essa rede falhar menos que a região que ela protege, e não conheço número público confiável que permita fazer essa conta para o trecho Brasil e Estados Unidos.
+
+Parte da resposta é de produto: o que o checkout faz quando o voto não responde, separando a falha da rede inteira (que a cerca já decide) da falha parcial do voto. O desenho misto, mais abaixo, escreve as duas regras; o erro é descobri-las no dia.
+
+### O custo em dinheiro
+
+Aqui a resposta surpreende quem espera uma conta alta, e depende do tamanho do dado que vai ao voto.
+
+Para pouco dado, o consenso gerenciado é quase de graça. O DSQL cobra a escrita replicada [de novo em cada região par](https://aws.amazon.com/rds/aurora/dsql/pricing/) e o armazenamento em cada uma, sem cobrança de transferência para essa replicação e sem cobrar a testemunha. O DynamoDB também não cobra a testemunha. Para os pedidos da varejista (uns 200 mil por ano, a conta da parte 1), as duas faturas ficam em centavos por mês, como a seção sobre o tamanho do problema mostra.
+
+Para o banco inteiro, a conta muda de natureza, porque passa a ser máquina ligada em três regiões: disco, máquina, backup e, fora da AWS, a transferência entre regiões, multiplicados por três (ou por dois e uma testemunha). O [artigo sobre SQL distribuído](/blog/sharding-parte-2-sql-distribuido/) fez essa conta para o Spanner e mostrou a Uber pagando três a quatro vezes a configuração regional. E São Paulo custa mais caro que as regiões americanas na maioria dos itens, como a [escada de estratégias](/blog/a-escada-de-estrategias-de-recuperacao/) mostrou.
+
+### As restrições de cada produto
+
+O preço que mais aparece na migração não é latência nem fatura, é o recurso que deixa de existir. Alguns exemplos, em dezembro de 2026:
+
+- **DynamoDB com MRSC:** [sem transações](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrsc.html) (`TransactWriteItems` e `TransactGetItems`), sem expiração automática de itens (TTL), sem índice secundário local; índices globais existem, mas a leitura neles é eventual. Exatamente três regiões; não dá para acrescentar uma réplica depois, e uma tabela global no modo eventual não vira MRSC diretamente. A mesma escrita em duas regiões ao mesmo tempo pode falhar com `ReplicatedWriteConflictException`, e a aplicação repete.
+- **Aurora DSQL:** os limites do produto continuam valendo em multi-região (até 3.000 linhas por transação, transação de até 5 minutos, isolamento fixo em snapshot), mais o retry por conflito otimista em toda escrita disputada; os detalhes estão no [artigo sobre SQL distribuído](/blog/sharding-parte-2-sql-distribuido/). A topologia (dois pares e testemunha, ou três pares sem testemunha, opção [lançada em 17 de dezembro de 2026](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/release-notes.html)) é [fixa por toda a vida do cluster](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/multi-region-topologies.html).
+- **Azure Cosmos DB:** consistência forte [não combina com escrita em várias regiões](https://learn.microsoft.com/en-us/azure/cosmos-db/consistency-levels); a conta escreve numa região e confirma em todas.
+- **CockroachDB:** sobreviver à perda de região exige [pelo menos três regiões](https://docs.cockroachlabs.com/docs/stable/multiregion-survival-goals) e passa de três para cinco cópias de cada fatia. As tabelas `GLOBAL`, que leem rápido em toda região, pagam a escrita mais cara, e a documentação delas tem uma nota de diagnóstico para leituras lentas e esporádicas nelas quando a ida e volta entre nós [passa de 150 ms](https://docs.cockroachlabs.com/docs/stable/global-tables): São Paulo e Oregon passam.
+
+### O que o consenso não protege
+
+Um voto entre três regiões protege contra a perda de uma região. Não protege contra a escrita errada: um `DELETE` sem `WHERE` confirmado por maioria é apagado com RPO zero nas três. O [artigo sobre backup e replicação](/blog/backup-replicacao-e-dr-nao-sao-a-mesma-coisa/) já separou as ameaças, e o consenso entra só na coluna da perda de região.
+
+Também não protege contra a cópia mal posicionada. O caso do Google em Paris, mais abaixo, mostra um quórum que existia no papel e não existia nos prédios.
+
+## As opções de mercado, vistas de São Paulo
+
+Onde cada produto pode votar já está acima; aqui fica como cada um vota e o que ele exige, e a tabela do fim resume tudo visto de São Paulo.
+
+**Aurora DSQL.** Cada região par tem um cluster com endereço próprio, as duas apresentam [um único banco lógico](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/what-is-aurora-dsql.html), aceitam leitura e escrita ao mesmo tempo, e o commit é síncrono entre as regiões ativas. Os comandos de uma transação rodam na região do endereço usado; a coordenação entre regiões acontece só no commit, que é a aposta central do desenho, descrita por Marc Brooker num [post de dezembro de 2024](https://brooker.co.za/blog/2024/12/05/inside-dsql-writes.html) e no [artigo técnico de julho de 2026](https://arxiv.org/abs/2607.13276). A AWS promete 99,999% de disponibilidade em multi-região, contra 99,99% numa região. Desde 18 de novembro de 2026, as regiões podem ficar em [continentes diferentes](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/release-notes.html).
+
+**DynamoDB global tables com consistência forte (MRSC).** Exatamente três regiões: [três réplicas, ou duas réplicas e uma testemunha](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrsc.html). Cada mudança vai a pelo menos uma outra região antes da resposta; a leitura continua eventual por padrão e precisa pedir `ConsistentRead` para ser forte, pagando a mesma ida e volta. É a opção mais simples para um item por vez com escrita condicional ("grave só se não existir"), e a mais restrita para qualquer coisa que precise de transação.
+
+**Spanner multi-região.** Cinco réplicas com voto em três regiões: duas na região líder, duas numa segunda região de leitura e escrita, e [uma testemunha](https://docs.cloud.google.com/spanner/docs/instance-configurations); a escrita precisa de uma réplica da líder e mais duas quaisquer. A documentação diz que as regiões com voto costumam ficar a menos de mil milhas umas das outras. Exige a edição Enterprise Plus.
+
+**CockroachDB.** Com a meta de sobreviver à perda de região, cinco cópias em três regiões, e a escrita espera [pelo menos a ida e volta até a região mais próxima](https://docs.cockroachlabs.com/docs/stable/multiregion-survival-goals). É a opção gerenciada em que São Paulo vota com líder local; licença e preço do autogerenciado estão no [artigo sobre SQL distribuído](/blog/sharding-parte-2-sql-distribuido/).
+
+**Azure Cosmos DB com consistência forte.** A escrita é confirmada em todas as regiões da conta, e a [tabela de RPO da página](https://learn.microsoft.com/en-us/azure/cosmos-db/consistency-levels) dá zero para esse modo com uma região de escrita.
+
+**YugabyteDB.** Postgres compatível, fatias com consenso Raft, [três regiões com fator de replicação 3](https://docs.yugabyte.com/stable/explore/multi-region-deployments/synchronous-replication-ysql/), e líderes fixados numa região preferida para que leituras e escritas partam dela. A documentação recomenda pôr o banco perto da aplicação e avisa que toda escrita envolve comunicação entre regiões.
+
+**Postgres com réplica síncrona em outra região.** Configuração conhecida (`synchronous_standby_names`, `synchronous_commit`), mas não no RDS, cuja réplica entre regiões é assíncrona, e não resolve o problema dos dois participantes sozinha: quem decide a promoção e cerca o lado antigo é você, com um armazenamento de consenso (etcd, por exemplo) também espalhado por três regiões. A vantagem que nenhum outro tem: o `synchronous_commit` pode mudar [por transação](/blog/simulacao-comentada/), o que permite pagar a ida e volta só nas escritas que precisam dela.
+
+A tabela que resume, para quem precisa decidir a partir do Brasil:
+
+| Opção | São Paulo vota? | Commit visto de uma aplicação em SP | O que mais pesa |
+|---|---|---|---|
+| Aurora DSQL multi-região | Não | ~114 ms por comando + ~13 ms no commit | Limites por transação, retry otimista |
+| DynamoDB MRSC | Não | ~114 ms + ~13 ms por escrita forte | Sem transações, sem TTL |
+| Spanner multi-região | Não | ~114 ms ou mais por operação, até a região líder | Enterprise Plus, região líder nos EUA |
+| CockroachDB (Advanced ou autogerenciado) | Sim | ~114 ms no commit, leitura local | Máquina ligada em três regiões, licença |
+| Cosmos DB forte | Sim, mas espera todas as regiões da conta | Até ~246 ms por escrita no p99 (SP e Virgínia) | Teto de 2 idas e voltas, limite de distância |
+| YugabyteDB autogerenciado | Sim | ~114 ms no commit, leitura local | Operar três regiões |
+| Postgres com réplica síncrona | Sim | ~114 ms no commit, por transação escolhida | Promoção e cerca por sua conta |
+
+## Quando vale e quando não vale
+
+A pergunta que decide não é "qual dado é importante?". Todo dado é importante para alguém. É: **qual dado tem uma regra que não pode quebrar, e não tem outra cópia confiável fora da região?** As duas partes contam.
+
+**Dinheiro que só existe no seu banco.** Para a varejista, o dinheiro tem testemunha externa: o gateway guarda cada transação aprovada, e é por isso que a reconciliação da parte 1 funciona. Para uma fintech hipotética que mantém o saldo das contas, o saldo **é** o dado: não há gateway que o guarde, e uma janela de perda é uma transferência que aconteceu e não aconteceu ao mesmo tempo. A parte 1 deixou essa conta para cá; a resposta é que, nesse caso, o livro de lançamentos vai para o consenso, com São Paulo votando, e os 114 ms por commit entram no orçamento de latência de toda transferência.
+
+**Saldo e limite.** Qualquer regra do tipo "não pode ficar negativo" ou "não pode passar do limite" exige uma decisão única e atual. A [parte 1](/blog/dados-entre-regioes-parte-1/) mostrou que nenhuma regra de conflito automática a preserva, e que os tipos que convergem sozinhos não servem, porque decidir antes é coordenar.
+
+**Estoque escasso.** Na maior parte do catálogo, vender uma unidade a mais é um problema de atendimento: o pedido é cancelado com desculpas, ou a reposição chega. Isso é decisão de produto que muita loja já toma. No item de lançamento limitado, com mil unidades e cem mil pessoas, vender mil e cem é manchete. A reserva desse item, e só dele, tem a regra que pede o voto.
+
+**Identidade.** Duas contas com o mesmo e-mail, ou uma senha trocada que ainda vale na outra região, são o tipo de erro que vira incidente de segurança. A unicidade do cadastro e a revogação de acesso (o tema do [artigo sobre sessão e revogação](/blog/sessao-token-e-revogacao-de-acesso/)) são escritas raras e com regra forte, o perfil ideal para o voto. O resto da identidade (perfil, preferências, foto) não é.
+
+**Quando não vale: a maioria dos dados.** O catálogo se republica, o carrinho se refaz, o histórico de navegação some sem dor, a sessão se recria com um login, o índice de busca se reconstrói, a nota fiscal vem do pedido. A [tabela por capacidade](/blog/rpo-e-rto-por-capacidade/) da varejista já tinha concluído que só duas capacidades pedem RPO zero, e as duas dependem do mesmo fato: o pedido pago. Pôr o resto no consenso compra latência e restrição para proteger dado que se refaz.
+
+**E quando o fato tem outra cópia fora da região, o voto talvez sobre.** É o ponto que mais economiza e o que mais se esquece. O gateway de pagamento, o banco emissor, o órgão que autoriza a nota fiscal, o provedor de identidade: se o fato já existe fora da sua região, a pergunta deixa de ser "como não perdê-lo?" e passa a ser "quanto tempo leva para trazê-lo de volta?", que é reconciliação, não consenso.
+
+## O desenho misto: só o que não pode se perder vai para o voto
+
+Para a varejista, a conta das seções anteriores leva a um desenho que eu proporia na revisão, sem mudar o banco principal. É uma proposta minha, sem fonte que a descreva e sem ensaio: o primeiro passo seria ensaiá-la. E há uma pergunta que um leitor atento faz logo: por que não uma tabela comum na Virgínia, sem voto? Para a intenção sozinha, ela protegeria igual contra a perda de São Paulo. O voto entre três regiões se justifica pela chave de escrita da parte 1, que precisa continuar existindo se a Virgínia cair; a intenção aproveita a mesma tabela.
+
+O que a reconciliação da parte 1 não recupera, quando o disco de São Paulo não volta, é o **conteúdo** do pedido. O gateway sabe que a cliente pagou R$ 349,90; não sabe que foram dois itens, qual endereço, qual cupom (o e-mail de confirmação, que a parte 1 listou como fonte, traz parte disso, mas não é um registro que se reaplique sozinho). Por isso a promessa diz "confirmado ou estornado" ao fim de 24 horas: sem o disco antigo, o pedido da janela vira estorno. O que falta é pouca coisa, e cabe num registro só.
+
+**O registro de intenção.** Antes de chamar o gateway, o checkout grava um registro pequeno numa tabela com voto entre três regiões: a chave de idempotência que vai ao gateway (o identificador que faz o gateway ignorar uma cobrança repetida), o conteúdo do pedido (itens, endereço, valor, cupom) e a época da chave de escrita. Uma escrita, um item, condicional ("grave só se essa chave não existir"). Depois disso, tudo segue como hoje: o Postgres em São Paulo grava o pedido, os itens, o estoque e a tabela de saída de eventos, e a réplica assíncrona leva tudo à Virgínia.
+
+A peça mais simples para isso é uma tabela do DynamoDB com MRSC em Virgínia e Ohio, com testemunha em Oregon: o registro é um item só, a escrita condicional é exatamente o que o MRSC faz bem, e a falta de transações não pesa porque não há transação. O DSQL serviria igual, se o time preferir SQL. Do checkout em São Paulo, com a conexão já aberta, isso custa uma ida e volta de uns 114 ms até a Virgínia, mais a confirmação até Ohio, uma vez por compra: perto da linha de 127 ms da tabela, e só ela.
+
+**O que muda no dia ruim.** Na perda de São Paulo, a aplicação que sobe na Virgínia lê os registros de intenção cuja chave tem cobrança aprovada no gateway e não tem pedido na réplica. Cada um vira um pedido reaplicado pela aplicação, com a mesma chave de idempotência, sem depender do disco antigo, depois de conferir o estado atual da cobrança no gateway: uma cobrança cancelada ou estornada depois da compra não pode ressuscitar o pedido. A promessa ao cliente encurta: "em confirmação" deixa de durar até 24 horas e passa a durar o tempo de rodar essa rotina, minutos. O estorno no fim do prazo continua como rede de segurança, agora para o caso raro de intenção sem conteúdo legível e para as vendas feitas fora do voto.
+
+**A cerca ganha uma casa.** A parte 1 propôs uma chave de escrita guardada na Virgínia, com a época atual, que todo processo que escreve lê com prazo curto de validade (um arrendamento de alguns segundos), e deixou o custo dito: se a Virgínia cair, nenhuma região escreve até alguém decidir onde a chave passa a morar, e copiá-la de forma assíncrona para São Paulo devolveria o problema. Uma tabela com voto entre três regiões resolve os dois lados: virar a chave é uma escrita confirmada pela maioria, que nenhuma região sozinha consegue desfazer, e a chave continua existindo, e renovável, se a Virgínia cair. Um detalhe decide se isso funciona: a leitura da chave precisa ser forte (`ConsistentRead`, no DynamoDB), porque a leitura eventual pode devolver a época antiga depois da virada. E ela não acontece a cada venda: cada processo renova a chave em segundo plano, a cada poucos segundos, e o checkout consulta a cópia em memória. A leitura forte custa a mesma ida e volta de uns 114 ms, paga pela renovação, não pelo cliente.
+
+**A regra de degradação, escrita antes.** Há duas falhas diferentes, e a escolha de produto é só sobre a segunda. Se a rede entre as regiões ficar fora por mais que o prazo da chave de escrita (a partição do diagrama), São Paulo para de escrever, como a parte 1 decidiu: é a cerca fazendo o trabalho dela, e ninguém decide no dia; é tempo sem vender, trocado pela garantia de um histórico só. O mesmo vale se a tabela votada inteira sair do ar: a chave mora nela, deixa de renovar e vence em segundos, e a falha vira a primeira. A segunda é parcial: a gravação da intenção fica lenta ou devolve erro enquanto a leitura da chave continua passando. Aí o checkout tem duas saídas: recusar a venda, ou aceitar a venda sem registro de intenção, marcada como "fora do voto" no próprio pedido, que cai no regime da parte 1 (janela, reconciliação pelo gateway, estorno no prazo). Para a varejista, eu escolheria aceitar, com três limites escritos: uma espera máxima pela gravação da intenção (uns 2 segundos, para o cliente não ficar preso ao voto), um alarme na fração de vendas feitas fora do voto e um teto (alguns por cento das vendas por alguns minutos) acima do qual uma pessoa decide se continua. O registro de intenção é proteção, não invariante. Para o livro de lançamentos da fintech hipotética, a resposta é a oposta: sem voto, sem transferência.
+
+**O que esse desenho não faz.** Ele não torna o estoque consistente entre regiões nem elimina a reconciliação: só a encurta e a torna automática para o pedido pago. E introduz uma ordem que precisa ser respeitada: a intenção é gravada antes da cobrança, e a cobrança leva a mesma chave. Intenção sem cobrança é lixo inofensivo (o cliente desistiu, o cartão foi recusado) e se apaga por rotina, já que o MRSC não tem expiração automática; cobrança sem intenção só pode existir em pedido marcado como "fora do voto" no próprio Postgres, junto com o alarme, e um teste automatizado deveria procurar todo dia cobrança sem intenção e sem essa marca. O teste só vale para cobranças ainda dentro do prazo em que as intenções ficam guardadas; depois dele, a falta da intenção é a limpeza, não um defeito.
+
+**O estoque escasso, se existir.** Para o item de lançamento limitado, o mesmo princípio: a reserva da unidade vai ao voto, num contador fatiado em vários itens para não virar uma linha quente (o truque do [artigo sobre o DynamoDB](/blog/dynamodb-modelar-pelo-padrao-de-acesso/)), e o resto do catálogo continua no Postgres com a reconciliação de sempre. A latência a mais aparece só na compra desse item, e uma fila na frente da compra, que essas vendas costumam ter por outros motivos, a esconde.
+
+Para a fintech hipotética, o desenho misto tem outra fronteira: o livro de lançamentos (débito, crédito, saldo, limite) vai inteiro para um banco com São Paulo votando (CockroachDB ou YugabyteDB; o Cosmos DB só com três regiões ou mais, pelo quórum dinâmico), e o extrato bonito, as categorias de gasto, as notificações e o perfil do cliente ficam no banco de sempre, alimentados pelos eventos do livro. A latência de 114 ms por commit fica concentrada onde a regra está.
+
+## Casos públicos
+
+Casos públicos de consenso entre regiões com fonte primária são raros, e não conheço relato público brasileiro de consenso entre regiões com fonte primária. Os três abaixo ensinam partes diferentes do problema.
+
+**Uber, plataforma de corridas e entregas no Spanner (setembro de 2021, marco anterior aos guias atuais).** O caso foi contado por dentro no [artigo sobre SQL distribuído](/blog/sharding-parte-2-sql-distribuido/); aqui interessa só o ângulo geográfico. O [post da Uber](https://www.uber.com/en-US/blog/building-ubers-fulfillment-platform/) diz que a plataforma usa a configuração multi-região para ter a maior disponibilidade e proteção contra falhas regionais, e registra os dois preços deste artigo: a configuração multi-região cobra latência extra nas escritas e custa três a quatro vezes a regional. O detalhe que mais se aplica ao Brasil é outro: as requisições saem dos datacenters da Uber, fora do Google, e o texto observa que cada operação de uma transação soma latência de rede e que a região líder pode não ser a mais próxima de todos os datacenters dela. É o desenho "consenso longe da aplicação" desta página, e a resposta da Uber foi a mesma da tabela do checkout: um cliente próprio que junta operações para cortar idas e voltas. O post não traz acompanhamento posterior com números. **O que isso pede de um time enxuto:** se o voto acontece longe da aplicação, o formato da conversa é o projeto; se o time não pode reescrever o acesso a dados, o voto precisa ser em poucas escritas.
+
+**Azure DevOps, setembro de 2018 (marco histórico).** A [parte 1](/blog/dados-entre-regioes-parte-1/) contou a decisão de não trocar de região durante mais de 21 horas fora do ar. O que interessa aqui é a alternativa que o relato descartou: replicar de forma síncrona entre duas regiões americanas acrescentaria [uns 70 ms de ida e volta a cada escrita](https://devblogs.microsoft.com/devopsservice/postmortem-vsts-4-september-2018/). O time preferiu esperar a região voltar a perder dados ou a pagar esse custo em todas as escritas. Entre regiões do mesmo país, o número já pesava; entre São Paulo e Virgínia, as medições públicas de hoje passam de 110 ms.
+
+**Google Cloud, Paris, abril de 2023: o quórum que estava no lugar errado.** Na falha de `europe-west9`, o relatório final do Google, de 23 de junho de 2023, explica por que o Spanner regional caiu junto com o prédio: as réplicas [não estavam distribuídas corretamente pelos três prédios](https://status.cloud.google.com/incidents/dS9ps52MUnxQfyDGPfkY) da região, deveria haver uma em cada, e por um erro de configuração o Spanner regional deixou de ter quórum, afetando o IAM e os planos de controle da região. O caso é dentro de uma região, mas a lição vale para qualquer voto: **três participantes só protegem se forem três domínios de falha de verdade**, e isso é uma propriedade da implantação, não do algoritmo. A remediação descrita foi uma auditoria região por região das alocações. Para quem monta o voto com testemunha, a pergunta equivalente é se a testemunha e uma das réplicas compartilham alguma coisa (a mesma região de plano de controle, a mesma conta, a mesma chave de criptografia) que caia junto.
+
+## Quando usar e quando evitar
+
+- **Consenso entre três regiões para um fato pequeno** (o registro de intenção, a reserva do item escasso, a chave de escrita): quando o fato não tem cópia confiável fora da região e a regra dele não aceita janela. Evite quando a aplicação vai conversar com o voto comando a comando, sem poder agrupar.
+- **Consenso entre três regiões para o banco inteiro:** quando o dado principal é o próprio dinheiro (saldo, livro de lançamentos) e o contrato ou o regulador exigem perda zero. Evite como resposta genérica a "precisamos de recuperação de desastre": a réplica assíncrona com as três partes da parte 1 resolve por bem menos.
+- **Réplica síncrona em duas regiões sem terceiro participante:** quase nunca. Ela transforma a perda de qualquer uma das duas numa parada de escrita, ou numa volta silenciosa ao assíncrono.
+- **Consenso nos Estados Unidos com aplicação em São Paulo:** para poucas escritas por operação, de preferência uma. Evite para o checkout inteiro.
+- **Consenso com São Paulo votando:** quando a latência de cada commit precisa ficar no piso e o time aceita operar ou pagar fora do gerenciado padrão das duas maiores nuvens.
+
+## Como falha em produção
+
+- **A conversa que atravessa o oceano**: aplicação em São Paulo, voto nos Estados Unidos e um comando (ou um *autocommit*) por vez, que transforma 114 ms em segundos.
+- **O retry que multiplica a distância**, numa linha disputada com controle otimista.
+- **O lado isolado que para de vender**, sem regra de degradação escrita, numa tarde em que nenhuma região caiu.
+- **Duas regiões e nenhuma terceira**, com a réplica síncrona que trava tudo quando a outra some, ou a configuração que volta sozinha para o assíncrono e apaga a promessa.
+- **A testemunha que não é independente**, colocada onde cai junto com uma das réplicas, como os prédios de Paris.
+- **O consenso tratado como backup**: o comando errado, confirmado por maioria, apagado com RPO zero nas três regiões.
+- **O registro de intenção fora de ordem**: a cobrança gravada antes da intenção, ou com outra chave, deixando pedidos que nenhuma das duas fontes reconstrói.
+
+## Do tamanho do seu problema
+
+Preços sob demanda, sem impostos, de dezembro de 2026 (páginas de preço do DSQL, do DynamoDB e do CockroachDB lidas em 19/12/2026), com as premissas ao lado. O objetivo é ordem de grandeza.
+
+**O mais simples: nenhum voto, com o que a parte 1 montou.** A réplica assíncrona, o corte T, a chave de escrita, a reconciliação pelo gateway e o estado "em confirmação" por até 24 horas. Uns US$ 360 por mês de réplica (o número da [escada](/blog/a-escada-de-estrategias-de-recuperacao/)) e semanas de trabalho, uma vez. É o que eu recomendaria para a maioria dos produtos, e para a varejista enquanto o estorno da janela for aceitável para o financeiro.
+
+**O degrau seguinte: o registro de intenção com voto.** Premissas: uns 17 mil pedidos por mês (200 mil por ano), duas escritas por pedido (a intenção, no caminho do checkout, e a marca de concluída, gravada fora do caminho do cliente só depois que o pedido aparece na réplica da Virgínia, ou depois de um tempo maior que o pior atraso medido mais uma margem, para a rotina de limpeza não apagar uma intenção que ainda é a única cópia do conteúdo), registros de até 1 KB. No DynamoDB com MRSC, escrita sob demanda a [US$ 0,625 por milhão](https://aws.amazon.com/dynamodb/pricing/on-demand/), cobrada de novo na segunda réplica, e testemunha sem cobrança: uns 68 mil unidades de escrita por mês, menos de US$ 0,10, com armazenamento desprezível. No DSQL, a escrita de uma linha consome perto de 0,06 DPU (a unidade em que o DSQL cobra o trabalho) (a conta do [artigo sobre SQL distribuído](/blog/sharding-parte-2-sql-distribuido/)), cobrada duas vezes em multi-região, a [US$ 8 por milhão de DPU](https://aws.amazon.com/rds/aurora/dsql/pricing/): uns 4 mil DPU, que cabem na franquia mensal de 100 mil. Em dinheiro, o degrau custa centavos. O preço real é outro: uns 114 a 130 ms em cada checkout, uma dependência nova com regra de degradação escrita e testada, a ordem intenção-cobrança garantida no código, e uma rotina de reaplicação ensaiada.
+
+**O de escala: o livro de lançamentos inteiro com São Paulo votando.** Para a fintech hipotética, num CockroachDB gerenciado: o preço de lista da edição Mission Critical é de [US$ 0,162 por vCPU-hora](https://www.cockroachlabs.com/pricing/) na Virgínia, e a página avisa que a América do Sul custa mais (a página de preços não usa o nome Advanced, que é o plano com São Paulo; confira se o plano contratado tem essa tarifa). Um cluster de três regiões com três nós de 4 vCPU em cada (hipótese de um mínimo razoável, não regra do fornecedor) são 36 vCPU, uns US$ 4.260 por mês só de computação, antes de armazenamento, da diferença de preço de São Paulo e da transferência, cobrada à parte. Autogerenciado com YugabyteDB, a fatura é de máquina e disco nas três regiões, e o custo maior passa a ser a gente que opera. Em qualquer caso, a ordem de grandeza é a de milhares de dólares por mês e de um time que entende de consenso, contra os centavos do degrau anterior.
+
+**Os sinais de troca, com número:**
+
+- **Do nenhum voto para o registro de intenção:** no último ensaio, a fração de pedidos da janela que terminou em estorno (e não em confirmação) passou do que o financeiro aceita, ou o disco de São Paulo não estava disponível para a reconciliação dentro do prazo prometido.
+- **Do registro de intenção para o banco inteiro em consenso:** o dado principal deixou de ter testemunha externa (você passou a guardar saldo, crédito ou limite), ou um contrato ou regulador passou a exigir perda zero para todas as escritas de uma capacidade.
+- **De consenso nos Estados Unidos para São Paulo votando:** a latência de escrita medida no p99 da rota crítica passou do orçamento, mesmo com a conversa enxugada a um comando por operação.
+- **De volta para menos:** a cerca parou São Paulo por partição de rede, ou por queda da tabela votada, mais vezes por trimestre do que a região caiu em anos; ou as falhas parciais do voto põem fora dele uma fração de vendas que já não é exceção. O voto está custando mais disponibilidade do que protege.
+
+## Como decidir (visão staff)
+
+O sênior sabe que o consenso precisa de maioria. O staff pergunta quanto da aplicação passa por ela, e se precisava passar.
+
+A primeira pergunta que eu faria numa revisão que propõe "multi-região com RPO zero" é: **"qual fato, exatamente, não pode ter janela, e ele já existe fora da nossa região?"**. A resposta quase sempre encolhe o escopo de "o banco" para "o pedido pago" e, às vezes, para "o conteúdo do pedido pago, porque o pagamento o gateway já tem". Escopo pequeno é o que torna o voto barato.
+
+A segunda é **"quantas idas e voltas entre regiões o caminho crítico faz hoje, e quantas fará?"**. Peça a conta com o desenho da conversa (comandos por transação, transações por requisição, onde a aplicação roda em relação ao líder) e com a mediana e o p99 da rota real, medidos, não copiados de um site. Se ninguém sabe quantos comandos o checkout manda ao banco, a migração vai descobrir em produção.
+
+A terceira é **"o que a aplicação faz quando o voto não responde?"**, com dono de produto na sala. Separe a rede inteira ou a tabela votada inteira fora, que a cerca já decide (a chave vence e São Paulo para), da falha parcial, com a gravação da intenção lenta ou com erro e a chave ainda válida, em que recusar e aceitar fora do voto, com teto, são escolhas legítimas; não ter escolha é o modo de falha mais caro, porque transforma uma tarde de rede ruim em queda.
+
+A quarta é **"onde estão os três participantes, e o que eles compartilham?"**: região, conta, chave de criptografia, plano de controle, fornecedor. O caso de Paris é o lembrete de que quórum é propriedade da implantação.
+
+E a quinta, para quem está no Brasil: **"São Paulo vota ou só pergunta?"**. Se a resposta for "só pergunta", o desenho precisa de poucas escritas por operação; se for "vota", o desenho sai do gerenciado padrão da AWS e do Google, e o custo de operação entra na conta.
+
+Voltando à reunião do começo. A réplica síncrona saiu da mesa: no RDS, ela não existe entre regiões, e com duas regiões ela troca perda por parada. A migração do pedido inteiro para o DSQL nos Estados Unidos também: 20 comandos por checkout a 114 ms cada não passam em nenhuma revisão de produto. A terceira proposta sobreviveu, menor do que entrou: uma tabela com voto entre Virgínia, Ohio e Oregon, com um registro de intenção por compra e a chave de escrita da parte 1, a centavos por mês e uns 120 ms por checkout. A pessoa do financeiro fez a pergunta que faltava: "e se a rede cair?". O time respondeu com duas regras escritas. Se a rede entre as regiões, ou a tabela votada inteira, cair por mais que o prazo da chave, São Paulo para de vender, como a parte 1 já tinha decidido. Se só a gravação da intenção falhar, com a chave válida, a venda é aceita fora do voto, com espera máxima de 2 segundos, alarme e um teto de poucos por cento das vendas por alguns minutos, e reconciliada como antes. E marcou a data do ensaio que vai provar, pela primeira vez, a rotina de reaplicação. A linha da tabela de RPO do pagamento mudou pela última vez: "zero para o conteúdo do pedido pago com registro de intenção; para vendas feitas fora do voto, a janela e a reconciliação da parte 1". Não é o zero absoluto que a diretoria pediu no primeiro artigo da série. É um zero com escopo, preço e exceção escritos, que é o único tipo que alguém consegue cumprir.
+
+## Para aprofundar
+
+- AWS, [Resiliência no Aurora DSQL](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/disaster-recovery-resiliency.html), [regiões com cluster multi-região](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/what-is-aurora-dsql.html) e [notas de versão](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/release-notes.html) (documentação viva; a lista de regiões mudou três vezes em 2026).
+- AWS, [tabelas globais do DynamoDB com consistência forte](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrsc.html) (documentação viva): a testemunha, a lista de regiões, as restrições e o comportamento quando uma réplica fica isolada.
+- Marc Brooker e coautores, [Aurora DSQL: Scalable, Multi-Region OLTP](https://arxiv.org/abs/2607.13276) (julho de 2026), e o post [DSQL Vignette: Transactions and Durability](https://brooker.co.za/blog/2024/12/05/inside-dsql-writes.html) (dezembro de 2024): por que coordenar só no commit.
+- Google Cloud, [configurações de instância do Spanner](https://docs.cloud.google.com/spanner/docs/instance-configurations): réplicas com voto, testemunha e o quórum de escrita, configuração por configuração.
+- Cockroach Labs, [metas de sobrevivência](https://docs.cockroachlabs.com/docs/stable/multiregion-survival-goals) e [tabelas globais](https://docs.cockroachlabs.com/docs/stable/global-tables) (versão 26.4).
+- Microsoft, [níveis de consistência do Cosmos DB](https://learn.microsoft.com/en-us/azure/cosmos-db/consistency-levels) (a fórmula de latência da escrita forte e a tabela de RPO por modo) e [latência entre regiões do Azure](https://learn.microsoft.com/en-us/azure/networking/azure-network-latency) (medianas oficiais, com método).
+- Relatos: [Uber, 2021](https://www.uber.com/en-US/blog/building-ubers-fulfillment-platform/) (o preço da configuração multi-região) e, como marcos, [Azure DevOps, 2018](https://devblogs.microsoft.com/devopsservice/postmortem-vsts-4-september-2018/) (o síncrono descartado) e [Google Cloud Paris, 2023](https://status.cloud.google.com/incidents/dS9ps52MUnxQfyDGPfkY) (o quórum mal posicionado).
+- Neste site: [Consistência por operação](/blog/consistencia-por-operacao/) (CAP, PACELC, Raft e quórum na intuição), [Sharding, parte 2: o SQL distribuído](/blog/sharding-parte-2-sql-distribuido/) (os mesmos bancos como produto, com retry, chave e fatura), [Simulação comentada](/blog/simulacao-comentada/) (o `synchronous_commit` por transação) e, na série, [Dados entre regiões, parte 1](/blog/dados-entre-regioes-parte-1/), [O custo de cada nove](/blog/o-custo-de-cada-nove/) e [RPO e RTO por capacidade](/blog/rpo-e-rto-por-capacidade/).

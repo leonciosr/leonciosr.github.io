@@ -35,6 +35,7 @@ items:
   - title: 'Dados entre regiões, parte 2: consenso geográfico e o preço da consistência'
     level: Staff
     summary: Quando RPO zero vale os milissegundos em toda escrita, e o que isso custa no Brasil.
+    slug: dados-entre-regioes-parte-2
   - title: 'Failover de tráfego: DNS, health check e as armadilhas'
     level: S+
     summary: Quanto tempo o último cliente leva para seguir e se a região de destino aguenta quando ele chega.
