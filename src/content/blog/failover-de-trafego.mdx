@@ -1,0 +1,349 @@
+---
+title: 'Failover de tráfego: DNS, health check e as armadilhas'
+description: 'Virar o DNS leva um minuto; o tráfego leva bem mais para seguir, e chega todo junto numa região dimensionada para um terço dele. A cauda de quem não segue, a onda de quem chega, o health check que mede a coisa errada e o preço de cada lugar para virar a chave (preços de dezembro de 2026).'
+date: 2026-12-19
+tags: ['System Design', 'Arquitetura', 'Sistemas Distribuídos', 'Performance']
+series: multi-regiao-e-dr
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético, na mesma varejista online dos artigos anteriores. O pagamento tem reserva morna na Virgínia (duas das seis máquinas ligadas, uns US$ 645 por mês), RTO de 30 minutos (o tempo máximo que ele pode ficar fora) e um runbook revisado: o [artigo sobre o plano de controle](/blog/plano-de-controle-que-cai-junto/) deixou um interruptor por métrica na Virgínia para trocar o tráfego sem editar registro de DNS, e o [artigo sobre dados entre regiões](/blog/dados-entre-regioes-parte-1/) deixou a cerca (o bloqueio de escrita no banco antigo) e o corte T (o ponto até onde a réplica tinha recebido as escritas) anotado antes de promover a réplica.
+
+Falta o que a [escada](/blog/a-escada-de-estrategias-de-recuperacao/) prometeu e nunca mediu: os 30 minutos. O time marca um ensaio de troca planejada numa madrugada de domingo, com janela de manutenção avisada. Às 2h começa a sequência: cerca, promoção da réplica, interruptor. O DNS público passa a responder a Virgínia em menos de dois minutos, o painel do balanceador da Virgínia sobe, e às 2h09 alguém escreve no canal do incidente: "pagamento na Virgínia, nove minutos". O painel do balanceador de São Paulo, que ninguém estava olhando, conta outra história.
+
+Às 2h20, 9% das requisições de pagamento ainda chegam a São Paulo, e cada uma bate na cerca e vira erro. Às 3h, 2%. O que sobra tem nome: o aplicativo do celular, que mantém conexões abertas por até uma hora; um job de conciliação em Java que resolveu o endereço do serviço na partida e nunca mais perguntou; e o aviso de entrega da transportadora, configurado anos atrás com o endereço do balanceador de São Paulo. Na Virgínia, as duas máquinas passam a madrugada a 35% de CPU com o tráfego das 2h, que é uma fração pequena do pico. E toda pessoa que mudou de região precisou entrar de novo e achou o carrinho vazio, porque a sessão e o carrinho moravam num Redis em São Paulo.
+
+Pelo painel do servidor, o pagamento voltou em nove minutos. Pelo do cliente, às 2h20 ele ainda falhava para quase um em cada dez.
+
+A tese deste artigo:
+
+**Trocar o tráfego de região não é um evento, é uma migração de clientes com duas pontas. A cauda é quem demora a seguir: caches de DNS, conexões abertas, pools, sessões e integrações com endereço fixo. A frente é quem chega de uma vez: reconexões, retentativas e a fila acumulada, numa região dimensionada para uma fração da carga. O TTL, que domina a conversa, é a parte menor e mais fácil da cauda. Por isso a troca se desenha com uma porta de entrada limitada na região de destino (e uma rampa, só para o que lê), decidida por gente a partir de um sinal que mede o que o cliente sente, e se dá por terminada quando o tráfego da região antiga chega perto de zero, não quando o DNS muda.**
+
+O mecanismo da virada (interruptor no plano de dados, recuperação acelerada do Route 53, credenciais de emergência) já está no [artigo sobre o plano de controle](/blog/plano-de-controle-que-cai-junto/), e não repito. Três temas encostam aqui e têm artigo próprio mais adiante na série: limitar quantos clientes sentem a falha com células, o ensaio de recuperação com pessoas e calendário, e o catálogo dos grandes incidentes públicos. A convenção do site continua: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O problema: o DNS mudou, e o tráfego não
+
+A troca de tráfego costuma ser desenhada como um interruptor: um registro aponta para São Paulo, depois aponta para a Virgínia. O desenho está certo para quem pergunta ao DNS nesse instante. O problema é que quase ninguém pergunta nesse instante.
+
+Um cliente só chega à Virgínia depois de três coisas: o resolvedor que ele usa (o servidor de DNS do provedor de internet, da operadora móvel ou da rede da empresa) descartar a resposta antiga; o próprio cliente descartar o endereço que guardou; e a conexão que ele já tinha aberta fechar. Cada uma dessas três tem um relógio próprio, e nenhum deles é o seu.
+
+A própria AWS escreve isso na documentação do ARC, o serviço de recuperação dela: a troca por DNS faz com que [todas as conexões novas sejam direcionadas para longe](https://docs.aws.amazon.com/r53recovery/latest/dg/route53-arc-best-practices.regional.html) do local com problema, mas clientes com conexões já abertas podem continuar mandando requisições para lá até reconectar. A frase está numa lista de boas práticas, entre outras; na minha leitura, ela é o centro do assunto.
+
+E há a outra ponta. Quando os clientes finalmente seguem, eles chegam a uma região que, no degrau morno, tem um terço das máquinas. O SRE Book, do Google (de 2016, ainda a referência), descreve a versão mais simples disso, com dois clusters: o A atende 1.000 requisições por segundo e, se o B cai, passa a receber [1.200 por segundo](https://sre.google/sre-book/addressing-cascading-failures/); os servidores de A não aguentam, esgotam recursos, e a vazão útil cai bem abaixo das 1.000 que A atendia antes. Vinte por cento a mais bastaram. A reserva morna da varejista, no pico da Black Friday, receberia 200% a mais.
+
+## A cauda: o relógio de cada coisa que guarda o endereço
+
+Vale percorrer os relógios em ordem, do mais curto ao mais longo, porque a intuição costuma pôr o TTL no topo da lista.
+
+### O TTL e o resolvedor
+
+O TTL (*time to live*, o tempo de vida de um registro de DNS) diz ao resolvedor por quanto tempo ele pode reaproveitar uma resposta. Para registros que participam de troca de região, a AWS sugere [60 ou 120 segundos como escolha comum](https://docs.aws.amazon.com/r53recovery/latest/dg/route53-arc-best-practices.regional.html), e lembra o preço: TTL menor é mais consulta e um pouco mais de latência em troca de mudança percebida mais cedo.
+
+TTL baixo é necessário e não basta, porque o TTL é um pedido, não uma ordem. Um estudo apresentado na conferência PAM de 2023 (Bhowmick, Ashiq, Deccio e Chung, de Virginia Tech e BYU) mediu resolvedores por meio de um serviço de proxies e encontrou que [8,74% de 8.524 resolvedores estendiam o TTL arbitrariamente](https://ttl-violation-study.github.io). É uma minoria, mas é uma minoria que segura clientes reais na região antiga por mais tempo do que o registro mandou, e você não escolhe o resolvedor do seu cliente.
+
+O caso público mais recente de cauda de DNS é da própria AWS. No evento de outubro de 2025 em `us-east-1`, depois que o registro do endpoint regional do DynamoDB foi corrigido, [às 2h25 (horário do Pacífico) toda a informação de DNS estava restaurada](https://aws.amazon.com/message/101925/), e os clientes voltaram a resolver o endereço e a conectar conforme os registros guardados em cache expiravam, até as 2h40. Quinze minutos de cauda depois de o DNS estar certo, num endpoint consultado por máquinas, não por celulares, e mantido pela empresa que opera o DNS.
+
+### O cliente que guarda o endereço sozinho
+
+Depois do resolvedor, o próprio programa. A máquina virtual Java guarda as resoluções de nome por conta própria, e a documentação do kit de desenvolvimento da AWS para Java avisa que, [em algumas configurações, a JVM nunca renova esse cache](https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/jvm-ttl-dns.html) até ser reiniciada; a recomendação da AWS é fixar o tempo em 5 segundos. A documentação da Oracle confirma o padrão: a propriedade `networkaddress.cache.ttl` vale [−1, guardar para sempre, se houver um gerenciador de segurança instalado, e depende da implementação se não houver](https://docs.oracle.com/en/java/javase/21/core/java-networking.html). Para um job de conciliação que roda há meses, "depende da implementação" não é uma resposta que eu aceitaria no runbook: a propriedade se fixa numa linha. Se o job continuar preso mesmo assim, o endereço está sendo guardado em outro lugar (um pool de conexões, a biblioteca HTTP), e é isso que o ensaio precisa achar.
+
+Navegadores, sistemas operacionais e bibliotecas HTTP têm caches próprios, cada um com a sua regra. A lição prática não é decorar cada uma; é medir, no ensaio, quem continua chegando à região antiga e por quê.
+
+### A conexão que já está aberta
+
+Este é o relógio que costuma ser o maior, e o que menos aparece na conversa sobre TTL. Uma conexão HTTP com *keep-alive* (reaproveitada para várias requisições), uma conexão HTTP/2 que multiplexa tudo o que o aplicativo faz, um WebSocket (canal aberto para mensagens nos dois sentidos) ou uma conexão gRPC (chamadas entre serviços sobre HTTP/2) não perguntam nada ao DNS enquanto estão abertas. Elas seguem para onde foram abertas.
+
+O balanceador de aplicação da AWS (o ALB), por padrão, mantém a conexão do cliente por [3.600 segundos, uma hora](https://docs.aws.amazon.com/r53recovery/latest/dg/route53-arc-best-practices.regional.html), e a AWS sugere baixar esse valor para algo alinhado ao seu tempo de recuperação, por exemplo 300 segundos, aceitando reconexões um pouco mais frequentes no dia a dia. Dois detalhes da [documentação do balanceador](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-load-balancer-attributes.html#http-client-keep-alive-duration) importam: o relógio começa quando a conexão abre e não é zerado por atividade, então o valor configurado é o teto real dessa cauda; e mudar o valor só vale para conexões novas, as abertas mantêm o valor antigo. Quem baixa o keep-alive no dia do incidente não encurta a cauda daquele dia: a mudança precisa ser feita bem antes. No ensaio da varejista, o aplicativo do celular era exatamente isso: uma conexão HTTP/2 por aparelho, aberta enquanto o aplicativo estava em uso, com o padrão de uma hora no balanceador. O TTL de 60 segundos era irrelevante para quem já estava comprando.
+
+Dentro da empresa, o mesmo vale para os pools de conexão. Um pool de banco como o HikariCP mantém cada conexão por até [30 minutos no padrão (`maxLifetime`)](https://github.com/brettwooldridge/HikariCP), e só a aposenta quando ela volta ao pool; quando o endereço do banco muda com a promoção, é esse o relógio. Um serviço que fala com outro por um pool HTTP com conexões persistentes segue falando com o endereço antigo até a conexão morrer. O [artigo sobre pools e keep-alive](/blog/pools-keep-alive-e-esgotamento-silencioso/) trata da calibragem no dia a dia; o ponto aqui é que o tempo de vida máximo da conexão, que lá é higiene, aqui é parte do RTO.
+
+### A integração com endereço fixo
+
+O último relógio não tem fim. O aviso de entrega da transportadora aponta para o nome do balanceador de São Paulo, não para o domínio da empresa; um cliente corporativo liberou, no firewall dele, o IP público do balanceador de São Paulo; outro fixou esse IP no arquivo de hosts de um servidor. Nenhum desses segue o DNS, e nenhum aparece em painel de DNS: só aparecem como tráfego residual na região antiga. O caso inverso, o parceiro que só aceita chamadas vindas do IP de saída do NAT (a porta de saída da rede privada) de São Paulo, é o da [escada](/blog/a-escada-de-estrategias-de-recuperacao/): aparece como silêncio na região nova, e o remédio é cadastrar antes os IPs de saída da Virgínia.
+
+### O orçamento do relógio
+
+Juntando os relógios, dá para escrever o tempo até o último cliente como um orçamento. A tabela usa os números do ensaio hipotético da varejista e o que cada linha passa a valer depois das correções descritas adiante.
+
+| Etapa | O que determina | No ensaio (hipotético) | Depois das correções |
+|---|---|---|---|
+| Detectar | Alarme, plantão acionado; um health check (verificação de saúde) do Route 53 sozinho leva 3 × 30 s no padrão | Não se aplica (troca planejada) | 5 a 10 minutos, com sinal pelo lado do cliente |
+| Decidir | Quem tem autoridade, com que critério | Não se aplica | 5 minutos, com critério escrito |
+| Cercar, promover, virar | Runbook do artigo de dados; interruptor no plano de dados | Uns 7 minutos | Igual, ensaiado |
+| Resolvedores | TTL de 60 s, mais os que o estendem | 2 a 3 minutos para a maioria | Igual: esse relógio não é seu |
+| Conexões abertas | Keep-alive do balanceador (1 hora no padrão) | 9% falhando após 20 minutos | 5 minutos, configurados bem antes do dia |
+| Clientes internos | Cache de DNS da JVM, tempo de vida do pool | Job de conciliação preso até reiniciar | Cache de 5 s e pool com vida máxima curta |
+| Integrações fixas | Endereço de entrada gravado em outro sistema | Nunca | Domínio da empresa, ou IP de entrada estático que não muda com a região |
+
+Uma troca que cabe nos 30 minutos assinados precisa que detectar, decidir e virar caibam em uns 20, e que a cauda caiba nos dez restantes. Com o keep-alive padrão, a cauda sozinha estoura o orçamento.
+
+## Região morta, região doente
+
+Há duas formas de uma região ficar ruim, e elas invertem o problema.
+
+**Na região morta**, a rede sumiu, as máquinas sumiram, as conexões caem todas juntas. A cauda encolhe para a do DNS: cada cliente com conexão quebrada tenta de novo e resolve o nome; quem recebe a resposta nova vai para a Virgínia, quem recebe a antiga do cache falha até ela expirar. O problema vira a frente: todos chegam ao mesmo tempo, e os que não conseguem tentam de novo.
+
+**Na região doente**, as coisas respondem, só que mal: metade das requisições demora, um serviço dependente falha, uma zona perde pacotes. É a [falha cinzenta](https://slack.engineering/slacks-migration-to-a-cellular-architecture/), que o Slack descreve como a situação em que componentes diferentes têm visões diferentes da disponibilidade do sistema. Aqui as conexões não caem, os health checks rasos passam, e a cauda é o problema inteiro: os clientes ficam presos numa região que funciona o bastante para não os soltar.
+
+Na minha leitura, a segunda forma é a mais traiçoeira, e os casos desta série (o Slack, o evento de outubro de 2025) mostram que ela não é rara. Uma região raramente some de uma vez; ela se degrada, e a decisão de trocar é tomada no meio da degradação. O desenho precisa das duas respostas: limitar a entrada na região de destino para a frente, e empurrar ativamente os clientes para fora da região doente para a cauda.
+
+Empurrar ativamente é possível enquanto a região antiga ainda executa alguma coisa. Um servidor HTTP/2 pode mandar o quadro [`GOAWAY`](https://www.rfc-editor.org/rfc/rfc9113#section-6.8), que avisa o cliente para abrir uma conexão nova para as próximas requisições; um servidor HTTP/1.1 pode responder com `Connection: close`. Um "modo despejo" (proposta deste artigo, sem caso público citado), ligado por uma configuração que a região antiga lê, faria cada instância fechar as conexões aos poucos depois de virar o DNS. Ele só alcança o cliente se quem termina a conexão do cliente for a própria aplicação (um balanceador de rede que só repassa pacotes, um proxy próprio). Atrás de um ALB, que termina a conexão do cliente e só manda o `GOAWAY` ou o `Connection: close` quando o [keep-alive dele vence](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-load-balancer-attributes.html#http-client-keep-alive-duration), a documentação não diz que o fechamento feito na instância chegue ao aparelho: teste no ensaio antes de contar com isso. Ali, a alavanca é o keep-alive do balanceador. É o mesmo gesto do Slack ao drenar uma zona: o Envoy, o proxy que eles usam, [continua atendendo as requisições em andamento e manda as novas para outra zona](https://slack.engineering/slacks-migration-to-a-cellular-architecture/). Com uma diferença que importa: o Slack controla o proxy dos dois lados; a varejista controla só o seu servidor, e o cliente é um celular que ela não comanda.
+
+Há uma alternativa a empurrar: encaminhar. Enquanto dura a cauda, a região antiga, se ainda executa alguma coisa, repassa as requisições que recebe para a região nova, como um proxy. O erro da cerca vira lentidão (uns 115 ms a mais por ida e volta entre as regiões), e o cliente preso nem percebe a troca. É desenho deste artigo, sem caso público citado, com duas condições: o proxy na região antiga precisa de pouco para funcionar (nada do banco cercado), e precisa ser ensaiado como qualquer outro caminho de recuperação.
+
+O passo a passo abaixo mostra as duas pontas no exemplo da varejista.
+
+<StepDiagram
+  caption="As duas pontas da troca de tráfego no exemplo hipotético da varejista: a cauda de clientes presos à região antiga quando ela está doente, e a frente que chega de uma vez quando ela morre."
+  steps={[
+    { title: 'Dia normal', text: 'Os clientes resolvem o nome uma vez e mantêm conexões abertas com São Paulo. A Virgínia tem duas das seis máquinas do pagamento, ligadas e atendendo só tráfego sintético.' },
+    { title: 'Virada com São Paulo doente', text: 'O DNS passa a responder a Virgínia, e só quem pergunta de novo segue. Conexões abertas, caches de JVM e integrações com endereço fixo continuam em São Paulo: com a cerca ligada, cada uma dessas requisições vira erro. É a cauda.' },
+    { title: 'Virada com São Paulo morta', text: 'As conexões caem todas juntas. Cada cliente reconecta, resolve o nome e vai para a Virgínia ao mesmo tempo, com retentativas. Duas máquinas recebem a carga de seis. É a frente.' },
+    { title: 'O desenho que trata as duas', text: 'Keep-alive curto, ajustado semanas antes, encurta a cauda; um limite de entrada na Virgínia aceita o que duas máquinas aguentam, recusa o resto rápido e dá prioridade ao pagamento; a CDN (o cache na borda, perto do usuário) segura a navegação; a escala chega depois.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 360" role="img" aria-label="À esquerda, uma caixa de clientes; no alto, ao centro, uma caixa de DNS ligada aos clientes por uma linha tracejada; à direita, duas caixas de região: São Paulo, com seis máquinas, em cima, e Virgínia, com duas de seis máquinas, embaixo. No primeiro passo, uma linha grossa liga os clientes a São Paulo. No segundo, uma linha fina continua até São Paulo com o rótulo conexões e caches, e uma linha grossa leva os clientes novos à Virgínia. No terceiro, São Paulo aparece riscada e uma linha grossa leva todos à Virgínia ao mesmo tempo, com retentativas; a Virgínia recebe a carga de seis em duas máquinas. No quarto, a linha para a Virgínia passa por um limite de entrada, e o texto resume: keep-alive curto mudado semanas antes, limite de entrada com prioridade ao pagamento, CDN segurando a navegação e escala depois.">
+    <defs>
+      <marker id="dg-arrow-failover" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="10" y="110" width="140" height="70" rx="6" />
+    <text class="dg-text" x="80" y="150" text-anchor="middle">clientes</text>
+    <rect class="dg-box" x="270" y="20" width="120" height="50" rx="6" />
+    <text class="dg-text" x="330" y="50" text-anchor="middle">DNS</text>
+    <path class="dg-line dg-line--dashed" d="M150 125 L270 55" />
+    <rect class="dg-box" x="520" y="30" width="150" height="90" rx="6" />
+    <text class="dg-text" x="595" y="65" text-anchor="middle">São Paulo</text>
+    <text class="dg-text dg-text--soft" x="595" y="92" text-anchor="middle">6 máquinas</text>
+    <rect class="dg-box" x="520" y="180" width="150" height="90" rx="6" />
+    <text class="dg-text" x="595" y="215" text-anchor="middle">Virgínia</text>
+    <text class="dg-text dg-text--soft" x="595" y="242" text-anchor="middle">2 de 6 máquinas</text>
+    <g data-from="1" data-to="1">
+      <path class="dg-line dg-line--thick" d="M150 140 L518 78" marker-end="url(#dg-arrow-failover)" />
+      <text class="dg-text dg-text--mono" x="10" y="310">cada cliente resolveu o nome uma vez e mantém a conexão aberta</text>
+      <text class="dg-text dg-text--mono" x="10" y="335">a Virgínia atende só tráfego sintético</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <path class="dg-line" d="M150 140 L518 78" marker-end="url(#dg-arrow-failover)" />
+      <text class="dg-text dg-text--soft" x="325" y="88" text-anchor="middle">conexões e caches</text>
+      <path class="dg-line dg-line--thick" d="M150 155 L518 225" marker-end="url(#dg-arrow-failover)" />
+      <text class="dg-text dg-text--soft" x="335" y="226" text-anchor="middle">clientes novos</text>
+      <text class="dg-text dg-text--mono" x="10" y="310">só quem pergunta de novo ao DNS segue para a Virgínia</text>
+      <text class="dg-text dg-text--mono" x="10" y="335">o resto fica em São Paulo e, com a cerca, vira erro: a cauda</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--thick" d="M530 40 L660 110" />
+      <path class="dg-line dg-line--thick" d="M660 40 L530 110" />
+      <path class="dg-line dg-line--thick" d="M150 155 L518 225" marker-end="url(#dg-arrow-failover)" />
+      <text class="dg-text dg-text--soft" x="335" y="226" text-anchor="middle">todos, com retentativas</text>
+      <text class="dg-text dg-text--mono" x="10" y="310">as conexões caem juntas e todos chegam ao mesmo tempo</text>
+      <text class="dg-text dg-text--mono" x="10" y="335">duas máquinas recebem a carga de seis: a frente</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M150 155 L438 210" />
+      <rect class="dg-box dg-box--solid" x="440" y="196" width="60" height="36" rx="4" />
+      <text class="dg-text dg-text--on" x="470" y="219" text-anchor="middle">limite</text>
+      <path class="dg-line" d="M500 218 L518 222" marker-end="url(#dg-arrow-failover)" />
+      <text class="dg-text dg-text--mono" x="10" y="285">cauda: keep-alive de 5 minutos, mudado semanas antes</text>
+      <text class="dg-text dg-text--mono" x="10" y="310">frente: limite de entrada, recusa rápida, pagamento primeiro</text>
+      <text class="dg-text dg-text--mono" x="10" y="335">navegação servida pela CDN; a escala chega depois</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## O health check: o que ele mede e quem ele deixa decidir
+
+Antes da troca vem a pergunta de quando trocar, e é aí que o health check (a verificação de saúde que um balanceador ou o DNS faz periodicamente num endereço) entra, quase sempre mal posicionado.
+
+### Raso, local e profundo
+
+O texto de referência ainda é o de David Yanacek na Amazon Builders' Library, de 2019. Ele separa três profundidades. A verificação de **vida** testa se o processo está lá e aceita conexão. A **local** testa se a aplicação provavelmente consegue funcionar, olhando recursos que ela não divide com as outras instâncias (disco, memória, threads). A de **dependência** testa a capacidade de falar com os sistemas vizinhos, e é a perigosa: uma dependência compartilhada que falha [faz todas as instâncias falharem a verificação ao mesmo tempo](https://builder.aws.com/content/3Ev53O39izHCtWLzp4XU6t8PC1O/implementing-health-checks), por um motivo que muitas vezes nem é crítico.
+
+A recomendação dele é dividir o trabalho: o balanceador, que age rápido e sem pensar, usa as verificações de vida e local; [sistemas externos de monitoramento fazem as verificações de dependência](https://builder.aws.com/content/3Ev53O39izHCtWLzp4XU6t8PC1O/implementing-health-checks) e a detecção de anomalia, e quem age a partir delas age com mais cuidado.
+
+Leve isso para a troca de região e aparece o dilema. A verificação que decide trocar de região precisa ser profunda: o que importa é se o pagamento paga, não se o processo responde. Mas uma verificação profunda ligada direto à troca automática herda o problema da dependência compartilhada. Se as duas regiões dependem do mesmo gateway de pagamento e ele cai, as duas falham a verificação ao mesmo tempo.
+
+### O que acontece quando tudo falha
+
+Há um detalhe que inverte a intuição. Quando todos os registros de uma política de failover ou de peso estão marcados como não saudáveis, o Route 53 entra num [modo de último recurso e passa a considerar todos saudáveis](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-problems.html), para não deixar o domínio sem resposta por causa de uma verificação mal configurada. O Global Accelerator faz o mesmo: sem nenhum destino saudável, [manda as requisições para todos](https://docs.aws.amazon.com/global-accelerator/latest/dg/about-endpoint-groups-health-check-options.html). O Yanacek chama esse comportamento de [falhar aberto](https://builder.aws.com/content/3Ev53O39izHCtWLzp4XU6t8PC1O/implementing-health-checks).
+
+Na varejista, imagine a verificação profunda, que chama o gateway, ligada aos registros de failover. Se o gateway cai de vez, as duas regiões ficam não saudáveis, o Route 53 passa a considerar as duas saudáveis e, pela lógica do último recurso, a política de failover volta a responder a principal: por sorte, nada muda. O estrago vem no meio do caminho. O gateway oscila, a verificação de São Paulo falha num minuto em que a da Virgínia passa, e o DNS manda os clientes para uma região cujo banco ninguém promoveu; no minuto seguinte, manda de volta. Numa política por peso, com as duas regiões atendendo, o último recurso espalha o tráfego pelas duas, inclusive pela que caiu. Em nenhum desses casos alguém decidiu trocar de região. Falhar aberto é a escolha certa para o DNS; o erro está em ligar uma verificação de dependência à troca automática.
+
+### O raso demais
+
+O erro oposto é a verificação que passa quando não deveria. Três exemplos documentados:
+
+- O health check HTTP do Route 53 considera saudável quem [conecta em até 4 segundos e responde 2xx ou 3xx em até 2](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-determining-health-of-endpoints.html). A página inicial servida de cache responde 200 enquanto o pagamento devolve erro. A busca por texto ajuda, desde que o texto esteja nos [primeiros 5.120 bytes](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-determining-health-of-endpoints.html) da resposta; e as verificações HTTPS [não validam o certificado](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-determining-health-of-endpoints.html), então um certificado vencido não reprova ninguém.
+- O Global Accelerator considera um balanceador de aplicação saudável [se cada grupo de destinos tiver ao menos um destino saudável](https://docs.aws.amazon.com/global-accelerator/latest/dg/about-endpoint-groups-health-check-options.html). Uma região com uma máquina viva de seis está saudável para ele, e recebe o tráfego de seis.
+- O Route 53 considera saudável um endereço se [mais de 18% dos verificadores](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-determining-health-of-endpoints.html), espalhados pelo mundo, disserem que ele está saudável. O número existe para que uma partição da internet não derrube um endereço saudável. O efeito colateral, na minha leitura: uma região que responde bem para alguns lugares do mundo e mal para o Brasil continua saudável.
+
+Na minha leitura, nenhum desses é defeito: são escolhas conservadoras de quem faz infraestrutura para milhões de clientes, e todas apontam na mesma direção: o health check do provedor responde "está de pé?", e a pergunta da troca de região é "o cliente consegue pagar?".
+
+### A oscilação: outubro de 2025
+
+O caso mais didático de verificação automática fazendo estrago é recente. No mesmo evento de outubro de 2025, o subsistema de health check do balanceador de rede da AWS (o NLB) passou a colocar em serviço máquinas novas [antes de a configuração de rede delas ter se propagado](https://aws.amazon.com/message/101925/), e as verificações falhavam mesmo com o nó e os destinos saudáveis. O resultado foi a oscilação (em inglês, *flapping*): as verificações [alternavam entre falha e sucesso](https://aws.amazon.com/message/101925/), nós e destinos saíam do DNS e voltavam na verificação seguinte, e a troca automática de zona por DNS tirava capacidade de serviço; quando o que sobrava não bastava, as aplicações viam erros de conexão. Os clientes sentiram isso [das 5h30 às 14h09](https://aws.amazon.com/message/101925/) (horário do Pacífico).
+
+Duas decisões do relatório merecem ser lidas devagar. Às 9h36, os engenheiros [desligaram a troca automática por health check](https://aws.amazon.com/message/101925/) do NLB, e a religaram às 14h09, pouco depois de o EC2 se recuperar. E a correção anunciada não é uma verificação melhor: é um [controle de velocidade que limita quanta capacidade um único NLB pode remover](https://aws.amazon.com/message/101925/) quando as verificações falham. Para o NLB, a medida anunciada é o teto, não um sinal melhor (a origem do atraso, na propagação de rede do EC2, tem medidas à parte): na minha leitura, a AWS aceitou que o sinal pode errar de novo e limitou o estrago.
+
+### Quem decide, então
+
+A recomendação que sai disso, na minha leitura, tem três camadas.
+
+**Dentro da região, automático e raso.** O balanceador tira a máquina que não responde, a zona que não responde. É rápido, barato de errar e tem teto (o balanceador falha aberto).
+
+**Entre regiões, gente com botão.** A decisão de trocar de região tem custo alto e às vezes irreversível (a réplica promovida não volta a ser réplica sozinha, como o [artigo de dados](/blog/dados-entre-regioes-parte-1/) mostrou), e o whitepaper de recuperação de desastre da AWS manda usar a troca automática por verificação de saúde [com cautela](https://docs.aws.amazon.com/whitepapers/latest/disaster-recovery-workloads-on-aws/disaster-recovery-options-in-the-cloud.html). O sinal que leva à decisão é profundo e vem de fora: uma transação sintética que percorre o pagamento de ponta a ponta, a partir de fora da AWS, mais a taxa de erro medida no cliente. Quem decide tem critério escrito ("pagamento sintético falhando há 5 minutos em mais de 50% das tentativas, com a Virgínia passando no mesmo teste") e o botão do [plano de dados](/blog/plano-de-controle-que-cai-junto/).
+
+**Automático entre regiões só com três condições:** o caminho é só de leitura ou sem estado (nada para promover, nada para reconciliar), voltar é tão barato quanto ir, e existe um teto, como o da AWS, para quanto tráfego uma decisão automática pode mover. Para a navegação do catálogo servida de cache, faz sentido. Para o pagamento, não.
+
+E a volta (*failback*) nunca é automática. Uma troca automática de ida, combinada com uma volta automática, é a receita da oscilação entre regiões: São Paulo melhora por cinco minutos, o tráfego volta, a carga a derruba de novo, o tráfego vai, e cada ida e volta derruba as conexões de todo mundo. A volta tem [plano próprio](https://learn.microsoft.com/en-us/azure/well-architected/reliability/disaster-recovery), como o Azure recomenda, e começa só depois da reconciliação.
+
+## A frente: quando todos chegam à região de destino
+
+Agora a outra ponta. No degrau morno da varejista, a Virgínia tem duas das seis máquinas; as seis foram dimensionadas para o pico da Black Friday. Suponha, no exemplo, que num dia comum o pico pede três. Às 2h de domingo, duas dão conta com folga (o ensaio mostrou 35% de CPU com uma fração do pico). Às 15h de uma terça-feira, duas máquinas recebem a carga de três: 150%. Na Black Friday, a de seis: 300%. O exemplo do SRE Book quebrou com 120%.
+
+### Por que a onda é maior que a carga normal
+
+A carga que chega no minuto seguinte a uma troca não é a carga normal transferida. É pior, por três motivos.
+
+**Retentativas.** Cada cliente que falhou em São Paulo tenta de novo, e cada camada que tenta de novo multiplica. O SRE Book descreve o efeito: retentativas mantêm um servidor sobrecarregado [mesmo depois que a taxa original de pedidos cai](https://sre.google/sre-book/addressing-cascading-failures/), e o servidor pode cair com a soma. O [artigo sobre retentativas](/blog/falhas-retry-dlq-e-backpressure/) faz a conta da multiplicação; numa troca de região, ela acontece em todos os clientes ao mesmo tempo.
+
+**Demanda represada.** As pessoas que não conseguiram pagar nos 15 minutos de detecção e decisão não desistiram todas. Uma parte volta assim que o aplicativo responde, somada a quem chega normalmente.
+
+**Frio.** A região de destino tem cache vazio, conexões de banco por abrir e código ainda não otimizado pelo compilador em tempo de execução. O SRE Book lembra que um cluster recém-ligado pode ter o cache vazio e, se a capacidade depende do cache, [o cache frio pode causar a queda](https://sre.google/sre-book/addressing-cascading-failures/); a recomendação é aumentar a carga devagar para o cache esquentar.
+
+O caso público mais claro de frente numa troca de verdade é da Cloudflare. Em novembro de 2023, quando o maior dos três datacenters do plano de controle da Cloudflare em Oregon perdeu energia, a empresa decidiu [às 13h40 UTC trocar para os sites de recuperação na Europa](https://blog.cloudflare.com/post-mortem-on-cloudflare-control-plane-and-analytics-outage/), e às 13h43 os primeiros serviços estavam de pé lá. O que se trocou foram o plano de controle e a análise de dados; o tráfego da rede, segundo o relato, não foi afetado. Quando subiram, [as chamadas de API que vinham falhando sobrecarregaram os serviços](https://blog.cloudflare.com/post-mortem-on-cloudflare-control-plane-and-analytics-outage/), o efeito manada (*thundering herd*, a manada que estoura de uma vez), e o time precisou impor limites de requisição para controlar o volume; os serviços que foram trocados só ficaram estáveis às 17h57. Era um plano de recuperação que existia, e a frente foi uma das causas das horas até a estabilidade: o relato também aponta dependências escondidas do datacenter que caiu e procedimentos de alguns produtos que nunca tinham sido ensaiados por completo. O mesmo incidente aparece no [artigo sobre o custo de cada nove](/blog/o-custo-de-cada-nove/) por outro ângulo.
+
+### O que a região de destino precisa ter
+
+As defesas, em ordem de custo.
+
+**Um limite de entrada que recusa rápido.** A região de destino precisa saber dizer não. Um teto de requisições em andamento por instância, com recusa imediata (503 com `Retry-After`, o cabeçalho que diz ao cliente quando tentar de novo) do que passa do teto, faz duas máquinas atenderem o que duas máquinas atendem, em vez de todas as requisições esperarem até o tempo limite e ninguém ser atendido. É o descarte de carga (*load shedding*) do [artigo sobre concorrência e contrapressão](/blog/concorrencia-sem-teto-e-backpressure/), e é a primeira coisa que eu poria na Virgínia, antes de qualquer máquina a mais: custa código, não fatura.
+
+**Prioridade no que é recusado.** Se só um terço passa, que seja o terço certo: confirmar um pagamento antes de listar recomendações. É o modo degradado que a [escada](/blog/a-escada-de-estrategias-de-recuperacao/) já tinha escrito para o pagamento ("aceitar o pedido com frete de tabela"), agora aplicado à entrada: as rotas do pagamento têm teto próprio, separado do resto.
+
+**A CDN segurando o que é leitura.** A navegação do catálogo, servida de cache por uma CDN (a rede de distribuição de conteúdo, que guarda respostas perto do usuário), nem chega à Virgínia enquanto o cache estiver quente. Para a varejista, isso tira da frente a maior parte das requisições, que são de quem olha produto, e deixa para as duas máquinas o que só elas fazem.
+
+**Clientes que se espalham sozinhos.** O aplicativo é seu: retentativa com espera crescente e sorteio (*jitter*, para que os clientes não tentem todos no mesmo segundo) e respeito ao `Retry-After`. Isso não chega a quem está com versão antiga do aplicativo, então vale começar cedo.
+
+**A escala como reforço, não como plano.** O escalonamento automático vai pedir as quatro máquinas que faltam, e elas chegam em minutos, se a API de lançamento responder, se houver capacidade e se a cota da região permitir: as três apostas que a [escada](/blog/a-escada-de-estrategias-de-recuperacao/) descreveu, com a leitura de outubro de 2025 (os erros de capacidade insuficiente vieram do sistema interno do EC2 que acompanha os servidores físicos, não de falta de estoque). O [artigo sobre autoscaling](/blog/autoscaling-na-vida-real/) mede o atraso do laço num dia normal; no dia da troca, ele é o tempo em que o limite de entrada segura a porta.
+
+E uma rampa, só onde der. Quando a região antiga está doente, mas responde, não há por que mandar tudo de uma vez: a [granularidade de 1%](https://slack.engineering/slacks-migration-to-a-cellular-architecture/) que o Slack usa para devolver tráfego a uma zona vale também para ir. A ressalva é de mecanismo: mudar pesos no Route 53 ou o percentual de tráfego do Global Accelerator é plano de controle, e o interruptor de plano de dados é liga e desliga. Para o que só lê (catálogo, busca), a região antiga doente que ainda responde serve de válvula, e aí a rampa por pesos faz sentido, porque numa região doente o plano de controle do DNS costuma estar de pé. Para o pagamento não há válvula: depois da cerca, o que chega a São Paulo vira erro (ou é encaminhado, se houver o proxy descrito acima), e a regulagem é só o limite de entrada da Virgínia, que admite o que aguenta e recusa o resto com `Retry-After` enquanto as máquinas sobem.
+
+## Sessão, afinidade e o cliente que muda de região no meio da compra
+
+O carrinho vazio do ensaio não é detalhe. É a parte da troca que o cliente vê.
+
+A sessão (quem é a pessoa, o que ela tem no carrinho, em que etapa do pagamento está) mora em algum lugar. Se mora na memória da máquina, com afinidade de sessão no balanceador (os *sticky sessions*, que mandam a mesma pessoa sempre à mesma máquina), ela não sobrevive nem à perda de uma máquina, quanto mais de uma região. Se mora num Redis em São Paulo, como na varejista, ela some com a região. Nos dois casos, a troca derruba o login de todo mundo, e o pico de logins na região de destino é parte da frente: autenticação costuma ser cara e depende de um provedor de identidade que talvez nem esteja preparado para a onda.
+
+Há três saídas, com custos diferentes:
+
+- **A sessão no cliente.** Um token assinado (ou cifrado) que carrega o necessário. A troca de região não perde nada, desde que a chave que confere a assinatura exista nas duas regiões, que é a lista de segredos da [escada](/blog/a-escada-de-estrategias-de-recuperacao/). O preço é a revogação, que o [artigo sobre sessão e token](/blog/sessao-token-e-revogacao-de-acesso/) trata com o cuidado que merece.
+- **A sessão replicada.** O armazenamento da sessão replicado para a Virgínia, com o atraso da réplica como janela de perda (a mesma conta do RPO, só que para a sessão).
+- **Aceitar a perda, de propósito.** Para muitos produtos, pedir login de novo no dia em que uma região cai é aceitável, desde que o carrinho não suma. Separar os dois (sessão descartável, carrinho persistido no banco que já é replicado) costuma ser o meio-termo barato. Foi a escolha da varejista.
+
+E há o caso que dói: a pessoa que apertou "pagar" em São Paulo, não viu a resposta, e aperta de novo na Virgínia. Se a chave de idempotência do pagamento (o identificador que faz o mesmo pedido, repetido, ser processado uma vez só) foi gerada pelo aplicativo e viaja com o pedido, a Virgínia reconhece a repetição, desde que a primeira tentativa tenha chegado à réplica; se não chegou, entra na reconciliação do [artigo de dados](/blog/dados-entre-regioes-parte-1/). Se a chave foi gerada no servidor de São Paulo, a pessoa paga duas vezes. O [artigo sobre idempotência](/blog/idempotencia-e-deduplicacao/) explica por que a chave nasce no cliente.
+
+## A troca parcial: mover um pedaço e pagar o continente em cada chamada
+
+A [escada](/blog/a-escada-de-estrategias-de-recuperacao/) defendeu degrau por capacidade, e o Azure recomenda desenhar para a [troca parcial de componentes](https://learn.microsoft.com/en-us/azure/well-architected/reliability/disaster-recovery). A armadilha aparece quando a troca é de tráfego. Imagine São Paulo com problema só no Postgres do pedido: o time promove a réplica e troca só o pagamento. Agora o pagamento na Virgínia chama estoque e cupons, que ficaram em São Paulo, e o catálogo em São Paulo, que lia o mesmo banco (a escada supôs isso), passa a ler na Virgínia. Cada ida e volta atravessa o continente, [perto de 115 ms](https://www.economize.cloud/resources/aws/latency/sa-east-1-vs-us-east-1/) em medições de terceiros; cinco delas em sequência num pagamento são uns 600 ms a mais, e a ponta de São Paulo para a Virgínia paga transferência a [US$ 0,138 por GB](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSDataTransfer/current/sa-east-1/index.csv).
+
+A regra, na minha leitura: **a unidade da troca é a capacidade com as suas dependências síncronas, ou com um modo degradado que dispensa as que ficaram**, como o "frete de tabela" da varejista, que tira a calculadora de frete do caminho. Sem essa lista, a troca parcial vira troca total com latência de continente. Agrupar capacidades em unidades independentes é tema de um artigo próprio, mais adiante na série.
+
+## DNS, anycast ou CDN: onde virar a chave
+
+O DNS não é o único lugar para virar a chave. Há pelo menos quatro, e cada um troca uma das pontas por outra.
+
+**DNS com failover, a troca automática de resposta (Route 53).** O mais barato e o mais comum. A cauda é a deste artigo inteiro: resolvedores, caches e conexões. A virada pode ser de plano de dados (interruptor por métrica ou ARC, no [artigo sobre o plano de controle](/blog/plano-de-controle-que-cai-junto/)). A detecção automática, se usada, leva por padrão três verificações de 30 segundos, ou de 10 segundos com a verificação rápida, que é cobrada à parte.
+
+**Anycast com IP fixo (Global Accelerator).** O cliente fala com dois IPs fixos, anunciados de muitos pontos da borda da AWS ao mesmo tempo (anycast), e a AWS decide para qual região mandar. Não há cache de DNS para expirar: assim que conclui que um destino não está saudável, o serviço [começa a mandar as conexões novas para outro destino na hora](https://docs.aws.amazon.com/global-accelerator/latest/dg/introduction-how-it-works.html). Mas a conexão aberta continua presa: o Global Accelerator [continua mandando o tráfego das conexões estabelecidas para o mesmo destino até o tempo de ociosidade](https://docs.aws.amazon.com/global-accelerator/latest/dg/introduction-how-it-works.html), de 340 segundos para TCP, mesmo que o destino tenha sido marcado como não saudável ou removido: uma conexão que continua trocando dados nunca fica ociosa, então segue presa ao destino antigo até alguém a fechar; só a conexão parada cai em 340 segundos. Ele encurta a cauda do DNS, não a das conexões. Tem um ganho que pouca gente nota: IP fixo resolve o cliente que liberou, no firewall dele, o IP de entrada do serviço, porque o IP não muda quando a região muda (o IP de saída, o do NAT, continua sendo outro problema). E tem o health check raso de um destino saudável por grupo, visto acima, e o plano de controle em Oregon.
+
+**CDN com origem de reserva (CloudFront).** A troca acontece por requisição: num grupo de origens, o CloudFront tenta a principal e, se ela falha com um código configurado ou não conecta, [manda aquela requisição para a secundária](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/high_availability_origin_failover.html). Não há cauda de DNS nem de conexão do cliente, porque o cliente fala com a borda. Duas letras miúdas decidem o uso. Só vale para [`GET`, `HEAD` e `OPTIONS`](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/high_availability_origin_failover.html): o `POST` do pagamento não troca. E o padrão é tentar a principal por até [30 segundos (três tentativas de 10) antes de trocar](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/high_availability_origin_failover.html), em cada requisição, porque o CloudFront sempre começa pela principal; baixar o tempo de conexão e o número de tentativas é ajuste obrigatório. É a ferramenta certa para o catálogo, as imagens e a página do produto, não para o pagamento.
+
+**O cliente que conhece as duas regiões.** O aplicativo tem os dois endereços e troca sozinho quando um falha. Não depende de DNS nem de serviço global, e é a resposta mais rápida possível. É também o [fallback que quase nunca roda](/blog/estabilidade-estatica/), espalhado em milhões de aparelhos com versões que você não controla, e com uma regra de troca que, errada, manda metade dos clientes para a região que não foi promovida. Eu só o usaria com a decisão vinda do servidor (o aplicativo consulta qual região está ativa, num endereço que não depende de nenhuma das duas) e nunca com a decisão tomada por cada aparelho.
+
+| Onde vira | Cauda que sobra | Frente | Limite principal | Custo (dezembro de 2026) |
+|---|---|---|---|---|
+| DNS com failover | Resolvedores, caches, conexões | Toda de uma vez se a região morre | Cauda longa; detecção automática rasa | US$ 0,50 por verificação por mês, mais US$ 1 por recurso opcional |
+| Anycast (Global Accelerator) | Conexões abertas; as ativas não expiram sozinhas | Toda de uma vez | Health check de um destino por grupo; controle em Oregon | US$ 0,025 por hora (uns US$ 18 por mês) mais tarifa por GB |
+| CDN com origem de reserva | Nenhuma no cliente | Só o que não está em cache | Só leitura (`GET`, `HEAD`, `OPTIONS`); 30 s por requisição no padrão | O da CDN que você já tem |
+| Cliente com duas regiões | Versões antigas do aplicativo | Controlada pelo cliente | Fallback raro em aparelhos que você não controla | Código e teste |
+
+Preços de 19 de dezembro de 2026 nas páginas do [Route 53](https://aws.amazon.com/route53/pricing/) e do [Global Accelerator](https://aws.amazon.com/global-accelerator/pricing/). As consultas de DNS a registros de failover são cobradas como consultas padrão, US$ 0,40 por milhão. A tarifa por GB do Global Accelerator é cobrada além da transferência normal, na direção dominante do tráfego, e varia com a origem e o destino.
+
+Na minha leitura, a combinação que serve à maioria é a mais chata: DNS com virada de plano de dados para a API, CDN com origem de reserva para a leitura, e o trabalho pesado feito nas conexões e na região de destino. O anycast entra quando a cauda do DNS ou o IP de entrada fixo pesam de verdade.
+
+## Quando usar e quando evitar
+
+**Faça sempre**, mesmo numa região só, o que a seção do tamanho do problema chama de mais simples: quase tudo ajuda também na troca de zona.
+
+**Use a troca automática** dentro da região, e entre regiões só para caminhos sem estado ou só de leitura, com teto de quanto tráfego uma decisão pode mover.
+
+**Use a decisão humana com botão de plano de dados** para o que promove banco, cobra dinheiro ou é difícil de desfazer, com o critério escrito e o sinal medido de fora.
+
+**Evite** health check de dependência compartilhada ligado à troca automática; volta automática; troca parcial sem a lista de dependências síncronas; e qualquer plano em que a região de destino receba, de uma vez, mais do que as máquinas ligadas atendem, sem um limite que recuse o excesso.
+
+## Como falha em produção
+
+Os casos grandes estão acima. Os pequenos aparecem no ensaio, e eu os usaria como perguntas de revisão:
+
+- **O painel que mede o lado errado.** A troca é dada por concluída quando o tráfego na região nova sobe. O número que fecha a troca é o tráfego residual na região antiga, que ninguém olha porque, na cabeça de todos, ela já saiu.
+- **A verificação nova que nasce saudável.** O Route 53 considera [saudável uma verificação nova até ter dados](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-determining-health-of-endpoints.html). Criada no dia, ela parece pronta antes de medir qualquer coisa. Mais um motivo para criar antes.
+- **O nome que ninguém consulta.** O registro de failover tem 60 segundos, mas o nome que o aplicativo usa é um `CNAME` (um apelido de DNS que aponta para outro nome) antigo, de uma migração passada, que aponta direto para o balanceador de São Paulo, com um dia de TTL. A troca acontece num nome pelo qual nenhum cliente passa.
+- **A integração que aponta para o balanceador.** Avisos que um parceiro manda por conta própria a um endereço seu (os *webhooks*), filas de terceiros, servidores de clientes corporativos. Aparecem no tráfego residual, ou no silêncio da região nova.
+- **A região de destino sem limite.** Duas máquinas aceitam tudo, todas as requisições esperam, ninguém é atendido, o health check do balanceador começa a falhar por lentidão, e o balanceador tira as duas máquinas. A região de destino cai por ter sido escolhida.
+
+## Como verificar
+
+O ensaio completo, com pessoas, calendário e a região desligada de propósito, é tema do artigo sobre ensaio de recuperação. Antes dele, há medições baratas que mostram as duas pontas.
+
+**A curva da cauda.** Numa troca planejada de uma capacidade de baixo risco, ou de uma fração do tráfego, meça a fração de requisições que ainda chegam à região antiga minuto a minuto, por tipo de cliente (navegador, aplicativo, parceiro, serviço interno). A curva diz qual relógio domina. Quem não estiver em zero depois do keep-alive tem nome e endereço no log de acesso.
+
+**A frente, em teste de carga.** Na região de destino, com as máquinas que o degrau deixa ligadas, aplique de uma vez a carga do pico que o RTO promete cobrir, com as retentativas do cliente ligadas, e veja se o limite de entrada segura e se a fração atendida é a prioritária. O [artigo sobre teste de carga](/blog/teste-de-carga-que-preve-alguma-coisa/) trata de fazer esse teste prever alguma coisa.
+
+**O sinal de decisão, em paralelo.** Antes de qualquer troca automática, rode o sinal profundo (o pagamento sintético de fora) ao lado do health check atual por algumas semanas e compare: quantas vezes cada um teria trocado, e quantas dessas trocas estariam certas.
+
+## Do tamanho do seu problema
+
+Preços sob demanda, sem impostos, de 19 de dezembro de 2026, nas páginas do [Route 53](https://aws.amazon.com/route53/pricing/) e do [Global Accelerator](https://aws.amazon.com/global-accelerator/pricing/). Câmbio redondo da série, R$ 5,50.
+
+**O mais simples, para qualquer tamanho: as conexões e a porta.** TTL de 60 segundos; keep-alive do balanceador em 300 segundos, mudado bem antes do dia; `networkaddress.cache.ttl` em poucos segundos nos serviços Java; vida máxima curta nos pools; limite de entrada com prioridade nas rotas que importam; sessão descartável e carrinho persistido; retentativa com espera crescente e sorteio no aplicativo. Custo de fatura: zero. Custo real: algumas semanas de um time e reconexões um pouco mais frequentes no dia a dia. Entrega: a cauda cabe em minutos e a região de destino não cai por ter sido escolhida. Não entrega: o sinal de decisão.
+
+**O intermediário: verificação que mede o cliente, e a CDN na leitura.** Uma verificação do Route 53 para cada região, com HTTPS, busca por texto numa rota de saúde que confere as dependências do pagamento sem cobrar nada e intervalo rápido (os verificadores não se coordenam e somam [várias requisições por segundo](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-determining-health-of-endpoints.html), então a rota precisa ser leve): US$ 0,50 mais três recursos opcionais a US$ 1, US$ 3,50 por verificação por mês, US$ 7 pelas duas, que alimentam o alarme e o painel de quem decide, não a troca automática. Um pagamento sintético de fora da AWS, no fornecedor de monitoramento que você já usa. E origem de reserva na CDN para o catálogo, com tempo de conexão e tentativas reduzidos. Entrega: decisão com sinal certo e navegação que nem percebe a troca. A virada em si continua sendo a do [artigo sobre o plano de controle](/blog/plano-de-controle-que-cai-junto/), por métrica, a US$ 0,50 por mês.
+
+**O de escala: anycast e capacidade quente.** O Global Accelerator custa US$ 0,025 por hora por acelerador, uns US$ 18 por mês (uns R$ 100), mais a tarifa por GB, e se paga quando a cauda de DNS pesa (clientes em redes com resolvedores ruins, dispositivos que você não atualiza) ou quando clientes exigem IP de entrada fixo. A capacidade quente na região de destino (o degrau de cima na [escada](/blog/a-escada-de-estrategias-de-recuperacao/), uns US$ 1.120 por mês para o pagamento, contra os US$ 645 do morno) é o que resolve a frente de verdade; o limite de entrada só decide quem fica de fora.
+
+**Os sinais de troca, com número:**
+
+- **Para encurtar a cauda:** a curva medida no ensaio passa de um terço do RTO assinado. Na varejista, com 30 minutos, a cauda precisa caber em 10.
+- **Para o anycast:** depois de keep-alive e caches corrigidos, mais de uns 5% do tráfego ainda chega à região antiga depois de dois TTLs, ou um cliente relevante só libera IP de entrada fixo.
+- **Para capacidade quente:** o teste de carga na região de destino, com as máquinas do degrau morno e o limite de entrada, atende menos do que a capacidade prioritária precisa no pico que o RTO cobre. Na varejista, no exemplo, as rotas do pagamento cabem nas duas máquinas num dia comum, com o limite recusando o resto e a CDN segurando a navegação; na Black Friday, nem elas cabem, e é exatamente a semana em que a [escada](/blog/a-escada-de-estrategias-de-recuperacao/) mandou reservar capacidade.
+- **Para automatizar a troca entre regiões:** o sinal profundo, rodando em paralelo, acertou todas as decisões num trimestre, o caminho é sem estado e voltar custa o mesmo que ir. Para o pagamento, esse sinal não chega.
+
+## Como decidir (visão staff)
+
+A primeira pergunta que eu faria numa revisão de plano de troca de tráfego é: **"no último ensaio, quanto tempo levou para o tráfego da região antiga chegar perto de zero, e quem eram os últimos?"**. Se a resposta for o TTL, ninguém mediu. O TTL é o relógio que todo mundo conhece; o keep-alive, o cache da JVM e o webhook do parceiro são os que decidem.
+
+Depois, eu perguntaria **o que a região de destino faz quando recebe o triplo do que aguenta**. Se a resposta for "escala", ela é a segunda vítima esperando a vez. E, para o que escreve, essa porta é a única regulagem: depois da cerca, não há rampa entre as regiões.
+
+Terceiro, eu pediria **o sinal e o dono da decisão**: que medição, de onde, com que critério escrito, e quem aperta o botão. Desconfie de health check de provedor ligado direto a uma troca entre regiões com estado; o caso do NLB em 2025 mostra o que um sinal errado faz com uma troca automática, e a medida anunciada para o NLB, um teto no estrago, é a postura certa.
+
+Quarto, eu olharia **a sessão e a idempotência**: o que a pessoa perde ao mudar de região, e o que acontece quando ela aperta "pagar" de novo. É a parte da troca que vira reclamação no atendimento.
+
+Por último, eu perguntaria **qual é a unidade da troca**: a capacidade com as suas dependências síncronas, ou com o modo degradado que as dispensa. Troca parcial sem essa lista é troca total com latência de continente.
+
+Voltando à madrugada da varejista. Tudo o que a seção do tamanho do problema chama de mais simples foi feito, com o keep-alive mudado semanas antes; a transportadora recebeu o domínio da empresa; o catálogo ganhou origem de reserva na CDN; e o painel de quem decide passou a mostrar o pagamento sintético de fora e a curva de tráfego residual nas duas regiões. Na fatura da AWS, nada disso passou de uns US$ 7 por mês de verificações (mais o que o fornecedor de monitoramento cobrar pelo pagamento sintético). No segundo ensaio, a cauda coube em seis minutos. A frente da Black Friday continua sendo uma aposta, agora com nome: as quatro máquinas da reserva de capacidade, que dependem da API de lançamento no dia. E a pergunta seguinte é a que este artigo deixou de lado de propósito: em vez de mover todo mundo quando algo falha, por que não fazer com que menos gente sinta a falha?
+
+## Para aprofundar
+
+- AWS, [boas práticas dos controles de roteamento do ARC](https://docs.aws.amazon.com/r53recovery/latest/dg/route53-arc-best-practices.regional.html) (documentação viva): TTL, keep-alive do balanceador e as conexões que não seguem o DNS.
+- AWS, [como o Route 53 decide se uma verificação está saudável](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-determining-health-of-endpoints.html) e [como ele evita piorar uma falha](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/dns-failover-problems.html) (documentação viva): os 18%, os tempos, o modo de último recurso.
+- AWS, [como o Global Accelerator funciona](https://docs.aws.amazon.com/global-accelerator/latest/dg/introduction-how-it-works.html) e [troca de origem no CloudFront](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/high_availability_origin_failover.html) (documentação viva): o que cada um faz com conexões e métodos HTTP.
+- Bhowmick, Ashiq, Deccio e Chung, [TTL Violation of DNS Resolvers in the Wild](https://ttl-violation-study.github.io), PAM 2023: a medição dos resolvedores que estendem o TTL.
+- Cooper Bethea, [Slack's Migration to a Cellular Architecture](https://slack.engineering/slacks-migration-to-a-cellular-architecture/), agosto de 2023: a meta de drenar uma zona em 5 minutos e devolver tráfego de 1% em 1%.
+- David Yanacek, [Implementing health checks](https://builder.aws.com/content/3Ev53O39izHCtWLzp4XU6t8PC1O/implementing-health-checks), Amazon Builders' Library, 2019: as três profundidades e o falhar aberto, ainda o melhor texto sobre o tema.
+- Mike Ulrich, [Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/), SRE Book: o exemplo dos 1.200 por segundo, cache frio e retentativas.
+- Relatos: [AWS, outubro de 2025](https://aws.amazon.com/message/101925/) (a cauda de DNS do DynamoDB e a oscilação do NLB) e [Cloudflare, novembro de 2023](https://blog.cloudflare.com/post-mortem-on-cloudflare-control-plane-and-analytics-outage/) (o efeito manada no site de recuperação).
+- Neste site: [O plano de controle que cai junto](/blog/plano-de-controle-que-cai-junto/) (a virada sem plano de controle), [Dados entre regiões, parte 1](/blog/dados-entre-regioes-parte-1/) (a cerca e a reconciliação), [Pools de conexão e keep-alive](/blog/pools-keep-alive-e-esgotamento-silencioso/), [Concorrência sem teto e backpressure](/blog/concorrencia-sem-teto-e-backpressure/), [Falhas: retry, backoff, DLQ e backpressure](/blog/falhas-retry-dlq-e-backpressure/) e [Autoscaling na vida real](/blog/autoscaling-na-vida-real/).

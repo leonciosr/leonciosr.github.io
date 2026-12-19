@@ -39,6 +39,7 @@ items:
   - title: 'Failover de tráfego: DNS, health check e as armadilhas'
     level: S+
     summary: Quanto tempo o último cliente leva para seguir e se a região de destino aguenta quando ele chega.
+    slug: failover-de-trafego
   - title: Células e raio de impacto
     level: Staff
     summary: Limitar quantos clientes sentem a falha, o roteador simples e o deploy que anula a célula.
