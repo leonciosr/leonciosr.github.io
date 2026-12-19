@@ -70,3 +70,19 @@ Revisão independente deu Fidelidade 1 (nota efetiva 8). Cada item foi reconferi
 - **Descrição do frontmatter** encurtada.
 - **Corte de preço de 2024 (Abstract, busca):** [What's New de 14/11/2024](https://aws.amazon.com/about-aws/whats-new/2024/11/amazon-dynamo-db-reduces-prices-on-demand-throughput-global-tables), sob demanda 50% mais barato a partir de 1/11/2024. Frase datada adicionada ao ponto de virada.
 - **Não aplicado:** divisão em Parte 1 e Parte 2 (opcional; decisão do autor, fronteira sugerida em "Sob demanda ou provisionado").
+
+## Correções após a rodada 2 (19/12/2026)
+
+Segunda revisão independente: nota 8 (Fidelidade 1), por erros na parte de custo. Contas refeitas antes de mudar.
+
+- **Varredura "a cada minuto" (alta):** impossível sem aumento de cota. 50 GB eventual = 6,55 mi de unidades; em 60 s, ~109 mil/s contra o teto padrão de 40.000 por tabela ([sob demanda](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/on-demand-capacity-mode.html)). Trocado por "a cada cinco minutos": 8.760 × US$ 0,819 = US$ 7.176 (~7.200); SP ×1,5 = US$ 10.764 (~10.800). O texto explica por que a cada minuto não cabe.
+- **Reserva em blocos de 100 (alta):** a correção da rodada 1 (US$ 640/960 adiantados) ainda usava fração. Agora: 100 WCU e 1.400 RCU reservadas, o resto (42,9 WCU e 28,6 RCU) no provisionado comum. Virgínia: adiantado US$ 570 (47,50/mês) + 34,89 + 23,05 + 6,25 de armazenamento = US$ 111,7. SP: adiantado US$ 855 (71,25/mês) + 52,93 + 34,57 + 9,38 = US$ 168,1. Tabela, parágrafo das contas e "um quinto" → "pouco mais de um quinto" (112/499 = 22%).
+- **Contributor Insights (alta):** fecho staff e "Do tamanho do seu problema" agora dizem o modo (completo no teste ou na investigação; só estranguladas na produção). Parágrafo de custo após a tabela: tarifa por regra de US$ 0,50/mês ([CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/), Lido; primeira regra grátis no exemplo); evento por item lido ou gravado, dois com chave de ordenação, `Query` = 1 ([How it works](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/contributorinsights_HowItWorks.html), Lido). A página oficial não mostra a tarifa por evento do DynamoDB; guias de terceiros (usage.ai, DEV Community, Não lido além do resumo da busca) falam em US$ 0,02 a 0,03 por milhão. Carga de referência ~2,89 bi eventos/mês → US$ 58 a 87 (dobro com chave de ordenação), marcado como estimativa.
+- **"A quarta pergunta que vira índice" (alta):** um GSI sob demanda custa US$ 164,25, igual à diferença entre leitura forte e eventual; o texto agora diz que empatam e que o segundo índice já pesa mais.
+- **Recomendação de ligar o Contributor Insights antes do índice (média):** a fonte ([Managing GSIs](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/GSI.OnlineOps.html)) é condicional ("If you suspect... consider enabling"); texto atenuado.
+- **Bhoos (média):** o post diz "migrating their data automatically to Postgres DB on first connection" (Lido); "a cada requisição" → "na primeira conexão de cada usuário".
+- **Projeção e escrita no índice (baixa):** a documentação do GSI diz que atualização só de atributos fora da chave e da projeção não consome escrita no índice (Lido); frase acrescentada ao bullet da projeção.
+- **Parágrafos longos (baixa):** Bhoos dividido em três; "Onde olhar primeiro" em dois. Conteúdo igual.
+- **Siglas (baixa):** CloudWatch e SDK explicados na primeira ocorrência.
+- **Transação desde 2018 (baixa):** link para o [What's New de 27/11/2018](https://aws.amazon.com/about-aws/whats-new/2018/11/announcing-amazon-dynamodb-support-for-transactions/) (Lido).
+- **Não verificado:** tarifa oficial por evento do Contributor Insights para DynamoDB; se a escrita transacional conta em dobro contra o teto de 1.000 por partição (base dos 1.200/s da promoção; leitura natural da documentação, sem frase explícita).
