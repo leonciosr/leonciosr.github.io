@@ -135,3 +135,21 @@ Um `<StepDiagram>` em SVG preto e branco (usando estritamente `.dg`, `.dg-box`, 
 9. **`## Quando usar e quando evitar`**
 10. **`## Como decidir (visão staff)`:** as 4 perguntas de revisão de arquitetura, como migrar sem deslogar todo mundo e como provar antes de virar a chave.
 11. **`## Para aprofundar`:** links primários comentados.
+
+## Correções após a revisão crítica (19/12/2026)
+
+- **Clerk (corrigido, Lido em clerk.com/pricing):** Hobby grátis até 50 mil MRUs com sessão fixa de 7 dias; Pro US$ 25/mês (US$ 20 no anual) com os mesmos 50 mil MRUs e US$ 0,02 por MRU de 50.001 a 100.000. Em 25 mil MRUs a conta é US$ 25/mês, não ~US$ 325. A frase "Clerk custa mais que o Cognito Essentials" deixou de existir.
+- **Janela de tolerância (leeway):** o texto agora diz que 5 a 10 s cobrem só a corrida entre abas. A resposta perdida no 4G ganhou parágrafo próprio com as saídas: tolerância maior com custo explícito (Cognito aceita até 60 s), reentrega idempotente da resposta da rotação ao mesmo `RT_1`, ou aceitar e medir o novo login raro. Diagrama: passo 3 sem "4G"; passo 4 diz que a janela curta não distingue o ladrão do celular que perdeu a resposta. Auth0: desligado por padrão, em segundos, sem valor recomendado (exemplo da doc usa 3).
+- **Okta (corrigido, Lido no post de 3/nov/2023):** 134 clientes tiveram arquivos acessados; sessões de 5 foram sequestradas. Link trocado de `sec.okta.com/harfiles` para o post de causa raiz.
+- **Nginx:** 400 "Request Header Or Cookie Too Large" por padrão (buffers de 8 KB); 431 citado como resposta de outros servidores. ALB e CloudFront saíram (sem fonte).
+- **RFC 9700:** "família" e `family_id` deixaram de ser atribuídos à RFC; a RFC manda revogar o token ativo ao detectar reuso; "família" ficou como vocabulário de provedores (Auth0).
+- **Deny-list:** "uma dúzia de chaves" virou "algumas centenas, milhares no máximo", marcado como estimativa.
+- **Abertura** marcada como hipotética ("Imagine"); frase quebrada consertada.
+- **Siglas explicadas:** `jti`, `exp`, `kid`, `sid`, `sub`, `auth_time`, SSO, KMS/HSM, MAU/MRU, *game day*; "RTO de revogação" virou "prazo máximo de revogação"; "Multi-AZ" virou "réplica em outra zona".
+- **101 cortado:** lista de flags do cookie reduzida ao `__Host-` e ao *cookie tossing*; NIST com os dois relógios (AAL2 24 h/1 h; AAL3 12 h/15 min).
+- **OWASP no logout:** sem "5 segundos" atribuídos à OWASP.
+- **Falha #5** mantida aqui como lugar canônico do token inchado (o artigo 2 linka para cá); "tema do Artigo 2" virou link.
+- **GitHub 2021:** datas (2, 5 e 8 de março) e motivo da revogação global; tirado o exagero "consolidou na indústria".
+- **Storm-0558:** data corrigida para 2023, link para o relatório do CSRB (2024) e ressalva de que não se determinou como a chave foi obtida (Abstract: página e cobertura de imprensa; PDF não lido).
+- 25 travessões removidos; exclamação removida; `date` 2026-12-19; Auth0 e CSRB adicionados em "Para aprofundar".
+- **Não verificado:** "Continuous Session Protection" restrito ao Enterprise (o texto agora cita só o Back-Channel Logout); preço do Auth0 Professional (500 ou 1.000 MAUs) a conferir no dia de publicar; 60 s do Cognito aceitos do relatório da revisão.

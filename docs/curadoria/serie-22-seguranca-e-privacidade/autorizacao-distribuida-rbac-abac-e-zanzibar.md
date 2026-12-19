@@ -128,3 +128,20 @@ Um `<StepDiagram>` em SVG preto e branco (estritamente classes `.dg*`, zero core
 3. **Novo segredo criado em T3:** Alice sobe `Doc B` sigiloso na mesma pasta e associa a referência de frescor (`zookie = T2`) ao recurso/fluxo.
 4. **Sem *zookie* (falha em cache atrasado):** Bob pede acesso a `Doc B`. A checagem cai no Cache/Réplica em `T1`, que ainda enxerga Bob na pasta e responde `ALLOW` — vazando um documento criado *depois* da revogação.
 5. **Com *zookie* (`at_least_as_fresh ≥ T2`):** A checagem exige snapshot no mínimo `T2`. O Cache em `T1` reconhece que está atrasado, é ignorado e a consulta lê o estado `T2+`, respondendo `DENY`.
+
+## Correções após a revisão crítica (19/12/2026)
+
+- **Carta (rebaixado):** o post no Medium devolve 403 para leitura automatizada. Confirmado por busca: o primeiro experimento levava permissões num JWT codificado entre serviços (com OPA) e o AuthZ foi construído inspirado no Zanzibar. "Cinco sistemas conflitantes" não foi confirmado e saiu. "Perto de 1 MB" aparece num resumo de busca do post, mas não li o original: saiu do texto até o autor conferir. A ligação errada "o mesmo limite" (1 MB contra 8 a 16 KB de cabeçalho) foi removida. Carta descrita como plataforma de gestão de participações societárias. **Pendente para o autor:** abrir o post e, se o 1 MB estiver lá, ele pode voltar como "um token de cerca de 1 MB", sem amarrar ao limite de proxy. O item 3 acima e a tabela de fontes ainda citam os números antigos: valem como anotação não verificada.
+- **Latências:** coluna da tabela de topologias marcada como estimativa do autor, em ordem de grandeza; "0,4 ms" virou "fração de milissegundo"; "queda de 40 s derruba 100%" virou cenário com "Imagine".
+- **Himeji:** números datados (março de 2021) e 98% de acerto de cache apresentado como meta; link para o InfoQ (maio de 2021) somado ao Medium.
+- **Duplicação com o artigo 1:** falha #1 reduzida a um parágrafo com link para o artigo 1; bullet repetido em "Evite" removido; "Evite" ficou com um único item (Zanzibar em SaaS pequeno).
+- **Tabela RBAC/ABAC/ReBAC** reduzida a duas linhas (pergunta e onde quebra), com a observação "sistemas maduros combinam dois modelos" subida para o começo da seção.
+- **New Enemy:** marcado como paper com nomes e arquivo imaginados; passo 3 do diagrama guarda o token devolvido pela escrita do próprio Doc B.
+- **Termos explicados:** Outbox, CDC, IDOR, RLS, p99, BFF; "ACID" trocado por "transação forte"; "fan-out" reescrito.
+- **Cenários hipotéticos:** falhas #2, #3 e #5 começam com "Imagine".
+- **AuthZed Cloud:** US$ 2/h (Lido em authzed.com/pricing, cobrança por uso de recursos) convertido em ~US$ 1,4 mil/mês ligado o mês inteiro.
+- **OpenFGA:** "promovido a Incubating em 28 de outubro de 2025" (não "graduado").
+- **SpiceDB:** LookupResources com o número da doc (menos de ~10 mil recursos; acima, página do banco + checagem em lote ou Materialize); OpenFGA índice local com checagem dos resultados.
+- "5 a 8 serviços" marcado como regra de bolso; tese quebrada em duas frases; uma frase de leitura própria sobre adoção do token de consistência; "próximo artigo" virou link para o artigo 3.
+- 36 travessões removidos; `date` 2026-12-19; link "User authorization in less than 10 milliseconds" saiu do texto (não sustentava nada usado).
+- **Não verificado:** latências da tabela de topologias (sem fonte pública, por isso marcadas); números originais do Himeji no Medium (conferidos pelo InfoQ).
