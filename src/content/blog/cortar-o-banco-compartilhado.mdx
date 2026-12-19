@@ -1,0 +1,332 @@
+---
+title: 'Cortar o banco compartilhado sem parar dez serviços'
+description: 'Como descobrir quem lê e escreve cada tabela, travar novos cruzamentos no CI, trocar leitura cruzada por contrato com dono, lidar com chaves estrangeiras e relatórios entre domínios e só então mover os bytes, com GitLab, Figma e Datadog como casos.'
+date: 2026-12-19
+tags: ['Arquitetura', 'Legado', 'Bancos de Dados']
+series: modernizacao-e-migracoes-em-escala
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma empresa de logística com oito anos de produto e um PostgreSQL central com perto de quatrocentas tabelas, onde dez serviços conectam com o mesmo usuário de banco. O time de cobrança renomeia uma coluna de `pedidos` e descobre, em produção, que três outros serviços a liam direto, além de um painel de BI (os painéis de análise de negócio) que ninguém sabia que existia. A atualização de versão do banco está parada há um ano e meio porque exige que dez times testem juntos no mesmo fim de semana. A diretoria aprova "separar os bancos", e o primeiro plano na mesa é o óbvio: uma instância nova por serviço, copiar as tabelas e virar a conexão.
+
+Esse plano quase sempre emperra, e não por falta de ferramenta de replicação. Copiar bytes de um banco para outro é um problema resolvido; o que ninguém sabe é quem depende de cada linha. A tese deste artigo é que **um banco compartilhado se corta primeiro no código e nas permissões, e só por último nos bytes**. Mover dado é o passo menor e mais curto do projeto. O trabalho de verdade é transformar cada acesso cruzado num contrato com dono, medido e travado pela máquina, até que a separação física vire uma operação curta (de segundos a minutos, na maioria dos casos públicos) com caminho de volta. Os relatos recentes contam a mesma história em números: o GitLab gastou cerca de um ano preparando o código para uma virada de 93 minutos com o GitLab.com fora do ar (janela anunciada, planejada para até duas horas), a Figma virou cada partição com uns 30 segundos de impacto parcial, e a Datadog troca a escrita de cada domínio com menos de cinco segundos de parada, depois de cerca de um ano só de fronteira lógica.
+
+Vale dizer logo o que "sem parar" significa no título: sem congelar dez times por meses e com uma janela de corte curta, escolhida, ensaiada e com volta, que vai de segundos a pouco mais de uma hora conforme o negócio tolera. Não é migração sem nenhum corte.
+
+Nos artigos anteriores da série, vimos como [fazer arqueologia e travar o comportamento atual](/blog/arqueologia-e-testes-de-caracterizacao/), como [estrangular um sistema pela borda](/blog/strangler-fig-na-trincheira-e-os-ultimos-10-por-cento/) e como [provar o caminho novo com escrita dupla, espelhamento e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/). O do *Strangler Fig* deixou um aviso: se dez serviços gravam direto nas mesmas tabelas, um roteador na borda não estrangula nada. É desse nó que tratamos agora.
+
+## Por que o banco compartilhado prende mais que qualquer código
+
+Quando dois serviços leem a mesma tabela, o esquema dela virou uma interface pública que ninguém versionou: cada nome de coluna, cada valor mágico num campo de status, cada índice que deixa rápida a consulta de outro time passou a ser contrato. É a Lei de Hyrum (com usuários suficientes, todo comportamento observável vira dependência de alguém), vista no primeiro artigo da série, no lugar onde dói mais: no dado, que não tem revisão de código.
+
+O preço aparece nos sinais que a Datadog descreveu, em [junho de 2025](https://www.datadoghq.com/blog/engineering/unwinding-shared-database/), ao explicar por que desmonta o próprio banco compartilhado: uma simples atualização de versão exige coordenar a empresa inteira; a gestão de esquema é frágil (a mudança de um time quebra outro); o vizinho barulhento (um serviço que consome tanto que atrapalha os outros no mesmo servidor) é difícil de prever; garantias de acesso não cabem bem num banco único; e as conexões acabam com tantos serviços pendurados. Fora o tamanho do dado, nenhum desses sinais é "o banco ficou lento": o acoplamento cobra em velocidade de mudança.
+
+Por isso o objetivo do corte não é "cada serviço com seu banco" como dogma. O objetivo é que **cada tabela tenha um dono que pode mudá-la sem pedir licença**, e que todo mundo que precisa daquele dado receba um contrato que o dono se compromete a manter. Às vezes isso termina em instâncias separadas; muitas vezes termina em *schemas* separados na mesma instância, e está ótimo. (Daqui em diante, "esquema" é o desenho das tabelas e colunas; *schema*, o espaço de nomes do PostgreSQL dentro de um banco, com dono e permissões próprios.)
+
+## Primeiro, o mapa: quem lê e quem escreve cada tabela
+
+Não dá para cortar o que você não enxerga. O primeiro entregável do projeto é uma matriz simples: nas linhas, as tabelas; nas colunas, os consumidores (serviços, jobs, ferramentas de BI, réplicas, pessoas); em cada célula, se lê, se escreve, com que frequência e por qual caminho. Ela parece burocrática e é o documento mais valioso do projeto, porque é nela que aparece o leitor que ninguém lembrava.
+
+Para preenchê-la, há três fontes de evidência, e cada uma tem um ponto cego.
+
+**Estatística de consultas.** No PostgreSQL, a extensão `pg_stat_statements` agrega as consultas executadas, com o texto normalizado (constantes trocadas por parâmetros), chamadas e tempo. Pela [documentação](https://www.postgresql.org/docs/current/pgstatstatements.html), cada linha é a combinação de banco, **usuário**, identificador da consulta e nível de chamada; não há nome da aplicação nem endereço de origem. Se os dez serviços usam o mesmo usuário, a estatística diz quais consultas existem, mas não quem as faz. Ela guarda por padrão 5.000 consultas distintas e descarta as menos executadas quando passa disso (o contador `dealloc` em `pg_stat_statements_info` mostra quantas vezes), e a consulta mensal do fechamento é justamente a menos executada. Também não diz quais tabelas cada consulta tocou: isso sai de analisar o texto normalizado ou o plano de execução, trabalho que o mapa precisa prever.
+
+**Auditoria por objeto.** Para a pergunta "quem tocou na tabela X", a ferramenta certa no PostgreSQL é o [pgAudit](https://github.com/pgaudit/pgaudit/blob/main/README.md) em modo de auditoria por objeto: você concede a um papel de auditoria `SELECT`, `INSERT`, `UPDATE` ou `DELETE` nas tabelas que quer vigiar, e toda instrução que as toca vai para o log com a operação e o objeto; usuário e aplicação entram pelo prefixo do log (`log_line_prefix`). A extensão é carregada na inicialização do servidor (nos bancos gerenciados, pelo grupo de parâmetros e com reinício), e o README avisa que o volume de log pode afetar a latência; por isso a auditoria vai no grupo de tabelas que você está prestes a cortar, não no banco inteiro.
+
+**Instrumentação na aplicação.** A terceira fonte é a mais precisa e a única que vê através do ORM (a biblioteca que traduz objetos em SQL): registrar, na camada de acesso a dados, quais tabelas cada consulta e cada transação tocou. A Figma fez isso (as mudanças foram até outubro de 2022; o [relato de Tim Liang](https://www.figma.com/blog/how-figma-scaled-to-multiple-databases/) é de abril de 2023) porque a análise estática não descobria com confiança as tabelas por trás das consultas do ActiveRecord; o time enviou dados de consultas e transações em tempo de execução para o Snowflake (um armazém de dados na nuvem) e procurou grupos de tabelas que sempre apareciam juntos. O GitLab amostrava uma consulta em cada dez mil e publicava métricas no Prometheus (um sistema de métricas), para medir progresso e achar caminhos de código em produção que nenhum teste exercitava.
+
+A partir dessas fontes, há uma alavanca simples que eu puxaria no primeiro dia, antes de qualquer análise sofisticada: **um usuário de banco por serviço, e `application_name` preenchido em toda conexão**. Custa uma rodada de configuração em cada serviço, não muda nenhuma linha de regra de negócio e transforma as três fontes acima de "quais consultas existem" em "quem faz o quê". A Datadog usou o mesmo critério como métrica de progresso: no fim da primeira fase, o número de conexões pelo usuário compartilhado precisava chegar a zero.
+
+E a janela de escuta não pode ser uma semana. Como vimos no [artigo de arqueologia](/blog/arqueologia-e-testes-de-caracterizacao/), o relatório que roda uma vez por mês só aparece uma vez por mês. Eu manteria a matriz em observação por pelo menos um ciclo completo de fechamento, e por um trimestre se houver rotina fiscal trimestral.
+
+Com a matriz pronta, cada tabela cai num de três tipos, e cada tipo pede um tratamento diferente:
+
+| Tipo de tabela | Como aparece na matriz | O que fazer |
+|---|---|---|
+| **Privada de fato** | Um só serviço lê e escreve. | Mover para o schema do dono já na primeira onda. É o trabalho barato que mostra progresso real. |
+| **Um escritor, vários leitores** | Um serviço escreve; outros leem, às vezes com `JOIN`. | O escritor vira dono; cada leitor ganha um contrato (próximas seções). É o caso mais comum. |
+| **Vários escritores** | Dois ou mais serviços alteram as mesmas linhas. | Não é problema técnico ainda: é falta de dono. Antes de mover qualquer coisa, decidir quem é dono e fazer os outros escreverem por ele. |
+
+O terceiro tipo é onde a maioria dos projetos trava, e é uma decisão de organização antes de ser de banco. Se o cadastro de cliente é alterado pelo serviço de vendas, pelo de cobrança e pelo de suporte, separar fisicamente essa tabela sem decidir o dono só espalha o conflito por três bancos. A conversa sobre quem é dono tem um efeito colateral que vale ouro: a Datadog conta que essas discussões levaram à remoção de mais de 70 tabelas que já não serviam a ninguém. A forma mais barata de migrar uma tabela é descobrir que ela pode ser apagada.
+
+## Achar as costuras: agrupar tabelas pelo que anda junto
+
+Com quem lê e quem escreve mapeados, falta decidir o desenho das fronteiras: quais tabelas formam um domínio que pode sair junto. A tentação é agrupar por substantivo ("tudo que tem a ver com pedido"). O critério que funciona é outro: **tabelas que aparecem juntas na mesma consulta e, principalmente, na mesma transação pertencem ao mesmo lado da fronteira**, ou alguém vai ter de reescrever essa consulta e essa transação.
+
+A Figma formalizou isso em dois critérios para escolher o que mover: **impacto** (o grupo precisa levar uma fatia relevante da carga) e **isolamento** (o grupo não pode estar fortemente ligado ao resto). Impacto saía de amostrar a visão `pg_stat_activity` a cada 10 milissegundos e somar sessões ativas por tabela; isolamento, dos dados de transação da instrumentação. O motivo é explícito no relato: separar tabelas faz perder transação atômica, validação de chave estrangeira e `JOIN` entre elas, e cada perda é código a reescrever. A Datadog chegou aos domínios agrupando amostras de consultas do próprio produto de monitoração de banco e conferindo os grupos com engenheiros de mais de 30 times.
+
+O GitLab mostra impacto e isolamento apontando para o mesmo lado. Na [primeira parte do relato](https://about.gitlab.com/blog/path-to-decomposing-gitlab-database-part1/), de agosto de 2022, as tabelas de integração contínua (prefixo `ci_`) tinham 35,7% do tamanho do banco e 49% das escritas por segundo, e eram fracamente ligadas ao resto. Um grupo com metade das escritas e poucas ligações é a costura que todo projeto deseja; nem sempre ela existe, e por isso a matriz vem antes do plano.
+
+Dois padrões de tabela costumam furar qualquer costura e merecem atenção desde cedo:
+
+- **Tabelas polimórficas**, que guardam registros de vários domínios numa só (reações a issues, pull requests e discussões numa mesma tabela, por exemplo). O GitHub citou esse caso, num relato de 2021, como fonte comum de violações das fronteiras. A saída costuma ser dividir a tabela por domínio ou eleger um dono e expor o resto por contrato.
+- **O "núcleo" que todo mundo lê**: usuário, conta, organização, empresa cliente. Quase todo domínio depende dele em toda requisição. Ele raramente sai do lugar; o que muda é como os outros o leem, e é aí que entram as cópias locais das próximas seções.
+
+Quando a Shopify revisou, em 2024, a ferramenta que impunha fronteiras no monolito dela, concluiu que domínios desenhados pelo nome não refletiam o código em execução (detalhei em [monolito primeiro, e como ele cresce](/blog/monolito-primeiro/)). Com banco é igual: a fronteira sai da matriz de acesso real, não do organograma.
+
+## A catraca: particionar no código antes de mover um byte
+
+Antes de mexer em qualquer tabela, o projeto precisa impedir que o problema cresça. Se o mapa leva dois meses e, nesse tempo, cinco times escrevem `JOIN`s novos entre domínios, a linha de chegada anda para trás. A ideia é a mesma catraca do [artigo do *Strangler Fig*](/blog/strangler-fig-na-trincheira-e-os-ultimos-10-por-cento/), agora aplicada ao SQL.
+
+O marco desse padrão é um relato do GitHub de 2021, quando o time quebrou o cluster MySQL central, o `mysql1`. As tabelas foram agrupadas em **domínios de esquema** declarados num arquivo de configuração, com dois verificadores: um de consultas, em desenvolvimento e teste, com a integração contínua (o CI) bloqueando consulta nova que cruzasse domínios; e um de transações, em produção com amostragem pesada. Violações antigas recebiam marcação explícita de exceção, o que virava um estoque contável a corrigir. Domínio com zero violações estava "virtualmente particionado", pronto para a mudança física. O resultado publicado foi metade da carga por máquina nos hosts que herdaram os dados do `mysql1`.
+
+O GitLab chegou ao mesmo desenho: lista de violações existentes, pipeline falhando em qualquer violação nova, detectores de `JOIN` e de transação entre bancos e uma regra de lint que obriga cada modelo do ORM a declarar a conexão. A primeira prova de conceito, que separava os bancos de verdade para ver o que quebrava, nunca foi integrada: serviu para gerar a lista de correções, distribuída aos times em tarefas menores.
+
+A Datadog levou a catraca para o próprio banco: cada domínio virou um schema privado no PostgreSQL, com usuários e grupos próprios de leitura e de leitura e escrita. As permissões, nessa fase, ainda deixavam todo mundo ver tudo, mas de forma explícita. Isso parece pouco e muda o jogo: a partir desse momento, revogar o acesso de alguém é uma linha de configuração reversível, e não uma caça ao tesouro.
+
+Para um time enxuto, a versão mínima dessas três ideias cabe numa semana de trabalho: um arquivo que declara o dono de cada tabela, um teste no CI que lê esse arquivo e falha quando uma mudança introduz consulta ou transação nova entre domínios, e um usuário de banco por serviço. Nada disso exige infraestrutura nova, e tudo isso continua valendo mesmo se o projeto de separação física nunca acontecer.
+
+## Trocar leitura cruzada por contrato
+
+Agora vem a parte que ocupa a maior parte do calendário: cada leitor de tabela alheia precisa de outro caminho até o dado, escolhido por duas perguntas: **quão fresco o dado precisa estar** e **o que acontece com o leitor quando o dono está fora do ar**.
+
+| Caminho | Como funciona | O que compra | O que cobra | Quando escolher |
+|---|---|---|---|---|
+| **API do dono** | O leitor chama o serviço dono, que responde a partir das próprias tabelas. | Dado sempre atual; o dono controla o formato e pode mudar o esquema por baixo. | Acoplamento de disponibilidade e latência: se o dono cai ou fica lento, o leitor sente. `JOIN` vira chamada em lote no código. | Leitura pontual, por chave, em que o dado precisa estar certo agora (saldo, permissão, estoque na hora de reservar). |
+| **Cópia local alimentada por evento** | O dono publica mudanças (por *outbox* ou captura do log de transações, o CDC); o leitor mantém só as colunas de que precisa. | O leitor volta a fazer `JOIN` localmente e sobrevive à queda do dono. | Consistência eventual, um consumidor para operar e um batimento para provar que a cópia não divergiu. | Leitura frequente, muitas vezes em `JOIN`, que tolera segundos de atraso (nome do cliente na listagem, hierarquia de projetos). |
+| **View de contrato** | O dono publica, num schema de contrato, uma *view* (consulta salva no banco) com as colunas que se compromete a manter; o leitor só tem permissão nela. | O mais barato e rápido de implantar; os leitores antigos continuam lendo SQL. | O acoplamento de banco continua: mesma instância, mesmo vizinho barulhento, e a view também vira contrato pela Lei de Hyrum. | Transição: libera o dono para mudar as tabelas internas enquanto os leitores migram para API ou evento. |
+| **Réplica de leitura** | Os leitores consultam uma réplica do banco inteiro. | Tira carga do primário. | Não corta acoplamento nenhum: o esquema continua sendo a interface, só que agora numa máquina a mais. | Problema de carga, não de posse. Não confunda os dois. |
+| **Banco analítico alimentado por CDC** | Cada dono publica as próprias tabelas, por CDC, num armazém analítico; `JOIN`s entre domínios acontecem lá. | Relatórios e BI cruzam domínios sem tocar nos bancos operacionais. | Um pipeline para operar, atraso de minutos a horas, e um contrato de dados por domínio. | Relatório, indicador de diretoria, conciliação, ciência de dados. |
+
+Dois cuidados práticos fazem diferença na hora de escolher.
+
+**A cópia local precisa de batimento, e não serve para tudo.** O GitLab é o melhor exemplo público. Depois da separação, os executores de CI ainda precisavam fazer `JOIN` com projetos e grupos, que ficaram no banco principal. O time refatorou a maior parte dessas consultas e, para as caras demais, criou [tabelas espelho](https://docs.gitlab.com/development/database/ci_mirrored_tables) no banco de CI com só as colunas necessárias: gatilhos no principal registram cada mudança numa tabela de eventos, jobs copiam para o espelho e rotinas a cada poucos minutos comparam origem e espelho e corrigem divergências. A documentação traz o aviso que eu poria em letras grandes: o espelho é eventualmente consistente e **não deve ser a entrada final de uma decisão de autorização**. Permissão lida de cópia atrasada é porta aberta por alguns segundos depois de alguém ter sido removido. O batimento segue o desenho do [artigo anterior](/blog/escrita-dupla-trafego-espelhado-e-batimento/).
+
+**O evento é um contrato tanto quanto a view.** Trocar `SELECT` em tabela alheia por um evento com o formato interno da linha não resolve nada: o leitor continua acoplado ao esquema, só que agora por um tópico. O evento publicado precisa ser pensado como contrato, com formato próprio, compatibilidade declarada e um plano de versão, que é o tema de [versionar eventos e comandos](/blog/versionar-eventos-e-comandos/). E publicar sem perder mudanças exige a mesma disciplina de [outbox e CDC](/blog/outbox-e-cdc/), que não repito aqui.
+
+Onde eu discordo do conselho comum: muita gente trata a view de compatibilidade como gambiarra. Na minha leitura, é a ferramenta mais subestimada do projeto, desde que tenha data para morrer. No PostgreSQL, uma view simples sobre uma única tabela é [atualizável automaticamente](https://www.postgresql.org/docs/current/sql-createview.html): você move a tabela real para o schema do dono, deixa no lugar antigo uma view com o mesmo nome e colunas, e os leitores que só leem e gravam linha a linha continuam funcionando. `TRUNCATE`, ferramentas de migração de esquema e o que consulta o catálogo do banco enxergam uma view, não uma tabela; liste esses casos antes. Por padrão a view roda com os privilégios do dono dela, o que permite dar ao leitor permissão só nela. Assim se separam dois eventos que costumam vir colados: o dono reorganizar as tabelas e os leitores migrarem de caminho. O risco, tratado nas falhas, é a view que ninguém desliga.
+
+## Chaves estrangeiras e transações que atravessam a fronteira
+
+Duas garantias que o banco dava de graça somem quando as tabelas vão para lados diferentes, e é melhor decidir o substituto de cada uma antes de descobrir a falta delas em produção.
+
+**Chave estrangeira entre domínios.** O PostgreSQL não impõe chave estrangeira entre servidores, e mesmo na mesma instância a restrição entre schemas de donos diferentes amarra o ciclo de mudança dos dois. A Datadog removeu as chaves estrangeiras entre domínios, no ORM e no banco, e tratou a integridade com CDC ou replicação nativa. O GitLab criou as [chaves estrangeiras soltas](https://docs.gitlab.com/development/database/loose_foreign_keys) (*loose foreign keys*): um gatilho na tabela pai registra cada exclusão numa tabela de pendências, e um job apaga ou anula os filhos depois, em lotes. Pela documentação, o job roda a cada minuto (a cada dois, por banco, quando há dois bancos), apaga no máximo mil linhas por consulta de limpeza (500 quando só anula a referência), com teto de 30 segundos por consulta, e reagenda para dez minutos depois o lote que não termina em três tentativas. Ganho inesperado: exclusões em cascata gigantes, que estouravam tempo limite numa transação, viraram trabalho em lotes.
+
+A mesma documentação é honesta sobre o que se perde. O banco não impede mais filho apontando para pai inexistente: a aplicação confere o pai ao criar o filho. Durante a janela de limpeza, telas e jobs ainda enxergam filhos de pai apagado (a documentação cita páginas não encontradas, erros 500 e jobs falhando). E a limpeza não roda em transação: interrompida, fica pela metade até a próxima execução. Nada disso impede o padrão; exige que todo leitor trate "o pai sumiu" como caso normal.
+
+**Transação entre domínios.** Aqui a resposta honesta é que não existe substituto mecânico. Se o pedido e a reserva de estoque precisam ser gravados atomicamente hoje, depois do corte ou eles ficam no mesmo domínio (e a fronteira estava errada), ou o fluxo vira uma sequência de transações locais com compensação, que é o desenho de saga discutido em [coreografia ou orquestração](/blog/coreografia-ou-orquestracao/). A Figma tomou essa decisão de forma explícita na etapa seguinte, quando partiu tabelas horizontalmente (a primeira tabela fatiada entrou em produção em setembro de 2023; o relato é de março de 2024): transação atômica só dentro do mesmo grupo de tabelas e da mesma chave, e a lógica de produto passou a tolerar falha parcial de commit. Os verificadores de transação do GitHub e do GitLab existem justamente para que esse inventário apareça cedo, enquanto ainda dá para escolher entre redesenhar a fronteira e redesenhar o fluxo.
+
+## Relatórios, jobs e o leitor que só aparece uma vez por mês
+
+O leitor mais perigoso de um banco compartilhado não é um serviço: é o que não aparece no repositório de ninguém. Ferramentas de BI com credencial própria, planilhas conectadas direto ao banco, rotinas agendadas em máquinas esquecidas, scripts de suporte, a sessão de alguém que abriu um terminal e esqueceu.
+
+O GitLab trombou com os dois últimos na virada de 2022. Na [terceira parte do relato](https://about.gitlab.com/blog/path-to-decomposing-gitlab-database-part3/), o time conta que pelo menos uma rotina agendada escapou dos sete ensaios com reversão: a homologação roda menos jobs, e os ensaios foram em dias úteis, enquanto a virada de produção foi num fim de semana. Também citam uma sessão SSH longa como fonte possível de conexão inesperada.
+
+Para esse tipo de leitor, a matriz de acesso ajuda, mas não basta. O que eu recomendo, como proposta minha e não tirada de um caso publicado, é tratar a revogação de acesso como uma rampa:
+
+1. **Revogar escrita antes de leitura.** Um escritor esquecido corrompe dado; um leitor esquecido quebra um relatório. E escrita costuma vir de código, que está em algum repositório.
+2. **Tabela por tabela, não schema por schema.** A Datadog viu isso na prática: o time de autenticação restringiu escrita e depois leitura uma tabela de cada vez, o que exigiu permissões por tabela numa ferramenta construída em torno de schemas. Custou ferramenta e reduziu o tamanho de cada susto.
+3. **Desligamentos curtos e anunciados antes do definitivo.** Revogar o acesso de um usuário residual por meia hora, em horário de baixo movimento e com o plantão avisado, e ver quem reclama. Quem reclamar ganha um contrato; quem não reclamar por um ciclo de fechamento perde o acesso. Revogar é reversível em segundos: risco pequeno, informação enorme.
+
+E os `JOIN`s analíticos, aquele relatório da diretoria que cruza pedidos, clientes, cobrança e estoque? Na minha leitura, **esse `JOIN` não deve ser preservado no banco operacional**. Cada dono publica as próprias tabelas, por CDC, num banco analítico, com um contrato do que publica (colunas, significado, atraso aceitável), e o relatório cruza lá. É o *Divert the Flow* do [artigo do *Strangler Fig*](/blog/strangler-fig-na-trincheira-e-os-ultimos-10-por-cento/) aplicado ao agregador de relatórios: enquanto ele ler as tabelas internas de quatro domínios, nenhum dos quatro está livre para mudar. Sem banco analítico, uma réplica dedicada ao BI é degrau aceitável, desde que ninguém a confunda com contrato: ela carrega o esquema interno de todo mundo.
+
+## Mover o dono em etapas
+
+Só depois do mapa, da catraca, dos contratos e da rampa de revogação vem o que todo mundo imagina como "o projeto": mudar o dado de lugar.
+
+<StepDiagram
+  caption="O corte do banco compartilhado em quatro etapas: a fronteira nasce no código e nas permissões, e o dado só muda de máquina quando já tem um dono e só ele o acessa."
+  steps={[
+    {
+      title: '1. Mapa e catraca',
+      text: 'Todos os serviços entram com o mesmo usuário e cruzam tabelas à vontade. Primeiro passo: um usuário por serviço, a matriz de quem lê e escreve, e um teste no CI que barra JOIN e transação novos entre domínios.',
+    },
+    {
+      title: '2. Fronteira lógica na mesma instância',
+      text: 'Cada domínio vira um schema com dono e usuário próprios. Leituras cruzadas antigas continuam, mas explícitas, contadas e numa lista de exceções que só diminui. Views de compatibilidade seguram leitores antigos.',
+    },
+    {
+      title: '3. Leitura por contrato e acesso fechado',
+      text: 'Os leitores de fora passam a usar API, evento ou cópia local com batimento. A permissão é revogada em rampa, escrita antes de leitura, até que só o dono enxergue o próprio schema.',
+    },
+    {
+      title: '4. Corte físico com caminho de volta',
+      text: 'O schema vai para uma instância própria por replicação lógica: congelar mudanças de esquema, pausar escritas, confirmar que a réplica alcançou a última escrita, acertar as sequências, redirecionar e retomar em segundos a minutos, com replicação reversa ligada para voltar.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 270"
+    role="img"
+    aria-label="Diagrama em quatro etapas: na primeira, três serviços acessam um banco compartilhado único com o mesmo usuário; na segunda, o banco ganha três schemas com dono e uma leitura cruzada aparece como exceção; na terceira, a leitura cruzada é trocada por um contrato entre os serviços e cada um acessa só o próprio schema; na quarta, o schema de pedidos vai para uma instância própria, com replicação reversa para a instância antiga"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-bc"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="20" y="40" width="120" height="44" rx="6" />
+    <text class="dg-text" x="80" y="67" text-anchor="middle">Serviço A</text>
+    <rect class="dg-box" x="20" y="110" width="120" height="44" rx="6" />
+    <text class="dg-text" x="80" y="137" text-anchor="middle">Serviço B</text>
+    <rect class="dg-box" x="20" y="180" width="120" height="44" rx="6" />
+    <text class="dg-text" x="80" y="207" text-anchor="middle">Serviço C</text>
+
+    <g data-to="1">
+      <path class="dg-line" d="M140 62 L296 100" marker-end="url(#dg-arrow-bc)" />
+      <path class="dg-line" d="M140 132 L296 132" marker-end="url(#dg-arrow-bc)" />
+      <path class="dg-line" d="M140 202 L296 164" marker-end="url(#dg-arrow-bc)" />
+      <rect class="dg-box dg-box--solid" x="300" y="40" width="360" height="184" rx="6" />
+      <text class="dg-text dg-text--on" x="480" y="108" text-anchor="middle">Banco compartilhado</text>
+      <text class="dg-text dg-text--on" x="480" y="134" text-anchor="middle">pedidos · clientes · estoque</text>
+      <text class="dg-text dg-text--on" x="480" y="160" text-anchor="middle">um usuário para todos</text>
+      <text class="dg-text dg-text--soft" x="20" y="254" text-anchor="start">ninguém sabe quem lê o quê</text>
+    </g>
+
+    <g data-from="2" data-to="3">
+      <rect class="dg-box dg-box--ghost" x="290" y="20" width="380" height="234" rx="6" />
+      <text class="dg-text dg-text--soft" x="480" y="246" text-anchor="middle">mesma instância</text>
+      <rect class="dg-box" x="320" y="34" width="320" height="50" rx="6" />
+      <text class="dg-text" x="480" y="64" text-anchor="middle">schema pedidos · dono A</text>
+      <rect class="dg-box" x="320" y="104" width="320" height="50" rx="6" />
+      <text class="dg-text" x="480" y="134" text-anchor="middle">schema clientes · dono B</text>
+      <rect class="dg-box" x="320" y="174" width="320" height="50" rx="6" />
+      <text class="dg-text" x="480" y="204" text-anchor="middle">schema estoque · dono C</text>
+      <path class="dg-line" d="M140 62 L316 59" marker-end="url(#dg-arrow-bc)" />
+      <path class="dg-line" d="M140 132 L316 129" marker-end="url(#dg-arrow-bc)" />
+      <path class="dg-line" d="M140 202 L316 199" marker-end="url(#dg-arrow-bc)" />
+    </g>
+
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--dashed" d="M140 122 L316 74" marker-end="url(#dg-arrow-bc)" />
+      <text class="dg-text dg-text--mono" x="20" y="254" text-anchor="start">CI barra JOIN novo</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--dashed" d="M80 84 L80 106" marker-end="url(#dg-arrow-bc)" />
+      <text class="dg-text dg-text--mono" x="90" y="100" text-anchor="start">contrato</text>
+      <text class="dg-text dg-text--mono" x="20" y="254" text-anchor="start">só o dono acessa</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--dashed" d="M80 84 L80 106" marker-end="url(#dg-arrow-bc)" />
+      <text class="dg-text dg-text--mono" x="90" y="100" text-anchor="start">contrato</text>
+      <rect class="dg-box dg-box--solid" x="320" y="24" width="320" height="58" rx="6" />
+      <text class="dg-text dg-text--on" x="480" y="50" text-anchor="middle">pedidos · instância própria</text>
+      <text class="dg-text dg-text--on" x="480" y="70" text-anchor="middle">virada curta</text>
+      <rect class="dg-box dg-box--ghost" x="290" y="96" width="380" height="158" rx="6" />
+      <rect class="dg-box" x="320" y="112" width="320" height="50" rx="6" />
+      <text class="dg-text" x="480" y="142" text-anchor="middle">schema clientes · dono B</text>
+      <rect class="dg-box" x="320" y="180" width="320" height="50" rx="6" />
+      <text class="dg-text" x="480" y="210" text-anchor="middle">schema estoque · dono C</text>
+      <text class="dg-text dg-text--soft" x="480" y="248" text-anchor="middle">instância antiga</text>
+      <path class="dg-line dg-line--dashed" d="M640 53 L662 53 L662 137 L644 137" marker-end="url(#dg-arrow-bc)" />
+      <path class="dg-line" d="M140 62 L316 53" marker-end="url(#dg-arrow-bc)" />
+      <path class="dg-line" d="M140 132 L316 137" marker-end="url(#dg-arrow-bc)" />
+      <path class="dg-line" d="M140 202 L316 205" marker-end="url(#dg-arrow-bc)" />
+      <text class="dg-text dg-text--soft" x="20" y="254" text-anchor="start">réplica reversa para voltar</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+A etapa 3 é a que mais demora e a que menos aparece em apresentação. A Datadog dá a escala (na numeração dela, a fase 1 é a etapa 2 deste artigo, a fase 2 é a etapa 3 e a fase 3 é a etapa 4): a fronteira lógica foi do primeiro trimestre de 2024 ao meio do primeiro trimestre de 2025; a redução de acesso começou no meio do primeiro trimestre de 2024 e, como a separação física (iniciada no terceiro trimestre de 2024), segue até 2026; e um gráfico do relato mostra a contagem de tabelas caindo de 326 para 257 entre dezembro de 2023 e abril de 2025. O que é curto não é o programa, é cada virada: a troca de escrita de cada domínio custa menos de cinco segundos de parada, numa sequência de seis passos: replicar para a instância nova, virar as leituras, revogar a escrita na antiga, virar a escrita, replicar de volta para a antiga (para reverter) e, por fim, apagar os dados da origem.
+
+A Figma fez a etapa 4 com um truque que eu recomendaria a qualquer time: **separar o roteamento antes de separar o dado**. O time dividiu o PgBouncer (o intermediário de conexões do PostgreSQL) em serviços por partição, ainda apontando para o mesmo banco: um cliente mal roteado continuava funcionando, mas o erro ficava visível. Na virada, pausavam o tráfego, cancelavam consultas em andamento, conferiam pela posição no log de transações que a réplica tinha aplicado a última escrita, redirecionavam e retomavam. O resultado foi cerca de 30 segundos de impacto parcial por operação, com uns 2% das requisições perdidas, e replicação reversa ligada para poder desfazer.
+
+Note o que não aparece nessa etapa: escrita dupla na aplicação. Quando o modelo de dados não muda (a tabela vai inteira, com o mesmo esquema, para outra máquina), a [replicação lógica](https://www.postgresql.org/docs/current/logical-replication-restrictions.html) do próprio banco resolve a cópia e a ordem das linhas, mas não o resto. Ela não leva mudanças de esquema, então as migrações das tabelas do domínio ficam congeladas durante a janela. Não leva o avanço das sequências (os contadores de chave automática): se ninguém acertá-las antes de redirecionar, o primeiro `INSERT` no destino repete uma chave que já existe; o plano de reversão do GitLab em 2022 incrementava as sequências pelo mesmo motivo. Não leva *large objects* (o tipo do PostgreSQL para arquivos grandes guardados à parte). E só replica `UPDATE` e `DELETE` de tabelas com identidade de réplica, na prática uma chave primária; sem ela, a própria escrita falha na origem. O [runbook público do GitLab](https://runbooks.gitlab.com/patroni/zero-downtime-database-decomposition/) para esse tipo de corte traz exatamente essa lista de cuidados como passos: congelar mudanças de esquema, sincronizar sequências, conferir atraso zero, ligar a replicação reversa e manter uma janela de reversão (o exemplo do documento é de quatro horas). A escrita dupla, o espelhamento e o batimento pesado do [artigo anterior](/blog/escrita-dupla-trafego-espelhado-e-batimento/) entram quando o dono aproveita a mudança para trocar o modelo (de tabela relacional para outro formato, de um banco para outro motor). Minha recomendação é não juntar as duas coisas: primeiro muda a posse e o lugar com o mesmo esquema; depois, já com dono único, o dono reforma o modelo no ritmo dele.
+
+## Três casos lado a lado
+
+Os três relatos recentes mais completos sobre esse problema, comparados pelo que importa para quem vai repetir o caminho:
+
+| Pergunta | GitLab (2022, repetido em 2025) | Figma (relato de 2023) | Datadog (2025) |
+|---|---|---|---|
+| **Qual limite quebrou, com número?** | Banco único perto do teto de uma máquina de 96 vCPUs; tabelas de CI com 49% das escritas e 35,7% do tamanho. | Tráfego crescendo cerca de 3 vezes ao ano; picos acima de 65% de CPU mesmo depois de dobrar a instância do RDS (de `r5.12xlarge` para `r5.24xlarge`). | Sem número de carga: o limite foi sobretudo de mudança (atualizações coordenadas, esquema quebrando vizinhos, vizinho barulhento, permissões), além do tamanho do dado, citado sem número. |
+| **Alternativas descartadas** | Fatiar por cliente: a aplicação nunca teve fronteiras de cliente rígidas (ficou para o longo prazo). | NoSQL ou Vitess, NewSQL gerenciado, Postgres distribuído próprio e, naquele momento, fatiamento horizontal. | Não discute alternativas; discute pureza, aceitando tabelas novas num schema restrito. |
+| **Preço novo aceito** | Chaves estrangeiras soltas, tabelas espelho com batimento, cerca de um ano em pelo menos 193 tarefas e 93 minutos de GitLab.com fora do ar (planejados até duas horas). | Perda de transação atômica, chave estrangeira e `JOIN` entre partições, e, depois, um serviço novo de roteamento de consultas para centralizar a lógica à medida que os bancos se multiplicaram. | Fim das chaves estrangeiras entre domínios, um proxy de banco próprio no caminho de toda leitura cruzada, anos de fases sobrepostas. |
+| **Como provaram antes de 100%** | Sete ensaios com reversão; leituras do CI nas réplicas novas antes da separação; seis de sete fases com reversão trivial. | Roteamento separado antes do dado; réplica conferida antes de redirecionar; replicação reversa. | Leituras antes da escrita; permissões revogadas de forma reversível; meta de automatizar tudo; cada domínio acompanhado como incidente de baixa severidade. |
+| **O que mudou anos depois** | Em 2025 o mesmo roteiro separou as tabelas de segurança num banco `sec` (o domínio somava 24% das atualizações do banco principal em meados de 2024); a fase final em produção consta como concluída em 19 de abril de 2025, com replicação lógica reversa ligada. Duração da virada não publicada. | Até o fim de 2022 eram uma dúzia de bancos partidos por grupo de tabela, e isso parou de bastar: a menor unidade era uma tabela, e algumas tinham terabytes e bilhões de linhas. Veio o fatiamento horizontal (primeira tabela em setembro de 2023, relato de março de 2024). | Ainda em andamento; o relato marca a redução de acesso e a separação física até 2026. |
+
+A leitura que tiro dos três juntos é que **o tempo do projeto mora nas etapas 2 e 3 deste artigo, e o risco mora na etapa 4**, e que quem investiu nas etapas longas encurtou a arriscada. O GitLab de 2025 é um indício nessa direção, com uma ressalva de fonte: o planejamento público (o [epic da separação do banco `sec`](https://gitlab.com/groups/gitlab-org/-/epics/15236) e o runbook citado na seção anterior, que se apresenta como método de virada sem parada para leitura e escrita) mostra o mesmo roteiro de fases, a virada de produção em abril de 2025 e uma ponte reversa ligada. Nenhum dos dois publica a duração medida, então a comparação com os 93 minutos de 2022 é de método, não de resultado. O marco de 2021 do GitHub aponta o mesmo: 130 das tabelas mais movimentadas do `mysql1` mudaram de cluster com uma virada de escrita de algumas dezenas de milissegundos nas tabelas mais quentes. Uma ressalva de viés vale para todos: são empresas com times de banco dedicados. O que transfere para um time pequeno é a ordem das etapas e as travas baratas, não o ferramental.
+
+## Quando usar e quando evitar
+
+**Vale cortar o banco compartilhado quando:**
+
+- Times diferentes precisam mudar esquema em ritmos diferentes, e cada mudança exige coordenar vários.
+- Um grupo de tabelas concentra boa parte da carga, e tirá-lo dali dá fôlego ao resto.
+- Atualização, manutenção ou incidente de um domínio derruba os outros.
+- Há exigência de isolamento: dado sensível com permissão restrita, residência de dados, auditoria por domínio.
+
+**Evite, ou pare no meio do caminho, quando:**
+
+- **O problema é de carga, não de posse.** Instância maior, réplica e conexões bem administradas resolvem antes; veja [escalar o relacional](/blog/escalar-o-relacional/).
+- **A fronteira lógica já resolve.** Schema com dono e usuário próprio na mesma instância elimina a maior parte da dor; outra instância só vale para vizinho barulhento, versão ou isolamento físico.
+- **O domínio não tem dono estável.** Com os times em reorganização, cortar o banco congela no dado uma estrutura que muda em seis meses (a Lei de Conway, em que a arquitetura copia a comunicação da organização, vale nos dois sentidos).
+- **O problema é fatiar linhas, não grupos de tabelas.** Tabela com terabytes e bilhões de linhas não se resolve por domínio (foi o limite que a Figma bateu); é particionamento horizontal, tema da série sobre bancos de dados.
+
+## Como falha em produção
+
+### 1. Mover os bytes antes de cortar o código
+
+O time cria a instância nova, replica as tabelas e vira a conexão do dono. No dia seguinte, consultas de outros serviços que faziam `JOIN` com aquelas tabelas começam a falhar, porque agora elas estão em outro servidor. Sem catraca e sem lista de violações zerada, cada virada física vira incidente.
+
+### 2. A réplica de leitura que vira o novo banco compartilhado
+
+Para "desacoplar" os leitores, o time aponta todos para uma réplica. A carga no primário cai e ninguém percebe que o esquema interno de todos os domínios continua sendo a interface, agora em duas máquinas; pior, leitores que viam a própria escrita passam a ler o passado. Réplica resolve carga; contrato exige API, evento ou tabela publicada.
+
+### 3. A view de compatibilidade que nunca morre
+
+A view de transição funciona tão bem que ninguém migra, e dois anos depois o dono não muda as próprias tabelas porque dez consumidores dependem das colunas dela. Toda view de transição nasce com consumidor listado, data de remoção e métrica de uso (as fontes do mapa servem para medi-la).
+
+### 4. Chave estrangeira solta sem validação na entrada
+
+O time remove a chave estrangeira entre domínios e confia no job de limpeza, que cuida de exclusões, não de inserções: nada impede um filho apontando para um pai que nunca existiu ou acabou de ser apagado. Órfãos se acumulam e telas e jobs dão erro de registro não encontrado, os sintomas que a documentação do GitLab lista. A aplicação confere o pai antes de criar o filho.
+
+### 5. O job que só existia em produção
+
+Os ensaios passam limpos e a virada de produção encontra uma rotina agendada que só roda lá, ainda conectada ao banco antigo, como no caso do GitLab contado acima. A defesa é a rampa de revogação e a escuta por um ciclo completo de fechamento.
+
+### 6. A cópia local usada para decidir permissão
+
+Um serviço checa se o usuário pertence a um grupo lendo a cópia local da hierarquia de grupos. Alguém é removido; durante os segundos (ou, com a fila atrasada, minutos) que a cópia leva para convergir, a pessoa ainda acessa o que não devia. Autorização lê do dono ou de fonte com garantia explícita de atualidade.
+
+### 7. A virada que esquece as sequências
+
+O destino tem todas as linhas e a réplica alcançou a posição certa no log, mas os contadores de chave automática ficaram no valor da cópia inicial, porque a replicação lógica não leva o avanço das sequências. O serviço retoma, o primeiro `INSERT` colide com uma chave já usada e boa parte das escritas falha por violação de unicidade, justo no minuto em que voltar é mais caro. A defesa é um item ensaiado da virada: acertar as sequências do destino acima do maior valor usado, com folga, e fazer o mesmo na replicação reversa.
+
+## Do tamanho do seu problema
+
+Os preços abaixo são da tabela sob demanda da AWS na região us-east-1, conferida em 19 de dezembro de 2026 ([RDS para PostgreSQL](https://aws.amazon.com/rds/postgresql/pricing/), lida pelo espelho [instances.vantage.sh](https://instances.vantage.sh/aws/rds/db.m7g.large)), e servem como ordem de grandeza. Em todos os degraus, o custo dominante é o tempo das pessoas, não a máquina.
+
+| Cenário | O corte do tamanho certo | Custo aproximado | Sinal de troca de degrau |
+|---|---|---|---|
+| **Monolito ou dois a três serviços, um time** | Arquivo de donos por tabela, um usuário de banco por serviço, schema por domínio e teste no CI barrando consulta e transação novas entre domínios. Tudo na mesma instância. | US$ 0 de infraestrutura; uma a duas semanas de uma pessoa para o mapa e a catraca (estimativa minha, não medição). | Um segundo time passa a mudar esquema no mesmo banco, ou um domínio começa a pesar visivelmente nos outros. |
+| **Cinco a quinze serviços, vários times** | Tudo acima, mais permissões fechadas por schema, contratos por leitor (API, evento com batimento, view de transição com data) e relatórios migrados para uma réplica dedicada ou um banco analítico alimentado por CDC. Instância própria só para o domínio que precisa de isolamento. | Uma instância `db.m7g.large` dedicada custa cerca de US$ 0,17 por hora (perto de US$ 120 por mês, em zona única; armazenamento e segunda zona somam). Como a instância antiga fica ligada e atualizada durante a janela de reversão, conte as duas no mesmo mês: perto de US$ 240 de instância no pior caso. A replicação lógica nativa do PostgreSQL não tem licença à parte. O resto é tempo de gente: meses espalhados pelos times donos. | Um grupo de tabelas concentra boa parte das escritas (o GitLab agiu com quase metade) ou a CPU de pico passa de dois terços da maior instância razoável (a Figma agiu com picos acima de 65% e tráfego triplicando a cada ano). |
+| **Plataforma de alta escala com time de banco** (GitLab, Figma, Datadog) | Ferramental próprio: analisador de consultas em produção, proxy ou roteador de conexões por domínio, automação das viradas, espelhos com batimento e virada com replicação reversa. | Não publicado por nenhum dos três; o que publicam é o tempo: cerca de um ano no GitLab até a primeira virada, fases que atravessam 2024 a 2026 na Datadog. | Uma tabela sozinha não cabe mais numa máquina (terabytes, bilhões de linhas): aí o problema deixou de ser posse e virou fatiamento horizontal. |
+
+O sinal mais útil para saber se você precisa subir de degrau não é o tamanho do banco: é **quantos times precisam ser consultados para mudar uma coluna**. Se a resposta é um, você está bem no primeiro degrau, qualquer que seja o volume. Se a resposta é "não sabemos", o primeiro trabalho é o mapa, não a instância nova.
+
+## Como decidir (visão staff)
+
+Antes de aprovar um projeto para separar um banco compartilhado, eu exigiria resposta para estas cinco perguntas:
+
+1. **Temos a matriz de quem lê e escreve cada tabela, observada por um ciclo completo de fechamento, com identidade por serviço?** Se todos os serviços ainda usam o mesmo usuário de banco, a resposta é não, e o primeiro passo está claro.
+2. **Qual catraca impede, a partir de hoje, um `JOIN` ou uma transação nova entre domínios?** Sem ela, o mapa envelhece enquanto você o desenha.
+3. **Cada tabela com mais de um escritor já tem um dono decidido?** Se não tem, o problema é de organização e precisa subir para quem decide, não descer para o time de banco.
+4. **Para cada leitor de fora, qual é o contrato, e quem paga a consistência?** API para o que precisa estar certo agora, evento com batimento para o que tolera atraso, banco analítico para relatório, view só com data para morrer. E nenhuma decisão de autorização lendo cópia.
+5. **A virada física tem caminho de volta?** Replicação reversa ligada, posição no log conferida antes de redirecionar, e uma janela em que a instância antiga continua viva e atualizada.
+
+Na minha leitura, a pergunta 3 é a que mais separa projetos que terminam dos que viram esteira: as outras têm resposta técnica conhecida; a terceira exige que alguém com autoridade diga "o cadastro de clientes é do time B, e os outros escrevem por ele". Eu começaria pelo mapa e pela catraca, que se pagam mesmo sem separação física, e só pediria instância nova quando a lista de violações de um domínio estivesse em zero.
+
+## Para aprofundar
+
+- Fabiana Scala e Tali Gutman, [Breaking up a monolith: How we're unwinding a shared database at scale](https://www.datadoghq.com/blog/engineering/unwinding-shared-database/) (Datadog Engineering, junho de 2025): separação lógica, redução de acesso e separação física, com virada de escrita de menos de cinco segundos.
+- Tim Liang, [The growing pains of database architecture](https://www.figma.com/blog/how-figma-scaled-to-multiple-databases/) (Figma, abril de 2023): impacto e isolamento, instrumentação em produção, roteamento antes do dado e replicação reversa.
+- Sammy Steele, [How Figma's databases team lived to tell the scale](https://www.figma.com/blog/how-figmas-databases-team-lived-to-tell-the-scale/) (Figma, março de 2024): onde o corte por grupo de tabelas parou de bastar.
+- GitLab, [Decomposing the GitLab backend database, partes 1](https://about.gitlab.com/blog/path-to-decomposing-gitlab-database-part1/), [2](https://about.gitlab.com/blog/path-to-decomposing-gitlab-database-part2/) e [3](https://about.gitlab.com/blog/path-to-decomposing-gitlab-database-part3/) (agosto de 2022): a medição que escolheu a costura, os detectores no CI, as sete fases e a janela de 93 minutos fora do ar, com os jobs esquecidos. O [runbook de decomposição sem parada](https://runbooks.gitlab.com/patroni/zero-downtime-database-decomposition/) mostra como o método evoluiu.
+- GitLab, documentação viva de [chaves estrangeiras soltas](https://docs.gitlab.com/development/database/loose_foreign_keys) e [tabelas espelho](https://docs.gitlab.com/development/database/ci_mirrored_tables): o que cada mecanismo garante e o que não garante.
+- PostgreSQL, [pg_stat_statements](https://www.postgresql.org/docs/current/pgstatstatements.html), [pgAudit](https://github.com/pgaudit/pgaudit/blob/main/README.md) e as [restrições da replicação lógica](https://www.postgresql.org/docs/current/logical-replication-restrictions.html): o mapa de quem lê e escreve e o que a cópia não leva.
+- Marco: Thomas Maurer, [Partitioning GitHub's relational databases to handle scale](https://github.blog/engineering/infrastructure/partitioning-githubs-relational-databases-scale/) (GitHub, 2021): domínios de esquema, verificadores de consulta e de transação e o particionamento virtual antes do físico.

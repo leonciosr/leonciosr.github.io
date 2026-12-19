@@ -19,6 +19,7 @@ items:
   - title: 'Cortar o banco compartilhado sem parar dez serviços'
     level: Staff
     summary: 'Achar as costuras nas tabelas acopladas, trocar leitura cruzada por contrato e mover o dono do dado em etapas.'
+    slug: cortar-o-banco-compartilhado
   - title: 'Migrações em massa com AST, codemods e agentes em pipeline determinístico'
     level: S+
     summary: 'Onde a transformação sintática faz o trabalho pesado, onde o modelo entra e quais travas garantem milhares de arquivos alterados.'
