@@ -24,9 +24,6 @@ items:
   - title: Priorização e ambiguidade
     level: S+
     summary: Escolher o que não fazer quando tudo parece urgente.
-  - title: Verificação na era da IA
-    level: S+
-    summary: Quando gerar código fica barato, julgar e verificar vira o trabalho.
   - title: 'Conversas difíceis, parte 1: preparar, conduzir e escutar'
     level: S+
     summary: Dizer de frente o que costuma ser dito pelas costas.
@@ -56,6 +53,9 @@ items:
   - title: Multiplicar o time
     level: Staff
     summary: Mentoria, padrões e compartilhar conhecimento sem medo de perder espaço.
+  - title: Formar quem chega quando a IA escreve o primeiro rascunho
+    level: Staff
+    summary: Com menos vagas de entrada e a IA fazendo a tarefa que ensinava, o staff que não reconstrói a escada fica sem os próximos seniores.
   - title: 'FDE, o engenheiro que mora no problema: papel novo ou nome novo?'
     level: S+
     summary: De onde vem o Forward Deployed Engineer, por que as empresas de IA passaram a contratá-lo e o que o papel exige, promete e cobra.

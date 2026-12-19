@@ -39,7 +39,7 @@ items:
     summary: Dados privados, conteúdo não confiável e saída para fora, e como cortar uma das pernas.
   - title: 'Cultura e governança: o papel do staff'
     level: Staff
-    summary: Cultura de avaliação, plataforma de IA e o que muda até 2027.
+    summary: Cultura de avaliação, plataforma de IA e os sinais que pedem para rever cada decisão.
 ---
 
 O System Design clássico continua necessário, mas não basta quando há um modelo no caminho do valor: o componente central passa a ser probabilístico, caro por chamada, lento no primeiro token e capaz de errar com confiança. Esta série trata de como desenhar esses sistemas com a mesma robustez e de como construir a cultura de engenharia em volta deles, usando os relatórios de tendências da InfoQ e o Technology Radar como bússola e casos de produção como evidência.

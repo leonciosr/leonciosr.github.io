@@ -8,6 +8,9 @@ items:
     level: S
     summary: Por que a receita de quem ensina IA na rede social não se transfere, e o que vale em qualquer contexto.
     slug: nao-existe-oraculo
+  - title: O que fica mais valioso quando gerar é barato
+    level: S
+    summary: 'Sete habilidades que ganham peso quando a IA escreve o código: especificar, verificar, ler e entender, conhecer o domínio, simplificar, cuidar de permissão e registrar a intenção. Por que cada uma pesa mais, a evidência e como praticar.'
   - title: 'Antes do prompt, o problema: o impacto que você gera e o que você recebe'
     level: S
     summary: Gerar ficou fácil; entender o que se resolve, quem sente a mudança e de quem ela depende continua sendo o trabalho.
@@ -48,6 +51,9 @@ items:
     level: S+
     summary: A IA empilha camadas e padrões de projeto que o problema não pede; gerar ficou barato, ler, manter e apagar continuam caros.
     slug: menos-codigo-menos-padrao
+  - title: 'Entender o que você entrega: dívida de compreensão'
+    level: S+
+    summary: O código que ninguém formou na cabeça e que chama no plantão; explicar a mudança antes do merge, pedir explicação e não só geração no núcleo crítico, e fazer sem IA de vez em quando.
   - title: 'Contexto apodrece: manutenção, conflito e precedência'
     level: S+
     summary: Arquivo completo contra arquivo atual, e regras que brigam entre si.
@@ -58,7 +64,7 @@ items:
     slug: contexto-e-codigo-executavel
   - title: Quando não usar IA
     level: S+
-    summary: Velocidade percebida contra medida, e a tarefa em que verificar custa mais que fazer.
+    summary: Velocidade percebida contra medida, a tarefa em que verificar custa mais que fazer, e onde a IA rende mais para entender (legado, incidente) do que para gerar.
   - title: 'Com calma e atenção: foco, sessões em paralelo e a pressão por produtividade'
     level: S+
     summary: Gerar mais rápido é bom; trocar de contexto entre várias sessões e conversar com a IA pela metade custa profundidade. Paralelizar a execução, não o julgamento.
@@ -67,7 +73,7 @@ items:
     summary: Um conjunto real de regras de trabalho com IA e o processo deste site, avaliados com evidência; exemplo, não modelo.
   - title: 'Política para times: contexto compartilhado como ativo'
     level: Staff
-    summary: Padronizar regras e verificação sem matar a autonomia de cada time.
+    summary: Padronizar regras e verificação sem matar a autonomia de cada time, medir o efeito da IA sem métrica de vaidade e pôr o custo de tokens na conta.
 ---
 
 A IA produz código rápido. O que ela não sabe sozinha é como o seu time trabalha, o que importa no seu ecossistema e o que não pode quebrar. E não existe um jeito certo de trabalhar com ela que sirva para todo mundo: o que funciona depende do problema, do time e do ambiente. Esta série não vende receita. Trata do que vale em qualquer contexto: entender o problema antes de gerar, especificar regras e critérios de aceite, explorar os cenários de exceção, deixar a máquina conferir o que pode ser conferido, revisar com olhos que não leram o rascunho e manter o código simples. Por baixo de tudo, uma ideia: trabalhar seguro com IA não é confiar que ela acerta, é montar o trabalho para que o erro seja barato de detectar e barato de desfazer. Com evidência de pesquisa e o caso real deste próprio site.
