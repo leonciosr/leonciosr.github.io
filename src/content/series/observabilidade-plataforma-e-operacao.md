@@ -10,7 +10,7 @@ items:
     slug: opentelemetry-e-eventos-largos
   - title: 'Como não falir com a fatura de observabilidade: cardinalidade, amostragem e retenção'
     level: Staff
-    summary: 'Quando monitorar passa a custar um terço da nuvem, amostragem na cauda (tail sampling) e o dado que ninguém nunca consultou.'
+    summary: 'Quando a conta de monitoramento cresce mais rápido que o tráfego: cardinalidade, amostragem na cauda (tail sampling) e o dado que ninguém nunca consultou.'
     slug: fatura-de-observabilidade-cardinalidade-e-amostragem
   - title: 'Atribuir em minutos: amarrar deploy, feature flag e telemetria'
     level: S+

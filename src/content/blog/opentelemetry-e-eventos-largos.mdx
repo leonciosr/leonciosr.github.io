@@ -1,7 +1,7 @@
 ---
 title: 'OpenTelemetry e eventos largos: achar a agulha no palheiro sem adivinhar'
-description: 'Por que vinte logs picotados e painéis cheios de métricas deixam o time às cegas às 3h da manhã, e como emitir um único evento largo estruturado por requisição com OpenTelemetry responde perguntas inéditas em segundos.'
-date: 2026-12-14
+description: 'Por que logs picotados e painéis cheios de métricas deixam o plantão às cegas às 3h da manhã, e como um registro rico por requisição, levado pelo span de entrada do serviço no OpenTelemetry, responde perguntas inéditas em segundos.'
+date: 2026-12-19
 tags: ['Observabilidade', 'Sistemas Distribuídos', 'Arquitetura']
 cover: ../../assets/blog/opentelemetry-e-eventos-largos.jpeg
 series: observabilidade-plataforma-e-operacao
@@ -10,59 +10,55 @@ draft: true
 
 import StepDiagram from '../../components/ui/StepDiagram.astro';
 
-Terça-feira, 3h10 da manhã. O alerta toca: 2,1% das chamadas de checkout estão falhando ou passando de 4 segundos. Você abre o painel e vê que a CPU dos contêineres está em 28%, a memória está estável e a média global do banco parece normal. Você vai para a busca de logs e encontra quarenta mil linhas intercaladas de texto: `"Iniciando checkout"`, `"Buscando endereço"`, `"Calculando frete"`, `"Erro ao confirmar transação: timeout"`. Para descobrir o que essas 2,1% de requisições lentas têm em comum — se são do mesmo cliente empresarial, se estão ligadas a uma *feature flag* ativada às 22h, se vieram só do último deploy ou se todas executaram doze consultas ao banco em vez de três — você precisaria costurar manualmente seis linhas separadas para milhares de requisições. Uma hora depois, o plantão ainda está chutando hipóteses no escuro.
+Imagine uma terça-feira, 3h10 da manhã. O alerta toca: 2,1% das chamadas de checkout estão falhando ou passando de 4 segundos. Você abre o painel e vê que a CPU dos contêineres está em 28%, a memória está estável e a média global do banco parece normal. Na busca de logs, encontra quarenta mil linhas intercaladas de texto: `"Iniciando checkout"`, `"Buscando endereço"`, `"Calculando frete"`, `"Erro ao confirmar transação: timeout"`. Para descobrir o que esses 2,1% têm em comum (se são do mesmo cliente empresarial, se estão ligados a uma *feature flag* ativada às 22h, se vieram só do último deploy ou se todos executaram doze consultas ao banco em vez de três), você precisaria costurar à mão seis linhas separadas para milhares de requisições. Uma hora depois, o plantão ainda está chutando hipóteses.
 
-O problema desse time não é falta de telemetria; é o formato dela. A tese deste artigo é direta: **espalhar dezenas de linhas soltas de log ao longo do fluxo gera volume caro com contexto pobre, enquanto métricas pré-agregadas proíbem justamente os identificadores específicos onde mora a explicação**. A mudança que destrava o diagnóstico em produção é acumular contexto de negócio e de infraestrutura ao longo de toda a requisição e emitir, garantidamente na saída, **um único evento largo estruturado por passagem no serviço** — instrumentado sobre **OpenTelemetry** para que a arquitetura nunca fique refém de um fornecedor.
+O problema desse time não é falta de telemetria, é o formato dela. A tese deste artigo: **linhas soltas de log ao longo do fluxo geram volume caro com contexto pobre, e métricas pré-agregadas proíbem justamente os identificadores onde mora a explicação**. O que destrava o diagnóstico é acumular o contexto de negócio e de infraestrutura ao longo da requisição e emitir, garantidamente na saída, **um registro rico por unidade de trabalho em cada serviço**: o evento largo. Com OpenTelemetry, esse registro é, por padrão, o span de entrada do serviço carregado de atributos, o que mantém a instrumentação livre de fornecedor.
 
 ## Por que logs picotados e métricas sozinhas travam na pergunta nova
 
-Métricas (contadores, medidores e histogramas) são imbatíveis para uma tarefa específica: **vigiar e alertar barato**. Saber quantas requisições por segundo chegaram na rota `/checkout` e qual é o percentil 99 de latência custa quase nada porque os números são somados antes ou logo depois de sair da máquina, descartando os detalhes de cada chamada individual.
+Métricas continuam sendo a ferramenta certa para vigiar e alertar barato: a taxa de requisições e o percentil 99 de latência de uma rota custam quase nada porque os detalhes de cada chamada são descartados na agregação. O preço dessa compressão aparece no minuto seguinte ao alerta, quando você faz uma pergunta que ninguém previu.
 
-O preço dessa compressão aparece no minuto seguinte ao alerta, quando você faz uma pergunta investigativa nova. Se você tentar colocar `user_id`, `tenant_id`, `commit_sha`, `feature_flags` e `payment_provider` como etiquetas (*tags* / *labels*) de uma métrica, cada combinação única desses valores cria uma série temporal separada. Dez mil clientes combinados com vinte rotas, duas versões em canário e quatro bandeiras de pagamento geram **1,6 milhão de séries ativas**. Em tabelas públicas de mercado conferidas em dezembro de 2026 (como os **US$ 5,00 por 100 métricas customizadas/mês** cobrados fora da franquia em plataformas como o Datadog), um único descuido de alta cardinalidade em métrica fabrica faturas de dezenas de milhares de dólares por mês — o mesmo mecanismo por trás do célebre caso público de US$ 65 milhões anuais em observabilidade discutido na indústria.
+Se você tentar colocar `user_id`, `tenant_id`, versão do código, *feature flags* e adquirente de pagamento como rótulos de uma métrica, cada combinação única desses valores vira uma série temporal separada. Dez mil clientes, vinte rotas, duas versões em canário e quatro adquirentes dão **1,6 milhão de séries ativas**. Na [tabela de preços do Datadog](https://www.datadoghq.com/pricing/list/) de dezembro de 2026, a métrica customizada fora da franquia custa US$ 5 por 100 por mês (preço de lista; o excedente real segue a taxa do contrato): essa única métrica sairia por cerca de **US$ 80 mil por mês**. O [próximo artigo da série](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/) trata dessa conta em detalhe.
 
-Do outro lado, o log tradicional linha a linha espalha os fatos em registros diferentes:
-- Linha 1 (no middleware de autenticação): sabe quem é o `user_id = 8841` e o `plan = "enterprise"`, mas não sabe que a requisição vai dar erro 800 ms depois.
-- Linha 4 (no cliente de pagamento): sabe que `provider = "adquirente_b"` demorou `3.910 ms`, mas não sabe qual *feature flag* nem qual cliente disparou aquela chamada.
-- Linha 6 (no tratador de erro): sabe que deu `504`, mas não sabe quantas consultas SQL rodaram antes.
+O log tradicional, por sua vez, espalha os fatos: o middleware de autenticação sabe o cliente e o plano, mas não sabe que a requisição vai falhar 800 ms depois; o cliente de pagamento sabe que o adquirente demorou 3,9 segundos, mas não sabe qual flag nem qual cliente disparou a chamada; o tratador de erro sabe que deu `504`, mas não sabe quantas consultas rodaram antes. Você até reconstrói **uma** requisição filtrando pelo identificador dela. O que você **não** consegue em cinco segundos é pedir ao sistema: *agrupe todas as requisições acima de 3 segundos nos últimos 15 minutos e mostre quais atributos aparecem em 90% delas*.
 
-Você até consegue reconstruir **uma** requisição filtrando pelo `request_id`. O que você **não consegue** fazer em cinco segundos é perguntar ao sistema: *"agrupe todas as requisições que levaram mais de 3 segundos nos últimos 15 minutos e me mostre quais atributos aparecem em 90% delas"*.
+## A linha canônica da Stripe e o evento largo de hoje
 
-## A linha canônica e o evento largo (*wide event*)
+Em [julho de 2019](https://stripe.com/blog/canonical-log-lines), Brandur Leach descreveu como a Stripe resolveu isso: além das mensagens de sempre, cada requisição emite, no fim, **uma linha longa** com os campos principais (rota, usuário, contagens e tempos de banco, status, limite de taxa). Um middleware emite a linha mesmo quando a requisição falha e é escrito para que um problema de log nunca derrube a requisição. A linha segue por Kafka para o S3 e para um armazém analítico (Presto e Redshift), com um esquema que fixa os nomes dos campos, e é dela que saem até os gráficos do painel que a Stripe oferece aos clientes. É um caso de 2019, anterior à adoção ampla do OpenTelemetry, e o texto não fala dele; na minha leitura, o equivalente de hoje é o span de entrada do serviço enriquecido de atributos, que é o que [Jeremy Morrell detalha em seu guia de 2024](https://jeremymorrell.dev/blog/a-practitioners-guide-to-wide-events/) e o que vamos construir aqui.
 
-A engenharia da Stripe formulou em 2019 a base dessa resposta sob o nome de **Canonical Log Lines** (linhas de log canônicas), prática que evoluiu e convergiu na observabilidade moderna com OpenTelemetry para o conceito de **eventos largos** (*wide events*).
+A regra inverte o hábito de instrumentação:
 
-A regra inverte o hábito comum de instrumentação:
-1. Em vez de gravar mensagens avulsas cada vez que a execução atravessa uma camada, nasce **um único envelope de contexto** no instante em que a requisição entra no serviço.
-2. Cada etapa por onde a requisição passa — autenticação, avaliação de *feature flags*, acesso ao banco, chamadas externas, limite de taxa, falha de domínio — apenas **enriquece esse mesmo envelope com atributos e contadores** (quantas consultas rodaram no banco, quantos milissegundos somaram, qual organização pediu, quais flags estavam ligadas).
-3. Na saída garantida da requisição — dê sucesso, dê erro ou dê timeout —, e **somente ali**, o serviço emite esse retrato consolidado de uma vez só, contendo dezenas de dimensões prontas para filtro e agrupamento.
+1. Em vez de gravar mensagens avulsas a cada camada, nasce **um envelope de contexto** quando a requisição entra no serviço.
+2. Cada etapa (autenticação, avaliação de *feature flags*, banco, chamadas externas, limite de taxa, falha de domínio) apenas **enriquece esse envelope** com atributos e contadores: quantas consultas rodaram, quantos milissegundos somaram, qual organização pediu, quais flags estavam ligadas.
+3. Na saída garantida da requisição (seja sucesso, erro ou timeout), e **somente ali**, o serviço emite o retrato consolidado, com dezenas de dimensões prontas para filtro e agrupamento.
 
-| Critério | 15 logs picotados por requisição | Métricas pré-agregadas com tags | 1 Evento Largo / Span Canônico |
+| Critério | Logs picotados (seis linhas por requisição, no exemplo) | Métricas pré-agregadas com rótulos | Um evento largo por requisição por serviço |
 |---|---|---|---|
-| **Alta cardinalidade** (usuário, pedido, versão) | Suporta, mas espalhada em linhas diferentes | **Proibitivo** (multiplica séries e explode a fatura) | **Nativo** (custo cresce linearmente por requisição, nunca multiplicando tags) |
-| **Cruzar causa e efeito numa consulta só** (ex.: lentas acima de 3s com flag ativa agrupadas por cliente) | Impossível sem junção pesada de textos em tempo de consulta | Impossível se você não previu exatamente essa combinação de tags antes do incidente | **Trivial e imediato** (todas as dimensões já moram no mesmo registro) |
-| **Volume de registros emitidos** | 10× a 30× o número de requisições | Baixíssimo (pré-agregado) | **1 por requisição por serviço** (reduzível com amostragem na cauda) |
-| **Melhor papel na arquitetura** | Depuração pontual durante desenvolvimento | **Alertas de SLO, painéis contínuos e autoscaling** | **Investigação de causa raiz e atribuição de incidentes** |
+| **Alta cardinalidade** (usuário, pedido, versão) | Suporta, mas espalhada em linhas diferentes | **Proibitiva** (multiplica séries e a fatura) | **Natural** (o custo cresce com o número de requisições, não com o produto dos rótulos) |
+| **Cruzar causa e efeito numa consulta** (lentas acima de 3 s, com flag ativa, por cliente) | Exige juntar textos na hora da consulta | Só se você previu essa combinação de rótulos antes do incidente | **Direto** (todas as dimensões estão no mesmo registro) |
+| **Volume de registros** | Várias linhas por requisição | Baixíssimo | **Um por requisição por serviço** |
+| **Melhor papel** | Depuração pontual | **Alertas de SLO, painéis e autoscaling** | **Investigação de causa e atribuição de incidentes** |
 
-Repare que métricas e eventos largos **não são inimigos**: você mantém métricas enxutas de baixa cardinalidade (rota, método, classe de status `2xx`/`5xx`) para acordar a pessoa certa e acionar o autoscaler barato, e usa o evento largo para achar a causa em dois minutos depois que acordou.
+Métricas e eventos largos não competem: métricas enxutas de baixa cardinalidade (rota, método, classe de status) acordam a pessoa certa e acionam o autoscaler; o evento largo acha a causa depois que ela acordou.
 
 <StepDiagram
-  caption="De vinte logs órfãos a um único evento largo enriquecido ao longo da requisição e desacoplado pelo OpenTelemetry Collector."
+  caption="De várias linhas de log soltas a um único evento largo, enriquecido ao longo da requisição e entregue ao OpenTelemetry Collector."
   steps={[
     {
       title: '1. O problema: fatos picotados que não conversam',
-      text: 'O middleware loga o cliente, o ORM loga uma query lenta e o handler loga o timeout em linhas separadas. Na crise, não dá para agrupar os erros por plano + feature flag + versão.',
+      text: 'O middleware loga o cliente, o ORM loga uma consulta lenta e o tratador loga o timeout em linhas separadas. Na crise, não dá para agrupar os erros por plano, feature flag e versão.',
     },
     {
-      title: '2. Entrada cria o contexto vivo da requisição',
-      text: 'Ao cruzar a porta HTTP, nasce um contexto único (span raiz do OpenTelemetry + AsyncLocalStorage / ctx) já marcado com trace_id, rota normalizada e commit_sha do deploy.',
+      title: '2. A entrada cria o contexto vivo da requisição',
+      text: 'Ao cruzar a porta HTTP, nasce o span de entrada do serviço (o span raiz local, guardado no contexto da linguagem), já marcado com trace_id, rota normalizada e service.version.',
     },
     {
-      title: '3. Cada camada pendura números e decisões de negócio',
-      text: 'Sem emitir texto no caminho, autenticação grava tenant_id e plano; feature flags gravam flag.checkout_v2=true; o cliente SQL soma db.count=12 e db.ms=3840; o erro grava error.type.',
+      title: '3. Cada camada pendura números e decisões',
+      text: 'Sem emitir texto no caminho, a autenticação grava a organização; o gancho de flags grava feature_flag.key e a variante; o cliente de banco soma consultas e milissegundos (atributos da casa, com prefixo próprio); o erro grava error.type.',
     },
     {
-      title: '4. Emissão única no finally rumo ao OTel Collector',
-      text: 'No encerramento sai um único registro completo em OTLP. O Collector remove campos sensíveis, agrupa em lote e entrega ao destino: uma consulta revela o culpado em segundos.',
+      title: '4. Emissão única ao encerrar, rumo ao Collector',
+      text: 'No encerramento sai um único registro completo em OTLP. O Collector remove campos sensíveis, agrupa em lote e entrega ao destino: uma consulta aponta a mudança causadora em segundos.',
     },
   ]}
 >
@@ -107,104 +103,119 @@ Repare que métricas e eventos largos **não são inimigos**: você mantém mét
       <path class="dg-line" d="M128 120 L166 120" marker-end="url(#dg-arrow-otel)" />
 
       <rect class="dg-box" x="170" y="38" width="278" height="164" rx="6" />
-      <text class="dg-text" x="309" y="64" text-anchor="middle">Contexto vivo (Span raiz OTel)</text>
+      <text class="dg-text" x="309" y="64" text-anchor="middle">Span de entrada do serviço</text>
       <text class="dg-text dg-text--mono" x="188" y="90">trace_id = 4bf92f35...</text>
     </g>
 
     <g data-from="3">
-      <text class="dg-text dg-text--mono" x="188" y="114">tenant_id = "t_99" · plan = "ent"</text>
-      <text class="dg-text dg-text--mono" x="188" y="138">flag.checkout_v2 = true</text>
-      <text class="dg-text dg-text--mono" x="188" y="162">db.count = 12 · db.ms = 3840</text>
-      <text class="dg-text dg-text--mono" x="188" y="186">status = 504 · err = LOCK_WAIT</text>
+      <text class="dg-text dg-text--mono" x="188" y="114">acme.tenant_id = "t_99"</text>
+      <text class="dg-text dg-text--mono" x="188" y="138">feature_flag.key = "checkout_v2"</text>
+      <text class="dg-text dg-text--mono" x="188" y="162">acme.db.count=12 · acme.db.ms=3840</text>
+      <text class="dg-text dg-text--mono" x="188" y="186">error.type = LOCK_WAIT · 504</text>
     </g>
 
     <g data-from="4">
       <path class="dg-line dg-line--thick" d="M448 120 L494 120" marker-end="url(#dg-arrow-otel)" />
-      <text class="dg-text dg-text--mono" x="471" y="106" text-anchor="middle">finally</text>
+      <text class="dg-text dg-text--mono" x="471" y="106" text-anchor="middle">fim</text>
 
       <rect class="dg-box dg-box--solid" x="498" y="54" width="166" height="132" rx="6" />
       <text class="dg-text dg-text--on" x="581" y="84" text-anchor="middle">OTel Collector</text>
       <text class="dg-text dg-text--on" x="581" y="108" text-anchor="middle">limpa PII + lote</text>
       <text class="dg-text dg-text--on" x="581" y="132" text-anchor="middle">1 evento largo</text>
-      <text class="dg-text dg-text--on" x="581" y="158" text-anchor="middle">causa em 1 query</text>
+      <text class="dg-text dg-text--on" x="581" y="158" text-anchor="middle">causa em 1 consulta</text>
     </g>
   </svg>
 </StepDiagram>
 
-## Como o OpenTelemetry junta tudo sem prender você a um fornecedor
+## Span de entrada ou log separado: onde mora o evento largo
 
-Se você desenhar eventos largos acoplados ao agente proprietário de um fornecedor de monitoramento, o dia em que a fatura dobrar vai exigir reabrir todos os serviços da empresa. É por isso que o **OpenTelemetry (OTel)** se consolidou até 2026 como a camada padrão de desacoplamento:
+O OpenTelemetry é o [projeto de instrumentação aberto e neutro de fornecedor](https://opentelemetry.io/docs/what-is-opentelemetry/) da CNCF, e é nele que o evento largo deve ser escrito para que trocar de fornecedor não exija reabrir todos os serviços. Duas formas de fazer isso, com uma recomendação clara:
 
-1. **Dentro da aplicação, o *span* raiz já cumpre o papel do evento largo** (ou caminha pareado com a linha canônica pelo mesmo identificador de rastro, o `trace_id`). Quando uma requisição cruza a porta do serviço, a camada de entrada abre o contexto da operação usando o mecanismo nativo de propagação assíncrona da plataforma (como o [`AsyncLocalStorage`](https://nodejs.org/api/async_context.html) no Node.js ou a propagação explícita de contexto em Go). Assim, qualquer camada profunda — autenticação, motor de regras ou cliente de banco de dados — consegue pendurar seus atributos e tempos acumulados nesse contexto ativo sem poluir contratos internos entre módulos.
-2. **Na saída do processo, todos os serviços falam um único protocolo aberto (OTLP)** apontando para um **OpenTelemetry Collector** sob controle da sua arquitetura — um componente intermediário enxuto que recebe a telemetria, higieniza campos proibidos (como documentos pessoais ou credenciais anexadas por descuido), agrupa em lotes assíncronos e roteia para o destino escolhido (Grafana Cloud, Datadog, ClickHouse, armazenamento frio em S3). Trocar de fornecedor ou mudar política de retenção vira ajuste de topologia no Collector, com zero redeploy nos serviços de negócio.
+1. **Caminho padrão: o span de entrada do serviço carrega os atributos.** Quando a requisição cruza a porta do serviço, a instrumentação já abre um span (o span raiz local daquele serviço). Um middleware guarda a referência a ele no contexto da linguagem (o [`AsyncLocalStorage`](https://nodejs.org/api/async_context.html) no Node.js, o `context.Context` em Go), e qualquer camada profunda pendura atributos ali sem mudar a assinatura de funções. Os spans filhos continuam existindo para mostrar a cascata de tempo; o de entrada é o que você consulta e agrupa. O guia de Morrell sugere marcar esse span com um atributo próprio para achá-lo fácil na consulta.
+2. **Alternativa: um log estruturado separado, emitido no fim, com o mesmo `trace_id`.** Faz sentido quando os traces são amostrados e o evento precisa existir **sempre**, por exemplo para contar clientes afetados ou para auditoria de uso. O preço é manter dois registros coerentes.
 
-Veja um ganho arquitetural imediato dessa acumulação por requisição: quando uma entrega nova introduz sem querer o antipadrão de *N+1 consultas* (uma chamada que passa a disparar oitenta consultas pequenas ao banco em vez de uma consulta em lote), **nenhuma consulta individual aparece no relatório de lentidão do banco de dados**, porque cada uma durou inocentes quatro milissegundos. Num evento largo que soma automaticamente a quantidade de idas ao banco e o tempo acumulado nelas por requisição, o defeito salta aos olhos na primeira filtragem: oitenta e três consultas num único pedido, consumindo três quartos da latência total. Você encontra a regressão em trinta segundos, sem adivinhação.
+Na minha leitura, o time começa pelo span e só adiciona o log separado quando a amostragem entra em cena e alguém precisa de 100% das requisições. Misturar as duas formas sem decidir qual é a fonte da verdade é o que produz painéis que não batem entre si.
 
-*(Quando a requisição publica numa fila e continua num consumidor separado, o evento largo do serviço produtor se encerra na publicação e o consumidor abre o seu próprio evento largo amarrado pelo identificador de rastro nos cabeçalhos da mensagem — exatamente a fronteira tratada em [observar sistemas assíncronos](/blog/observar-sistemas-assincronos/).)*
+Na saída do processo, todos os serviços falam o protocolo aberto do OpenTelemetry (OTLP) com um **Collector** sob seu controle: um componente intermediário que recebe a telemetria, mascara campos proibidos, agrupa em lotes e roteia para o destino (Honeycomb, Grafana Cloud, Datadog, ClickHouse, arquivo frio no S3). Uma vez que os serviços exportam para o Collector, trocar de fornecedor ou de política de retenção vira mudança de configuração nele, sem novo deploy dos serviços.
 
-## O que vai — e o que jamais entra — num evento largo
+Um ganho imediato dessa contabilidade por requisição: quando uma entrega introduz sem querer o problema de *N+1 consultas* (uma chamada que passa a disparar dezenas de consultas pequenas em vez de uma em lote), **nenhuma consulta aparece no relatório de lentidão do banco**, porque cada uma durou quatro milissegundos. Num evento largo que soma a quantidade de idas ao banco e o tempo acumulado nelas, o defeito aparece na primeira filtragem: no exemplo, oitenta e três consultas num único pedido, consumindo três quartos da latência total.
 
-Um evento largo útil não é despejar objetos inteiros às cegas; é responder às perguntas de triagem de um incidente com nomes consistentes entre todos os times:
+*(Quando a requisição publica numa fila e continua num consumidor, o evento largo do produtor se encerra na publicação e o consumidor abre o seu, amarrado pelo identificador de rastro nos cabeçalhos da mensagem: é a fronteira tratada em [observar sistemas assíncronos](/blog/observar-sistemas-assincronos/).)*
 
-- **Identidade da execução e da mudança (obrigatório):** `trace_id`, `service.name`, `service.version` (o SHA curto do commit), `deployment.canary` (`true`/`false`) e o mapa enxuto das *feature flags* avaliadas naquela requisição (`flag.checkout_v2 = true`). Isso torna cada regressão atribuível em minutos (ponte direta com o Artigo 3 desta série).
-- **Quem pediu e em qual cota (sem dado pessoal sensível):** `tenant_id`, `actor_id` (identificador interno opaco, nunca CPF ou e-mail!), `plan_tier` (`free`, `pro`, `enterprise`), `auth.method` (`session`, `api_key`, `agent_obo`) e quanto restava do limite de taxa.
-- **Rota com baixa cardinalidade + parâmetros de negócio chave:** `http.route = "/orders/:id"` (o molde da rota, para agrupar) **separado** de `order_id = "ord_771"` e `items_count = 14`, `payment_method = "pix"`.
-- **Contabilidade de onde o tempo foi gasto:** duração total, contagem e soma de tempo em banco (`db.queries.count`, `db.duration.ms`), em cache (`cache.hits`, `cache.misses`) e em dependências externas (`ext.duration.ms`, `ext.retries`).
-- **Desfecho explícito:** `http.status_code`, código de erro de domínio estável (`INSUFFICIENT_FUNDS`, `UPSTREAM_TIMEOUT`) separado de falha inesperada.
+## O que vai e o que jamais entra num evento largo
 
-**O que jamais entra:** corpos brutos de requisição (`req.body`), cabeçalhos `Authorization` ou `Cookie`, senhas, tokens, números de cartão, CPF, nome completo, endereço ou prompts livres contendo documentos de clientes.
+Um evento largo útil responde às perguntas de triagem de um incidente com nomes consistentes entre os times. Use as [convenções semânticas do OpenTelemetry](https://opentelemetry.io/docs/specs/semconv/) quando existirem, e dê prefixo da empresa ao que for da casa:
 
-## Como falha em produção
+- **Identidade da execução e da mudança:** `trace_id`, `service.name`, `service.version` (o identificador curto do commit), `deployment.environment.name`, `deployment.id` (identifica a implantação, inclusive a do canário) e as *feature flags* avaliadas na requisição, no padrão `feature_flag.key` e `feature_flag.result.variant`. O artigo [Atribuir em minutos](/blog/atribuir-em-minutos-deploy-feature-flag-e-telemetria/) mostra como preencher isso sozinho.
+- **Quem pediu e em qual cota (sem dado pessoal):** identificador da organização, identificador interno opaco do ator (nunca CPF ou e-mail), plano, método de autenticação e quanto restava do limite de taxa. Nenhum desses tem convenção oficial: vão com o prefixo da casa, como `acme.tenant_id` e `acme.plan_tier` (no exemplo, `acme` é um nome fictício).
+- **Rota de baixa cardinalidade separada dos parâmetros de negócio:** `http.route = "/orders/:id"` (o molde da rota, que a convenção exige ser de baixa cardinalidade) e, à parte, `acme.order_id`, `acme.items_count`, `acme.payment_method`.
+- **Onde o tempo foi gasto:** duração total e, com prefixo da casa, contagem e soma de tempo em banco, cache e dependências externas (`acme.db.queries.count`, `acme.db.duration_ms`, `acme.cache.hits`, `acme.ext.retries`). Não misture esses contadores com as chaves `db.*` oficiais, que descrevem uma operação de banco, não a soma de várias.
+- **Desfecho explícito:** `http.response.status_code`, `error.type` e um código de erro de domínio estável (`INSUFFICIENT_FUNDS`, `UPSTREAM_TIMEOUT`) separado de falha inesperada.
 
-### 1. Vazamento de dados pessoais (PII) e segredos quando alguém anexa cargas brutas
-
-No entusiasmo de "guardar bastante contexto", alguém anexa o corpo inteiro da requisição de cadastro ou pagamento dentro do evento largo. Dois meses depois, a plataforma de telemetria — acessível a dezenas de engenheiros — virou um depósito não criptografado de CPFs, credenciais e dados pessoais sob a LGPD. **Defesa em duas camadas:** na aplicação, aceite apenas atributos escalares explicitamente nomeados (barrando despejo de objetos arbitrários na revisão e na integração contínua) e, no **OpenTelemetry Collector**, mantenha uma etapa central de higienização que mascare chaves proibidas e padrões de documentos/segredos antes que qualquer pacote cruze a fronteira da sua rede privada para um fornecedor externo.
-
-### 2. O Collector ou exportador que derruba a aplicação (ou fica cego bem na crise)
-
-Dois erros opostos acontecem na coleta:
-- Se o serviço exporta telemetria de forma síncrona ou com fila gigante sem limite no próprio processo, quando o fornecedor externo de observabilidade sofre uma lentidão, **a telemetria trava a API de produção**. Exportadores OTel devem usar `BatchSpanProcessor` com fila limitada e timeout curto: se a telemetria engasgar, **descarte telemetria, nunca derrube o checkout**.
-- Do outro lado, se você roda um OTel Collector central subdimensionado e sem o processador `memory_limiter` configurado antes dos demais, num incidente real em que o tráfego de erros multiplica por cinco, o Collector sofre `OOMKilled` (morte por falta de memória no Kubernetes) e reinicia em loop — deixando a sala de crise cega exatamente nos dez minutos em que ela mais precisava enxergar.
-
-### 3. Contexto quebrado que mistura ou apaga atributos
-
-Em arquiteturas distribuídas ou assíncronas, basta um adaptador intermediário iniciar uma operação com contexto vazio (ou usar filas antigas de callbacks fora do rastreamento assíncrono do runtime) para que as consultas ao banco daquela etapa se desgarrem do evento largo da requisição principal, subestimando o tempo gasto no banco. A boa prática é incluir na esteira de testes de integração uma verificação simples: toda rota crítica deve emitir ao final um evento largo contendo identificador de rastro, organização e contadores coerentes de dependências.
-
-### 4. Copiar os atributos do evento largo para métricas achando que é a mesma coisa
-
-Vale repetir porque esse erro custa dinheiro vivo: identificadores de pedido, usuário e rastro são excelentes dentro de um **evento largo** (um registro por ocorrência) e **catastróficos dentro de uma métrica** (onde cada valor distinto inaugura uma série temporal cobrada por mês). Mantenha uma política explícita — reforçada por filtro no próprio Collector removendo atributos de alta cardinalidade do fluxo de métricas — para separar o que é dimensão de investigação do que é sinal agregado de alerta.
-
-## Do tamanho do seu problema
-
-Com preços públicos de referência verificados em **dezembro de 2026**, veja como adotar eventos largos e OpenTelemetry sem pagar conta de gigante:
-
-| Porte do sistema | Arquitetura recomendada | Ordem de grandeza de custo (dez/2026) | Sinal de que chegou a hora de evoluir |
-|---|---|---|---|
-| **Começo / time enxuto** (até ~5 milhões de requisições/mês; 1 a 3 serviços) | Camada única de entrada emitindo 1 evento largo estruturado na saída + SDK OpenTelemetry exportando OTLP direto para camada inicial (**Grafana Cloud Free/Pro** ou armazenamento leve). Métricas restritas a 4–5 sinais vitais por rota. | **US$ 0 a ~US$ 19–50/mês** (Grafana Cloud Free inclui 50 GB de logs, 50 GB de traces e 10 mil séries de métricas; plano Pro parte de US$ 19/mês + excedente). | Passar de 50–100 GB/mês de eventos brutos ou precisar filtrar dados sensíveis e trocar destinos sem redeployar aplicações. |
-| **Escala intermediária** (20 a 200 milhões de requisições/mês; múltiplos serviços e times) | **OpenTelemetry Collector** rodando no cluster com redação central de PII + **amostragem na cauda (*tail sampling*)**: guarda 100% dos erros, lentidões e rotas financeiras, e amostra ex. 5% dos `200 OK` triviais rápidos. | Reduz em **80% a 95%** o custo de indexação (no Datadog, onde ingerir custa US$ 0,10/GB mas indexar para busca rápida custa ~US$ 1,70 por milhão de eventos em 15 dias, indexar 200M eventos cheios custaria ~US$ 340/mês só em logs, contra ~US$ 35/mês indexando 10% relevantes e arquivando o bruto barato no S3). | Múltiplas instâncias do Collector exigindo balanceamento por `trace_id`, ou fatura de SaaS passando de alguns milhares de dólares/mês. |
-| **Alta escala** (bilhões de eventos/mês) | Frota de OTel Collectors em duas camadas (agente local + gateway roteado por `trace_id`) gravando eventos largos num armazenamento colunar próprio ou gerenciado (**ClickHouse** + objeto S3), com plataforma interna entregando o SDK já configurado no template dos times. | Fração do preço por milhão de eventos de um SaaS tradicional, em troca de **horas de engenharia de plataforma** para operar retenção, esquemas e consultas (assunto dos Artigos 2 e 5). | Só compensa operar armazenamento próprio de telemetria quando a economia mensal paga com folga o plantão de quem vai manter esse cluster vivo quando a produção cair. |
+**O que jamais entra:** corpo bruto da requisição, cabeçalhos `Authorization` ou `Cookie`, senhas, tokens, números de cartão, CPF, nome completo, endereço ou prompts livres com documentos de clientes.
 
 ## Quando usar e quando evitar
 
-**Use eventos largos + OpenTelemetry como padrão desde o dia um em:**
-- Qualquer API HTTP/gRPC, BFF ou consumidor de tarefas de negócio onde uma falha em produção precise ser explicada cruzando quem chamou, qual versão do código rodou e qual dependência atrasou.
+**Use como padrão desde o primeiro dia** em qualquer API HTTP ou gRPC, BFF ou consumidor de tarefas de negócio onde uma falha precise ser explicada cruzando quem chamou, qual versão rodou e qual dependência atrasou.
 
-**Evite (ou ajuste a dose) quando:**
-- **Laços internos de altíssima frequência dentro da mesma requisição:** nunca emita um evento largo por iteração de um `for` de 10 mil itens; some contadores (`items_processed = 10000`, `invalid_items = 3`) no evento único da operação pai.
-- **Fluxos de infraestrutura pura de altíssima vazão (proxies de pacotes L4, batimentos de health check a cada segundo):** health checks internos bem-sucedidos não devem gerar eventos largos indexados — filtre `GET /healthz` com status `200` logo na entrada ou no Collector para não gastar metade da sua franquia guardando "estou vivo".
+**Ajuste a dose** em dois casos. Laços internos de alta frequência: nunca emita um evento por iteração de um laço de 10 mil itens; some contadores (`acme.items_processed`, `acme.invalid_items`) no evento da operação. E tráfego de infraestrutura pura: verificações de saúde bem-sucedidas não devem virar eventos indexados; filtre `GET /healthz` com `200` na entrada ou no Collector para não gastar a franquia guardando "estou vivo".
+
+## Como falha em produção
+
+### 1. Vazamento de dados pessoais e segredos
+
+No entusiasmo de guardar bastante contexto, alguém anexa o corpo inteiro da requisição de cadastro ou pagamento ao evento largo. Dois meses depois, a plataforma de telemetria, acessível a dezenas de engenheiros, virou um depósito de CPFs e credenciais sujeito à LGPD. Defesa em duas camadas: na aplicação, aceite só atributos escalares nomeados (barrando despejo de objetos na revisão e na integração contínua); no Collector, uma etapa central que mascara chaves proibidas e padrões de documentos antes que qualquer dado saia da sua rede.
+
+### 2. O evento que estoura o limite de atributos
+
+A [especificação do OpenTelemetry](https://opentelemetry.io/docs/specs/otel/common/) define 128 atributos por registro como limite padrão, e o SDK **descarta** o que passar disso (o aviso em log é opcional). Um evento largo que cresce sem governança, com cada time pendurando seus campos, bate nesse teto e passa a perder atributos sem erro visível. Defina a lista de campos no middleware compartilhado, revise as adições e, se precisar de mais, aumente o limite de forma explícita na configuração do SDK.
+
+### 3. O exportador que trava a aplicação, ou a fila que descarta na crise
+
+Se o serviço exporta de forma síncrona, uma lentidão no fornecedor de observabilidade **trava a API de produção**. O `BatchSpanProcessor` existe para isso: exporta em segundo plano, com fila de 2.048 spans por padrão, e descarta o que chega depois de a fila encher. É o comportamento certo (descarte telemetria, nunca derrube o checkout), mas significa que, num pico, você perde eventos justamente do pior momento. Monitore os descartes do exportador.
+
+No Collector, o processador `memory_limiter` deve ser o primeiro do pipeline, como recomenda o [README dele](https://github.com/open-telemetry/opentelemetry-collector/blob/main/processor/memorylimiterprocessor/README.md). Acima do limite ele recusa dados e devolve erro a quem enviou, em vez de deixar o processo morrer por falta de memória (`OOMKilled`) e reiniciar em loop, deixando a sala de crise cega.
+
+### 4. O evento que nunca sai
+
+Na minha leitura, o modo de falha mais traiçoeiro: se o processo morre por falta de memória ou recebe `SIGKILL` no meio da requisição, o bloco de encerramento não roda e some exatamente o evento da requisição que mais interessava. A defesa é ter uma segunda fonte que não depende do processo: a métrica de contagem de requisições e o log de acesso do proxy ou balanceador da frente.
+
+### 5. Amostragem na entrada que apaga o evento inteiro
+
+Se o evento largo é o span de entrada e o time liga amostragem na entrada (decidir no começo da requisição se o rastro será guardado), o evento descartado some **com todos os atributos**. Com 5% de amostragem, a pergunta "quantos clientes enterprise foram afetados" passa a ter resposta estimada, não exata. É aí que entra o log separado do item 2 da seção anterior, ou a amostragem na cauda, assunto do [próximo artigo](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/).
+
+### 6. Contexto quebrado que separa atributos da requisição
+
+Basta um adaptador iniciar uma operação com contexto vazio (em Go, um `context.Background()` no meio da rota; no Node.js, uma biblioteca antiga de *callbacks* fora do rastreamento assíncrono) para que as consultas daquela etapa se desgarrem do evento largo e o tempo de banco fique subestimado. Inclua nos testes de integração uma verificação simples: toda rota crítica emite ao final um evento com identificador de rastro, organização e contadores de dependência coerentes.
+
+### 7. Copiar atributos do evento largo para métricas
+
+Identificadores de pedido, usuário e rastro são ótimos num evento largo (um registro por ocorrência) e caríssimos numa métrica (cada valor distinto vira uma série cobrada). Mantenha uma política explícita, reforçada por filtro no Collector que remove atributos de alta cardinalidade do fluxo de métricas.
+
+## Do tamanho do seu problema
+
+Preços públicos conferidos em **dezembro de 2026**:
+
+| Porte | Arquitetura | Ordem de grandeza de custo (dez/2026) | Sinal de que é hora de evoluir |
+|---|---|---|---|
+| **Começo, time enxuto** (até ~10 milhões de requisições por mês; 1 a 3 serviços) | Middleware de entrada que enriquece o span e SDK do OpenTelemetry exportando direto para um destino gerenciado. Métricas restritas a quatro ou cinco sinais por rota. | **US$ 0 a algumas dezenas por mês.** O [Honeycomb Free](https://www.honeycomb.io/pricing) guarda até 20 milhões de eventos por mês (o Pro começa em US$ 150 por 50 milhões); o [Grafana Cloud Free](https://grafana.com/pricing/) inclui 50 GB de logs, 50 GB de traces e 10 mil séries, e o Pro parte de US$ 19 por mês mais uso. | Passar da franquia gratuita, precisar mascarar dados sensíveis num ponto central ou trocar de destino sem novo deploy. |
+| **Escala intermediária** (20 a 300 milhões de requisições por mês; vários serviços e times) | **Collector** no cluster com mascaramento central de dados pessoais e corte do que não precisa de busca rápida: guarda 100% dos erros, lentos e rotas financeiras e uma amostra dos `200 OK` rápidos (amostragem na cauda para traces; filtro no Collector para logs). | Na [tabela do Datadog](https://www.datadoghq.com/pricing/list/) de dezembro de 2026, ingerir custa US$ 0,10/GB e indexar 15 dias custa US$ 1,70 por milhão de eventos (plano anual). Com 200 milhões de eventos de ~2 KB por mês: indexar tudo custa ~US$ 340 mais ~US$ 40 de ingestão; indexar só 10% custa ~US$ 34, e a ingestão cai junto se o filtro estiver no Collector (o bruto vai para o S3). A economia fica entre **80% e 90%**, conforme o filtro esteja antes ou depois do fornecedor. | Várias instâncias do Collector exigindo balanceamento por `trace_id`, ou fatura de SaaS passando de alguns milhares de dólares por mês. |
+| **Alta escala** (bilhões de eventos por mês) | Collectors em duas camadas (agente local e gateway roteado por `trace_id`) gravando num armazenamento colunar próprio ou gerenciado (ClickHouse e objeto no S3), com a plataforma interna entregando o SDK já configurado. | Fração do preço por evento de um SaaS, em troca de **horas de engenharia de plataforma** para operar retenção, esquemas e consultas (tema da [fatura de observabilidade](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/) e do artigo sobre engenharia de plataforma enxuta, ainda por publicar). | Só compensa quando a economia mensal paga com folga o plantão de quem mantém esse cluster vivo quando a produção cair. |
 
 ## Como decidir (visão staff)
 
-Para transformar observabilidade de "cada pessoa registra a mensagem de texto que achar melhor" em capacidade real de diagnóstico entre vários times:
+1. **Faça o teste da pergunta inédita.** Pegue o último incidente real e pergunte: dava para achar o subconjunto afetado (versão, flag, organização, dependência) com uma única consulta de agrupamento, sem abrir o código nem cruzar três ferramentas? Se não, faltam atributos padronizados no evento de entrada.
+2. **Padronize os campos no middleware compartilhado, não num documento de boas práticas.** Se `service.version`, `deployment.id`, `trace_id`, `http.route`, `http.response.status_code`, `error.type`, as flags avaliadas e os contadores da casa (organização, plano, consultas e tempo de banco, tempo externo) já saem sozinhos do middleware padrão, o time de produto ganha diagnóstico de graça e só acrescenta dois ou três atributos do próprio domínio. Na minha leitura, o primeiro campo que eu garantiria é `service.version`: é o que transforma "algo piorou" em "a versão tal piorou".
+3. **Separe contrato de instrumentação de contrato comercial.** Código de produto fala a API do OpenTelemetry; quem decide para qual fornecedor (e com qual amostragem) o dado vai é o Collector.
+4. **Proteja a fatura e a LGPD na mesma fronteira.** No Collector ficam a trava que impede rótulos de alta cardinalidade de chegarem às métricas e a regra que mascara campos sensíveis antes de o dado sair da rede.
 
-1. **Faça o teste da pergunta inédita de madrugada:** pegue o último incidente real da empresa e pergunte: *"dava para descobrir o subconjunto exato afetado (versão + flag + tenant + dependência) rodando uma única consulta de agrupamento, sem abrir o código nem cruzar três ferramentas?"*. Se a resposta for não, faltam atributos padronizados num evento largo de saída.
-2. **Padronize 12 campos obrigatórios no template/middleware compartilhado, não num PDF de boas práticas:** se `service.version`, `trace_id`, `tenant_id`, `http.route`, `db.queries.count`, `db.duration.ms` e `feature_flags` já forem preenchidos sozinhos pelo middleware padrão da empresa (o começo do caminho pavimentado que veremos no Artigo 5), o desenvolvedor de produto ganha diagnóstico de graça e só precisa adicionar 2 ou 3 atributos específicos do domínio dele.
-3. **Separe contrato de instrumentação de contrato comercial:** proíba SDKs proprietários de fornecedores de monitoramento espalhados dentro das regras de negócio. Código de produto fala API OpenTelemetry; quem decide para qual fornecedor (e em qual taxa de amostragem) o dado vai hoje é o Collector.
-4. **Proteja a fatura e a LGPD na mesma fronteira:** coloque no Collector a trava que impede etiquetas de alta cardinalidade de vazarem para métricas e a regra que mascara campos sensíveis antes da saída da rede. No próximo artigo desta série, descemos exatamente nessa matemática financeira: como cortar 80% da conta de telemetria sem perder o único erro que importava.
+O [próximo artigo da série](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/) desce na conta: como cortar a maior parte da fatura de telemetria sem perder o único erro que importava.
 
 ## Para aprofundar
 
-- OpenTelemetry Documentation, [Collector Architecture & Configuration](https://opentelemetry.io/docs/collector/) (documentação oficial contínua) — como desacoplar a aplicação dos fornecedores de observabilidade, processar atributos em trânsito e proteger memória com `memory_limiter`.
-- Node.js Documentation, [Asynchronous Context Tracking (`AsyncLocalStorage`)](https://nodejs.org/api/async_context.html) (documentação oficial contínua) — a primitiva nativa que permite acumular atributos ao longo de toda a cadeia assíncrona de uma requisição sem poluir assinaturas de funções.
-- Charity Majors, Liz Fong-Jones e George Miranda, *Observability Engineering* (O'Reilly) — aprofundamento sobre por que sistemas distribuídos modernos exigem investigar problemas desconhecidos fatiando eventos ricos de alta cardinalidade.
-- Brandur Leach, [Canonical Log Lines](https://stripe.com/blog/canonical-log-lines) (Stripe Engineering, 2019 — relato original que deu nome ao padrão antes da consolidação do OpenTelemetry e dos eventos largos atuais).
+- Jeremy Morrell, [A Practitioner's Guide to Wide Events](https://jeremymorrell.dev/blog/a-practitioners-guide-to-wide-events/) (outubro de 2024): como usar o span de entrada do OpenTelemetry como evento largo e quais campos pôr nele.
+- OpenTelemetry, [Collector](https://opentelemetry.io/docs/collector/) (documentação viva): desacoplar a aplicação do fornecedor, processar atributos em trânsito e proteger a memória com `memory_limiter`.
+- OpenTelemetry, [Semantic Conventions](https://opentelemetry.io/docs/specs/semconv/) (especificação viva): nomes oficiais de atributos e o que está estável ou em desenvolvimento.
+- Node.js, [Asynchronous Context Tracking (`AsyncLocalStorage`)](https://nodejs.org/api/async_context.html) (documentação viva): a primitiva que acumula atributos ao longo da cadeia assíncrona de uma requisição.
+- Charity Majors, Liz Fong-Jones e George Miranda, *Observability Engineering* (O'Reilly, 2022): a base conceitual de investigar fatiando eventos ricos de alta cardinalidade.
+- Brandur Leach, [Canonical Log Lines](https://stripe.com/blog/canonical-log-lines) (Stripe, 2019): o relato que deu nome ao padrão, como marco histórico anterior ao OpenTelemetry.
