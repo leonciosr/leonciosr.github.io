@@ -27,6 +27,7 @@ items:
   - title: 'Como fatiar uma migração de anos entregando valor por trimestre'
     level: Staff
     summary: 'Por que projetos de reescrita longa são cancelados na metade e como amarrar cada etapa a risco reduzido ou velocidade ganha.'
+    slug: como-fatiar-uma-migracao-de-anos
 ---
 
 Desenhar um sistema do zero num quadro branco é a parte fácil da engenharia; difícil é substituir o motor de faturamento, separar um banco em que dez times escrevem há oito anos ou atualizar milhares de arquivos sem parar o negócio na sexta-feira. Grande parte do impacto real de um staff engineer mora nessas transições. Esta série trata das técnicas de engenharia e de execução que tornam uma migração segura e reversível: caracterizar o que existe antes de tocar, estrangular pelas bordas, validar com tráfego real e reconciliação antes de virar a chave, usar transformações automáticas combinadas com IA sob verificação rigorosa e fatiar o trabalho para nunca depender de uma "grande virada" no fim do ano.
