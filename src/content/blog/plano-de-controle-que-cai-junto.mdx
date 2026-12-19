@@ -1,0 +1,298 @@
+---
+title: 'O plano de controle que cai junto: IAM, DNS e serviços globais'
+description: 'O plano de recuperação vale o que vale o passo mais frágil até executá-lo, e quase todos os passos passam por um plano de controle, às vezes em outra região ou num fornecedor. Como auditar o runbook, o que outubro de 2025 mostrou fora da Virgínia, o acesso de emergência e o custo de cada correção (preços de dezembro de 2026).'
+date: 2026-12-19
+tags: ['System Design', 'Arquitetura', 'Segurança', 'Sistemas Distribuídos']
+series: multi-regiao-e-dr
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético, na mesma varejista online dos artigos anteriores. O [artigo sobre estabilidade estática](/blog/estabilidade-estatica/) terminou com São Paulo bem feita entre zonas e com uma pergunta da pessoa de segurança: o que ainda precisa mudar no dia, mesmo nesse desenho? A resposta curta é o roteiro de troca do pagamento, montado na [escada de estratégias](/blog/a-escada-de-estrategias-de-recuperacao/): promover a réplica do banco na Virgínia, escalar as máquinas de duas para seis e trocar o tráfego. A reserva morna custa uns US$ 645 por mês e promete um RTO de 30 minutos (o tempo máximo que o pagamento pode ficar fora).
+
+Numa tarde calma, quem escreveu o roteiro (o runbook, a sequência de passos que alguém executa no incidente) senta com a pessoa de segurança para um exercício de mesa, sem tocar em nada: para cada passo, que chamada de API ele faz, onde essa API mora e o que acontece se ela estiver no mesmo evento. O exercício trava antes do primeiro passo técnico. O primeiro passo depois de acionar o plantão é "entrar na conta pelo login único da empresa", e o login único da varejista é o IAM Identity Center, o serviço da AWS que distribui o acesso às contas, configurado anos atrás em São Paulo, porque era a região de tudo. No dia em que São Paulo cair, ninguém entra na Virgínia para promover a réplica. A reserva morna está ligada, paga e saudável, e ninguém consegue apertar o botão.
+
+O exercício segue e acha mais três coisas: o painel que confirmaria a queda de São Paulo roda em São Paulo; os executores do pipeline de deploy também; e trocar o tráfego é mudar pesos no Route 53, cujo plano de controle mora na Virgínia. Nenhum desses itens aparece no diagrama de arquitetura, porque nenhum deles atende cliente.
+
+A tese deste artigo:
+
+**Um plano de recuperação vale o que vale o passo mais frágil do caminho até executá-lo, e esse caminho passa quase inteiro pelo plano de controle: entrar, mudar, criar, promover, avisar. O plano de controle falha mais que o plano de dados, e parte dele mora numa região só, às vezes outra que não a sua, ou num fornecedor que depende da mesma nuvem. Por isso a auditoria que importa não é a da arquitetura, é a do runbook: para cada passo, que API, em que plano, onde ela mora e se ela cai junto. O objetivo é um caminho de recuperação feito de plano de dados e de coisas criadas antes, com o pouco de plano de controle que sobrar fora do alcance do mesmo evento e exercitado.**
+
+Vários temas encostam aqui e têm artigo próprio mais adiante na série: as escritas que ficam para trás na réplica entre regiões, os detalhes da troca de tráfego por DNS (tempo de vida dos registros, verificações de saúde, quanto demora até o último cliente seguir), a escolha da segunda região a partir do Brasil e o ensaio de recuperação com pessoas e calendário. A convenção do site continua: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O problema: o runbook escrito no dia em que tudo responde
+
+Um runbook é escrito num dia normal, por alguém diante de um console que funciona: o login, a API do banco, o DNS, o chat, o pipeline, tudo responde. O roteiro herda, sem que ninguém escreva, todas as dependências do dia normal, e no dia do desastre algumas delas falham justamente por causa do desastre.
+
+A [escada](/blog/a-escada-de-estrategias-de-recuperacao/) já tinha avisado que trocar pesos de DNS é operação de plano de controle e deixado para este artigo o acesso para apertar o botão. O padrão é simples: **a capacidade de recuperar é ela mesma uma capacidade, com dependências**, e ninguém a mede no dia a dia, porque ela só é usada no incidente. É o fallback que nunca rodou, um nível acima: não o código que troca de caminho, mas as pessoas e as ferramentas que fazem a troca.
+
+## Plano de controle e plano de dados, agora com endereço
+
+O site usa "plano de controle" em dois sentidos. No [artigo sobre API gateway](/blog/api-gateway-quando-vale-a-pena/), é a parte de um produto onde se configuram rotas e políticas. Aqui, é o sentido do provedor de nuvem, definido no whitepaper de fronteiras de isolamento de falhas da AWS (revisão de outubro de 2026): o plano de controle oferece as APIs para [criar, ler, atualizar, apagar e listar recursos](https://docs.aws.amazon.com/whitepapers/latest/aws-fault-isolation-boundaries/control-planes-and-data-planes.html); o plano de dados é a função principal do serviço, como a instância rodando, a leitura e a escrita no S3 e a resposta às consultas de DNS do Route 53.
+
+O controle é orquestração com muitas dependências, o de dados é simples de propósito, e por isso falhas amplas são [estatisticamente menos prováveis no plano de dados](https://docs.aws.amazon.com/whitepapers/latest/aws-fault-isolation-boundaries/control-planes-and-data-planes.html). Até aqui, a série já tinha dito isso. O que este artigo acrescenta é que **o plano de controle tem endereço**, e nem sempre é a sua região.
+
+### Os serviços globais e onde mora o controle deles
+
+Alguns serviços da AWS são globais: os recursos deles não pertencem a uma região. Segundo o whitepaper, eles seguem a mesma separação com uma diferença: [o plano de controle fica numa região só e o plano de dados é distribuído](https://docs.aws.amazon.com/whitepapers/latest/aws-fault-isolation-boundaries/global-services.html). A tabela da página, resumida:
+
+| Serviço | Plano de controle | Plano de dados |
+|---|---|---|
+| IAM (usuários, papéis, políticas) | `us-east-1` | Em cada região |
+| AWS Organizations e gestão de contas | `us-east-1` | Organizations não tem plano de dados próprio |
+| Route 53 (zonas, registros, verificações de saúde) | `us-east-1` | Nas regiões e nos pontos de presença |
+| CloudFront, e o WAF (filtro de requisições) e os certificados do ACM (o gerenciador de certificados) usados nele | `us-east-1` | Nos pontos de presença (as localidades de borda da AWS, perto do usuário) |
+| Application Recovery Controller (ARC) e Global Accelerator | `us-west-2` (Oregon) | Nas regiões (ARC) ou nos pontos de presença |
+
+Fonte: [AWS Fault Isolation Boundaries, Global services](https://docs.aws.amazon.com/whitepapers/latest/aws-fault-isolation-boundaries/global-services.html), revisão de outubro de 2026.
+
+Lida devagar, a tabela contraria a intuição de quem roda em São Paulo: criar um papel no IAM, alterar um registro de DNS ou trocar o certificado de uma distribuição do CloudFront são chamadas que vão para a Virgínia; usar o que já existe acontece perto de você, no plano de dados. O whitepaper lembra que a maioria desses serviços tem [um console global hospedado na mesma região do plano de controle](https://docs.aws.amazon.com/whitepapers/latest/aws-fault-isolation-boundaries/global-services.html) e resume a regra: não dependa do controle nem do console de um serviço global para se recuperar, e, se o sistema depende deles em operação normal, planeje degradar quando faltarem.
+
+### O controle global escondido em operações regionais
+
+A tabela é a parte fácil. A difícil são as operações que parecem regionais e não são. O mesmo whitepaper lista várias; três merecem a sua atenção.
+
+**Criar recursos que ganham nome de DNS.** Ao criar um balanceador, o serviço cria registros e verificações de saúde no Route 53, o que [depende do plano de controle do Route 53 em `us-east-1`](https://docs.aws.amazon.com/whitepapers/latest/aws-fault-isolation-boundaries/global-services.html). A página lista outros serviços com o mesmo vínculo, entre eles RDS, ElastiCache, EKS e API Gateway; para parte deles a AWS diz usar internamente um endpoint de recuperação, para outros a tabela não marca.
+
+**Configuração do S3.** Mudar política de bucket, versionamento, replicação, criptografia, ciclo de vida e mais de vinte outras configurações tem dependência de `us-east-1`, e criar ou apagar um bucket em qualquer região também, porque o nome é único no mundo. Ler e gravar objetos, não.
+
+**Endpoints globais.** O STS (o serviço que emite credenciais temporárias), o console e as APIs de login têm endereços sem região no nome, hospedados numa região só, além dos regionais. A orientação é [usar o endereço da região](https://docs.aws.amazon.com/whitepapers/latest/aws-fault-isolation-boundaries/global-services.html).
+
+Juntas, elas explicam por que "estou em São Paulo, a Virgínia não me pega" é meia verdade: o tráfego dos clientes não passa pela Virgínia; a capacidade de mudar qualquer coisa, muitas vezes, passa. Não é preciso decorar a lista. Segundo o whitepaper, a [Referência de Autorização de Serviços](https://docs.aws.amazon.com/service-authorization/latest/reference/service-reference.html) traz a propriedade `IsDataPlane` para identificar as ações de plano de dados dos serviços suportados, e é por ela que se começa a classificar cada passo do runbook (o que não estiver marcado, ou não estiver listado, vira linha "não sei" até alguém confirmar).
+
+Fora da AWS, os nomes mudam e a pergunta não: o passo do dia é ler e escrever no que já existe, ou é uma mudança que passa por orquestração, e onde ela mora?
+
+## O que outubro de 2025 mostrou fora da Virgínia
+
+O evento de 19 e 20 de outubro de 2025 em `us-east-1`, que a série já contou pelo DNS do DynamoDB e pelos lançamentos de máquinas, tem um capítulo sobre login que interessa a quem não roda na Virgínia. O [resumo da AWS](https://aws.amazon.com/message/101925/) registra, entre 23h51 de 19 de outubro e 1h25 do dia 20 (horário do Pacífico), falhas de autenticação de usuários do IAM no console, por causa do DynamoDB na região. Seria um problema da Virgínia, não fossem os acréscimos do mesmo trecho.
+
+**Quem tinha o Identity Center configurado em `us-east-1` não conseguia entrar.** O relato diz só isso; como o Identity Center é a porta das contas, a minha leitura é que o acesso humano a elas, de qualquer região, ficou comprometido para quem dependia dele.
+
+**Quem entrava com o usuário raiz, ou por federação (o login corporativo que entrega ao IAM a identidade já confirmada pelo provedor da empresa) configurada no endereço global `signin.aws.amazon.com`, teve erros ao entrar no console [em regiões fora de `us-east-1`](https://aws.amazon.com/message/101925/).** É o detalhe mais importante do relatório para este artigo. A federação pelo endereço global é a forma clássica de login corporativo direto no IAM. E o usuário raiz é uma das duas formas de acesso de emergência que a própria AWS descreve, como se verá adiante.
+
+**O Redshift, o armazém de dados da AWS, deixou de executar consultas com credenciais de usuários do IAM [em todas as regiões](https://aws.amazon.com/message/101925/)**, das 23h47 à 1h20, porque um defeito fazia o serviço consultar uma API do IAM em `us-east-1` para resolver grupos. Quem usava usuários locais do banco não foi afetado. Uma dependência global escondida no código de um serviço regional, do tipo que nenhuma documentação lista antes do incidente.
+
+E a central de suporte da AWS [trocou de região como planejado](https://aws.amazon.com/message/101925/), mas um subsistema de metadados de conta seguiu bloqueando usuários legítimos até 2h40: a ferramenta trocou de região e levou junto uma dependência que não trocou.
+
+O resto do evento já foi contado: o EC2 só voltou a lançar máquinas normalmente às 13h50, com erros de capacidade insuficiente que não eram falta de estoque, como a [escada](/blog/a-escada-de-estrategias-de-recuperacao/) detalha. Para a varejista, a leitura combinada é desconfortável: a região de destino da reserva morna é a mesma onde moram os planos de controle globais. A escolha da segunda região tem artigo próprio; aqui basta registrar que, num evento como esse, a varejista não precisaria trocar de região, mas também não conseguiria mudar DNS, permissões ou certificados do CloudFront, e parte do time talvez nem entrasse.
+
+O padrão é antigo. Em 7 de dezembro de 2021, também na Virgínia, as APIs do Route 53 ficaram prejudicadas [das 7h30 às 14h30](https://aws.amazon.com/message/12721/) (horário do Pacífico), enquanto as respostas às consultas de DNS seguiram normais: sete horas em que o DNS respondia e ninguém conseguia mudá-lo. E em novembro de 2020, a AWS não conseguia atualizar o próprio painel de saúde porque [a ferramenta de publicação usava o Cognito](https://aws.amazon.com/message/11201/), o serviço de login de aplicações da AWS, que estava afetado; havia um meio reserva, e a ação corretiva foi treinar o suporte nele. A ferramenta reserva existia; a prática de usá-la, não.
+
+## A auditoria do runbook, passo a passo
+
+O passo a passo abaixo mostra o mapa da varejista e o que cada tipo de evento tira dele.
+
+<StepDiagram
+  caption="Onde mora cada coisa de que o runbook do pagamento depende, no exemplo hipotético da varejista. Linha riscada: indisponível naquele cenário; interrogação: depende de onde o fornecedor roda, o que quase ninguém sabe antes do incidente."
+  steps={[
+    { title: 'O mapa do dia normal', text: 'Cada passo do runbook depende de algo que mora em algum lugar: na região principal, na região de destino, nos planos de controle globais da Virgínia ou num fornecedor fora da AWS. No dia normal, tudo responde, e é nesse dia que o runbook foi escrito e testado.' },
+    { title: 'Cai São Paulo', text: 'A reserva morna na Virgínia está ligada, mas o login único estava configurado em São Paulo, e os painéis e os executores do pipeline também. O runbook trava antes do primeiro passo técnico: ninguém entra, e o alerta que avisaria estava na região que caiu.' },
+    { title: 'Cai o plano de controle na Virgínia', text: 'O pagamento em São Paulo segue atendendo: é plano de dados. Mas mudar um registro de DNS, uma permissão ou um certificado do CloudFront falha, o login pelo endereço global pode falhar, e a reserva morna segue ligada, mas não dá para promover nem escalar. Os fornecedores ganham interrogação: quantos deles rodam na mesma região?' },
+    { title: 'O caminho que sobrevive aos dois', text: 'O login ganha uma cópia fora de São Paulo e um acesso de emergência testado; o tráfego troca por um interruptor no plano de dados; o DNS ganha a reserva do plano de controle em Oregon; e cada fornecedor do caminho tem um plano B escrito antes.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 350" role="img" aria-label="Três colunas. A primeira, São Paulo, sa-east-1, lista: pagamento, aplicação e banco; login, Identity Center; executores do pipeline; monitoramento e alertas. A segunda, Virgínia, us-east-1, lista: reserva morna; IAM, mudar permissões; Route 53, mudar registros; login e STS globais. A terceira, fora da AWS, lista: provedor de identidade; chat e plantão; página de status; registro de imagens. No segundo passo, os quatro itens de São Paulo aparecem riscados e o texto diz que ninguém entra na conta. No terceiro passo, os três itens de plano de controle da Virgínia aparecem riscados, a reserva morna ganha uma interrogação (segue ligada, mas não dá para mudá-la), os itens de São Paulo voltam, e os quatro itens de fora da AWS ganham uma interrogação. No último passo, quatro linhas resumem as correções: login com cópia fora de São Paulo e acesso de emergência testado, tráfego por interruptor no plano de dados, DNS com reserva do plano de controle em Oregon, e plano B para cada fornecedor.">
+    <text class="dg-text dg-text--soft" x="115" y="26" text-anchor="middle">São Paulo (sa-east-1)</text>
+    <text class="dg-text dg-text--soft" x="340" y="26" text-anchor="middle">Virgínia (us-east-1)</text>
+    <text class="dg-text dg-text--soft" x="565" y="26" text-anchor="middle">fora da AWS</text>
+    <rect class="dg-box" x="10" y="40" width="210" height="180" rx="6" />
+    <rect class="dg-box" x="235" y="40" width="210" height="180" rx="6" />
+    <rect class="dg-box" x="460" y="40" width="210" height="180" rx="6" />
+    <text class="dg-text" x="24" y="78">pagamento: app e banco</text>
+    <text class="dg-text" x="24" y="118">login (Identity Center)</text>
+    <text class="dg-text" x="24" y="158">executores do pipeline</text>
+    <text class="dg-text" x="24" y="198">monitoramento e alertas</text>
+    <text class="dg-text" x="249" y="78">reserva morna</text>
+    <text class="dg-text" x="249" y="118">IAM: mudar permissões</text>
+    <text class="dg-text" x="249" y="158">Route 53: mudar registros</text>
+    <text class="dg-text" x="249" y="198">login e STS globais</text>
+    <text class="dg-text" x="474" y="78">provedor de identidade</text>
+    <text class="dg-text" x="474" y="118">chat e plantão</text>
+    <text class="dg-text" x="474" y="158">página de status</text>
+    <text class="dg-text" x="474" y="198">registro de imagens</text>
+    <g data-from="1" data-to="1">
+      <text class="dg-text dg-text--mono" x="10" y="260">cada passo do runbook depende de algo que mora em algum lugar</text>
+      <text class="dg-text dg-text--mono" x="10" y="285">no dia normal, tudo responde: é o dia em que o runbook foi testado</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--thick" d="M20 73 L206 73" />
+      <path class="dg-line dg-line--thick" d="M20 113 L206 113" />
+      <path class="dg-line dg-line--thick" d="M20 153 L206 153" />
+      <path class="dg-line dg-line--thick" d="M20 193 L206 193" />
+      <text class="dg-text dg-text--mono" x="10" y="260">a reserva na Virgínia está ligada, mas ninguém entra na conta</text>
+      <text class="dg-text dg-text--mono" x="10" y="285">e o alerta que avisaria também estava em São Paulo</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text" x="425" y="78" text-anchor="middle">?</text>
+      <path class="dg-line dg-line--thick" d="M245 113 L431 113" />
+      <path class="dg-line dg-line--thick" d="M245 153 L431 153" />
+      <path class="dg-line dg-line--thick" d="M245 193 L431 193" />
+      <text class="dg-text" x="658" y="78" text-anchor="middle">?</text>
+      <text class="dg-text" x="658" y="118" text-anchor="middle">?</text>
+      <text class="dg-text" x="658" y="158" text-anchor="middle">?</text>
+      <text class="dg-text" x="658" y="198" text-anchor="middle">?</text>
+      <text class="dg-text dg-text--mono" x="10" y="260">o pagamento em São Paulo segue: é plano de dados</text>
+      <text class="dg-text dg-text--mono" x="10" y="285">mudar DNS, permissão ou certificado falha; a reserva não se mexe</text>
+      <text class="dg-text dg-text--mono" x="10" y="310">?: o fornecedor pode rodar na mesma região que caiu</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--mono" x="10" y="260">login: cópia do Identity Center fora de SP e acesso de emergência testado</text>
+      <text class="dg-text dg-text--mono" x="10" y="285">tráfego: interruptor no plano de dados, chamado por API, sem console</text>
+      <text class="dg-text dg-text--mono" x="10" y="310">DNS: recuperação acelerada, com reserva do controle em Oregon</text>
+      <text class="dg-text dg-text--mono" x="10" y="335">fornecedores: onde cada um roda e qual é o plano B, escrito antes</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+A auditoria em si é uma tabela, e eu a faria antes de qualquer compra. Uma linha por passo, na ordem de execução, incluindo os que ninguém escreve porque são óbvios no dia normal (entrar, abrir o painel, chamar as pessoas). Para cada um: do que depende, que plano, onde mora, e o que acontece em dois cenários: a região principal some, ou o controle da Virgínia fica fora com a região principal de pé. A da varejista, no exemplo:
+
+| Passo do runbook | Depende de | Plano e onde mora | Se São Paulo cai | Se o controle na Virgínia cai |
+|---|---|---|---|---|
+| 0. Chamar o plantão e abrir a sala do incidente | Ferramenta de plantão e chat, contratadas | Fornecedores; região desconhecida | Funciona, se nenhum deles roda em São Paulo | Pergunta em aberto |
+| 1. Entrar na conta | Identity Center e o provedor de identidade | Controle; Identity Center em `sa-east-1` | **Quebra**: o login mora na região que caiu | Funciona pelo endereço de São Paulo; o global pode falhar |
+| 2. Confirmar que é a região, não a aplicação | Painéis e alertas | Dados; `sa-east-1` | **Cego**: o painel caiu junto | Funciona |
+| 3. Promover a réplica do banco | API do RDS | Controle regional; `us-east-1` | Funciona | **Quebra**, mas não há por que trocar |
+| 4. Escalar de duas para seis máquinas | APIs do Auto Scaling e do EC2 | Controle regional; `us-east-1` | Funciona, se houver máquina (a aposta da escada) | **Quebra** |
+| 5. Trocar o tráfego | Pesos de registros no Route 53 | Controle global; `us-east-1` | Funciona | **Quebra** |
+| 6. Corrigir algo e implantar | Pipeline, executores, registro de imagens | Executores em `sa-east-1`; registro: fornecedor | **Quebra** | Depende do registro |
+| 7. Avisar clientes | Página de status contratada | Fornecedor; região desconhecida | Pergunta em aberto | Pergunta em aberto |
+| 8. Liberar o IP de saída da Virgínia no gateway de pagamento | Painel do gateway, outra empresa | Controle de terceiro; login próprio | Depende de alguém ter o login | Não se aplica |
+
+A tabela obriga a escrever a região de cada coisa, e "não sei" vira uma linha visível. Os achados que mais mudam o plano da varejista caem em quatro famílias de correção: entrar, a credencial de emergência, trocar o tráfego e o controle que fica no dia.
+
+### Entrar: o login que mora na região que caiu
+
+O passo 1 é o mais grave e o mais comum. O Identity Center é configurado numa região, escolhida quando o serviço é habilitado, e por anos essa região foi um ponto único para o acesso humano a todas as contas. Outubro de 2025 mostrou o caso da Virgínia; a varejista tem o mesmo problema apontado para São Paulo.
+
+A AWS mudou isso em 2026. Desde [fevereiro](https://aws.amazon.com/about-aws/whats-new/2026/02/aws-iam-identity-center-multi-region-aws-account-access-and-application-deployment), o Identity Center pode ser replicado para regiões adicionais, com identidades e permissões copiadas automaticamente, para que as pessoas sigam entrando nas contas se a região principal tiver problema. No lançamento, exigia provedor de identidade externo e uma chave multirregião gerenciada pelo cliente no KMS (o serviço de chaves de criptografia da AWS); em [julho](https://aws.amazon.com/about-aws/whats-new/2026/07/aws-iam-identity-center-extends-multi-region-support-to-identity-center-directory), passou a valer também para quem usa o diretório do próprio Identity Center. Vale para as 17 regiões comerciais habilitadas por padrão, entre elas São Paulo.
+
+As letras miúdas da documentação de troca são a parte que ensina. A continuidade [depende de as permissões estarem provisionadas e replicadas antes](https://docs.aws.amazon.com/singlesignon/latest/userguide/multi-region-failover.html) da falha e, com provedor externo, da saúde dele. As pessoas precisam conhecer de antemão o endereço do portal na região adicional, e quem usa a linha de comando precisa de perfis já criados para ela. Se o provedor de identidade aceita só um endereço de retorno no protocolo de login (o SAML), no incidente alguém precisa trocar esse endereço no provedor, que é, de novo, um passo de plano de controle, agora no fornecedor. Replicar não basta: cada pessoa do plantão precisa ter usado o endereço reserva ao menos uma vez.
+
+Dois cuidados completam a linha. O primeiro: a AWS recomenda configurar a federação direta no IAM com [os endpoints regionais de login](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_enable-console-saml.html), na forma `região.signin.aws.amazon.com`, e em outubro de 2025 foi a federação pelo endereço global que falhou nas outras regiões.
+
+O segundo: o endereço global do STS, `sts.amazonaws.com`, passou em 2025 a [atender no mesmo lugar de onde vem o pedido](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_temp_region-endpoints.html) nas regiões habilitadas por padrão, mas só quando o nome é resolvido pelo DNS da Amazon dentro de uma VPC (a rede privada da conta); resolvido por qualquer outro DNS (o do provedor de internet, um público, o do escritório), o pedido continua indo para a Virgínia. Traduzindo: o script de recuperação que roda no notebook de quem está de plantão, em casa, com o kit de desenvolvimento apontado para o endereço global, pede credenciais à Virgínia. E o padrão depende da versão: segundo a [referência dos kits de desenvolvimento](https://docs.aws.amazon.com/sdkref/latest/guide/feature-sts-regionalized-endpoints.html), as versões atuais usam o endpoint regional, mas a linha de comando v2 volta ao global quando nenhuma região está configurada, e versões antigas (linha de comando v1, Java 1.x, JavaScript 2.x) usam o global. Fixar a região e o endpoint regional é uma linha de configuração.
+
+### A credencial de emergência
+
+O provedor de identidade também cai, e não precisa de desastre regional para isso: basta o certificado da federação vencer ou alguém apagar a configuração por engano. Para isso existe o acesso de emergência, que o mercado chama de *break glass* ("quebre o vidro", como no alarme de incêndio): poucas credenciais, guardadas fora do caminho normal, usadas só quando ele falhou.
+
+A AWS separa dois casos. Se só o Identity Center cair, a página viva de [acesso de emergência ao console](https://docs.aws.amazon.com/singlesignon/latest/userguide/emergency-access.html) descreve uma federação direta do provedor de identidade ao IAM de uma conta de emergência, de onde papéis criados antes dão acesso às contas de trabalho: as pessoas entram com as mesmas credenciais de sempre, e isso funciona enquanto o plano de dados do IAM e o provedor de identidade estiverem de pé. Para não depender do provedor, a própria página aponta o procedimento de emergência da [guia de DevOps da AWS](https://docs.aws.amazon.com/wellarchitected/latest/devops-guidance/ag.sad.5-implement-break-glass-procedures.html), que cita MFA (a verificação em dois fatores) em hardware como exemplo, e a boa prática de segurança sobre o tema, a [SEC03-BP03](https://docs.aws.amazon.com/wellarchitected/latest/security-pillar/sec_permissions_emergency_process.html) (hoje numa página marcada pela AWS como referência histórica), é concreta. Ela pede uma conta da AWS dedicada ao acesso de emergência, com usuários do IAM (um por administrador de emergência, com senha forte e MFA) ou com o usuário raiz dessa conta, com a senha num cofre corporativo e os dispositivos físicos de MFA guardados em locais de acesso rápido. Dessa conta, papéis já criados dão acesso às contas de produção.
+
+Duas frases da página são a tese deste artigo escrita por outra pessoa: entre os erros comuns está o processo de emergência que [depende dos mesmos sistemas](https://docs.aws.amazon.com/wellarchitected/latest/security-pillar/sec_permissions_emergency_process.html) do acesso normal, como o provedor de identidade central; e a razão para criar tudo antes é não depender, no dia, das APIs de plano de controle. O resto da página trata de controle e importa tanto quanto: alarme a cada uso, registro de cada tentativa, aprovação por outra pessoa, troca das credenciais depois do uso e teste periódico.
+
+Há uma tensão aqui que eu não esconderia. O artigo sobre [confiança zero entre serviços](/blog/confianca-zero-entre-servicos/) defende credenciais de vida curta, com razão. A documentação do ARC, o serviço de recuperação da AWS, recomenda o contrário para a recuperação: [credenciais do IAM de longa duração](https://docs.aws.amazon.com/r53recovery/latest/dg/route53-arc-best-practices.regional.html), criadas só para tarefas de recuperação e guardadas num cofre físico ou virtual, para manter as dependências do dia no mínimo. São credenciais diferentes das da SEC03-BP03: lá, um usuário com senha e MFA para entrar no console; aqui, chaves de acesso para chamar a API dos interruptores. As duas posições cabem juntas, na minha leitura, se a credencial longa for rara (duas ou três), presa a um cofre com registro de quem a tirou, com permissão só para o que a recuperação precisa, alarmada e trocada a cada uso, e nunca copiada para o notebook do dia a dia, um executor de CI ou uma variável de ambiente, onde deixa de ser rara. Uma credencial de emergência que ninguém vigia é a porta dos fundos que o [artigo sobre backup e replicação](/blog/backup-replicacao-e-dr-nao-sao-a-mesma-coisa/) temia: a credencial que apaga tudo.
+
+E outubro de 2025 deixa uma lição que a documentação não escreve com essas palavras: o usuário raiz entrando pelo console teve erros fora da Virgínia. A minha conclusão, que é inferência e não fala da AWS, é que o acesso de emergência precisa de um caminho testado que não passe pelo console global: o endpoint regional do console e, para os passos críticos, a linha de comando contra endpoints regionais, a partir de uma máquina preparada para isso.
+
+### Trocar o tráfego sem mudar o DNS
+
+O passo 5 funciona quando São Paulo cai, porque o controle do Route 53 está na Virgínia, saudável. Mas o desenho aposta que esse controle esteja de pé justamente no dia em que se precisa dele, e mudar pesos de roteamento [é uma operação de plano de controle](https://docs.aws.amazon.com/whitepapers/latest/disaster-recovery-workloads-on-aws/disaster-recovery-options-in-the-cloud.html). Há duas formas de tirar essa aposta, e elas resolvem problemas diferentes.
+
+**Um interruptor no plano de dados.** Os controles de roteamento do ARC são [interruptores de liga e desliga](https://docs.aws.amazon.com/r53recovery/latest/dg/routing-control.html) ligados a verificações de saúde especiais do Route 53: cada registro de failover aponta para uma região e é considerado saudável ou não conforme o estado do interruptor. Virar o interruptor não muda registro nenhum; muda o resultado de uma verificação de saúde, e quem responde às consultas já sabe o que fazer com isso. Os interruptores moram num cluster que é [um plano de dados com endpoints em cinco regiões](https://docs.aws.amazon.com/r53recovery/latest/dg/routing-control.html); o plano de controle do ARC, onde se criam clusters e interruptores, fica em Oregon, mas virar o interruptor não passa por ele.
+
+As boas práticas do serviço são uma lista de verificação deste artigo: guardar [os cinco endpoints e os identificadores dos interruptores](https://docs.aws.amazon.com/r53recovery/latest/dg/route53-arc-best-practices.regional.html) em favoritos ou no código da automação, porque no incidente pode não dar para consultá-los; tentar os endpoints em ordem aleatória, com retentativa em todos; usar a API ou a linha de comando, não o console; e testar a troca com regularidade. O que o interruptor não resolve: a troca por DNS só alcança conexões novas, e quem já está conectado segue batendo na região antiga até reconectar. Quanto tempo o último cliente leva para seguir é assunto do artigo sobre troca de tráfego.
+
+**Uma reserva para o próprio controle do DNS.** No fim de novembro de 2025, o Route 53 lançou a [recuperação acelerada](https://aws.amazon.com/about-aws/whats-new/2025/11/amazon-route-53-accelerated-recovery-managing-public-dns-records) para zonas públicas, sem custo adicional: ligada, a AWS mantém uma cópia da zona em Oregon e, se a Virgínia ficar indisponível por muito tempo, passa a aceitar mudanças de registros lá, com meta de [60 minutos](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/accelerated-recovery.html) depois de detectar o problema. As letras miúdas: precisa ser ligada antes (não dá para ligar depois que a troca começou), a ativação pode levar horas, não vale para zonas privadas, durante a troca só um conjunto pequeno de chamadas funciona (mudar e listar registros, sim; criar ou apagar zonas, não) e mudanças aceitas na Virgínia que não chegaram a Oregon precisam ser reenviadas.
+
+Os dois mecanismos não competem. A recuperação acelerada devolve, em até uma hora, a capacidade de mudar o DNS quando o controle da Virgínia cai, mas não ajuda nos primeiros 60 minutos. O interruptor tira o DNS do caminho da troca desde o primeiro minuto.
+
+Qual dos dois a varejista precisa depende de uma conta de probabilidade conjunta. O whitepaper diz que [não se deve esperar falha simultânea em várias regiões](https://docs.aws.amazon.com/whitepapers/latest/aws-fault-isolation-boundaries/global-services.html) e que o risco do controle global aparece tipicamente em duas situações: a aplicação roda na mesma região do controle de que depende para se recuperar, ou depende dele fora da própria região no funcionamento normal. A varejista troca de São Paulo para a Virgínia. O controle do Route 53 só atrapalha essa troca se cair junto com São Paulo, dois eventos em regiões diferentes ao mesmo tempo, o que é raro enquanto forem independentes. A conta falha se houver uma causa comum (uma mudança global, uma dependência compartilhada), e é para esse caso que a recuperação acelerada e o interruptor por métrica entram como reserva barata, não como garantia. Quem tem a principal na Virgínia está no primeiro caso: o evento que derruba a região pode levar junto o controle de que a troca precisa, e para essa empresa o interruptor deixa de ser luxo.
+
+### Promover, escalar, criar: o controle que fica
+
+Os passos 3 e 4 dependem do plano de controle da região de destino, e isso é inevitável: promover uma réplica é uma mudança. O que a auditoria pergunta é se essas chamadas são poucas, ensaiadas e sem dependências escondidas. Duas regras dos artigos anteriores ganham aqui o nome certo.
+
+**Criar antes.** Tudo o que o runbook cria no dia herda a lista escondida do whitepaper: o bucket novo precisa da Virgínia, e o balanceador novo precisa de registros no Route 53 (a AWS diz que o ELB e o RDS usam internamente um endpoint de recuperação, mas esse caminho é dela; o recurso já existir é a única garantia sua). A estabilidade estática pedia isso pela capacidade; o plano de controle pede pelo endereço. Na varejista, o balanceador, os papéis do IAM, os registros de failover e os segredos com o endereço do banco promovido já existem na Virgínia. O dia só muda estados.
+
+**Encolher o número de chamadas.** Um roteiro de quinze passos manuais no console é quinze apostas. A AWS lançou em agosto de 2025 o [Region switch](https://aws.amazon.com/about-aws/whats-new/2025/08/amazon-application-recovery), no ARC, para orquestrar os passos de mover uma aplicação para outra região, com execução independente em cada região para que o orquestrador não dependa da que caiu; custa [US$ 70 por plano por mês](https://aws.amazon.com/application-recovery-controller/pricing/). Um script curto, guardado e ensaiado, cumpre o mesmo papel em escala menor. O que importa é que a sequência exista como coisa executável, rode a partir da região de destino e já tenha sido executada.
+
+O passo 6, o pipeline, é o que mais surpreende times bons. A [escada](/blog/a-escada-de-estrategias-de-recuperacao/) já pediu imagens, segredos e pipeline na região de destino, e o artigo sobre [confiança zero](/blog/confianca-zero-entre-servicos/) lembra que o pipeline é a máquina mais privilegiada da empresa. A auditoria acrescenta a pergunta de endereço: onde rodam os executores e de onde vêm as imagens base? O caso público mais didático é de um fornecedor de ferramenta de incidente.
+
+## Os terceiros que caem junto
+
+A tabela da varejista tem cinco linhas que dependem de fornecedor: plantão e chat, o provedor de identidade, o registro de imagens escondido no pipeline, a página de status e o gateway de pagamento, cujo painel alguém precisa abrir para liberar o IP de saída da Virgínia. Cada um tem a própria arquitetura, e a pergunta "onde vocês rodam e o que acontece com vocês quando a região X cai?" raramente é feita na contratação.
+
+**A ferramenta de incidente, outubro de 2025.** A incident.io, que vende gestão de incidentes e plantão, roda no Google Cloud, e por isso [a maior parte do produto não foi afetada](https://incident.io/blog/service-disruption-october-20th-2025) pelo evento da AWS. O relato, de 22 de outubro, é franco sobre o resto: dependências inesperadas atingiram várias das opções de resposta a incidente da própria empresa. As notificações por SMS e telefone atrasaram, e ter vários fornecedores de telefonia ainda estava em andamento. O provedor de login SAML da empresa rodava na AWS e ficou muito degradado das 7h17 às 9h28 UTC; muita gente entrou pelo login via Slack ou Microsoft Teams, até o Slack também se degradar. O pipeline de deploy quebrou por uma dependência de imagem base no Docker Hub que o time não tinha notado. As correções: o pipeline passou a rodar inteiro dentro do Google Cloud, sem o Docker Hub (feita, segundo o relato), e a telefonia com vários fornecedores em nuvens e regiões diferentes estava em andamento quando o texto saiu. Uma empresa que já rodava em outra nuvem achou várias dependências da região que caiu; não leio isso como descuido, e sim como prova de que essas dependências só aparecem com o evento ou com uma auditoria deliberada.
+
+**O registro de imagens, no mesmo dia.** O Docker Hub teve indisponibilidade completa [a partir das 8h01 UTC](https://www.docker.com/blog/docker-hub-incident-report-october-20-2025) de 20 de outubro, atribuída ao evento em `us-east-1`, e só voltou por completo às 18h52 (os builds automáticos, só no dia seguinte); entre as ações, cache mais amplo e redundância regional para os downloads de imagens. Para a varejista, a pergunta é direta: o pipeline e o Kubernetes baixam imagem base de um registro público na hora do build ou da partida? Um espelho no registro da própria conta, nas duas regiões, tira essa linha da tabela.
+
+**A página de status e o monitoramento, Google Cloud, junho de 2025.** Quando uma política com campos em branco derrubou o Service Control (o componente que confere política e cota de cada chamada de API do Google Cloud), os recursos de infraestrutura e de streaming que já existiam seguiram, e o que dependia de uma chamada de API passou por um verificador que falhou: [erros 503 nas chamadas](https://status.cloud.google.com/incidents/ow5i3PPK96RduMcb1SsW) (o relato não usa a divisão em plano de dados e de controle; a leitura é minha). O painel de saúde do provedor e o monitoramento de alguns clientes, que rodavam no Google Cloud, caíram junto. O seu alerta e a sua página de status moram onde? A comunicação fora do provedor está no artigo sobre [incidentes graves](/blog/incidentes-graves-e-postmortems-sem-teatro/).
+
+**O login do painel, Cloudflare, novembro de 2025.** Na queda global de 18 de novembro, a maioria dos clientes [não conseguia entrar no painel](https://blog.cloudflare.com/18-november-2025-outage/) porque o Turnstile, a verificação anti-robô da própria Cloudflare, estava fora na página de login; quem já tinha sessão aberta continuava a usar o painel. O plano de controle do cliente caiu junto com o plano de dados por uma dependência do próprio login. Para quem usa a Cloudflare na frente do produto, a pergunta é se a sua troca de tráfego precisa do painel dela, ou se há uma chave de API guardada e um caminho testado pela API.
+
+**O portal que dependia do que caiu, Azure, outubro de 2025.** O caso do Azure Front Door, a camada global de entrada de tráfego da Microsoft, já foi contado na [escada](/blog/a-escada-de-estrategias-de-recuperacao/): o portal do Azure dependia dele. Dois trechos do [relatório](https://azure.status.microsoft/en-us/status/history/?trackingId=YKYN-BWZ) cabem aqui. Para quando os portais de gestão estiverem inacessíveis, a Microsoft sugere métodos programáticos, incluindo a API REST: a mesma recomendação do ARC. E, depois do incidente, bloqueou as mudanças de configuração dos clientes no Front Door até 5 de novembro, quando as salvaguardas novas ficaram prontas. Um runbook que precisa mudar um serviço global logo depois de um incidente dele pode achar a porta fechada por decisão, não por falha.
+
+**As ferramentas internas, Meta, outubro de 2021.** Um marco mais antigo: quando a rede principal da então Facebook caiu, a perda do DNS [quebrou muitas das ferramentas internas](https://engineering.fb.com/2021/10/05/networking-traffic/outage-details/) que resolveriam a queda, e foi preciso mandar gente a datacenters difíceis de entrar de propósito, uma troca que, na minha leitura, a segurança do dia a dia comprou conscientemente. É a versão física da credencial de emergência: o controle que protege contra o invasor também atrasa o dono.
+
+O padrão dos casos sugere quatro perguntas por fornecedor do caminho de recuperação, que eu faria por escrito e guardaria junto do runbook. **Onde vocês rodam, e dependem de quem?** **O que aconteceu com vocês nos últimos grandes eventos?** (o histórico da página de status deles em outubro e junho de 2025 responde melhor que o questionário de vendas). **Qual é o nosso caminho quando vocês caem?** (para o chat, um canal reserva combinado; para o plantão, um segundo meio de acionamento; para a página de status, quem mais tem acesso; para o provedor de identidade, o acesso de emergência). **Esse caminho foi usado nos últimos seis meses?** O painel de saúde da AWS em 2020 tinha caminho reserva, e a correção foi treinar o uso dele.
+
+## Quando usar e quando evitar
+
+**Faça sempre** a auditoria do runbook e o acesso de emergência. A primeira custa uma tarde; o segundo, uma conta, algumas chaves físicas e um teste por trimestre. Nenhum depende de ter segunda região: uma empresa numa região só também precisa entrar na conta quando o provedor de identidade cai.
+
+**Ligue sem pensar muito** o que é de graça ou quase e só precisa existir antes: a recuperação acelerada, os endpoints regionais e a réplica do Identity Center. Para quem não tem segunda região, qualquer região fora da principal já tira o login do mesmo evento.
+
+**Compre o interruptor no plano de dados** quando a troca é por DNS, o RTO assinado é menor que a hora da recuperação acelerada e o controle do Route 53 pode cair no mesmo evento que a região principal, o caso de quem tem a principal na Virgínia. Quando principal e controle estão em regiões diferentes, como na varejista, a troca pelo controle do Route 53, com a recuperação acelerada como reserva, costuma bastar, mesmo com RTO de 30 minutos, e um interruptor por métrica, descrito adiante, tira, na minha leitura, até essa dependência por centavos.
+
+**Evite** montar um segundo provedor de identidade, de outro fornecedor, só para o plantão, quando o acesso de emergência bem feito resolve o mesmo problema com uma fração do esforço; deixar a credencial de emergência virar atalho (usada fora de incidente, ela deixou de ser emergência); e guardar o runbook num wiki que exige o login único para abrir.
+
+## Como falha em produção
+
+As formas grandes estão nos casos. As pequenas aparecem no ensaio ou no dia, e eu as usaria como perguntas de revisão:
+
+- **A credencial que venceu na gaveta.** O MFA físico ficou com quem saiu da empresa, a senha do cofre foi trocada e ninguém atualizou o envelope, o usuário de emergência foi apagado por uma limpeza automática de usuários sem uso. O problema mais comum, na minha leitura, não é o uso indevido: é que a credencial nunca é usada, e por isso ninguém nota que deixou de funcionar.
+- **O favorito que aponta para o endereço global.** O link do console no runbook é o global, que redireciona para a última região usada; o whitepaper sugere [abrir direto o console da região](https://docs.aws.amazon.com/whitepapers/latest/aws-fault-isolation-boundaries/global-services.html).
+- **O caminho de emergência que depende do caminho normal.** A conta de emergência federada pelo mesmo provedor de identidade; o cofre das senhas de emergência que exige o login único para abrir.
+- **A correção que precisa de deploy.** O ajuste de configuração vai pelo pipeline normal, e o pipeline depende do que caiu. Um caminho de mudança de configuração sem build, a última configuração boa lida em ritmo fixo da estabilidade estática, resolve parte disso.
+- **A porta fechada pelo provedor.** Como no Front Door, o provedor congela mudanças depois de um incidente. O runbook que precisa dessa mudança precisa de outro caminho, ou de não precisar dela.
+
+## Como verificar
+
+A prova completa, desligar de propósito o login, a região ou o fornecedor e ver o time trabalhar, é assunto do artigo sobre ensaio de recuperação. Antes dela, há verificações baratas que não tiram nada do ar e pegam a maior parte dos achados da tabela.
+
+**A mesa, com a lista de ações na mão.** A tabela deste artigo preenchida para o runbook real, com cada chamada classificada pela propriedade `IsDataPlane`. Uma hora, duas pessoas, uma delas que não escreveu o runbook. Sai uma lista de linhas com "quebra" ou "não sei", cada uma com dono.
+
+**O CloudTrail como inventário.** No CloudTrail, o registro de auditoria das chamadas à AWS, os eventos do STS trazem campos que dizem [qual endpoint e qual região atenderam o pedido](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_temp_region-endpoints.html), e as chamadas ao endpoint global são registradas na Virgínia. Uma consulta mensal mostra que automação ainda depende do endereço global.
+
+**O acesso de emergência, por trimestre, até uma leitura.** Duas pessoas do plantão tiram a credencial do cofre, entram na conta de emergência pelo endpoint regional, assumem o papel na conta de produção da região de destino e leem um recurso (a descrição da réplica do banco, por exemplo), sem mudar nada. Cronometram, conferem que o alarme de uso disparou e que alguém o viu, devolvem e trocam a credencial. O teste pega a gaveta, o MFA perdido, o papel apagado e o alarme que não toca, sem risco para a produção.
+
+**A leitura do interruptor.** Quem tem ARC pode, do notebook do plantão, listar o estado dos interruptores em cada um dos cinco endpoints pela API do plano de dados: ler não troca nada e prova que endpoints, credenciais e permissões funcionam. Quem tem a recuperação acelerada confere que ela está ligada em cada zona que importa, porque não dá para ligá-la depois.
+
+Em todas, a pergunta é a da estabilidade estática, deslocada para as pessoas: **para executar este passo, alguém precisa de algo que pode estar no mesmo evento?** Se sim, a linha ganha dono.
+
+## Do tamanho do seu problema
+
+Preços sob demanda, sem impostos, consultados em 19 de dezembro de 2026 nas páginas da AWS sobre [o ARC](https://aws.amazon.com/application-recovery-controller/pricing/), [o KMS](https://aws.amazon.com/kms/pricing/) e [o Route 53](https://aws.amazon.com/route53/pricing/). Câmbio redondo da série, R$ 5,50.
+
+**O mais simples, para qualquer tamanho: auditoria, emergência e o que é de graça.** A tabela do runbook numa tarde; uma conta de emergência com dois ou três usuários e MFA físico (a conta não custa nada; o custo é o das chaves físicas e o do teste trimestral); endpoints regionais; recuperação acelerada, [sem custo adicional](https://aws.amazon.com/about-aws/whats-new/2025/11/amazon-route-53-accelerated-recovery-managing-public-dns-records); e a réplica do Identity Center, sem custo do serviço, mais as chaves do KMS a US$ 1 por mês cada uma, principal e réplica cobradas à parte: uns US$ 2 por mês. Entrega: o time entra na conta quando a região principal ou o provedor de identidade caem, e o DNS volta a aceitar mudanças em até uma hora se a Virgínia cair. Não entrega: troca de tráfego sem plano de controle.
+
+**O intermediário: a troca orquestrada e um interruptor próprio.** O runbook vira uma sequência executável a partir da região de destino, como script ensaiado ou como plano do Region switch, a US$ 70 por mês por plano. Para o interruptor, há um desenho barato documentado pela AWS no [exemplo de failover do API Gateway](https://docs.aws.amazon.com/apigateway/latest/developerguide/dns-failover.html): registros de failover do Route 53 com uma verificação de saúde que acompanha um alarme do CloudWatch (o serviço de métricas e alarmes da AWS) criado na região de destino, e o time vira o resultado publicando um valor de métrica nessa região (`aws cloudwatch put-metric-data`). O texto da AWS diz que assim a troca não depende da região principal. A minha leitura é que publicar a métrica também não passa pelo controle do Route 53, ao contrário de editar a verificação de saúde (`UpdateHealthCheck`), que é plano de controle; o whitepaper de recuperação de desastre da AWS faz a mesma separação entre o failover por verificação de saúde e a troca de pesos ([plano de dados e plano de controle](https://docs.aws.amazon.com/whitepapers/latest/disaster-recovery-workloads-on-aws/disaster-recovery-options-in-the-cloud.html)). Duas letras miúdas da [documentação das verificações](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/health-checks-creating-values.html) importam aqui: o alarme precisa estar na mesma conta da verificação, e, com dados insuficientes, vale o status escolhido (saudável, não saudável ou o último conhecido); no modo "último conhecido", uma verificação nova, sem histórico, começa saudável, o que a faz parecer pronta sem nunca ter sido virada. Cada verificação custa [US$ 0,50 por mês](https://aws.amazon.com/route53/pricing/) para destinos na AWS; as demais restrições e o tempo até o último cliente seguir ficam para o artigo sobre troca de tráfego. Entrega: menos passos no dia e uma troca de tráfego que não edita registro nenhum. Não entrega: a resiliência de cinco endpoints regionais do ARC; a métrica vive numa região só, a de destino.
+
+**O de escala: os controles de roteamento do ARC.** Um cluster custa US$ 2,50 por hora, perto de **US$ 1.825 por mês** (730 horas), uns R$ 10 mil, e comporta muitos interruptores (cada conta pode ter até dois clusters). Para a varejista, é quase três vezes a reserva morna inteira (US$ 645 por mês), e o número ajuda a decidir: como a troca dela só depende do controle do Route 53 num evento duplo, e o interruptor por métrica cobre o resto, o cluster não se paga para um único pagamento. Ele se paga quando o controle pode cair junto com a principal e os minutos valem mais que a fatura, ou quando muitas aplicações, ou muitos times, dividem o mesmo cluster.
+
+**Os sinais de troca, com número:**
+
+- **Para a réplica do Identity Center:** o runbook de alguma capacidade com RTO de região começa com "entrar" e o Identity Center mora na região que o runbook supõe perdida. Não há corte: é já.
+- **Para o cluster do ARC:** a troca é por DNS, o RTO assinado ficou abaixo de uns 60 minutos (a meta da recuperação acelerada) e o controle do Route 53 pode cair junto com a principal; ou as aplicações que trocam de região passaram de algumas poucas, e manter e ensaiar um interruptor por métrica para cada uma custa mais que US$ 1.825 por mês. A varejista, com principal em São Paulo e um pagamento só, não está nesse caso.
+- **Para revisar os fornecedores:** houve um grande evento público de nuvem desde a última revisão, ou um fornecedor novo entrou no caminho de recuperação.
+
+## Como decidir (visão staff)
+
+A primeira pergunta que eu faria numa revisão de plano de recuperação não é sobre a região de destino. É **"mostre o runbook e me diga, para cada passo, que chamada ele faz e onde ela mora"**. Se a resposta vier em forma de diagrama de arquitetura, a auditoria não foi feita: o diagrama mostra o plano de dados, a parte que costuma continuar de pé.
+
+Depois, eu olharia antes de todas a linha de **como se entra**: a mais presente nos casos, a mais barata de corrigir e a que menos aparece em plano de recuperação, porque quem escreve o plano já está logado.
+
+Terceiro, eu trataria o acesso de emergência como um sistema de produção com o pior perfil possível: raro, de alto privilégio e crítico quando usado. Isso pede exercício, alarme e dono, e uma conversa explícita com segurança sobre a credencial de vida longa, em vez de cada área ganhar a discussão em silêncio.
+
+Por último, eu perguntaria pelos fornecedores com o rigor das regiões. Trocar de região não resolve uma dependência de fornecedor que mora na região de que você quis fugir.
+
+Voltando à tarde calma da varejista. A tabela ficou com nove linhas, cinco delas com "quebra", "cego", "pergunta em aberto" ou "depende" na coluna de São Paulo. Em duas semanas, o Identity Center ganhou uma réplica na Virgínia e cada pessoa do plantão um perfil de linha de comando para ela; uma conta de emergência com três usuários e chaves físicas foi testada até a leitura da réplica do banco; os scripts passaram a usar endpoints regionais; a zona pública ganhou a recuperação acelerada e a troca, um interruptor por métrica na Virgínia; o painel que confirma a queda de São Paulo ganhou uma verificação sintética de fora; o pipeline ganhou executores e espelho de imagens na Virgínia; e cada fornecedor do caminho respondeu às quatro perguntas por escrito. Só as chaves do KMS custam uns US$ 2 por mês e a verificação de saúde, US$ 0,50; espelho, executores e verificação externa têm custo próprio, pequeno, ainda a dimensionar. O cluster do ARC ficou para depois, com o número na mão. E a pergunta seguinte é a do dado: quando a réplica for promovida, quais pedidos confirmados em São Paulo ficaram para trás.
+
+## Para aprofundar
+
+- AWS, [AWS Fault Isolation Boundaries](https://docs.aws.amazon.com/whitepapers/latest/aws-fault-isolation-boundaries/global-services.html) (revisão de outubro de 2026), em especial as páginas de [planos de controle e de dados](https://docs.aws.amazon.com/whitepapers/latest/aws-fault-isolation-boundaries/control-planes-and-data-planes.html) e de serviços globais: onde mora cada controle e as operações globais escondidas.
+- AWS, [acesso de emergência ao console](https://docs.aws.amazon.com/singlesignon/latest/userguide/emergency-access.html) (documentação viva do Identity Center) e Well-Architected, [SEC03-BP03: processo de acesso de emergência](https://docs.aws.amazon.com/wellarchitected/latest/security-pillar/sec_permissions_emergency_process.html) (página histórica): a federação direta, a conta dedicada, os modos de falha e os erros comuns.
+- AWS, [boas práticas dos controles de roteamento do ARC](https://docs.aws.amazon.com/r53recovery/latest/dg/route53-arc-best-practices.regional.html), [recuperação acelerada do Route 53](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/accelerated-recovery.html), [troca de região do Identity Center](https://docs.aws.amazon.com/singlesignon/latest/userguide/multi-region-failover.html) e [endpoints do STS](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_temp_region-endpoints.html) (documentação viva).
+- Relatos: [AWS, outubro de 2025](https://aws.amazon.com/message/101925/) (o login fora da Virgínia), [incident.io, outubro de 2025](https://incident.io/blog/service-disruption-october-20th-2025) (as dependências de uma ferramenta de incidente), [Docker, outubro de 2025](https://www.docker.com/blog/docker-hub-incident-report-october-20-2025), [Google Cloud, junho de 2025](https://status.cloud.google.com/incidents/ow5i3PPK96RduMcb1SsW), [Azure Front Door, outubro de 2025](https://azure.status.microsoft/en-us/status/history/?trackingId=YKYN-BWZ), [Cloudflare, novembro de 2025](https://blog.cloudflare.com/18-november-2025-outage/) e, como marcos, [AWS, dezembro de 2021](https://aws.amazon.com/message/12721/) e [Meta, outubro de 2021](https://engineering.fb.com/2021/10/05/networking-traffic/outage-details/).
+- Neste site: [Estabilidade estática](/blog/estabilidade-estatica/) (criar antes, estado já no lugar), [A escada de estratégias](/blog/a-escada-de-estrategias-de-recuperacao/) (o que cada degrau deixa para o dia), [Confiança zero entre serviços](/blog/confianca-zero-entre-servicos/) (vida curta e o pipeline privilegiado), [Incidentes graves e postmortems sem teatro](/blog/incidentes-graves-e-postmortems-sem-teatro/) (comunicação e página de status fora do provedor) e [Diagnóstico sob fogo](/blog/diagnostico-sob-fogo/) (o caso da OpenAI em 2024, em que reverter dependia do plano de controle que tinha caído).

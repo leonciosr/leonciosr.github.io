@@ -27,6 +27,7 @@ items:
   - title: 'O plano de controle que cai junto: IAM, DNS e serviços globais'
     level: Staff
     summary: Os passos do runbook que dependem de uma API fora do ar, às vezes em outra região.
+    slug: plano-de-controle-que-cai-junto
   - title: 'Dados entre regiões, parte 1: replicação assíncrona, perda e conflito'
     level: Staff
     summary: As escritas que ficam para trás, o failover que diverge e a reconciliação na volta.
