@@ -7,6 +7,7 @@ items:
   - title: 'Tenant não é usuário: o conceito que decide o resto'
     level: S+
     summary: 'O identificador de tenant no modelo desde o primeiro dia, plano de controle e plano de aplicação, e por que autenticar não é isolar.'
+    slug: tenant-nao-e-usuario
   - title: 'Silo, pool ou ponte: isolamento é um espectro'
     level: Staff
     summary: Os modelos de tenancy como decisão técnica e comercial, o custo de cada um e o modelo misto que quase todo SaaS acaba tendo.
