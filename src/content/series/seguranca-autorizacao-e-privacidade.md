@@ -31,6 +31,7 @@ items:
   - title: 'Modelagem de ameaças em 45 minutos: achar o caminho do estrago antes do código'
     level: Staff
     summary: 'Um roteiro prático para revisar um desenho técnico, achar fronteiras de confiança furadas e decidir qual controle paga o custo.'
+    slug: modelagem-de-ameacas-em-45-minutos
 ---
 
 Segurança e privacidade costumam falhar na arquitetura muito antes de falharem na criptografia: um token que ninguém consegue revogar durante um incidente, uma checagem de permissão espalhada em quinze serviços que diverge no cache, um agente de IA executando ferramentas com uma credencial administrativa compartilhada ou o CPF de um cliente gravado num tópico imutável de eventos e enviado num prompt externo. Esta série deixa de lado introduções básicas e foca nas escolhas estruturais que definem quem pode fazer o quê, como limitar o raio de dano entre serviços e agentes, e como honrar obrigações reais de privacidade e retenção sem inviabilizar a operação do sistema.
