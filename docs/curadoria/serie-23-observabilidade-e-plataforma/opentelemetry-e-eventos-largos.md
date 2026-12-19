@@ -50,3 +50,16 @@ Diagrama SVG em 4 passos (100% tokens preto e branco `.dg-*`):
 - **Custos:** limites de porte alinhados ao artigo da fatura (até ~10 M; 20 a 300 M); Honeycomb Free (20 M eventos/mês; Pro US$ 150 por 50 M) como destino de evento largo; conta do Datadog com ingestão (US$ 340 + 40 contra ~US$ 34 + ingestão restante) e economia de 80% a 90% (antes "80% a 95%"); links das tabelas.
 - **Forma:** travessões zerados; "culpado" → "mudança causadora"; cenário marcado como hipotético ("Imagine"); "Artigo N" virou link real ou texto sem número; definição de métricas cortada (zero básico 101); "12 campos" que listava 7 virou lista completa; ordem do molde (Quando usar antes de Como falha); "zero redeploy" condicionado a já exportar para o Collector; "10× a 30×" sem fonte removido; "15/vinte/seis linhas" unificado em seis.
 - **Fontes novas:** Jeremy Morrell, *A Practitioner's Guide to Wide Events* (22/10/2024), **Lido** em 19/12: recomenda marcar o span de entrada como principal e pendurar nele o contexto. OpenTelemetry *What is OpenTelemetry* (projeto CNCF, neutro de fornecedor), **Lido**. Especificação *Common* (limite de 128 atributos), **Lido**.
+
+## Correções após a rodada 2 (19/12/2026)
+
+- **Honeycomb:** cada span conta como evento ([docs](https://docs.honeycomb.io/get-started/manage-costs/how-honeycomb-calculates-usage/), **Lido** 19/12: trace de 150 spans = 150 eventos). Porte pequeno refeito: 10 M de requisições em 3 serviços = 30 M de spans de entrada → Pro (US$ 150 por 50 M); gratuito até ~6 M de requisições com 3 serviços, filtrando filhos. Aviso sobre medidor por span na seção do span de entrada.
+- **N+1:** números marcados como inventados e com conta fechada (83 × 4 ms ≈ 330 ms de 440 ms = 3/4).
+- **Cardinalidade:** rótulos listados casam com a conta (tenant, rota, versão, adquirente = 1,6 M), sem `user_id` nem flags.
+- **`deployment.id`:** status "em desenvolvimento" dito; uso para canário marcado como escolha, coerente com Atribuir em minutos. `service.version`: formato não fixado pela convenção.
+- **Flags:** `feature_flag.*` descreve uma avaliação por evento; no evento largo, atributo da casa por flag (`acme.flag.<chave>`). Diagrama ajustado.
+- **Contadores:** diagrama e texto com os mesmos nomes (`acme.db.queries.count`, `acme.db.duration_ms`); caixa do diagrama aumentada para a linha extra.
+- **Stripe:** dito que o post não publica volumes nem custos (lição de método).
+- **Amostragem:** gravar a taxa aplicada no evento (`acme.sample_rate`) para estimar contagens (recomendação de Morrell, Lido).
+- **Datadog:** dito que o preço é de logs; span indexado tem o mesmo preço de lista, mas a ingestão de traces inclui filhos.
+- **Termos:** SLO, BFF, ClickHouse explicados; "PII" no diagrama virou "dados". Lacuna de porte 10 a 20 M explicada como zona de transição.

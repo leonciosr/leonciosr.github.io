@@ -65,3 +65,16 @@ Diagrama SVG em 4 passos (100% classes `.dg-*` sem cores hex literais):
 - **Modo de falha 6 novo:** métricas derivadas de traces depois da amostragem inflam a taxa de erro (conta: 0,5% real vira ~20% com 100% dos erros e 2% dos sucessos). Fontes: README do conector `spanmetrics` (**Lido**, gera chamadas, erros e duração; não fala de posição no pipeline) e blog do Datadog *Control trace volume with OpenTelemetry tail-based sampling* (Bill Meyer e Eddie Cai, 21/08/2026, **Lido**: métricas de spans calculadas no volume total antes da amostragem).
 - **Grafana:** conta do porte pequeno demonstrada (Pro US$ 19 + ~US$ 0,55/GB excedente; 100 GB de logs ≈ US$ 47), conforme valores conferidos pelo revisor em 19/12. Franquia do Datadog por host e taxa de contrato mencionadas. Flex Logs marcado como plano anual.
 - **Forma:** travessões zerados; "culpados" e "as três lentes" retirados; "Artigo 6" virou texto sem número (artigo ainda não existe); link para "Atribuir em minutos" no fechamento; ordem do molde (Quando usar antes de Como falha); dito no texto que o único caso com número é o da Coinbase e que as faixas são conta do cenário.
+
+## Correções após a rodada 2 (19/12/2026)
+
+- **Economia de 80% a 90%:** atribuída a indexar só 10% dos eventos (filtro de logs no Collector, segunda e terceira alavancas), não à amostragem de traces.
+- **Datadog:** cobrança = média mensal das contagens horárias de combinações distintas ([doc de custom metrics](https://docs.datadoghq.com/account_management/billing/custom_metrics/), **Lido** 19/12). Franquia 100 (Pro) / 200 (Enterprise) por host com link para a [página de franquias](https://www.datadoghq.com/pricing/allotments/) (**Lido**).
+- **Grafana:** percentil 95 perdoa ~36 h por mês de 720 h ([doc da fatura de métricas](https://grafana.com/docs/grafana-cloud/cost-management-and-billing/understand-your-invoice/metrics-invoice/), **Lido**); falha 4 reescrita.
+- **Ordem das alavancas:** auditoria do que ninguém consulta vai junto da trava de rótulos (primeira alavanca); "Como decidir" alinhado à mesma ordem.
+- **`memory_limiter`:** tirado do que o README do tail sampling diz; limite *soft* recusa dados com erro temporário, *hard* força coleta de lixo (README do `memory_limiter`, **Lido**).
+- **Buffer do tail sampling:** ordem de grandeza em bytes com números marcados como inventados (50.000 × 20 spans × 1 KB ≈ 1 GB).
+- **Alta escala:** custo de lista a 2 bilhões de eventos (US$ 3.400 + 400/mês); preço do S3 omitido (não conferido).
+- **Metrics without Limits / Adaptive Metrics:** citados como saída quando o código não é seu, sem preço (não conferido; leitor confere).
+- **Outros:** base saudável padronizada em 1% a 5% (2% como exemplo na conta); SLO e ClickHouse explicados; dito que a reportagem não fala de alternativas descartadas; lacuna de porte 10 a 20 M explicada.
+- **Recusado:** trocar "bem acima" da Honeycomb; o post cita empresas que passam de 50% (Lido na rodada 1). Mantido, agora com os números (10% e 50%).
