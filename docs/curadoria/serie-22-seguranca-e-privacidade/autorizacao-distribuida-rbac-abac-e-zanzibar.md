@@ -145,3 +145,14 @@ Um `<StepDiagram>` em SVG preto e branco (estritamente classes `.dg*`, zero core
 - "5 a 8 serviços" marcado como regra de bolso; tese quebrada em duas frases; uma frase de leitura própria sobre adoção do token de consistência; "próximo artigo" virou link para o artigo 3.
 - 36 travessões removidos; `date` 2026-12-19; link "User authorization in less than 10 milliseconds" saiu do texto (não sustentava nada usado).
 - **Não verificado:** latências da tabela de topologias (sem fonte pública, por isso marcadas); números originais do Himeji no Medium (conferidos pelo InfoQ).
+
+## Correções após a rodada 2 (19/12/2026)
+
+- **Diagrama, passo 3:** quem devolve o token é o motor de permissões ao registrar o Doc B na pasta (token posterior à revogação de T2); o banco do produto só o guarda.
+- **OpenFGA, índice local:** a doc trata o `/check` sobre o resultado do índice como opcional ("You can then call /check..."); o texto diz "sugere, como passo opcional" e a recomendação de obrigatório nas telas sensíveis é minha.
+- **Topologia 4:** ressalva de que "grafos enormes" vale para os motores de relações; o Verified Permissions avalia políticas Cedar.
+- **Falha nº 1 trocada:** saiu o ponteiro para o artigo 1; entrou "Pacotes de políticas divergentes entre instâncias" (cenário marcado com "Imagine"). Fontes Lidas: [OPA Bundles](https://www.openpolicyagent.org/docs/management-bundles) (consulta periódica, exemplo de 10 a 20 s; com servidor replicado, uma instância pode receber e ativar revisão mais antiga; `superseded_etag_ttl_seconds` mitiga) e [OPA Status](https://www.openpolicyagent.org/docs/management-status) (`active_revision` por pacote). "Recusar sem revisão mínima" está marcado como opinião.
+- **Himeji:** "850 mil entidades por segundo", como o InfoQ diz, sem converter para checagens.
+- **Jargão:** CNCF, Cedar (linguagem de políticas da AWS), Envoy (proxy), "chamada remota (gRPC ou HTTP)".
+- **Custo hospedado pelo próprio time:** estimativa marcada ("algumas centenas de dólares por mês" de infraestrutura; o caro é o tempo de quem opera). Não conferida em calculadora de nuvem.
+- **Não verificado:** posts do Medium (403); nota do asterisco em "$2/hr*" do AuthZed; memória do OPA "dezenas de megabytes por instância".

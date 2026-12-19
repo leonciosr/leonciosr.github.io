@@ -153,3 +153,14 @@ Um `<StepDiagram>` em SVG preto e branco (usando estritamente `.dg`, `.dg-box`, 
 - **Storm-0558:** data corrigida para 2023, link para o relatório do CSRB (2024) e ressalva de que não se determinou como a chave foi obtida (Abstract: página e cobertura de imprensa; PDF não lido).
 - 25 travessões removidos; exclamação removida; `date` 2026-12-19; Auth0 e CSRB adicionados em "Para aprofundar".
 - **Não verificado:** "Continuous Session Protection" restrito ao Enterprise (o texto agora cita só o Back-Channel Logout); preço do Auth0 Professional (500 ou 1.000 MAUs) a conferir no dia de publicar; 60 s do Cognito aceitos do relatório da revisão.
+
+## Correções após a rodada 2 (19/12/2026)
+
+- **BFF e Phantom Token separados:** o BFF é o que a RFC 10017 recomenda (6.1 e 6.1.4.3); o Phantom Token é padrão descrito pela Curity, fora da RFC. Tirado o "popularizado pela Curity" (sem fonte). Linha 3 da tabela: "BFF da RFC 10017 + tradução no gateway".
+- **RFC 9700 §2.2.2 (Lido):** "Refresh tokens for public clients MUST be sender-constrained or use refresh token rotation". O texto agora apresenta as duas defesas e diz que o token amarrado ao remetente (DPoP ou mTLS) não tem a corrida, ao custo de gerir chave por aparelho e depender de suporte do provedor.
+- **Storm-0558:** ressalva de que KMS/HSM reduz a chance de vazamento, mas não prova que teria evitado o caso, porque o CSRB não determinou como a chave foi obtida.
+- **Janela de tolerância única:** "5 a 10 s" saiu; agora "poucos segundos (Auth0 usa 3 no exemplo; o diagrama usa 5)".
+- **Auth0** com rótulo B2C/B2B (US$ 35/150 e US$ 240/800), coerente com o artigo 3.
+- **Jargão:** XSS, níveis AAL2/AAL3 do NIST, CSRF na tabela; "múltiplos fatores" marcado como configuração do provedor (não é exigência da RFC).
+- **Logout cosmético:** frase reescrita em duas; OWASP pede revogar todos os identificadores da mesma sessão lógica, inclusive em período de tolerância.
+- **Não verificado:** limite e código do Nginx (400, buffers de 8 KB) não reconferido; PDF do CSRB não lido; preços B2B do Auth0 aceitos da revisão.
