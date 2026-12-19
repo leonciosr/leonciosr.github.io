@@ -1,0 +1,254 @@
+---
+title: Backup, replicação e recuperação de desastre não são a mesma coisa
+description: 'Réplica, backup e cópia em outra conta compram independência em eixos diferentes: lugar, tempo e autoridade. A matriz de contra o que cada mecanismo protege, o desastre que passa por todos ao mesmo tempo (a credencial, a conta, o fornecedor) e quanto custa fechar cada linha em São Paulo.'
+date: 2026-12-19
+tags: ['System Design', 'Arquitetura', 'Segurança', 'Custo']
+series: multi-regiao-e-dr
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético, na mesma varejista online dos artigos anteriores. A [página de números por capacidade](/blog/rpo-e-rto-por-capacidade/) foi assinada, a conta dos noves foi feita, e o time de plataforma apresenta à diretoria o que já existe: o Postgres do pedido roda no RDS em São Paulo com Multi-AZ (uma cópia síncrona pronta em outra zona de disponibilidade); o backup automático guarda 14 dias com restauração para qualquer segundo; há uma réplica de leitura na Virgínia, criada "para DR"; e um job copia o snapshot diário para lá também. Quatro mecanismos, duas regiões, quatro cópias do pedido pago além do primário. Alguém resume no slide: "temos recuperação de desastre".
+
+Na mesma reunião, a pessoa que cuida de segurança faz uma pergunta só: "quem consegue apagar tudo isso?". A resposta honesta é curta. Todas as quatro cópias moram na mesma conta da AWS, são criadas pelo mesmo pipeline de infraestrutura e podem ser apagadas pela mesma credencial de administrador. A réplica da Virgínia, aliás, apaga junto qualquer pedido que o primário apague, em segundos.
+
+A tese deste artigo:
+
+**Backup, replicação e recuperação de desastre respondem a perguntas diferentes. Cada mecanismo compra independência num eixo: a réplica, de lugar (outra máquina, zona ou região); o backup, de tempo (um estado anterior ao erro); a cópia imutável em outra conta, de autoridade (quem pode apagar). Recuperação de desastre não é nenhum deles: é a combinação que cobre as ameaças da tabela de RPO e RTO que o negócio assinou, provada por ensaio. O desastre que passa por todas as cópias ao mesmo tempo é o que atinge o eixo que elas compartilham, e quase sempre esse eixo é a autoridade: uma credencial, uma conta, um fornecedor.**
+
+Os dois artigos anteriores da série definiram o número por capacidade e o preço de cada nove. Este separa os mecanismos antes da escada de estratégias (de restaurar backup até duas regiões ativas), que vem a seguir. A mecânica de restaurar um banco (PITR, snapshot, quanto tempo leva trazer 2 TB, os modos da trava de um cofre de backup) já está em [Backup, PITR e o RPO que você promete](/blog/backup-pitr-e-o-rpo-que-voce-promete/), e não repito aqui; este artigo é o mapa de cima, com uma pergunta por casa. A convenção do site continua: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O problema: contar cópias em vez de contar eixos
+
+A frase "temos quatro cópias" é verdadeira e quase não diz nada. Marc Brooker, engenheiro da AWS, escreveu em 2021 um texto curto com o título que esta série inteira poderia usar, [Redundant against what?](https://brooker.co.za/blog/2021/04/14/redundancy.html) (redundante contra o quê?). O argumento: [redundância não é uma coisa só](https://brooker.co.za/blog/2021/04/14/redundancy.html), e a pergunta certa é contra quais falhas cada forma de redundância protege. O exemplo dele é um log de eventos replicado: se um evento não pode ser processado, todas as réplicas falham do mesmo jeito, porque rodar o mesmo programa determinístico sobre o mesmo estado produz o mesmo resultado ruim todas as vezes. Duas cópias de uma máquina não protegem contra o bug que as duas executam.
+
+Estendo a ideia de Brooker para três eixos, porque são eles que aparecem nos relatos públicos:
+
+- **Lugar.** A cópia está em outro disco, outra máquina, outra zona, outra região, outro prédio. Protege contra o que destrói lugares: disco que morre, energia que cai, incêndio.
+- **Tempo.** A cópia guarda um estado anterior. Protege contra o que destrói conteúdo: o `DELETE` errado, a migração que esvazia tabelas, o bug que grava lixo há três dias.
+- **Autoridade.** A cópia não pode ser apagada ou alterada por quem controla o original. Protege contra o que destrói por permissão: a credencial vazada, o ransomware, o operador no ambiente errado, o provedor que suspende ou apaga a conta.
+
+Uma cópia pode ser independente num eixo e totalmente dependente nos outros dois. A réplica da Virgínia é independente de lugar como poucas coisas no sistema (outro continente) e não tem independência nenhuma de tempo nem de autoridade. É por isso que contar cópias engana: quatro cópias no mesmo eixo valem, contra as ameaças dos outros eixos, o mesmo que nenhuma.
+
+A AWS diz a parte do tempo sem rodeio na boa prática que trata das estratégias de recuperação: [replicação sozinha não torna uma carga recuperável](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel13-bp02.html), porque a replicação contínua copia corrupção e exclusão para o lugar de recuperação com a mesma fidelidade com que copia dado bom, e toda estratégia precisa de backup para um ponto no tempo ou de versionamento além da réplica. O livro de SRE do Google, no capítulo sobre integridade de dados (texto online desde 2016, ainda a referência do tema), resume: [replicação e redundância não são capacidade de recuperação](https://sre.google/sre-book/data-integrity/), e um banco que sincroniza réplicas automaticamente garante que a linha corrompida ou a exclusão chegue a todas elas. Sobre autoridade, os guias falam menos, e é onde mora o desastre deste artigo.
+
+## Os mecanismos, ditos com precisão
+
+Seis coisas costumam aparecer no slide com o mesmo nome. Vale separá-las antes da matriz.
+
+- **Réplica síncrona.** Cada escrita só é confirmada depois que a cópia a recebeu. No RDS, é o Multi-AZ: a cópia fica em outra zona da mesma região e assume em [60 a 120 segundos](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.Failover.html), sem perder escrita confirmada. Eixo: lugar, dentro da região.
+- **Réplica assíncrona.** A escrita é confirmada no primário e chega à cópia depois, com atraso. É a réplica de leitura em outra região, o Aurora Global Database, as tabelas globais do DynamoDB no modo padrão. O RPO dela é o atraso no momento da falha, assunto do artigo da série sobre dados entre regiões. Eixo: lugar, em outra região.
+- **Backup com restauração para um ponto no tempo (PITR).** Uma base mais o log de todas as mudanças, que permite voltar ao segundo anterior ao erro, dentro da janela de retenção. Eixo: tempo. No RDS, ele mora na mesma região e na mesma conta do banco.
+- **Cópia do backup em outra região.** No RDS, há duas formas. A cópia do snapshot, em geral diária, volta só ao horário da última cópia. A [replicação de backups automáticos entre regiões](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReplicateBackups.html) envia snapshots e logs de transação para a outra região assim que ficam prontos e permite [restaurar para um ponto no tempo lá](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/AutomatedBackups.PiTR.html); a documentação lista São Paulo para a Virgínia e para Ohio, e o PostgreSQL em todas as versões disponíveis. Eixos: tempo e lugar. Continua na mesma conta, então a autoridade é a mesma.
+- **Cópia imutável em outra conta.** O backup copiado para um cofre numa conta separada, com uma trava que impede apagar antes do fim da retenção. Na AWS, o AWS Backup com Vault Lock ou o cofre logicamente isolado; em armazenamento de objetos, o S3 Object Lock. Eixos: tempo e autoridade. Lugar, só se a cópia também sair da região, e aí há uma restrição de RDS: a documentação do AWS Backup diz que [a cópia entre regiões para o cofre logicamente isolado ou a partir dele não está disponível](https://docs.aws.amazon.com/aws-backup/latest/devguide/logicallyairgappedvault.html) para backups de instâncias RDS (o Aurora aceita). Para somar lugar e autoridade no RDS, o caminho é um cofre comum, com trava em modo de conformidade, na conta de recuperação e em outra região; ele abre mão do que o cofre isolado tem a mais, como o compartilhamento com aprovação de várias pessoas.
+- **Recuperação de desastre (DR, de *disaster recovery*).** Não é um mecanismo. É o plano que diz, para cada ameaça da tabela assinada, qual cópia se usa, quem decide, em quanto tempo e com que perda, e o ensaio que mediu isso.
+
+A última linha é a que o slide da varejista pulou. "Temos DR" quer dizer "temos um plano ensaiado para as ameaças que assinamos". "Temos réplica na Virgínia" quer dizer outra coisa, bem menor.
+
+## As ameaças, da máquina à conta
+
+A [tabela do primeiro artigo](/blog/rpo-e-rto-por-capacidade/) separou os cenários em falha de máquina ou zona, erro lógico e perda de região. Para escolher mecanismos, oito linhas são mais úteis. A ordem vai do que destrói lugares ao que destrói por permissão, não da mais frequente à mais rara (não há base pública que permita essa ordem); a seleção é a minha leitura dos relatos públicos recentes e dos casos que este site já contou.
+
+1. **Máquina ou disco.** O caso clássico, frequente e bem resolvido.
+2. **Zona de disponibilidade.** Um datacenter (ou grupo de datacenters) isolado dentro da região, que perde energia ou rede.
+3. **Região.** Rara, e mais rara do que parece nos relatos de incidente (os *postmortems*): muitos grandes eventos foram mudança global, não perda de região, como o [artigo anterior](/blog/o-custo-de-cada-nove/) mostrou.
+4. **Erro lógico ou humano.** A migração com `CASCADE`, o script no banco errado, o agente de código com permissão demais. Os casos públicos recentes estão no [artigo de backup](/blog/backup-pitr-e-o-rpo-que-voce-promete/).
+5. **Corrupção lenta que replica.** Um bug grava errado por dias até alguém notar. Toda cópia sincronizada já tem o erro, e os backups mais recentes também.
+6. **Credencial comprometida ou ransomware** (o sequestro de dados: o atacante criptografa e cobra resgate). Alguém (ou algum processo) com permissão de administrador apaga ou criptografa o original e, se alcançar, as cópias.
+7. **Conta ou fornecedor.** O provedor suspende a conta, apaga um recurso por erro próprio, ou a conta é encerrada. Inclui o dia em que o fornecedor deixa de ser uma opção.
+8. **Plano de controle fora.** As APIs de criar, alterar e restaurar recursos estão indisponíveis no mesmo evento, às vezes em outra região. A recuperação que depende delas não começa. O artigo da série sobre plano de controle trata disso por inteiro; aqui ele entra só como linha da matriz.
+
+## A matriz: contra o que cada mecanismo protege
+
+Cruzando as duas listas. "Sim" quer dizer que a cópia sobrevive à ameaça e serve para voltar; o tempo e a perda vêm entre parênteses. Os detalhes de cada casa estão logo abaixo.
+
+| Ameaça | Réplica síncrona (outra zona) | Réplica assíncrona (outra região) | Backup com PITR (mesma conta e região) | Cópia do backup em outra região (mesma conta) | Cópia imutável em outra conta |
+|---|---|---|---|---|---|
+| Máquina ou disco | Sim (1 a 2 minutos, sem perda) | Sim (perde o atraso) | Sim (horas) | Sim (horas) | Sim (horas) |
+| Zona | Sim (1 a 2 minutos, sem perda) | Sim (perde o atraso) | Sim (horas) | Sim (horas) | Sim (horas) |
+| Região | Não | Sim (perde o atraso) | Não | Sim (perde os minutos de log ainda não enviados, com a replicação de backups; até a última cópia, com snapshot) | Só com cópia em outra região (no RDS, cofre comum com trava; o cofre isolado fica na região do banco) |
+| Erro lógico | Não | Não | Sim (até o segundo antes) | Sim (até o segundo antes, com a replicação de backups; até a última cópia, com snapshot) | Até a última cópia |
+| Corrupção lenta | Não | Não | Só se a retenção for mais velha que o bug | Idem | Idem |
+| Credencial ou ransomware | Não | Não | Não | Não | Sim, com trava e chave fora do alcance |
+| Conta ou fornecedor | Não | Não | Não | Não | Contra a conta, sim, se a suspensão não atingir também a conta de recuperação; contra o fornecedor, não |
+| Plano de controle fora | Sim (a troca é do próprio serviço) | Parcial (promover é chamada de API) | Não no evento (restaurar é chamada de API) | Depende da outra região | Depende da outra conta e região |
+
+Lida por coluna, a matriz diz o que cada mecanismo compra. As duas réplicas cobrem as três primeiras linhas e mais nada: são o eixo de lugar puro. O backup na mesma conta cobre o eixo de tempo, mas mora no mesmo lugar e debaixo da mesma autoridade. A cópia em outra região soma lugar ao tempo. Só a última coluna tem casas preenchidas nas linhas 6 e 7.
+
+Lida por linha, a matriz diz o que cada ameaça exige. E aqui aparece a assimetria que dá título ao artigo: as duas primeiras linhas, máquina e zona, têm cinco respostas cada, e a de região tem três; as linhas 6 e 7, as de autoridade, têm uma.
+
+### As casas que merecem explicação
+
+**Réplica assíncrona contra erro lógico: não.** A réplica aplica o `DELETE` com o mesmo atraso com que aplica tudo, e o atraso entre regiões costuma ser de segundos. Ninguém percebe um erro e para a replicação em segundos. A exceção é a réplica deliberadamente atrasada (uma hora no passado, de propósito), um recurso do Postgres autogerenciado que o [artigo de backup](/blog/backup-pitr-e-o-rpo-que-voce-promete/) descreve; ela é, na prática, um backup de tempo com cara de réplica, e por isso cai na coluna do tempo, não na do lugar.
+
+**Backup na mesma conta contra credencial: não.** Quem tem permissão de apagar a instância do RDS, em geral tem também a de apagar os snapshots manuais e os backups automáticos retidos dela; são permissões do mesmo serviço, na mesma conta, e uma política de administrador concede todas. A trava de um cofre dentro da mesma conta ajuda contra o engano, mas a credencial de administrador é exatamente a que um atacante quer, e o modo que resiste a ela (o de conformidade) tem as condições que vêm adiante.
+
+**Corrupção lenta: decide a retenção.** O bug que grava errado há nove dias derrota um PITR de sete. A pergunta para essa linha não é "temos backup?", e sim "o backup mais velho que guardamos é mais velho que o pior bug que demoraríamos a perceber?". A cópia em outra conta costuma ter a retenção mais longa (é para isso que ela existe), e por isso, na prática, é ela que cobre essa linha.
+
+**Plano de controle: a casa que engana.** A troca do Multi-AZ é feita pelo próprio RDS, sem você chamar API. Promover uma réplica de outra região ou restaurar um backup, ao contrário, são operações de configuração, e a AWS lista como antipadrão justamente a [recuperação que depende de operações de plano de controle que podem estar indisponíveis no evento](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel13-bp02.html). O que a matriz diz aqui é só "verifique"; o como fica para o artigo da série sobre plano de controle.
+
+**Nenhuma coluna cobre o fornecedor.** A última coluna protege contra a perda de uma conta, não contra a perda do provedor. Contra ele, só uma cópia que mora fora dele, assunto mais adiante.
+
+## O desastre que passa por todos
+
+A matriz tem uma leitura que vale um diagrama. Siga os passos com a arquitetura da varejista do começo.
+
+<StepDiagram
+  caption="As quatro cópias da varejista do exemplo: independentes de lugar, duas delas independentes de tempo, nenhuma independente de autoridade. Só uma cópia em outra conta, com trava e chave fora do alcance da produção, sobrevive à credencial que alcança todas as outras. Linha cheia: replicação; tracejada: cópia de backup."
+  steps={[
+    { title: 'Parece redundante', text: 'Primário em São Paulo, cópia síncrona em outra zona, réplica assíncrona na Virgínia, backups com PITR em São Paulo e cópia diária do snapshot na Virgínia. Duas regiões, três zonas, quatro cópias do pedido pago. No eixo de lugar, a varejista está muito bem.' },
+    { title: 'O DELETE errado', text: 'Uma migração apaga pedidos. A cópia síncrona aplica o comando antes de o primário confirmá-lo; a réplica da Virgínia, segundos depois. As duas réplicas viram cópias fiéis do erro. Os backups, que guardam o passado, sobrevivem: o eixo de tempo funciona.' },
+    { title: 'A credencial de administrador', text: 'Agora a ameaça é outra: uma chave de acesso vazada, ou um processo com permissão demais. Todas as cópias estão na mesma conta, sob a mesma autoridade. Quem apaga a instância apaga a réplica, os snapshots nas duas regiões e a cópia diária. Duas regiões não ajudam: o eixo compartilhado é a autoridade.' },
+    { title: 'Outra autoridade', text: 'Uma cópia diária vai para um cofre numa conta de recuperação, com trava em modo de conformidade e uma chave de criptografia fora do alcance da produção (a da AWS, padrão no cofre isolado, ou uma chave gerenciada que mora na conta de recuperação). A credencial de produção não apaga, não encurta a retenção e não desabilita a chave. É a única cópia independente nos três eixos, e o ensaio precisa restaurar a partir dela.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 660 330" role="img" aria-label="À esquerda, um retângulo grande representa a conta de produção. Dentro dele, em São Paulo, o primário na zona A, a cópia síncrona na zona B e os backups com PITR; na Virgínia, a réplica assíncrona e as cópias do snapshot. A cópia síncrona e a réplica aplicam o erro. No terceiro passo, a borda da conta fica destacada como o alcance de uma única credencial. No último passo, à direita e fora da conta de produção, aparece a conta de recuperação com um cofre com trava e chave protegida, que recebe uma cópia dos backups.">
+    <defs>
+      <marker id="dg-arrow-bkp-dr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text dg-text--soft" x="24" y="30">conta de produção</text>
+    <rect class="dg-box dg-box--ghost" x="20" y="40" width="440" height="270" rx="8" />
+    <text class="dg-text dg-text--soft" x="130" y="66" text-anchor="middle">São Paulo</text>
+    <text class="dg-text dg-text--soft" x="350" y="66" text-anchor="middle">Virgínia</text>
+    <rect class="dg-box dg-box--solid" x="40" y="80" width="180" height="48" rx="6" />
+    <text class="dg-text dg-text--on" x="130" y="102" text-anchor="middle">primário</text>
+    <text class="dg-text dg-text--on" x="130" y="120" text-anchor="middle">zona A</text>
+    <rect class="dg-box" x="40" y="150" width="180" height="48" rx="6" />
+    <text class="dg-text" x="130" y="172" text-anchor="middle">cópia síncrona</text>
+    <text class="dg-text dg-text--soft" x="130" y="190" text-anchor="middle">zona B</text>
+    <rect class="dg-box" x="40" y="240" width="180" height="48" rx="6" />
+    <text class="dg-text" x="130" y="262" text-anchor="middle">backups e PITR</text>
+    <text class="dg-text dg-text--soft" x="130" y="280" text-anchor="middle">14 dias</text>
+    <rect class="dg-box" x="260" y="80" width="180" height="48" rx="6" />
+    <text class="dg-text" x="350" y="102" text-anchor="middle">réplica</text>
+    <text class="dg-text dg-text--soft" x="350" y="120" text-anchor="middle">assíncrona</text>
+    <rect class="dg-box" x="260" y="240" width="180" height="48" rx="6" />
+    <text class="dg-text" x="350" y="262" text-anchor="middle">cópia do snapshot</text>
+    <text class="dg-text dg-text--soft" x="350" y="280" text-anchor="middle">diária</text>
+    <path class="dg-line" d="M130 128 L130 148" marker-end="url(#dg-arrow-bkp-dr)" />
+    <path class="dg-line" d="M220 104 L258 104" marker-end="url(#dg-arrow-bkp-dr)" />
+    <path class="dg-line dg-line--dashed" d="M220 264 L258 264" marker-end="url(#dg-arrow-bkp-dr)" />
+    <g data-from="2">
+      <text class="dg-text dg-text--mono" x="130" y="220" text-anchor="middle">aplica o erro</text>
+      <text class="dg-text dg-text--mono" x="350" y="150" text-anchor="middle">aplica o erro</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text dg-text--mono" x="350" y="212" text-anchor="middle">o passado sobrevive</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M20 40 L460 40 L460 310 L20 310 Z" />
+      <text class="dg-text dg-text--mono" x="456" y="30" text-anchor="end">alcance de uma credencial</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--soft" x="565" y="142" text-anchor="middle">conta de recuperação</text>
+      <rect class="dg-box dg-box--ghost" x="490" y="150" width="150" height="160" rx="8" />
+      <rect class="dg-box dg-box--solid" x="500" y="200" width="130" height="50" rx="6" />
+      <text class="dg-text dg-text--on" x="565" y="230" text-anchor="middle">cofre com trava</text>
+      <text class="dg-text dg-text--soft" x="565" y="282" text-anchor="middle">chave protegida</text>
+      <path class="dg-line dg-line--dashed" d="M440 256 L498 230" marker-end="url(#dg-arrow-bkp-dr)" />
+    </g>
+  </svg>
+</StepDiagram>
+
+O passo 3 é o que o slide não mostra, e ele tem três versões nos relatos públicos: a credencial que apaga tudo, a mudança que vai para todas as cópias, e a conta ou o fornecedor que somem de uma vez.
+
+## Como falha em produção
+
+### A credencial que apaga tudo
+
+**Code Spaces, junho de 2014 (o marco).** Um caso de mais de dez anos, mantido aqui porque continua sendo o exemplo mais limpo do passo 3. A Code Spaces hospedava repositórios de código na AWS. Depois de um ataque de negação de serviço e de um pedido de resgate, o atacante, que tinha acesso ao painel da conta, começou a apagar recursos quando a empresa tentou retomar o controle. O comunicado original da empresa não está mais no ar; segundo os trechos citados pela imprensa da época, foram-se [os snapshots de disco, os buckets do S3 e todas as imagens de máquina, além de parte das instâncias](https://www.networkworld.com/article/925992/security-hacker-puts-full-redundancy-code-hosting-firm-out-of-business.html), e a maior parte dos dados, dos backups, das configurações e das cópias fora do local foi apagada total ou parcialmente. O ataque se desenrolou em cerca de 12 horas, e a empresa anunciou que encerraria as atividades. A palavra "fora do local" é a que ensina: as cópias estavam em outro lugar, debaixo da mesma autoridade.
+
+**O atacante procura o backup primeiro.** Numa pesquisa de 2024 da Sophos, uma empresa de segurança, com 2.974 organizações atingidas por ransomware no ano anterior, [94% disseram que os atacantes tentaram comprometer os backups](https://www.sophos.com/en-gb/blog/the-impact-of-compromised-backups-on-ransomware-outcomes), e 57% dessas tentativas deram certo. Onde o backup foi comprometido, o custo mediano de recuperação foi de US$ 3 milhões, contra US$ 375 mil onde não foi, e o pagamento do resgate foi quase duas vezes mais frequente. É uma pesquisa autodeclarada de um fornecedor que vende proteção, então leia a ordem de grandeza e não a casa decimal; a ordem de grandeza basta: o backup ao alcance da credencial é o primeiro alvo, não o último.
+
+**Codefinger, janeiro de 2025: o próprio provedor como arma.** Um grupo de ransomware usou chaves de acesso da AWS vazadas ou expostas, com permissão de ler e gravar no S3, para regravar objetos com criptografia do lado do servidor usando uma chave fornecida pelo cliente (SSE-C), só que a chave era do atacante, e depois marcou os arquivos para exclusão em sete dias por regra de ciclo de vida, segundo a [cobertura da InfoQ](https://www.infoq.com/news/2025/02/amazon-s3-ransomware) da pesquisa que revelou o caso. Não houve vulnerabilidade da AWS: cada chamada era legítima para a credencial que a fez. A AWS respondeu recomendando credenciais de curta duração e bloquear o SSE-C onde ele não é usado. Para a matriz, a lição é direta: o eixo de autoridade não é só "apagar", é também "reescrever". Um bucket com versionamento, mas sem trava, guarda as versões antigas apenas até a mesma credencial apagá-las.
+
+### A mudança que vai para todas as cópias
+
+**Gmail, fevereiro de 2011 (outro marco).** O livro de SRE do Google conta o caso como estudo: apesar das [muitas salvaguardas, verificações e redundâncias do sistema](https://sre.google/sre-book/data-integrity/), uma quantidade significativa de dados de usuários sumiu do Gmail, e a recuperação foi o primeiro uso em larga escala do GTape, o sistema de backup em fita do serviço, para devolver dados reais de clientes. As redundâncias eram de lugar; a fita era de tempo, e estava fora do caminho das escritas. O capítulo descreve a defesa em camadas que veio dessa experiência: exclusão reversível primeiro, backup depois, e a replicação como algo apenas [ocasionalmente útil para recuperar dados](https://sre.google/sre-book/data-integrity/).
+
+O mesmo padrão vale para configuração. Quando uma política com campos em branco foi [replicada globalmente em segundos](https://status.cloud.google.com/incidents/ow5i3PPK96RduMcb1SsW) no Google Cloud em junho de 2025, todas as regiões receberam a mesma mudança ruim. Ali o dano foram erros nas APIs, não dado perdido, mas o mecanismo é o da cópia que obedece, das linhas 4 e 5 da matriz: o que se espalha rápido para todas as cópias é exatamente o que nenhuma cópia protege. O artigo da série sobre como planos de recuperação falham volta a esse tipo de caso.
+
+### A conta ou o fornecedor que somem
+
+**UniSuper, maio de 2024: o provedor como operador que erra.** O caso já foi contado no [artigo de backup](/blog/backup-pitr-e-o-rpo-que-voce-promete/): um parâmetro em branco numa ferramenta interna do Google Cloud fez uma nuvem privada do fundo de pensão australiano ser apagada um ano depois, sem aviso, nas duas zonas em que estava. O detalhe que interessa a este artigo é onde estava a cópia que salvou. O relatório do Google diz que os [backups guardados no armazenamento de objetos do Google, na mesma região, não foram atingidos](https://cloud.google.com/blog/products/infrastructure/details-of-google-cloud-gcve-incident) e, junto com um software de backup de terceiros, foram decisivos; a recuperação levou vários dias de trabalho contínuo. Na minha leitura, essa cópia sobreviveu porque o erro do provedor não a alcançava (o recurso apagado era a nuvem privada, não o armazenamento), o que é sorte de escopo. O comunicado conjunto da UniSuper e do Google acrescenta o que transforma o caso em modelo: o fundo tinha [duplicação em duas geografias](https://www.unisuper.com.au/about-us/media-centre/2024/a-joint-statement-from-unisuper-and-google-cloud), que a exclusão atingiu igual, e tinha backups com um provedor adicional, que reduziram a perda de dados e melhoraram muito a capacidade de concluir a restauração. É o exemplo público mais claro do que a cópia fora do fornecedor compra: a redundância de lugar não ajudou; a cópia sob outra autoridade ajudou.
+
+**Railway, maio de 2026: a conta suspensa e o resto junto.** Às 22:20 UTC de 19 de maio, uma ação automática do Google Cloud, que atingiu várias contas, [suspendeu a conta de produção da Railway](https://blog.railway.com/p/incident-report-may-19-2026-gcp-account-outage), uma plataforma de hospedagem de aplicações, sem aviso prévio. O acesso à conta voltou nove minutos depois, mas os discos só voltaram a ficar prontos cerca de uma hora e meia após a suspensão, o tráfego só voltou a ser servido às 01:38 UTC, e o impacto durou cerca de oito horas. O detalhe que importa: a Railway já rodava cargas também na AWS e em servidores próprios, e mesmo assim, quando as rotas em cache expiraram, [todas as cargas, em todas as regiões, ficaram inalcançáveis](https://blog.railway.com/p/incident-report-may-19-2026-gcp-account-outage), porque as tabelas de rota dos proxies de borda dependiam de uma API de plano de controle de rede hospedada na conta suspensa. O relatório não fala de perda de dados nem de backups; o que ele mostra é que ter dados e máquinas em três lugares não bastou: a suspensão da conta (linha 7 da matriz) virou queda total por uma dependência de plano de controle (linha 8). O relatório promete tirar o Google Cloud do caminho crítico do plano de dados, deixando-o só como reserva, e estender os fragmentos de banco de alta disponibilidade entre AWS e servidores próprios.
+
+**O limite escrito da própria trava.** A documentação do S3 Object Lock é honesta sobre o furo que sobra no modo de conformidade: nenhum usuário, nem o root da conta, apaga uma versão travada antes do prazo, e [a única forma de apagar antes é encerrar a conta da AWS](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html) a que ela pertence. Uma conta encerrada entra num [período de 90 dias](https://docs.aws.amazon.com/accounts/latest/reference/manage-acct-closing.html) em que pode ser reaberta; depois, a AWS apaga o conteúdo. E numa organização da AWS, uma conta-membro pode ser encerrada pela conta de gestão, inclusive por API. A consequência, na minha leitura: a conta do cofre precisa estar fora do alcance de quem administra a produção, inclusive de quem administra a organização inteira, ou a autoridade continua sendo uma só, com 90 dias de folga para alguém perceber.
+
+**O prédio também conta: o lugar dentro do lugar.** Para fechar a lista com o eixo de lugar: no incêndio do datacenter da OVHcloud em Estrasburgo, em março de 2021, o prédio SBG2 foi [destruído](https://community.ovhcloud.com/t/incendie-sur-notre-site-de-strasbourg/22111). Em janeiro de 2023, segundo a imprensa francesa, um tribunal comercial de Lille condenou a empresa num processo de um cliente porque [as três cópias do backup dele estavam no mesmo prédio do servidor](https://www.lemondeinformatique.fr/actualites/lire-incendie-sgb2-strasbourg-ovh-condamne-a-verser-plus-de-100-000-eteuro-89434.html), embora a opção contratada prometesse armazenamento fisicamente isolado. Três cópias, um lugar. A conta de cópias, de novo, sem a pergunta "independentes em quê?".
+
+### O padrão
+
+Em todos os casos desta seção havia mais de uma cópia. O que faltou foi uma cópia independente no eixo que falhou. E o eixo que falhou foi, quase sempre, aquele em que ninguém tinha pensado ao contar as cópias: a autoridade (Code Spaces, Codefinger, UniSuper), o fornecedor somado ao plano de controle (Railway), o tempo (Gmail) ou o lugar dentro do lugar (OVH). As réplicas entre regiões, que dominam a conversa sobre recuperação de desastre, só teriam resolvido o caso da OVH, onde faltava lugar de verdade; nos outros, faltava tempo, autoridade ou uma dependência de controle fora do fornecedor.
+
+## O que a matriz não mostra: a prova
+
+Cada "Sim" da matriz é uma hipótese até alguém restaurar a partir daquela cópia, cronometrar e conferir o dado. O como (ensaio automático, a partir do mesmo caminho do dia ruim, conferindo linhas e horário) já está no [artigo de backup](/blog/backup-pitr-e-o-rpo-que-voce-promete/). O que este artigo acrescenta é a regra de qual cópia ensaiar: **a da coluna que cobre a linha mais grave que você assinou.** Se a linha da credencial está na sua tabela, o ensaio restaura do cofre da conta de recuperação, com a credencial de recuperação e a chave de lá. Ensaiar a partir do backup de conveniência na conta de produção prova a coluna errada.
+
+E o ensaio tem que medir um tempo que a matriz esconde: a coluna da direita é a mais lenta. Restaurar de outra conta, às vezes de outra região, com uma chave que mora em outro lugar, é um caminho com mais passos e mais permissões do que restaurar o backup local. Na minha leitura, é a coluna com mais chance de falhar no dia, exatamente por ser a menos exercitada.
+
+## Quando usar e quando evitar
+
+**Réplica síncrona em outra zona:** quase sempre, para o dado que não pode ser perdido numa falha de máquina ou de zona. É o nove mais barato da lista, como o [artigo anterior](/blog/o-custo-de-cada-nove/) mostrou. Evite chamá-la de backup ou de DR.
+
+**Réplica assíncrona em outra região:** quando a perda da região está na tabela assinada com RTO de minutos ou dezenas de minutos. Para RTO de horas, a cópia do backup em outra região costuma bastar, por uma fração do preço. Evite criá-la "para DR" sem esse número: ela custa uma instância inteira, não cobre nenhuma linha que o backup em outra região não cubra mais devagar, e cria uma falsa sensação de cobertura contra erro lógico.
+
+**Backup com PITR:** sempre que o dado não puder ser reconstruído de outra fonte. É a coluna que volta ao segundo antes do erro (em outra região, só a replicação de backups automáticos faz o mesmo).
+
+**Cópia do backup em outra região:** quando a perda da região está na tabela com RTO de horas. No RDS, prefira a replicação de backups automáticos à cópia diária do snapshot: o RPO cai de até um dia para minutos, com PITR na outra região. No Brasil, essa cópia sai do país (a AWS tem uma região só aqui), e o dado que cruza a fronteira tem regra própria; o artigo da série sobre o Brasil trata disso, e a conversa com o jurídico vem antes de ligar a cópia.
+
+**Cópia imutável em outra conta:** sempre que existir uma credencial automatizada com poder de apagar produção (pipeline, script de migração, agente de código), o que hoje quer dizer quase sempre. Evite a ilusão de que a trava basta: sem uma chave de criptografia que a produção não consiga desabilitar e sem conta fora do alcance da administração de produção, a autoridade continua compartilhada.
+
+**Cópia fora do fornecedor:** quando o negócio não sobrevive a dias sem acesso à conta, ou um contrato ou regulador pede proteção contra o provedor. É a única coluna que cobre essa linha (a UniSuper é o exemplo público de que ela faz diferença), e a mais cara de manter funcionando, porque restaurar em outro provedor é outro ambiente inteiro.
+
+## Do tamanho do seu problema
+
+Preços da AWS em São Paulo (`sa-east-1`), sob demanda, sem impostos, tirados da Price List API oficial em dezembro de 2026: [AWS Backup](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSBackup/current/sa-east-1/index.csv) (publicação de 18/12), [RDS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/sa-east-1/index.csv) (18/12), [S3](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/sa-east-1/index.csv) (14/12) e [transferência](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSDataTransfer/current/sa-east-1/index.csv) (16/12). Para usar os mesmos volumes do [artigo de backup](/blog/backup-pitr-e-o-rpo-que-voce-promete/) (que usa preços da Virgínia), suponha que o Postgres do pedido tenha os mesmos 500 GB de dados e uns 10 GB de mudança por dia.
+
+**O ponto de partida, já pago.** O Multi-AZ de um `db.r7g.large` em São Paulo custa uns US$ 555 por mês de instância (a conta do [artigo anterior](/blog/o-custo-de-cada-nove/)), e o backup automático com PITR não é cobrado até o tamanho do disco provisionado (o excedente sai a US$ 0,095 por GB-mês). Cobre as linhas 1, 2 e 4 da matriz. Não cobre região, credencial nem conta.
+
+**O degrau que eu daria primeiro: cópia imutável em outra conta, mais o ensaio a partir dela.** Uma cópia diária para um cofre logicamente isolado numa conta de recuperação custa US$ 0,1093 por GB-mês para RDS em São Paulo (o mesmo preço da Virgínia na lista). Com cópias incrementais e 35 dias de retenção, uns 850 GB (500 + 35 × 10), dá uns US$ 93 por mês (se a retenção for curta demais para a cópia seguir incremental, a conta muda de ordem de grandeza: 35 cópias cheias de 500 GB passariam de US$ 1.900; confira a fatura do primeiro mês). Para RDS, esse cofre fica na região do banco, porque não aceita cópia entre regiões. O teste de restauração do AWS Backup custa US$ 2,10 por ponto restaurado em São Paulo, mais a instância no período (quatro horas de um `db.r7g.large` numa zona, a US$ 0,38 por hora, dão US$ 1,52); um ensaio por semana fica em uns US$ 16 por mês. Total: perto de US$ 110 por mês, um quinto do Multi-AZ, e cobre as linhas 5 (com retenção longa), 6 e a parte "conta" da 7, que nenhuma outra coluna cobre. Este é o degrau que eu poria à frente da réplica entre regiões para quase qualquer produto, porque fecha a linha que mais destrói empresas nos relatos públicos.
+
+**O degrau de região, para RTO de horas: backup em outra região.** No RDS, a forma que eu escolheria é a replicação de backups automáticos para a Virgínia, que a documentação cobra como [cópia de snapshot](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReplicateBackups.html): a transferência, a US$ 0,138 por GB saindo de São Paulo, mais o armazenamento no destino. Uns US$ 69 pela primeira cópia de 500 GB e, se as seguintes forem incrementais (confira para o seu banco antes de contar com isso), uns 300 GB por mês, cerca de US$ 41. Guardar uns 850 GB na Virgínia, a US$ 0,095, soma uns US$ 81. Total: perto de US$ 120 por mês como piso, porque o log de transações também atravessa e soma transferência na medida do volume de escrita do seu banco (não calculei; meça o seu). O dado sai do país. Cobre a linha 3 com o RTO de uma restauração completa, que o artigo de backup estima em horas para esse tamanho, e com a perda dos minutos de log ainda não enviados; a cópia diária do snapshot custaria quase o mesmo e perderia até um dia. Continua na mesma conta: para somar autoridade, a cópia vai também para um cofre comum com trava de conformidade na conta de recuperação, na outra região.
+
+**Objetos (fotos de produto, documentos, exportações).** No S3, o equivalente é versionamento mais Object Lock em modo de conformidade, num bucket de outra conta, que recebe os objetos por replicação do S3 entre contas ou pelo AWS Backup; a trava protege as versões já gravadas, não impede que novas versões sejam escritas por cima. O custo é o armazenamento das versões guardadas: US$ 0,0405 por GB-mês no Standard em São Paulo, US$ 0,0083 no Glacier Instant Retrieval, que cobra para ler (e restaurar é ler tudo). Um terabyte de documentos no Standard fica em uns US$ 41 por mês, mais o que as versões antigas ocuparem durante a retenção.
+
+**A escala: réplica assíncrona em outra região e cópia fora do fornecedor.** A réplica é uma instância inteira na outra região, ligada o tempo todo, e o preço dela é o primeiro degrau da escada de estratégias do próximo artigo. A cópia fora do fornecedor (um dump lógico mensal para outro provedor, por exemplo) tem o custo de saída de dados e de armazenamento no outro lado, que é pequeno, e o custo de ensaiar uma restauração num ambiente que o time não opera no dia a dia, que é o grande.
+
+A comparação que eu faria numa revisão: as duas cópias que fecham as linhas de autoridade e de região, juntas, custam uns US$ 230 por mês, menos da metade do Multi-AZ que a varejista já paga (US$ 555 só de instância), e cobrem as linhas que ele não cobre. O dinheiro raramente é o motivo de essas cópias não existirem. O motivo é que ninguém perguntou "quem consegue apagar tudo isso?".
+
+**Os sinais de troca, com número:**
+
+- **Para a cópia imutável em outra conta:** existe qualquer credencial automatizada com permissão de apagar recursos de produção na mesma conta do backup, ou um contrato menciona ransomware. Na minha leitura, isso já é quase todo produto.
+- **Para a cópia em outra região:** a perda da região aparece na tabela assinada com RTO de horas e RPO de minutos (replicação de backups) ou de um dia (cópia do snapshot), e o jurídico respondeu sobre o dado fora do país.
+- **Da cópia em outra região para a réplica assíncrona:** o RTO assinado para perda de região ficou abaixo do tempo medido de restaurar a cópia (no exemplo, horas), ou o RPO ficou abaixo dos minutos de log que a replicação de backups pode deixar para trás.
+- **Para a cópia fora do fornecedor:** o negócio não sobrevive a uma suspensão de conta de dias, ou um cliente ou regulador pede proteção contra o provedor por escrito.
+- **Para alongar a retenção:** o bug mais lento dos últimos anos levou mais dias para ser percebido do que a retenção mais curta das cópias que cobririam essa linha.
+
+## Como decidir (visão staff)
+
+A primeira pergunta que eu faria numa revisão de desenho que diz "temos DR" é a da pessoa de segurança da reunião: **"quem consegue apagar a última cópia?"**. Não "quantas cópias temos", e sim uma lista de identidades (pessoas, pipelines, processos, agentes, a conta de gestão da organização, o próprio provedor) que conseguem fazer a cópia mais protegida desaparecer. Se a lista tem uma entrada que também opera a produção, o eixo de autoridade está aberto, e nenhuma quantidade de regiões o fecha.
+
+Depois, eu poria a matriz ao lado da tabela assinada no [primeiro artigo](/blog/rpo-e-rto-por-capacidade/). Cada linha de ameaça que o negócio assinou precisa de pelo menos uma coluna com "Sim" e com um tempo medido compatível com o RTO daquela linha. A linha que não tem coluna é uma de duas coisas: um investimento a fazer ou uma ameaça a declarar como não coberta, por escrito, com quem assina. As duas saídas são legítimas. Deixar a linha em branco sem decidir, não.
+
+Terceiro, eu perguntaria, para cada cópia, **independente em qual eixo**: lugar, tempo, autoridade. Uma cópia que é independente só no eixo que já está coberto não compra nada novo, por mais cara que seja. É assim que a réplica "para DR" da Virgínia aparece na revisão: independente no eixo de lugar, que o Multi-AZ já cobria para quase tudo, e dependente nos dois que estavam abertos.
+
+Quarto, eu exigiria que o ensaio rode a partir da coluna mais à direita que a tabela exige, com as credenciais e a chave de lá. É o caminho mais lento e o menos exercitado, e por isso o único cujo tempo vale a pena medir.
+
+Por último, eu escreveria no plano a linha que quase ninguém escreve: contra o que não estamos protegidos. Para a maioria dos produtos, a resposta honesta é "a perda do fornecedor" ou "um ataque que comprometa também a conta de recuperação". Escrita, ela vira decisão do negócio. Não escrita, vira surpresa.
+
+Voltando à reunião do começo: a varejista não precisava de mais uma região. Precisava de uma cópia, a mais barata da lista, numa conta que a credencial de produção não alcança, e de um ensaio a partir dela. A réplica da Virgínia pode até ficar, se a perda da região com RTO de minutos estiver na tabela; o próximo artigo, a escada de estratégias, é onde esse número vira degrau e preço. O slide, esse, muda de frase: em vez de "temos recuperação de desastre", algo como "cobrimos máquina, zona, erro lógico e credencial, com tempos medidos; região, com restauração em horas; o fornecedor, não".
+
+## Para aprofundar
+
+- AWS Well-Architected, [REL13-BP02: estratégias de recuperação](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel13-bp02.html): a versão atual diz com todas as letras que replicação sozinha não recupera nada e lista a dependência de plano de controle como antipadrão.
+- AWS, [S3 Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html), [Vault Lock do AWS Backup](https://docs.aws.amazon.com/aws-backup/latest/devguide/vault-lock.html) e [cofre logicamente isolado](https://docs.aws.amazon.com/aws-backup/latest/devguide/logicallyairgappedvault.html): o que cada trava impede, e o que não impede.
+- Marc Brooker, [Redundant against what?](https://brooker.co.za/blog/2021/04/14/redundancy.html), 2021: a pergunta que organiza este artigo, em uma página.
+- Relatos: [Railway, maio de 2026](https://blog.railway.com/p/incident-report-may-19-2026-gcp-account-outage) e [Google Cloud sobre a UniSuper, maio de 2024](https://cloud.google.com/blog/products/infrastructure/details-of-google-cloud-gcve-incident).
+- Sophos, [The Impact of Compromised Backups on Ransomware Outcomes](https://www.sophos.com/en-gb/blog/the-impact-of-compromised-backups-on-ransomware-outcomes), 2024: a pesquisa sobre ataques que miram o backup (de um fornecedor de segurança; leia como ordem de grandeza).
+- [Site Reliability Engineering, "Data Integrity"](https://sre.google/sre-book/data-integrity/), Google, 2016: um texto antigo, mantido pela defesa em camadas e pelo caso do Gmail restaurado de fita, que nenhum guia de nuvem conta melhor.
+- Neste site: [Backup, PITR e o RPO que você promete](/blog/backup-pitr-e-o-rpo-que-voce-promete/) (a mecânica de restaurar, as travas e o ensaio), [Disponibilidade é decisão de produto](/blog/rpo-e-rto-por-capacidade/) (a tabela que a matriz precisa cobrir) e [O custo de cada nove](/blog/o-custo-de-cada-nove/) (por que cópias no mesmo eixo não somam noves).

@@ -15,6 +15,7 @@ items:
   - title: Backup, replicação e recuperação de desastre não são a mesma coisa
     level: S+
     summary: Contra o que cada mecanismo protege e o desastre que passa por todos eles ao mesmo tempo.
+    slug: backup-replicacao-e-dr-nao-sao-a-mesma-coisa
   - title: 'A escada: backup, pilot light, warm standby, ativo-passivo e ativo-ativo'
     level: S+
     summary: O que cada degrau entrega, quanto custa em espera e o que precisa ser verdade no dia.
