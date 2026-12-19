@@ -19,6 +19,7 @@ items:
   - title: 'Conduzir incidentes graves e escrever postmortems sem teatro'
     level: Staff
     summary: 'Papéis claros na sala de crise, estancar o sangramento antes de depurar e ações corretivas que viram trava em vez de promessa.'
+    slug: incidentes-graves-e-postmortems-sem-teatro
   - title: 'Engenharia de plataforma enxuta: caminhos pavimentados que os times escolhem usar'
     level: Staff
     summary: 'Tratar a plataforma interna como produto opcional que poupa trabalho, em vez de fila de chamados ou abstração obrigatória.'
