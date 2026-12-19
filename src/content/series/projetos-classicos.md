@@ -51,6 +51,7 @@ items:
   - title: Aplicação com LLM em produção
     level: S+
     summary: Contexto, custo por conversa, avaliação e o que fazer quando o modelo erra.
+    slug: aplicacao-com-llm-em-producao
 ---
 
 Cada caso aplica o método da série "System Design: o método": entender o problema, pôr número no que importa, desenhar a versão inicial que funciona com pouco recurso e só então a versão em escala, sempre com os modos de falha e o sinal de troca. Os casos usam os blocos das séries de dados, escala, mensageria e APIs, e trazem relatos públicos de quem construiu esses sistemas de verdade.

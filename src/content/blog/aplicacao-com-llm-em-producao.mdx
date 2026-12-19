@@ -1,0 +1,364 @@
+---
+title: 'Aplicação com LLM em produção: o modelo é a peça que você menos controla'
+description: 'O desenho de ponta a ponta de um assistente com modelo de linguagem, com a conversa como unidade de custo e de falha: a conta de tokens com preços de dezembro de 2026, o gateway que limita por cliente, a retentativa que não multiplica a fatura e a busca como último degrau quando o modelo cai.'
+date: 2026-12-19
+tags: ['System Design', 'IA', 'Arquitetura', 'Custo']
+series: projetos-classicos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Entre agosto e o começo de setembro de 2025, usuários do Claude reclamaram de respostas piores, e as reclamações pareciam aleatórias. O [postmortem da Anthropic](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues), publicado em 17 de setembro, achou três defeitos de infraestrutura sobrepostos. O primeiro mandava parte das requisições do Sonnet 4 para servidores preparados para a janela de contexto de 1 milhão de tokens, ainda não lançada; começou em 0,8% das requisições e, depois de uma mudança no balanceamento de carga, chegou a 16% na pior hora, em 31 de agosto. O roteamento era "grudento": quem caía num servidor errado tendia a continuar nele, então algumas pessoas sofriam muito e outras nada. As avaliações automáticas da empresa não pegaram o problema, em parte porque o modelo costuma se recuperar de erros isolados. Entre as correções, avaliação contínua de qualidade rodando sobre a produção.
+
+Em 4 de março de 2026, por uns 30 minutos, a API da OpenAI devolveu erros em vários modelos. O [relato do incidente](https://status.openai.com/incidents/01KJXQDJ6P1CG5YNXKZRY2H6RX/write-up) conta uma história que qualquer pessoa de infraestrutura reconhece: um disjuntor de proteção tinha pausado operações de agendamento de capacidade; enquanto isso, o gerenciamento de capacidade continuou enfileirando mudanças a partir de um estado desatualizado; quando o disjuntor foi liberado, as mudanças rodaram todas ao mesmo tempo e vários motores de inferência saíram do ar juntos.
+
+E em 30 de novembro de 2026 a Anthropic aposentou o Sonnet 4.5 na própria API, [61 dias depois do aviso](https://platform.claude.com/docs/en/about-claude/model-deprecations); a política é dar ao menos 60 dias para modelos públicos, e a requisição para um modelo aposentado devolve 404.
+
+Três jeitos de o comportamento do seu produto mudar sem nenhum deploy seu: a qualidade cai em silêncio, o serviço some por meia hora, a versão de que você depende tem data para acabar. Nenhum deles nasce de um erro de quem chama a API, e todos são problema de quem desenhou o produto. A tese deste último caso da série:
+
+**Numa aplicação com LLM (sigla em inglês para modelo de linguagem de grande porte), o modelo é a peça que você menos controla: muda de versão com aviso de semanas, cai sem aviso, cobra por pedaço de texto e erra com confiança. O desenho de produção é o que fica em volta dele, e esse é seu. A unidade de desenho é a conversa, não a chamada: é nela que o custo cresce, a latência é sentida e a qualidade é julgada. Toda conversa passa por uma porta única que conta tokens, aplica a cota de cada cliente e escolhe o degrau seguinte quando algo falha. E todo caminho tem um degrau abaixo do modelo, que no limite é a busca que já existia.**
+
+## O que já está em outro artigo
+
+As propriedades que separam um modelo de um serviço comum, o desenho assíncrono de uma triagem e o básico de LGPD para texto enviado a um fornecedor estão em [Entrevista na era da IA, parte 2](/blog/entrevista-na-era-da-ia-parte-2/); lá o modelo saiu do caminho síncrono, aqui o usuário espera a resposta na tela. Cada bloco usado aqui (gateway, cache semântico, recuperação de contexto, avaliação, versionamento do modelo, degradação silenciosa, segurança) tem artigo próprio na série [System Design na Era da IA](/series/system-design-era-ia/), e aparece neste texto só no tamanho que o desenho de ponta a ponta pede. Limites de taxa, justiça entre clientes e medição que vira fatura estão em [Rate limiter distribuído](/blog/rate-limiter-distribuido/), [O vizinho barulhento](/blog/vizinho-barulhento/) e [Medir para cobrar](/blog/medir-para-cobrar/).
+
+## O problema de verdade
+
+Um exemplo hipotético, para ter números na mão: uma empresa brasileira de software de gestão para escritórios de contabilidade, vendido por assinatura. São **3 mil escritórios** clientes e uns **20 mil usuários** (contadores, analistas fiscais, auxiliares). O produto quer um assistente na própria tela, que responda dúvidas sobre o uso do sistema e sobre as regras fiscais que o sistema aplica, citando a fonte: a central de ajuda, com uns 6 mil artigos mantidos por um time de conteúdo e atualizados com frequência (as regras da reforma tributária, em transição desde 2026, estão entre os assuntos que mais mudam), e, numa segunda fase, os procedimentos internos que cada escritório quiser subir.
+
+As premissas, usadas em todas as contas do texto:
+
+- **12 mil conversas por dia útil**, com **4 turnos** em média (um turno é uma pergunta e a resposta dela). São 264 mil conversas e uns 1,06 milhão de turnos por mês de 22 dias úteis.
+- **Pico na semana das obrigações do mês** (o DAS do Simples Nacional vence no dia 20): o dobro do volume diário, com 12% dele concentrado na hora mais cheia. Uns **192 turnos por minuto**, pouco mais de 3 por segundo.
+- **Tokens por turno** (token é o pedaço de palavra que o fornecedor usa para contar e cobrar texto): 3 mil de instruções fixas e definições de ferramentas, 3 mil de trechos recuperados da central de ajuda (seis trechos de uns 500), 100 da pergunta e 400 da resposta. O histórico cresce 500 tokens a cada turno: só perguntas e respostas, sem os trechos dos turnos anteriores (uma escolha que a seção de contexto explica).
+
+As perguntas que eu faria antes de qualquer caixa no quadro:
+
+- **Quanto custa uma resposta errada, e para quem?** Um auxiliar que segue uma orientação errada sobre a nota fiscal de um cliente gera multa para alguém. O assistente precisa citar a fonte de cada afirmação e mandar para o artigo, não substituí-lo. Isso define o produto: um assistente de busca que explica, não um oráculo.
+- **O usuário espera na tela?** Sim. Então a latência percebida (quanto tempo até aparecer a primeira palavra) é requisito, e o caminho é síncrono.
+- **De quem são os documentos?** A central de ajuda é pública para todos os clientes; os procedimentos de um escritório são só dele. Essa resposta, sozinha, desenha a camada de busca.
+- **O que acontece quando o fornecedor cai no dia 20?** Se a resposta for "o assistente some", o produto tem um ponto único de falha que não controla.
+- **Quem paga a conta de quem usa muito?** Um escritório que manda o assistente revisar mil notas por dia consome o mesmo limite de taxa que os outros 2.999.
+
+O desenho óbvio cabe em três caixas: tela, "LLM", resposta. As cinco perguntas acima não cabem em nenhuma delas.
+
+## A conta que manda
+
+Com as premissas, uma conversa de 4 turnos manda ao modelo **27.400 tokens de entrada** e recebe 1.600 de saída. A entrada é 17 vezes a saída: cada turno reenvia instruções, trechos e histórico, porque a API não guarda estado entre chamadas.
+
+Os preços são de lista, consultados em 19 de dezembro de 2026, por milhão de tokens. Na [tabela da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing), o Sonnet 5.5 cobra US$ 2 de entrada e US$ 10 de saída; o Haiku 5.5, US$ 0,10 e US$ 0,50 para prompts de até 100 mil tokens (acima disso, o prompt inteiro paga cinco vezes mais, inclusive o trecho lido do cache; o Sonnet 5.5 mantém o preço até 1 milhão). Na [tabela da OpenAI](https://developers.openai.com/api/docs/pricing), o gpt-6.2-sol custa o mesmo que o Sonnet 5.5. O cache de prompt (o fornecedor reaproveita o começo de uma requisição que já processou) cobra a leitura a um vigésimo do preço de entrada nos modelos intermediários e a um décimo no Haiku 5.5, e a gravação a 1,25 vez: na Anthropic, para o cache de 5 minutos; na OpenAI, que liga o cache sozinha, para o de [30 minutos](https://developers.openai.com/api/docs/guides/prompt-caching) a partir do GPT-5.6. E meça os seus tokens com o contador de cada modelo: os da Anthropic a partir do 4.7 contam uns 30% mais tokens para o mesmo texto, e a contagem de um fornecedor não vale para o outro.
+
+Numa simulação minha, com um modelo de custo em Node que soma, turno a turno, o que é lido do cache, gravado e enviado sem cache (sem chamar nenhuma API), a conversa de 4 turnos sai assim:
+
+| Modelo (preço de lista, dez/2026) | Sem cache | Com cache, histórico antes dos trechos | Por mês (264 mil conversas, com cache) |
+|---|---|---|---|
+| Sonnet 5.5 (o gpt-6.2-sol dá o mesmo) | US$ 0,071 | US$ 0,046 | uns US$ 12.100 |
+| Haiku 5.5 | US$ 0,0035 | US$ 0,0024 | uns US$ 620 |
+
+O modelo supõe que os turnos de uma conversa chegam com menos de 5 minutos de intervalo (cada leitura renova o cache) e que as instruções estão sempre no cache, o que o volume do exemplo garante. Quatro coisas saem da tabela, e só a primeira é óbvia.
+
+**A escolha do modelo muda a conta em 20 vezes; o cache, em um terço.** Qual modelo serve se responde com avaliação, não com preço.
+
+**Os trechos recuperados são a maior parte da conta.** No Sonnet 5.5 com cache, os 3 mil tokens de trechos de cada turno são 52% do custo da conversa, e a saída, 35%. As instruções fixas, que todo mundo otimiza primeiro, ficam baratas com o cache. A alavanca mais forte é quantos trechos entram e de que tamanho, e ela mexe na qualidade: menos trechos, menos chance de a fonte certa estar lá.
+
+**A conversa é a unidade, e ela cresce mais rápido que o número de turnos.** Sem cache, cada turno paga de novo o histórico inteiro, e o custo cresce com o quadrado do número de turnos: na simulação, 30 turnos no Sonnet 5.5 custam US$ 0,92, 13 vezes a conversa de 4 turnos. A média esconde a cauda, e por isso o limite do produto se mede em tokens por conversa e por escritório, não em perguntas.
+
+**A ordem do contexto vale dinheiro só em conversa longa, e só com o cache quente.** O cache da Anthropic funciona [por prefixo exato](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), na ordem ferramentas, instruções, mensagens; qualquer mudança num nível invalida esse nível e todos os seguintes. Se os trechos recuperados (que mudam a cada pergunta) vêm antes do histórico, o histórico nunca é reaproveitado. Na simulação, em 4 turnos a diferença entre as duas ordens é pequena (US$ 0,048 contra US$ 0,046); em 30 turnos, a ordem "histórico antes, trechos no fim" custa US$ 0,37 contra US$ 0,75. Mas a premissa dos 5 minutos pesa: um contador que sai para conferir uma nota volta com o cache vencido. Se todo turno chegar depois disso, o histórico é regravado inteiro a cada vez e a conversa de 30 turnos sobe para US$ 0,86, quase o preço sem cache; com o cache de 1 hora (a escrita custa o dobro do preço de entrada), fica em US$ 0,39. Qual validade usar se decide olhando o intervalo real entre turnos no seu registro, não no gosto.
+
+### Limites do fornecedor
+
+A [página de limites da Anthropic](https://platform.claude.com/docs/en/api/rate-limits) mede três coisas por minuto, por modelo: requisições, tokens de entrada e tokens de saída. O nível de conta que o gasto do exemplo exige (adiante) é o Scale, onde o Sonnet 5.5 tem 13 mil requisições, 10 milhões de tokens de entrada e 2 milhões de saída por minuto; no primeiro nível, o Start, são 4 mil, 2 milhões e 400 mil. O pico do exemplo pede 192 requisições e uns 77 mil tokens de saída por minuto: folgado nos dois.
+
+A entrada tem um detalhe que muda o desenho: **o limite padrão conta só os tokens que não vêm do cache**. No pico, o exemplo manda uns 1,3 milhão de tokens de entrada por minuto; com o cache, só uns 670 mil contam. Com o cache frio, o 1,3 milhão inteiro conta. Ainda cabe nos limites; o que ele afeta é a rampa.
+
+O limite de rampa é o menos conhecido: depois de uma subida brusca de uso num modelo, a API pode recusar requisições mesmo abaixo dos limites, e a subida permitida por minuto é um degrau acima do pico recente. Tokens lidos do cache não contam para a rampa; os não cacheados e os gravados contam. Na manhã do dia 20, quando o volume dobra em minutos, ela aparece.
+
+O limite que de fato decide o nível é o de gasto. Cada nível tem um teto mensal: US$ 500 no Start, US$ 1.000 no Build e US$ 200 mil no Scale. Os US$ 12 mil do Sonnet 5.5 pedem o Scale; até os US$ 620 do Haiku 5.5 já passam do teto do Start e pedem o Build. Atingido o teto, a API devolve 429 (o código HTTP de "requisições demais") **sem o cabeçalho `retry-after`**, e toda nova tentativa, inclusive as automáticas do SDK, falha até o mês virar. É a única falha deste desenho que nenhuma retentativa resolve e que um alerta de gasto barato evita.
+
+### Latência: o primeiro token visível é o requisito
+
+O usuário não espera a resposta inteira; espera a primeira palavra. Por isso a resposta vem em *streaming* (o servidor manda os pedaços conforme são gerados) e o requisito se mede no **tempo até o primeiro token visível**. A palavra "visível" importa: qualquer passo que o usuário não vê antes da resposta (reescrever a pergunta, escolher uma ferramenta, raciocinar) entra inteiro nesse tempo. O LinkedIn, ao [relatar a construção de um produto com modelo](https://www.linkedin.com/blog/engineering/generative-ai/musings-on-building-a-generative-ai-product) em 2024, deu a ordem de grandeza: num passo oculto de 200 tokens, 10 milissegundos a mais por token viram 2 segundos a mais antes da primeira palavra.
+
+Para o exemplo, um orçamento hipotético que o produto precisa assinar: primeira palavra na tela em até 2,5 segundos no p95 (o tempo abaixo do qual ficam 95% dos turnos). Desse orçamento, a busca dos trechos (gerar o vetor da pergunta e consultar o índice) e o gateway precisam caber em algumas centenas de milissegundos, porque o resto é do fornecedor, que varia com a carga dele. Por isso este desenho não tem passo oculto antes da resposta: a busca é código, não uma chamada ao modelo. Meça o tempo até o primeiro token por modelo, no seu tráfego e no seu horário de pico; a média de uma página de comparação não é o seu p95.
+
+## A versão inicial, com pouco recurso
+
+Para os primeiros meses, com um time de quatro ou cinco pessoas, eu começaria assim:
+
+1. **A busca no banco que já existe.** Os 6 mil artigos viram uns 48 mil trechos com vetores (*embeddings*, a representação numérica do texto que permite buscar por significado) no Postgres com pgvector, mais a busca por palavras do próprio Postgres, que acha número de lei e código de campo que a busca por significado perde. Até onde isso aguenta está em [Postgres para quase tudo](/blog/postgres-para-quase-tudo/). Gerar os vetores da base inteira com o `text-embedding-3-small`, a US$ 0,02 por milhão de tokens, custa uns 50 centavos de dólar por reindexação completa (24 milhões de tokens); os vetores das perguntas de um mês, uns US$ 2.
+2. **Um fornecedor, um modelo, versão fixada.** O identificador com data ou versão explícita, nunca um apelido que o fornecedor redireciona sozinho.
+3. **Uma camada fina de acesso ao modelo dentro da aplicação**, não um serviço novo: uma função por onde passa toda chamada, que aplica a cota do escritório, registra tokens e custo, define prazo e decide o que fazer na falha. É o gateway em miniatura, e ela existe desde o primeiro dia porque é onde a conta e o limite moram.
+4. **Cota por escritório**, em tokens por minuto e por mês, conferida antes da chamada e baixada depois, com o uso real que a resposta informa. A do minuto protege o limite de taxa compartilhado no pico do dia 20 e pode viver na memória da aplicação ou no Redis que o time já tiver; só a do mês precisa de tabela.
+5. **Streaming até o navegador**, com a geração desacoplada da conexão (seção própria adiante).
+6. **Um conjunto de avaliação** com umas 100 perguntas reais, respostas esperadas e a fonte certa de cada uma, rodado a cada mudança de instrução, de modelo ou da base.
+7. **O degrau abaixo do modelo já ligado**: quando a chamada falha, a tela mostra os trechos encontrados, com link para os artigos, e um botão para abrir chamado. É a busca que o produto já teria sem o assistente.
+
+Fica de fora: banco vetorial dedicado, gateway como serviço separado, segundo fornecedor, cache semântico, agente com ferramentas que escrevem. O custo, além dos tokens, é de uma máquina de banco um pouco maior. Se o seu reflexo foi montar tudo isso no primeiro mês, [A bazuca e o carro básico](/blog/a-bazuca-e-o-carro-basico/) é sobre esse impulso.
+
+## O gateway: a porta única que conta, limita e escolhe o degrau
+
+Quando o segundo produto da empresa começa a chamar modelos, ou quando chega o segundo fornecedor, a função fina vira um serviço: o gateway de modelos, um ponto único de saída para todos os provedores. A Uber [descreveu o dela](https://www.uber.com/blog/genai-gateway/) em 2024: um serviço em Go com a interface da API da OpenAI, que fala com vários fornecedores, retira dados pessoais antes de mandar o texto a terceiros (com custo de latência e de qualidade, admite o texto) e registra o uso para atribuir custo e auditar.
+
+O gateway deste produto tem quatro trabalhos, e cada um tem uma armadilha.
+
+### Limite por cliente em tokens, não em requisições
+
+No turno 30 de uma conversa, a requisição leva mais que o triplo da entrada de um primeiro turno; no turno 200, 17 vezes. Limitar por requisição deixa passar exatamente o cliente caro. O gateway aplica duas cotas por escritório: uma por minuto (protege o limite de taxa compartilhado com os outros clientes) e uma por mês (protege a margem do plano). A conta é com os campos de uso que a resposta devolve, e é fácil errar: na Anthropic, o total de entrada é a soma de três campos (lidos do cache, gravados no cache e o resto), como [Medir para cobrar](/blog/medir-para-cobrar/) já mostrou. Somar só `input_tokens` subestima o consumo de quem mais usa cache.
+
+A segunda metade do limite é separar o trabalho interativo do trabalho de fundo que passa pela API normal (uma reindexação que gera resumos, uma revisão pedida na hora). A Anthropic permite [limites menores por *workspace*](https://platform.claude.com/docs/en/api/rate-limits) (cada espaço de trabalho com sua chave de API, dentro da organização). O exemplo da documentação: numa organização com 2 milhões de tokens por minuto, limitar um workspace a 1,5 milhão deixa sempre 500 mil para os outros. No Start, 500 mil seria menos que o pico das conversas; faça a conta com o seu nível. O trabalho em lote tem fila e limites próprios e fica fora dessa conta. É o vizinho barulhento resolvido na porta do fornecedor, com a mesma lógica de [cotas e filas justas](/blog/vizinho-barulhento/).
+
+### Retentativa: uma camada, com orçamento e disjuntor
+
+O SDK da Anthropic [repete sozinho](https://platform.claude.com/docs/en/api/errors) uma requisição que falhou até duas vezes (três tentativas no total), com espera exponencial de meio segundo a 8 segundos, em erros de conexão, prazo estourado, 408, 409, 429 e todo 5xx, inclusive o 529 de sobrecarga. Agora empilhe: o navegador repete uma vez, o gateway tenta três vezes cada fornecedor, e cada tentativa do gateway são três do SDK. Numa simulação, essa pilha ingênua chega a **36 chamadas** por turno quando tudo falha e, com o principal fora do ar e o alternativo saudável, faz **10 chamadas** por turno: nove martelando quem já caiu e uma que funciona, depois de segundos de espera.
+
+O desenho que eu defenderia: **uma camada só repete, e é o gateway**. O SDK dentro dele roda com `max_retries=0`. O gateway respeita o `retry-after` quando ele vem, espera com variação aleatória (*jitter*, para que todas as instâncias não repitam no mesmo instante), tem um **orçamento de retentativas** (no máximo uma fração das requisições novas de uma janela vira retentativa, a ideia que o capítulo sobre [sobrecarga do livro de SRE do Google](https://sre.google/sre-book/handling-overload/) propõe e que a [parte 2 da entrevista](/blog/entrevista-na-era-da-ia-parte-2/) já aplicou) e um **disjuntor** por fornecedor e modelo: ele abre quando a taxa de erro numa janela de chamadas passa de um limite, manda os turnos direto para o próximo degrau sem gastar chamada, e depois de um intervalo deixa passar uma chamada de prova (o estado meio-aberto); se a prova funciona, ele fecha.
+
+As duas peças fazem coisas diferentes, e uma simulação minha mostra por que precisa das duas. Premissas: 100 mil turnos, erros independentes a cada chamada, sem latência; passar para o alternativo gasta o orçamento (10% das requisições novas); o disjuntor olha as últimas 20 chamadas e abre acima de 20% de erro, com uma chamada de prova depois de 50 turnos. Com o principal errando 30% das chamadas e o alternativo a 2%:
+
+| Desenho (100 mil turnos simulados) | Chamadas por turno | Atendidos pelo modelo | Descem para a busca |
+|---|---|---|---|
+| Pilha ingênua (navegador, gateway e SDK repetindo) | 1,43 | 100% | 0% |
+| Só o orçamento de retentativas | 1,10 | 79,8% | 20,2% |
+| Orçamento e disjuntor com meio-aberto | 1,05 | 98,2% | 1,8% |
+
+**Neste modelo, o orçamento sozinho protege o fornecedor e cobra do usuário**: os turnos que falham de primeira e não cabem no orçamento, um em cada cinco, descem para a busca. Se a troca para um alternativo saudável não gastasse o orçamento, esse custo cairia; a escolha é de desenho e depende de o alternativo aguentar a carga. **O disjuntor devolve a qualidade**: aberto, ele manda as chamadas de primeira para o alternativo, e a fatia degradada cai para perto da taxa de erro dele. Com o principal totalmente fora, o desenho completo fica em 1,02 chamada por turno e 97,9% atendidos pelo modelo. E o meio-aberto não é detalhe: numa simulação em que o principal cai e volta, sem a chamada de prova os disjuntores abrem e não fecham mais, inclusive o do alternativo nas suas oscilações, e só 24% dos turnos terminam atendidos pelo modelo; com a prova, 98,6%. O incidente da OpenAI ensina o complemento: a volta também é uma rampa, e um disjuntor que fecha de uma vez descarrega de uma vez o que estava represado.
+
+O gateway também precisa ler o erro antes de decidir. Os erros que a [página de limites](https://platform.claude.com/docs/en/api/rate-limits) e a de erros da Anthropic descrevem pedem tratamentos diferentes:
+
+| Resposta | Como reconhecer | O que o gateway faz |
+|---|---|---|
+| 429 por limite de taxa | `retry-after` na maioria dos casos | Entra no orçamento de retentativas |
+| 429 por rampa | `error_code: ramp_limit_exceeded` | Espera o `retry-after` e segura a subida de tráfego |
+| 429 por teto de gasto do nível | `error_code: enforced_spend_limit_reached`, sem `retry-after` | Não repete: desce de degrau na hora e alerta |
+| 400 por teto de gasto definido por você | `invalid_request_error`, mensagem de limite atingido | O mesmo do teto do nível, não "erro do cliente" |
+| 529 por sobrecarga do fornecedor | `overloaded_error` | Conta para o disjuntor |
+
+Com streaming, o SDK **não repete um erro que chega no meio do stream** (a resposta já começou com 200), e repetir esse turno é pagar de novo a entrada inteira.
+
+### O fornecedor alternativo não é um plano B até ser testado
+
+Ferramentas como o roteador do LiteLLM (biblioteca aberta de gateway) [fazem fallback](https://docs.litellm.ai/docs/routing) (troca automática para outro modelo ou fornecedor quando o primeiro falha) com configuração. Ligar isso é fácil. O que a configuração não resolve são quatro custos que só aparecem no dia em que o fallback dispara:
+
+- **O cache chega frio.** O cache de prompt não atravessa fornecedores e, na Anthropic, é isolado por organização e por workspace; trate qualquer alternativo como cache frio. As conversas abertas recomeçam sem cache nele, pagando a entrada inteira, e, se o alternativo for outro modelo da Anthropic, o 1,3 milhão de tokens por minuto do pico chega sem cache e entra inteiro na conta da rampa dele.
+- **A rampa recusa a mudança brusca.** A página de limites recomenda mover tráfego pesado entre modelos aos poucos, porque cada modelo tem sua própria rampa. Mandar 100% do tráfego para outro modelo na manhã do dia 20 é exatamente a subida que ela recusa. Um alternativo que recebe de 1% a 5% do tráfego o tempo todo chega ao dia da falha com rampa, cache e números de qualidade já conhecidos.
+- **O prompt foi afinado para outro modelo.** Instruções escritas e avaliadas contra um modelo não se comportam igual em outro. O alternativo passa pelo mesmo conjunto de avaliação, com a sua própria versão das instruções.
+- **É um operador novo do dado pessoal**, assunto da seção de dados pessoais adiante.
+
+É a ideia de [estabilidade estática](/blog/estabilidade-estatica/) aplicada a modelos: o plano B que precisa ser ligado, aquecido e afinado no pior momento não é plano B.
+
+### O que o gateway não deve virar
+
+Um gateway que concentra roteamento, cota, registro, retirada de dados e escolha de fornecedor é um ponto único de falha e um alvo. Duas regras o mantêm pequeno: ele não guarda estado de conversa (isso é da aplicação) e não tem lógica de produto (qual instrução usar é da aplicação). E ele é dependência de cadeia de suprimentos: em março de 2026, duas versões maliciosas do LiteLLM ficaram uns 40 minutos no PyPI, como conta [Confiança zero entre serviços](/blog/confianca-zero-entre-servicos/); o componente que vê todas as chaves de API e todo o texto merece a versão fixada e conferida que você daria ao seu cliente de banco de dados. Para comprar ou construir, o raciocínio de [API Gateway: quando vale a pena](/blog/api-gateway-quando-vale-a-pena/) vale aqui.
+
+## Três caches que não são o mesmo cache
+
+**O cache de prompt do fornecedor** reaproveita o prefixo processado e não muda a resposta: o modelo gera do zero, só não reprocessa o começo. É o cache sem risco de resposta errada, e por isso o primeiro a fazer. As regras que o desenho precisa respeitar, na [documentação da Anthropic](https://platform.claude.com/docs/en/build-with-claude/prompt-caching): o prefixo mínimo é de 512 tokens nos modelos 5.5; o cache vale por 5 minutos, renovados a cada leitura (ou uma hora, pagando o dobro na escrita); a busca pelo trecho gravado volta no máximo 20 blocos a partir do ponto marcado, então uma conversa muito longa sem novas marcações perde o cache; e mudar a definição de uma ferramenta invalida tudo. As armadilhas são de montagem: um horário no topo das instruções ("hoje é 19/12/2026, 14h32") muda o prefixo a cada chamada e invalida o cache das instruções em diante; uma ferramenta acrescentada para um teste A/B invalida o de todos. A Shopify, no [relato do Sidekick](https://shopify.engineering/building-production-ready-agentic-systems), devolve as instruções que mudam junto com o resultado da ferramenta, em vez de deixá-las no topo, justamente para não quebrar o cache. Na ordem: o que nunca muda primeiro, o que muda por conversa depois, o que muda por turno no fim.
+
+**O cache exato de resposta** guarda a resposta pronta para a mesma entrada. Num assistente com histórico, quase nunca acerta, e quando acerta pode estar velho: a resposta sobre um campo da nota fiscal muda quando o artigo muda. Se usar, a chave inclui a versão da base de conhecimento e o escopo de quem pergunta.
+
+**O cache semântico** devolve a resposta de uma pergunta *parecida*, comparando os vetores das duas. É o único dos três que pode responder a pergunta errada. Um [estudo de caso bancário](https://www.infoq.com/articles/reducing-false-positives-retrieval-augmented-generation) publicado na InfoQ em 2025 mediu, com limiar de similaridade de 0,7, falso positivo de 19,3% no melhor de sete modelos de vetores e de 99% no pior; só com perguntas de distração no cache e um filtro de qualidade a maioria ficou abaixo de 6%. A mecânica e a calibração ficam para o artigo de cache semântico da série sobre IA.
+
+O que é só deste produto: "como emito a nota com destaque de CBS e IBS" e "como emito a nota sem destaque de CBS e IBS" (os novos tributos sobre consumo da reforma tributária) são quase o mesmo vetor e pedem respostas opostas, e as duas mudam quando a central de ajuda muda. Eu não usaria cache semântico no primeiro ano. Se o volume pedir, ele entra só para a parte pública da central de ajuda, com a versão da base na chave, limiar calibrado com perguntas reais e distrações do próprio domínio, e com a resposta sempre acompanhada das fontes, para que o erro seja visível. Nunca com documentos de um escritório: um acerto entre escritórios diferentes é vazamento de dado entre clientes.
+
+## O contexto, só no que é do desenho
+
+A recuperação de contexto (RAG, da sigla em inglês para geração aumentada por recuperação: buscar trechos relevantes e pô-los no prompt) é um pipeline de dados inteiro, com ingestão, divisão em trechos, índice e reordenação, e tem artigo próprio na série sobre IA. Quatro decisões dele pertencem ao desenho deste produto.
+
+**A permissão é filtro da consulta, não da resposta.** Quando os escritórios sobem os próprios procedimentos, o índice passa a ter documentos com dono. A busca filtra por escritório (e por perfil de acesso dentro dele) na própria consulta ao índice, antes de ranquear. Filtrar depois, sobre os trechos já recuperados, falha de dois jeitos: devolve menos trechos do que o pedido quando os melhores eram de outro escritório, e um bug no filtro posterior vaza texto. A OWASP trata o vazamento entre contextos em bases vetoriais compartilhadas no risco *Vector and Embedding Weaknesses* e recomenda armazenamento de vetores que respeite permissões.
+
+**O frescor tem versão.** Cada trecho guarda a versão do artigo de onde veio. Quando o time de conteúdo publica uma mudança, a reindexação daquele artigo entra numa fila (seção seguinte), e as respostas citam a data do artigo. Uma resposta que cita uma regra revogada com a data da revogação na tela é um erro que o usuário percebe; sem a data, não.
+
+**Os trechos vão no fim e têm orçamento.** No fim pelo cache, como a conta mostrou. Com orçamento porque são metade do custo: o número de trechos e o tamanho de cada um são parâmetros avaliados como qualquer outro, e a pergunta "três trechos bastam?" se responde no conjunto de avaliação, olhando a taxa de respostas com a fonte certa.
+
+**O histórico guarda perguntas e respostas, não os trechos antigos.** É o que torna o histórico estável e cacheável, e tem um preço de produto: a resposta do turno 2 pode ter dependido de um trecho que o modelo, no turno 5, já não vê. Se a pergunta seguinte depende dele, a busca do turno novo precisa trazê-lo de volta, e a avaliação precisa ter conversas de vários turnos, não só perguntas soltas.
+
+## Trabalho longo vai para a fila
+
+Nem tudo é conversa. Dois trabalhos deste produto são longos: a reindexação da base quando ela muda e uma função que o produto quer lançar no segundo semestre, a revisão das notas fiscais importadas no mês de um cliente do escritório, apontando as que parecem inconsistentes.
+
+Uma revisão de 500 notas, com uns 2 mil tokens de entrada e 150 de saída por nota, manda 1 milhão de tokens e recebe 75 mil. Não há usuário esperando cada nota, então ela vai pela [API de lotes](https://platform.claude.com/docs/en/about-claude/pricing), com 50% de desconto: uns **US$ 0,07** por revisão no Haiku 5.5, uns **US$ 1,38** no Sonnet 5.5. A fila de lotes tem limite próprio de requisições em processamento (200 mil no Start, 300 mil no Build, 500 mil no Scale) e não sofre o limite de rampa. No fim do mês, se 500 escritórios pedirem a revisão de 500 notas cada, são 250 mil requisições na fila, acima do Start.
+
+O desenho é o de qualquer trabalho assíncrono: o pedido grava um job e responde na hora; um consumidor fatia o job em itens com chave própria (`job_id` mais a nota), para que reprocessar não pague duas vezes, como em [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/); o progresso fica visível; o job tem teto de custo, conferido antes de cada lote. Se alguma parte do job usar a API normal em vez do lote, ela mora num workspace com limite menor que o da organização, para nunca tirar capacidade das conversas. Com o volume deste produto, a fila cabe no Postgres ([Fila no Postgres](/blog/fila-no-postgres/)). Regra de corte da documentação de erros da Anthropic: o que pode passar de 10 minutos usa streaming ou lote, nunca uma chamada simples à espera.
+
+## O turno é idempotente, e a geração não depende da conexão
+
+O auxiliar pergunta, a resposta começa a aparecer, o trem entra no túnel. O navegador perde a conexão no meio do stream e, ao voltar, reenvia a pergunta. No desenho ingênuo, o servidor chama o modelo de novo: o escritório paga duas vezes na cota, o fornecedor cobra duas vezes, e o histórico pode ficar com a pergunta repetida.
+
+Duas peças resolvem. A primeira é uma **chave por turno**, gerada pelo navegador (`conversation_id` mais o número do turno), gravada antes da chamada: o reenvio com a mesma chave não gera de novo, devolve o que já existe. A segunda é **desacoplar a geração da conexão**: o servidor grava os pedaços da resposta num armazenamento rápido à medida que chegam, e o navegador lê de lá, podendo reconectar e continuar de onde parou. O SDK de IA da Vercel documenta o padrão com o nome de [*resumable streams*](https://ai-sdk.dev/docs/ai-sdk-ui/chatbot-resume-streams) (fluxos retomáveis), com Redis guardando o stream e um identificador do stream ativo em cada conversa. A mesma página registra uma consequência fácil de esquecer: fechar a conexão não cancela a geração, que continua rodando e gerando tokens. Um botão de parar precisa de um endpoint próprio, que grava a resposta parcial e cancela o trabalho de verdade.
+
+A cota do escritório é baixada uma vez por turno, pela chave, com o uso real informado ao fim da geração. Se a geração falha no meio, o turno registra o que foi consumido até ali; o cliente não paga a nova tentativa que o seu gateway decidiu fazer.
+
+<StepDiagram
+  caption="O caminho de um turno e os degraus abaixo do modelo. Cada degrau já está ligado antes da falha; o registro de cada turno diz qual degrau respondeu."
+  steps={[
+    { title: 'Cota e chave do turno', text: 'O turno chega com uma chave própria. A aplicação confere a cota do escritório em tokens (por minuto e por mês) e devolve o resultado guardado se a mesma chave já foi processada.' },
+    { title: 'Busca filtrada', text: 'A busca roda com o filtro do escritório e da versão da base dentro da consulta ao índice. O contexto é montado na ordem que o cache premia: instruções, histórico, e só no fim os trechos e a pergunta.' },
+    { title: 'Gateway e modelo principal', text: 'O gateway é a única camada que repete, com prazo, orçamento de retentativas e disjuntor por modelo. A resposta volta em streaming para um armazenamento de onde o navegador lê, e pode reconectar.' },
+    { title: 'O alternativo avaliado', text: 'Com o disjuntor aberto, o turno vai para um modelo alternativo que já recebe uma fração pequena do tráfego o tempo todo, passou pela mesma avaliação e está no contrato de dados. Chamadas de prova dizem quando o principal voltou.' },
+    { title: 'Só a busca', text: 'Se o alternativo também falha, ou o orçamento de retentativas acabou, a tela mostra os trechos encontrados com link para os artigos e a opção de abrir um chamado. É o produto sem o assistente, e funciona.' },
+    { title: 'O registro', text: 'Cada turno grava escritório, modelo e versão das instruções, tokens lidos do cache, gravados e não cacheados, custo, tempo até o primeiro token e o degrau que respondeu. É daí que saem a fatura, os alertas e a avaliação.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 360" role="img" aria-label="Fluxo de um turno. À esquerda, de cima para baixo: Pergunta do usuário, Cota e chave do turno, Busca filtrada por escritório e Gateway de modelos, ligados por setas. Do gateway saem três setas para a direita: uma contínua para 1, Modelo principal; uma tracejada para 2, Modelo alternativo avaliado; e outra tracejada para 3, Só a busca, com trechos e links. Abaixo do gateway, a caixa Registro do turno.">
+    <defs>
+      <marker id="dg-arrow-llm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="20" y="20" width="260" height="44" rx="6" />
+    <text class="dg-text" x="150" y="47" text-anchor="middle">Pergunta do usuário</text>
+    <path class="dg-line" d="M150 64 L150 88" marker-end="url(#dg-arrow-llm)" />
+    <rect class="dg-box" x="20" y="90" width="260" height="44" rx="6" />
+    <text class="dg-text" x="150" y="117" text-anchor="middle">Cota e chave do turno</text>
+    <g data-from="2">
+      <path class="dg-line" d="M150 134 L150 158" marker-end="url(#dg-arrow-llm)" />
+      <rect class="dg-box" x="20" y="160" width="260" height="44" rx="6" />
+      <text class="dg-text" x="150" y="187" text-anchor="middle">Busca filtrada por escritório</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line" d="M150 204 L150 228" marker-end="url(#dg-arrow-llm)" />
+      <rect class="dg-box dg-box--solid" x="20" y="230" width="260" height="44" rx="6" />
+      <text class="dg-text dg-text--on" x="150" y="257" text-anchor="middle">Gateway de modelos</text>
+      <path class="dg-line dg-line--thick" d="M280 245 L398 182" marker-end="url(#dg-arrow-llm)" />
+      <rect class="dg-box" x="400" y="160" width="260" height="44" rx="6" />
+      <text class="dg-text" x="530" y="187" text-anchor="middle">1. Modelo principal</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line dg-line--dashed" d="M280 252 L398 252" marker-end="url(#dg-arrow-llm)" />
+      <text class="dg-text dg-text--soft" x="339" y="244" text-anchor="middle">falhou</text>
+      <rect class="dg-box" x="400" y="230" width="260" height="44" rx="6" />
+      <text class="dg-text" x="530" y="257" text-anchor="middle">2. Modelo alternativo avaliado</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line dg-line--dashed" d="M280 262 L398 318" marker-end="url(#dg-arrow-llm)" />
+      <rect class="dg-box dg-box--ghost" x="400" y="300" width="260" height="44" rx="6" />
+      <text class="dg-text" x="530" y="327" text-anchor="middle">3. Só a busca: trechos e links</text>
+    </g>
+    <g data-from="6">
+      <path class="dg-line dg-line--dashed" d="M150 274 L150 298" marker-end="url(#dg-arrow-llm)" />
+      <rect class="dg-box dg-box--ghost" x="20" y="300" width="220" height="44" rx="6" />
+      <text class="dg-text" x="130" y="327" text-anchor="middle">Registro do turno</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## Avaliação contínua e a troca de modelo
+
+"Funciona" não é critério para um componente que responde diferente à mesma pergunta. O conjunto de avaliação da versão inicial cresce com o produto, e duas práticas públicas dizem como: a Shopify monta os conjuntos a partir de conversas reais rotuladas por especialistas e só confia no avaliador automático depois de calibrá-lo contra eles; o [Nubank](https://building.nu.com/building-ai-agents-for-127-million-customers/) audita todas as conversas com um avaliador automático de critérios binários. O método está no artigo de avaliação da série sobre IA; aqui interessa o que é do desenho.
+
+O ponto de desenho é **o que dispara a avaliação**. Mudar a instrução, o modelo, os parâmetros, a versão da base ou o número de trechos é uma mudança de comportamento, e passa pelo mesmo portão. Os parâmetros entram na lista porque mudam quando você troca de modelo ou de versão da API: na versão `2026-10-21` da API da Anthropic, `temperature`, `top_p` e `top_k` [deixaram de existir](https://platform.claude.com/docs/en/about-claude/model-deprecations) e passam a devolver erro 400. O pacote que vai para produção é a combinação fixada de modelo, versão da API, instruções e parâmetros, testada junta; trocar um pedaço é trocar o pacote.
+
+A troca de modelo tem prazo de fora. Com 60 dias de aviso, a migração precisa caber numa janela que inclui rodar o conjunto de avaliação no modelo novo, ajustar as instruções, liberar para uma fração dos escritórios (um canário por cliente, que compara as métricas de qualidade dos dois grupos) e só então para todos. Quem descobre a aposentadoria no dia em que o 404 aparece faz essa migração em horas.
+
+E a lição do postmortem da Anthropic fecha o argumento: as avaliações offline do fornecedor não viram a degradação que os usuários viam. As suas também não vão ver tudo. Por isso a avaliação roda também sobre a produção, numa amostra diária, e os sinais do usuário entram no painel.
+
+## Saber se está saudável
+
+O painel de um assistente com tudo verde e respostas piorando é a falha típica: a chamada responde 200, rápida e barata, e está errada. O que eu mediria, separado por escritório, por modelo e pelo degrau que respondeu:
+
+- **Custo por conversa e por escritório**, com a cauda (o p99 de tokens por conversa), não só a média. A conta de [quanto custa cada cliente](/blog/quanto-custa-cada-cliente/) ganha aqui uma linha que varia mais que todas as outras.
+- **Taxa de leitura do cache**: tokens lidos do cache sobre o total de entrada. Uma queda súbita aponta primeiro para uma mudança no topo do prompt (veja o modo de falha do horário nas instruções) e, se ninguém olhar, aparece na fatura do mês seguinte.
+- **Tempo até o primeiro token** no p95, por modelo e por hora do dia.
+- **Taxa de cada degrau** e estado de cada disjuntor. Fallback que dispara todo dia não é exceção, é o fornecedor principal mudando.
+- **Sinais de qualidade sem rótulo**: nota do usuário, reformulação da mesma pergunta, clique nas fontes, pedido de suporte depois da resposta. Nenhum prova nada sozinho; juntos, mudam de patamar quando algo mudou.
+- **Gasto por hora projetado para o mês contra o teto do nível**, com alerta muito antes do teto. É o alerta mais barato deste artigo.
+
+Como medir por cliente sem estourar a cardinalidade das métricas está em [Observabilidade por tenant](/blog/observabilidade-por-tenant/): escritório vai no registro de cada turno, não em rótulo de métrica.
+
+## Guardrails e injeção de prompt
+
+*Guardrails* (barreiras de proteção) são as verificações de entrada e saída em volta do modelo. A [lista da OWASP para aplicações com LLM](https://genai.owasp.org/llm-top-10/) foi reeditada em agosto de 2026 e a numeração mudou; cito os riscos pelo nome, que vale nas duas edições. A mecânica geral da injeção e da [trifeta letal](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/) de Simon Willison (dado privado, conteúdo não confiável e canal de saída no mesmo agente) está na série sobre IA e em [Modelagem de ameaças em 45 minutos](/blog/modelagem-de-ameacas-em-45-minutos/); delegação de permissão a ferramentas, em [Quando um agente age pelo usuário](/blog/agente-pelo-usuario-delegacao-escopo-e-auditoria/). Três pontos são deste desenho:
+
+- **Injeção indireta (*Prompt Injection*).** Quando os escritórios sobem os próprios documentos, qualquer texto dentro deles vira candidato a instrução; a OWASP descreve, na página de vetores e embeddings da edição de 2025, um currículo com texto branco sobre fundo branco mandando o sistema de triagem recomendar o candidato. Aqui, o estrago é limitado pelo desenho: o assistente só lê e responde, e a busca filtra por dono, então o documento malicioso de um escritório engana só o próprio escritório.
+- **A saída como código (*Improper Output Handling*).** A resposta é renderizada na tela, e markdown com imagem externa é um canal clássico de saída de dados: a injeção pede ao modelo que monte a URL de uma imagem com um trecho do contexto, e o navegador faz a requisição sozinho. A tela renderiza só links para domínios da lista permitida e nenhuma imagem externa. É o corte da terceira perna da trifeta.
+- **Consumo sem limite (*Unbounded Consumption*).** Na edição de 2025, a OWASP descreve o *denial of wallet* (negação de carteira): gerar volume para explorar o custo por uso de quem paga. As cotas em tokens do gateway, mais um teto de tamanho de pergunta e de histórico por conversa, são a defesa.
+
+Filtro de injeção reduz ruído, mas erra por natureza em uma fração dos casos, e quem ataca procura essa fração. A defesa que se sustenta é de arquitetura: o modelo não tem poder para causar o estrago, mesmo enganado.
+
+## Dados pessoais: o fallback é uma transferência nova
+
+As perguntas dos auxiliares trazem nome de cliente, CNPJ, às vezes CPF e valores. O tratamento geral (minimizar, não registrar texto onde não precisa, registro de prompts com prazo de log, saber para onde cada chamada vai) está na [parte 2 de LGPD](/blog/lgpd-na-arquitetura-real-parte-2/). Três pontos são deste desenho. Cada fornecedor da cadeia de fallback é um operador e, se processar fora do país, uma transferência internacional, que precisa estar no contrato e no aviso de privacidade antes do dia em que o fallback dispara; um fallback para um fornecedor fora do contrato transforma a queda de um terceiro num incidente de conformidade seu. O processamento regional tem preço e não tem Brasil na lista: na Anthropic, fixar o processamento nos Estados Unidos custa [1,1 vez](https://platform.claude.com/docs/en/about-claude/pricing) o preço normal a partir dos modelos 4.6; na OpenAI, a residência de dados custa 10% a mais nos modelos lançados a partir de março de 2026. E o conjunto de avaliação nasce de conversas reais, então carrega o mesmo dado pessoal e pede o cuidado de uma base de homologação. A decisão sobre base legal, fornecedor e retenção é do encarregado de dados e do jurídico; o desenho leva a pergunta pronta.
+
+## Quando usar e quando evitar
+
+**Use um fornecedor alternativo** quando a queda de meia hora do assistente custa mais que manter o alternativo avaliado e aquecido. **Evite** o alternativo configurado e nunca exercitado: ele cria a sensação de redundância e falha no dia em que é chamado. Para muitos produtos, o degrau honesto é a busca sem o modelo.
+
+**Use cache de prompt** sempre que o mesmo prefixo, acima do mínimo (512 tokens nos modelos 5.5), for lido de novo dentro da validade: é dinheiro e capacidade sem risco de resposta errada. Prefixo que ninguém relê só paga a escrita a 1,25 vez. **Use cache semântico** quando houver muita pergunta repetida, erro barato e uma base que muda pouco. **Evite** quando perguntas quase iguais pedem respostas diferentes, quando a resposta depende de quem pergunta ou quando a base muda toda semana, que é o caso deste produto.
+
+**Use recuperação de trechos** quando a base é grande, muda e a resposta precisa citar a fonte. **Evite** quando a base inteira cabe no contexto com folga, muda pouco e o cache de prompt a torna barata; aí, mandar tudo e cachear pode ser mais simples e acertar mais.
+
+**Evite o modelo** quando a pergunta tem resposta fixa: o campo da nota que o sistema já valida precisa de uma mensagem de erro melhor, não de geração. Na frase do Nubank: se é determinístico, não faça o modelo fazer o trabalho.
+
+## Como falha em produção
+
+**O fornecedor cai no dia 20.** Meia hora sem o assistente, na hora mais cheia do mês. Defesa: os degraus já ligados e o painel que mostra que o produto continuou funcionando como busca.
+
+**O fallback que derruba o alternativo.** 100% do tráfego vai de uma vez para outro modelo com cache frio; a rampa recusa, e o segundo degrau cai junto com o primeiro. Defesa: o alternativo recebe tráfego o tempo todo e o gateway sobe a fração aos poucos.
+
+**A tempestade de retentativas e o disjuntor que nunca fecha.** Camadas que repetem cada uma por conta própria multiplicam as chamadas quando o fornecedor está sobrecarregado; um disjuntor sem chamada de prova deixa o principal fora do caminho depois que ele volta. Defesa: uma camada de retentativa, com orçamento, e disjuntor com meio-aberto, com o estado no painel.
+
+**O teto de gasto no dia 27.** Uma função nova consumiu mais do que o previsto, o teto do nível é atingido, e todas as chamadas devolvem 429 sem `retry-after` até o dia 1º. Defesa: alerta de gasto projetado, teto próprio abaixo do teto do fornecedor (que chega como 400 e precisa descer de degrau, não virar tela de erro) e o pedido de mudança de nível feito com antecedência.
+
+**O horário no topo do prompt.** Alguém acrescenta a data e a hora às instruções para o modelo saber "quando é hoje". O cache das instruções em diante deixa de valer, e o custo da entrada e a conta da rampa sobem juntos. Defesa: a taxa de leitura do cache com alerta, e a data, se necessária, no fim do contexto.
+
+**A aposentadoria descoberta pelo 404.** O aviso chegou para um e-mail que ninguém lê. Defesa: o identificador do modelo no inventário, com dono e data de aposentadoria, conferido mensalmente contra a página de descontinuações.
+
+**A degradação que só o usuário vê.** O fornecedor muda algo na infraestrutura, as respostas pioram para uma fração dos usuários, as avaliações offline passam. Defesa: avaliação diária sobre a produção e os sinais sem rótulo com alerta de mudança de patamar.
+
+**O cliente caro invisível.** Um escritório deixa uma conversa aberta o dia todo, com 200 turnos de histórico, e custa sozinho como centenas; no Haiku 5.5, a conversa passa dos 100 mil tokens por volta do turno 189 e o preço de cada turno sobe cinco vezes. Defesa: cota em tokens por conversa e por escritório, e um teto de histórico com resumo das partes antigas.
+
+## A versão em escala
+
+Quando a empresa tiver vários produtos com modelo, vários fornecedores e uma ordem de grandeza a mais de tráfego, o gateway vira plataforma interna, com dono e plantão, e duas mudanças pesam mais que as outras. A primeira é o **roteamento por tarefa**: a pergunta simples vai para o modelo pequeno, a difícil para o intermediário, com a decisão avaliada como qualquer outra; com a diferença de 20 vezes no preço, rotear bem vale mais que qualquer cache. A segunda é o **contrato com o fornecedor**: acima do nível Scale, limites e preço são negociados, e, na minha leitura, o desconto de volume costuma valer mais que a engenharia de otimização, e a capacidade reservada vale mais que mais um fornecedor de fallback.
+
+## Do tamanho do seu problema
+
+Preços de lista consultados em 19 de dezembro de 2026, nas tabelas da [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) e da [OpenAI](https://developers.openai.com/api/docs/pricing). Trate como ordem de grandeza: preço de lista muda (a própria tabela da Anthropic registra um aumento anunciado e depois cancelado do Sonnet 5), e o contador de tokens também (os modelos da Anthropic a partir do 4.7 contam uns 30% mais tokens para o mesmo texto, o que sobe a conta sem mexer no preço por milhão). Confira as tabelas antes de decidir.
+
+**A opção mais simples, para um produto pequeno** (um décimo do exemplo, umas 26 mil conversas por mês): a versão inicial deste artigo. Entre o Haiku e o Sonnet, a pergunta é de qualidade, e o conjunto de avaliação a responde em uma tarde. Abaixo disso, considere se o assistente precisa existir: uma busca boa na central de ajuda resolve muita dúvida sem geração nenhuma, como discute [Busca e autocompletar](/blog/busca-e-autocompletar/).
+
+**O degrau do meio, o exemplo deste artigo:** o Sonnet 5.5 sem cache custaria uns US$ 18,7 mil por mês; com o cache bem montado, uns US$ 12 mil. Se a queda de meia hora custar clientes, um alternativo avaliado recebendo de 1% a 5% do tráfego custa uns US$ 120 a US$ 600 por mês em tokens no preço do Sonnet, fora a manutenção da avaliação. Com o Haiku, o custo que não aparece na fatura (avaliação, revisão de amostras, plantão) passa a ser maior que o dos tokens.
+
+**A opção de escala:** gateway como plataforma, roteamento por tarefa, avaliação no pipeline, contrato negociado. O custo dominante passa a ser o time de plataforma.
+
+| Opção | Modelo, por mês (lista, dez/2026) | O que mais custa | Nível de conta na Anthropic |
+|---|---|---|---|
+| Produto pequeno, Haiku 5.5 | uns US$ 60 | Avaliação e revisão humana | Start |
+| Produto pequeno, Sonnet 5.5 | uns US$ 1.200 | Avaliação e revisão humana | Scale (passa do teto do Build) |
+| Exemplo, Haiku 5.5 | uns US$ 620 | Avaliação, revisão, plantão | Build |
+| Exemplo, Sonnet 5.5 com cache | uns US$ 12 mil | Tokens | Scale |
+| Escala, vários produtos | negociado | Time de plataforma | Custom |
+
+**Os sinais de troca:**
+
+- **Da busca simples para o assistente:** quando as dúvidas que chegam ao suporte são perguntas que a central responde, mas as pessoas não acham.
+- **Do modelo pequeno para o intermediário:** quando o conjunto de avaliação mostra acerto abaixo do combinado com o produto, não quando o modelo novo sai.
+- **Da função fina para o gateway como serviço:** o segundo produto chamando modelos, o segundo fornecedor, ou a pergunta "quanto custou o escritório X" sem resposta.
+- **Do degrau da busca para um alternativo:** quando a queda de meia hora no dia 20 passa a custar clientes, medido em chamados e cancelamentos, não em desconforto.
+- **Do cache de 5 minutos para o de 1 hora:** quando o registro mostra que boa parte dos turnos chega depois de 5 minutos do anterior.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de produto com modelo, eu começaria pela pergunta que o quadro de três caixas pula: **"o que o usuário vê quando o fornecedor cai?"** Se a resposta é uma tela de erro, o produto tem um ponto único de falha que outra empresa opera. Se é a busca que já existia, com as fontes, o resto é otimização.
+
+A segunda é **qual é a unidade de custo**. Peça o custo de uma conversa no p99, não da chamada média. Se ninguém sabe, a cota do produto está medida na unidade errada, e o cliente que deixa a conversa aberta o dia todo vai aparecer primeiro na fatura.
+
+A terceira é **o que dispara a avaliação**. A lista certa inclui o modelo, a versão da API, as instruções, os parâmetros, a base e o número de trechos, e a resposta certa é "o mesmo portão para todos". Peça também a data de aposentadoria do modelo em uso; se ninguém sabe, a próxima migração vai ser feita às pressas.
+
+A quarta é **quantas camadas repetem uma chamada que falhou, e o que fecha o disjuntor**. A resposta certa para a primeira é uma; para a segunda, uma chamada de prova.
+
+A quinta é **o plano B foi exercitado esta semana?** Um alternativo que recebe tráfego todo dia, passou pela avaliação e está no contrato de dados é redundância. Um alternativo configurado é uma esperança.
+
+E a sexta, que é da conversa com o produto e não com a engenharia: **quanto custa uma resposta errada, e quem aceita esse risco**. A taxa de erro medida no conjunto de avaliação vai para quem pode aceitá-la, por escrito. O staff não esconde o risco que sobrou; entrega-o a quem decide.
+
+Doze casos depois, a lição desta série é a mesma de sempre. O encurtador de URL era sobre o redirecionamento que decide o custo; o rate limiter, sobre o limitador que não pode derrubar a API; os pagamentos, sobre o extrato que é o fato. Em todos, a peça famosa do diagrama era a parte fácil, e o desenho estava em volta dela: na falha, no limite, na conta e em quem fica sabendo. O modelo de linguagem é só a peça famosa mais nova, e a menos sob o seu controle, o que torna o trabalho em volta dela ainda mais seu.
+
+## Para aprofundar
+
+- [A postmortem of three recent issues](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues), Anthropic, 2025. A degradação que as avaliações não pegaram, o roteamento grudento e a avaliação contínua sobre a produção.
+- [Rate limits](https://platform.claude.com/docs/en/api/rate-limits), [Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), [Errors](https://platform.claude.com/docs/en/api/errors) e [Model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations), documentação da Anthropic (viva). Limite que conta só o não cacheado, rampa, teto de gasto, prefixo do cache, o que o SDK repete sozinho e o prazo de cada modelo.
+- [Handling Overload](https://sre.google/sre-book/handling-overload/), livro de SRE do Google. O orçamento de retentativas e a carga que a própria retentativa cria.
+- [OWASP Top 10 for LLM Applications](https://genai.owasp.org/llm-top-10/), edições de 2025 e de 2026 (a de 2026 renumerou os itens). O roteiro de riscos.
+- [System Design na Era da IA](/series/system-design-era-ia/), neste site. Cada bloco deste desenho em profundidade.
+- [Entrevista na era da IA, parte 2](/blog/entrevista-na-era-da-ia-parte-2/), [Medir para cobrar](/blog/medir-para-cobrar/), [O vizinho barulhento](/blog/vizinho-barulhento/) e [Estabilidade estática](/blog/estabilidade-estatica/), neste blog. O modelo fora do caminho síncrono, a medição que vira fatura, a justiça entre clientes e o plano B que já está ligado.
