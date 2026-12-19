@@ -51,6 +51,7 @@ items:
   - title: 'Sharding, parte 2: o SQL distribuído que fatia por você'
     level: Staff
     summary: 'Spanner, CockroachDB e Aurora DSQL: o que resolvem e o que cobram em retry, hotspot e licença.'
+    slug: sharding-parte-2-sql-distribuido
   - title: 'Transacional ou analítico: quando o relatório sai do banco principal'
     level: S+
     summary: OLTP e OLAP, armazenamento colunar, ClickHouse, DuckDB e o data warehouse.

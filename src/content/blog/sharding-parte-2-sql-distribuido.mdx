@@ -1,0 +1,316 @@
+---
+title: 'Sharding, parte 2: o SQL distribuído que fatia por você'
+description: 'Spanner, CockroachDB, Aurora DSQL, TiDB e YugabyteDB fatiam, rebalanceiam e fazem transação entre fatias sozinhos. O que cobram em latência de commit, retry obrigatório, chave sem hotspot, compatibilidade e licença, quanto custa a mesma carga em cada um e o sinal de que vale trocar.'
+date: 2026-12-19
+tags: ['Bancos de Dados', 'Sistemas Distribuídos', 'Arquitetura', 'Custo']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+A [parte 1](/blog/sharding-parte-1-fatiar-o-seu-banco/) terminou com uma pergunta: o que um banco que fatia sozinho cobra em troca, em latência, em retry, em pontos quentes e em licença, e quando esse preço fica menor que o de fatiar você mesmo? Um exemplo hipotético ajuda a ver o momento. Suponha que a plataforma de cobrança recorrente da parte 1 tenha seguido o plano: fatiou o Postgres em oito bancos pela chave da empresa cliente (`empresa_id`), com um roteador na aplicação, há dois anos. Deu certo. Hoje, três engenheiros passam boa parte do tempo nisso: um projeto de *resharding* (redistribuir os dados quando uma fatia enche) a cada semestre, uma tabela de "empresas grandes" que não cabe na regra, com a rede de franquias à frente, e uma dúzia de fluxos que precisam mexer em duas empresas ao mesmo tempo (a franqueada que repassa parte da cobrança para a franqueadora, o parceiro que recebe comissão) e viraram sagas, sequências de passos com ações de compensação escritas à mão. Na última revisão trimestral, a proposta chegou: "vamos para um banco SQL distribuído e nunca mais pensamos em shard".
+
+A proposta está meio certa. Os bancos que este artigo compara (Spanner, CockroachDB, Aurora DSQL, TiDB e YugabyteDB) fazem de verdade o que o time faz à mão: dividem os dados em fatias, movem as fatias entre máquinas quando uma enche ou esquenta, e confirmam uma transação que toca várias fatias como se fosse uma só. O que a proposta não diz é o que eles cobram.
+
+A tese deste artigo:
+
+**O SQL distribuído não elimina as decisões do sharding; ele as muda de lugar. A fatia sai do seu código e vai para o banco, mas três decisões continuam suas: a chave (agora é a chave primária, e uma chave sequencial vira gargalo), a disputa (agora o banco devolve erro de serialização no nível padrão e o retry é obrigatório em toda transação de escrita) e a distância (agora cada commit espera um consenso entre réplicas, e entre regiões isso custa dezenas de milissegundos). Ele vale quando o custo de gente de fatiar na mão (resharding, transação entre shards, multi-região) passa do custo de reescrever o acesso a dados para conviver com retry, chave sem ordem e um dialeto quase Postgres ou quase MySQL.**
+
+Este é o décimo segundo artigo da série "Bancos de Dados para Quem Decide". Ele depende de dois anteriores: [Isolamento e anomalias](/blog/isolamento-e-anomalias/) explica o erro 40001, o write skew e o laço de retry num Postgres de um nó só; [O que um banco promete quando a energia cai](/blog/o-que-um-banco-promete-quando-a-energia-cai/) explica o que "confirmado" quer dizer. A convenção da série vale aqui: o que tem link vem da fonte citada; o que não tem é análise minha. Versões, limites e preços são de 19 de dezembro de 2026, e alguns mudaram na semana em que este texto foi escrito.
+
+## O que esse banco faz no lugar do seu roteador
+
+Os cinco produtos têm a mesma ideia de fundo, com nomes diferentes. A tabela é guardada em ordem de chave primária e cortada em faixas contíguas: o Spanner chama a faixa de *split*, o CockroachDB de *range*, o TiDB de *region*, o YugabyteDB de *tablet*. Cada faixa tem algumas cópias em máquinas diferentes, e as cópias concordam sobre cada escrita por um protocolo de consenso (Paxos no Spanner, Raft nos outros três): a escrita só é confirmada quando a maioria das cópias a gravou. Quando uma faixa cresce demais ou recebe carga demais, o banco a divide em duas e move uma delas para outra máquina. O Aurora DSQL é desenhado de outro jeito por dentro (computação, armazenamento e coordenação de transação separados em serviços independentes, como descreve o [artigo de Marc Brooker e coautores sobre o DSQL](https://arxiv.org/abs/2607.13276), publicado em julho de 2026), mas a [documentação](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-primary-keys.html) diz a mesma coisa sobre o efeito: a chave primária organiza fisicamente a tabela e é a base do particionamento automático.
+
+Compare com o que o time do exemplo faz à mão:
+
+| Trabalho | Sharding na mão (parte 1) | SQL distribuído |
+|---|---|---|
+| Dividir os dados | Você escolhe a chave de shard e escreve o roteador | O banco corta a chave primária em faixas |
+| Rebalancear | Projeto de resharding, com cópia, escrita dupla e corte | O banco divide e move faixas sozinho, sem parada |
+| Transação entre fatias | Saga, compensação, ou "não pode" | Transação ACID comum, com retry |
+| Multi-região | Replicação e failover por conta sua | Configuração da tabela ou do cluster |
+| Consulta entre fatias | Espalhar e juntar na aplicação | SQL comum, com o custo de rede escondido no plano |
+
+A última linha já antecipa o problema: o banco esconde a rede, mas não a elimina. Cada uma das linhas acima tem um preço, e o resto do artigo é sobre ele.
+
+Antes dos preços, quem é quem em dezembro de 2026:
+
+| Produto | Fala o protocolo de | Isolamento padrão | Como trata disputa | Modelo |
+|---|---|---|---|---|
+| Spanner (Google Cloud) | Próprio (GoogleSQL) ou um subconjunto do Postgres | Serializável, com trava pessimista | Trava; aborta por *wound-wait* (a transação mais velha derruba a mais nova); a biblioteca cliente repete sozinha | Gerenciado; Spanner Omni, para rodar fora do Google, em preview desde abril de 2026 |
+| CockroachDB | Postgres | Serializável (Read Committed opcional) | Erro 40001 para a aplicação repetir | Autogerido com licença Enterprise ou CockroachDB Cloud |
+| Aurora DSQL (AWS) | Postgres | Repeatable Read fixo (snapshot isolation) | Otimista: conflito detectado no commit, erro 40001 | Só gerenciado, sem servidor para dimensionar |
+| TiDB | MySQL | "Repeatable Read", que é snapshot isolation | Pessimista por padrão desde a 3.0.8 | Autogerido (Apache 2.0) ou TiDB Cloud |
+| YugabyteDB | Postgres (e uma API compatível com Cassandra) | Read Committed em clusters novos da 2025.2 criados pelas ferramentas oficiais; antes ou em instalação manual, snapshot | Read Committed resolve conflitos por dentro | Autogerido (Apache 2.0) ou gerenciado |
+
+As fontes de cada linha aparecem nas seções seguintes. A coluna do isolamento é a que mais engana, e volto a ela no retry.
+
+## O primeiro preço: o commit espera um consenso
+
+Num Postgres de um nó, confirmar uma transação é gravar o WAL (o registro de escritas) num disco local. Num banco distribuído, é esperar que a maioria das cópias de cada faixa tocada concorde. Dentro de uma região, as cópias ficam em zonas de disponibilidade diferentes, a uns poucos milissegundos de distância; o commit fica mais lento que o do Postgres local, mas na mesma ordem de grandeza. Entre regiões, a física manda.
+
+Uma conta de guardanapo (minha) para quem está no Brasil: São Paulo e o norte da Virgínia ficam a uns 7.700 km em linha reta; a luz na fibra anda uns 200 km por milissegundo; ida e volta não sai por menos de uns 77 ms, e a rota real é mais longa. Se as cópias de uma tabela estão espalhadas por três regiões e o banco precisa de duas delas para confirmar, cada commit paga pelo menos uma ida e volta até a segunda região mais próxima. Nenhum produto escapa disso; o que muda é onde e quando a espera acontece.
+
+- **Spanner.** O relógio TrueTime informa a hora com uma incerteza limitada, e antes de tornar um commit visível o banco espera essa incerteza passar. A [documentação](https://docs.cloud.google.com/spanner/docs/true-time-external-consistency) diz que essa espera, o *commit wait*, costuma levar alguns milissegundos e em geral se sobrepõe à comunicação entre réplicas. O custo maior não é o relógio, é a rede: na configuração multi-região, as escritas vão à região líder. A Uber, ao [mover a plataforma de corridas para o Spanner](https://www.uber.com/en-US/blog/building-ubers-fulfillment-platform/), em 2021, registrou exatamente isso: a configuração multi-região cobra latência extra nas escritas, e a região líder pode não ser a mais próxima dos servidores da aplicação.
+- **CockroachDB.** A latência depende da localidade que você declara em cada tabela. O [guia de configuração multi-região](https://docs.cockroachlabs.com/docs/stable/choosing-a-multi-region-configuration) descreve três: `REGIONAL BY TABLE` (a tabela mora numa região), `REGIONAL BY ROW` (cada linha mora na região de quem a usa, o que dá leitura e escrita locais para essa linha) e `GLOBAL` (leitura rápida em toda região, escrita mais lenta). E a meta de sobrevivência: sobreviver à perda de uma zona mantém a escrita local; sobreviver à perda de uma região inteira obriga a escrita a consultar pelo menos mais uma região. O guia não publica números de latência; dá a forma, e a medição é sua.
+- **Aurora DSQL.** Como o controle é otimista, a coordenação acontece só no commit, não a cada comando. Brooker argumenta, no [post sobre isolamento e controle otimista](http://brooker.co.za/blog/2024/12/17/occ-and-isolation/), que essa é a grande vantagem quando a coordenação é cara, como entre regiões. Uma transação de dez comandos paga a distância uma vez, não dez.
+
+Tudo isso vale para a transação que toca uma faixa só. A que toca várias (a razão de ser desses bancos, como o repasse entre duas empresas do exemplo) paga mais uma camada: as faixas precisam concordar entre si sobre o commit, por cima do consenso de cada uma. O [paper original do Spanner](https://www.usenix.org/conference/osdi12/technical-sessions/presentation/corbett), de 2012, descreve isso como um commit em duas fases entre grupos de Paxos. E o CockroachDB, que não tem um relógio com incerteza garantida como o TrueTime, pode transformar uma leitura que cai na janela de incerteza do relógio em mais um motivo de retry (o erro `ReadWithinUncertaintyIntervalError`, listado na [referência de retry](https://docs.cockroachlabs.com/docs/stable/transaction-retry-error-reference)).
+
+Há um segundo efeito, menos óbvio: as idas e vindas *dentro* da transação. Num Postgres local, dez comandos seguidos custam dez viagens de rede de menos de um milissegundo. Num banco distribuído, cada comando pode precisar ler de uma faixa em outra máquina. A Uber construiu um cliente próprio do Spanner com um "coalescedor" que junta várias operações de uma transação num único RPC (chamada remota), porque cada ida e volta entre os servidores dela e a nuvem somava latência. Os bancos foram atrás do mesmo problema pelo lado deles: o DSQL ganhou em 2026 [funções e procedimentos em PL/pgSQL](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/release-notes.html), que rodam vários passos dentro do banco, e um tipo de *join* que agrupa as buscas para reduzir viagens entre computação e armazenamento.
+
+**Na prática:** antes de qualquer outra coisa, conte quantos comandos cada transação crítica manda ao banco e de onde ela roda em relação às réplicas. Uma transação de checkout com 25 comandos, que num Postgres na mesma zona custa uns 10 ms, pode passar de um segundo num cluster espalhado por continentes se cada comando atravessar a rede (25 idas e voltas de uns 77 ms são cerca de 1,9 s; análise minha, meça no seu caso). O primeiro trabalho da migração costuma ser enxugar a conversa, não trocar a string de conexão.
+
+## O segundo preço: o retry deixa de ser exceção
+
+No [artigo sobre isolamento](/blog/isolamento-e-anomalias/), o erro 40001 (falha de serialização) era consequência de uma escolha: quem sobe o Postgres para SERIALIZABLE passa a recebê-lo e precisa repetir a transação. Nos bancos distribuídos, ele aparece no nível padrão, em qualquer escrita disputada. O diagrama mostra o caminho de uma transação no controle otimista, o do Aurora DSQL, que é o caso mais explícito.
+
+<StepDiagram
+  caption="Controle otimista: as duas transações leem o mesmo saldo sem travar nada, a primeira a confirmar vence, a segunda recebe 40001 no COMMIT e a aplicação repete a função inteira, agora lendo o valor novo."
+  steps={[
+    { title: 'O estado', text: 'A conta 42 tem saldo 100. Duas requisições chegam ao mesmo tempo: uma debita 30, outra debita 50. Num banco de controle otimista, como o Aurora DSQL, nenhuma das duas vai esperar a outra.' },
+    { title: 'Cada uma lê e calcula sem travar', text: 'No DSQL, a fotografia da transação é tirada no BEGIN. As duas leem saldo 100 e calculam o valor novo. As escritas ficam anotadas, ninguém pega trava, ninguém espera. Até aqui, tudo parece um banco comum, só que mais rápido sob disputa.' },
+    { title: 'A primeira a confirmar vence', text: 'T1 manda COMMIT. O banco confere se alguma linha que T1 escreveu foi alterada por outra transação depois da fotografia dela (não foi) e replica a escrita até ela ser durável. É aqui que a latência de consenso, e a distância entre regiões, aparece. O saldo vira 70.' },
+    { title: 'A segunda recebe 40001 no COMMIT', text: 'T2 manda COMMIT. A linha que ela quer escrever mudou depois da fotografia dela: o DSQL devolve 40001 com o código OC000. O erro chega no fim, não no comando que causou o conflito, e todo o trabalho de T2 é descartado. No DSQL, esse trabalho é cobrado mesmo assim. Sem retry, o usuário vê um erro 500.' },
+    { title: 'A aplicação repete a função inteira', text: 'O laço de retry abre uma transação nova, com fotografia nova: T2 lê 70, debita 50 e confirma; saldo 20. O que T2 fez fora do banco na primeira tentativa (um e-mail, uma chamada ao gateway de pagamento) já aconteceu e não volta: por isso a função repetida precisa ser idempotente.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 720 430" role="img" aria-label="Linha do tempo com três faixas de transação e o banco. A conta começa com saldo 100. T1 e T2 leem 100 ao mesmo tempo, sem trava. T1 confirma primeiro e o saldo vira 70. T2 tenta confirmar e recebe o erro 40001. A aplicação repete T2: a nova tentativa lê 70, debita 50, confirma, e o saldo termina em 20.">
+    <defs>
+      <marker id="dg-arrow-sqldist" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <path class="dg-line" d="M150 30 L700 30" marker-end="url(#dg-arrow-sqldist)" />
+    <text class="dg-text dg-text--soft" x="150" y="22">tempo</text>
+
+    <text class="dg-text" x="16" y="85">T1</text>
+    <text class="dg-text" x="16" y="175">T2</text>
+    <text class="dg-text" x="16" y="265">T2, 2ª vez</text>
+    <text class="dg-text" x="16" y="365">banco</text>
+    <path class="dg-line dg-line--dashed" d="M140 80 L704 80" />
+    <path class="dg-line dg-line--dashed" d="M140 170 L704 170" />
+    <path class="dg-line dg-line--dashed" d="M140 260 L704 260" />
+
+    <rect class="dg-box" x="150" y="340" width="200" height="40" rx="6" />
+    <text class="dg-text" x="250" y="365" text-anchor="middle">conta 42: saldo 100</text>
+
+    <g data-from="2">
+      <path class="dg-line" d="M180 338 L180 100" marker-end="url(#dg-arrow-sqldist)" />
+      <path class="dg-line" d="M300 338 L300 190" marker-end="url(#dg-arrow-sqldist)" />
+      <rect class="dg-box" x="160" y="62" width="170" height="36" rx="6" />
+      <text class="dg-text" x="245" y="85" text-anchor="middle">lê 100, debita 30</text>
+      <rect class="dg-box" x="200" y="152" width="170" height="36" rx="6" />
+      <text class="dg-text" x="285" y="175" text-anchor="middle">lê 100, debita 50</text>
+      <text class="dg-text dg-text--soft" x="430" y="128">sem trava: só anotam a escrita</text>
+    </g>
+
+    <g data-from="3">
+      <rect class="dg-box dg-box--solid" x="350" y="62" width="110" height="36" rx="6" />
+      <text class="dg-text dg-text--on" x="405" y="85" text-anchor="middle">COMMIT</text>
+      <path class="dg-line" d="M405 98 L405 338" marker-end="url(#dg-arrow-sqldist)" />
+      <rect class="dg-box" x="380" y="340" width="150" height="40" rx="6" />
+      <text class="dg-text" x="455" y="365" text-anchor="middle">saldo: 70</text>
+      <text class="dg-text dg-text--soft" x="380" y="412">confirmado por consenso</text>
+    </g>
+
+    <g data-from="4">
+      <rect class="dg-box" x="470" y="152" width="110" height="36" rx="6" />
+      <text class="dg-text" x="525" y="175" text-anchor="middle">COMMIT</text>
+      <rect class="dg-box dg-box--solid" x="590" y="152" width="120" height="36" rx="6" />
+      <text class="dg-text dg-text--on" x="650" y="175" text-anchor="middle">erro 40001</text>
+    </g>
+
+    <g data-from="5">
+      <path class="dg-line dg-line--dashed" d="M650 190 L614 238" marker-end="url(#dg-arrow-sqldist)" />
+      <rect class="dg-box" x="420" y="242" width="200" height="36" rx="6" />
+      <text class="dg-text" x="520" y="265" text-anchor="middle">lê 70, debita 50</text>
+      <rect class="dg-box dg-box--solid" x="630" y="242" width="80" height="36" rx="6" />
+      <text class="dg-text dg-text--on" x="670" y="265" text-anchor="middle">COMMIT</text>
+      <path class="dg-line" d="M670 278 L670 338" marker-end="url(#dg-arrow-sqldist)" />
+      <rect class="dg-box dg-box--solid" x="560" y="340" width="150" height="40" rx="6" />
+      <text class="dg-text dg-text--on" x="635" y="365" text-anchor="middle">saldo: 20</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O desenho é do DSQL, mas a obrigação é de todos, com detalhes que mudam o código:
+
+- **Aurora DSQL.** A [documentação de concorrência](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-concurrency-control.html) devolve 40001 com dois códigos: OC000, conflito de dados como o do diagrama, e OC001, quando o catálogo do esquema mudou no meio. Esse segundo pega muita gente: um `ALTER TABLE` ou até um `GRANT` rodando em produção pode abortar transações de aplicação. A frase da AWS é direta: a lógica de retry é a mesma de um *deadlock* no Postgres, mas o controle otimista exige que a aplicação a execute com mais frequência. E a [página de cobrança](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/billing-metering.html) diz que o trabalho das transações abortadas é cobrado, com uma métrica própria, `OccConflicts`. No DSQL, a taxa de conflito aparece na fatura.
+- **CockroachDB.** No nível padrão, SERIALIZABLE, a [referência de erros de retry](https://docs.cockroachlabs.com/docs/stable/transaction-retry-error-reference) (versão 26.4) diz que o banco repete sozinho quando consegue, e só consegue se a transação chegou inteira num lote e o resultado coube no buffer de resposta. Uma transação de vários comandos que vai e volta à aplicação não é repetida pelo servidor: o 40001 chega ao cliente, e a documentação recomenda o retry do driver ou do framework. Em Read Committed, o banco repete comando por comando e quase não devolve 40001, com as anomalias de Read Committed que o artigo de isolamento descreve.
+- **Spanner.** Usa trava, não otimismo, mas também aborta: por *deadlock*, pelo *wound-wait* e por motivos internos. A [documentação de transações](https://docs.cloud.google.com/spanner/docs/transactions) avisa que as bibliotecas cliente repetem a transação abortada sozinhas, e que o Spanner pode executar as operações de uma transação várias vezes. É conveniente e perigoso: a função que você entrega à biblioteca roda mais de uma vez, com tudo o que ela faz fora do banco. E pode abortar uma transação que passou 10 segundos sem ler nada, para não segurar trava.
+- **TiDB e YugabyteDB.** O TiDB é pessimista por padrão, então a disputa vira espera, como no MySQL. O YugabyteDB em Read Committed (ligado por padrão em clusters novos da série 2025.2 criados pelas ferramentas oficiais, mas não em instalação manual, segundo a [documentação de isolamento](https://docs.yugabyte.com/stable/architecture/transactions/isolation-levels/)) resolve conflitos por dentro; em Snapshot ou Serializable, o tratamento volta para a aplicação.
+
+### O que o retry exige do seu código
+
+Quatro regras, as mesmas do Postgres em SERIALIZABLE, só que agora valem para toda escrita:
+
+1. **Repetir a unidade de negócio inteira**, incluindo a leitura que decidiu o que escrever. Repetir só o comando que falhou grava a decisão velha.
+2. **Nada com efeito fora do banco dentro da tentativa.** Chamada a gateway, publicação em fila e e-mail saem da transação: registra-se a intenção na mesma transação (o padrão *outbox*, explicado em [Outbox e CDC](/blog/outbox-e-cdc/)) e executa-se depois, com chave de idempotência ([Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/)).
+3. **Descartar o estado da tentativa anterior.** Objetos carregados pelo ORM (a biblioteca que mapeia objetos para tabelas) na tentativa que falhou estão velhos; a sessão precisa ser nova.
+4. **Limite e espera crescente com variação aleatória.** Sem limite, uma linha disputada vira uma tempestade de repetições que piora a própria disputa.
+
+E uma regra de quem decide: **meça a taxa de 40001 por rota antes de migrar**, num teste com a concorrência real. Uma conta da série vale aqui: se uma transação tem probabilidade *p* de abortar e as tentativas são independentes, o número médio de tentativas é 1/(1 − *p*). Com 2%, quase nada; com 30%, 43% a mais de trabalho, cobrado em latência no CockroachDB e no Spanner e em dinheiro e latência no DSQL.
+
+### O isolamento que o nome esconde
+
+A coluna de isolamento da tabela do começo tem uma armadilha. O Aurora DSQL é fixo em Repeatable Read do Postgres, que é snapshot isolation (isolamento por fotografia), e a [documentação do TiDB](https://docs.pingcap.com/tidb/stable/transaction-isolation-levels/) diz, com todas as letras, que o "Repeatable Read" dele permite write skew. É a anomalia do plantão do [artigo de isolamento](/blog/isolamento-e-anomalias/): duas transações leem o mesmo conjunto, cada uma altera uma linha diferente, e a regra entre as linhas quebra sem erro nenhum. Snapshot isolation só aborta quando duas transações escrevem a mesma linha.
+
+Não é descuido: Brooker defende, no post já citado, que snapshot isolation com consistência forte é o padrão certo para a maioria das aplicações, porque serializabilidade obriga o banco a coordenar pelo que cada transação *leu*, e quase toda transação lê muito mais do que escreve. É um argumento sério, e é também a posição de quem desenhou o produto. Para o time que migra, a consequência é prática: as regras entre linhas que hoje dependem de SERIALIZABLE (ou de sorte) precisam de outra defesa. No DSQL, `SELECT ... FOR UPDATE` é tratado no commit como se a transação tivesse escrito as linhas lidas, então ele transforma o write skew num conflito que gera 40001; o contador materializado numa linha, do artigo de isolamento, também funciona. Quem vem do CockroachDB ou do Spanner, ambos serializáveis por padrão, perde essa proteção ao ir para o DSQL ou o TiDB sem perceber.
+
+## O terceiro preço: a chave sequencial vira gargalo
+
+Como a tabela é cortada em faixas ordenadas pela chave primária, uma chave que só cresce (o `BIGSERIAL`, o *timestamp*, o ID ordenado pelo tempo) manda todas as inserções para a mesma faixa: a última. As outras máquinas ficam ociosas enquanto uma recebe tudo. O banco divide a faixa quando ela esquenta, e não adianta: a metade nova, a do fim, continua recebendo tudo. A [documentação de esquema do Spanner](https://docs.cloud.google.com/spanner/docs/schema-design) descreve exatamente isso e lista as saídas: UUID versão 4 (aleatório), sequência com os bits invertidos (o número continua único, mas espalhado), ou um prefixo calculado por hash, `hash(chave) % N`, com N perto do número de nós. Cada produto tem a sua ferramenta:
+
+| Produto | Ferramenta contra o hotspot de inserção | Custo |
+|---|---|---|
+| Spanner | UUIDv4, sequência de bits invertidos, prefixo de hash | Perde a ordem: "os últimos pedidos" vira varredura ou índice |
+| CockroachDB | [Índice com hash](https://docs.cockroachlabs.com/docs/stable/hash-sharded-indexes) (`USING HASH`), que espalha a chave sequencial em *buckets* | Varredura de faixa fica um pouco mais lenta; mais buckets que nós rende pouco |
+| TiDB | `AUTO_RANDOM` no lugar de `AUTO_INCREMENT`, que a [documentação](https://docs.pingcap.com/tidb/stable/mysql-compatibility/) diz que pode causar hotspot | O ID deixa de crescer em ordem; `AUTO_INCREMENT` já não é sequencial entre servidores |
+| YugabyteDB | Escolher [hash ou faixa por chave](https://docs.yugabyte.com/stable/architecture/docdb-sharding/sharding/) (`HASH` ou `ASC`) | Faixa ordenada ganha consulta por intervalo e arrisca hotspot |
+| Aurora DSQL | Chave aleatória recomendada; desde novembro de 2026, [mais vazão em chave crescente](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/release-notes.html) | A própria AWS ainda diz que chave bem distribuída rende mais |
+
+Três detalhes que separam quem já operou um desses de quem leu o folheto.
+
+**O conselho de chave se inverte.** No Postgres 18 de um nó, a recomendação moderna é `uuidv7()`, um UUID que começa pelo tempo: as inserções caem no fim da B-tree, o índice fica compacto e o cache funciona (assunto do [artigo sobre B-tree e LSM](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/)). Num banco distribuído por faixas, essa mesma propriedade é o hotspot. O Spanner desaconselha o UUID versão 1 justamente por levar o tempo nos bits mais altos; o UUIDv7 tem o mesmo desenho, e a conclusão de que ele sofre do mesmo problema é dedução minha, não frase da documentação. O DSQL relativizou o problema em novembro de 2026, ao anunciar ganho maior justamente em tabelas com chave crescente (UUIDv7 e ULID). Na migração, revise a geração de ID, produto por produto, e teste com carga.
+
+**O índice secundário recria o hotspot.** Trocar a chave primária por UUID e criar um índice em `criado_em` para "listar os mais recentes" põe o gargalo de volta, agora no índice. A documentação do Spanner avisa isso e sugere o mesmo prefixo de hash no índice.
+
+**Hotspot de faixa não é linha quente.** Dividir faixas resolve muitas chaves vizinhas recebendo carga; não resolve *uma* linha recebendo carga, como o contador de estoque do produto em promoção ou o saldo de uma conta-mestre. Uma linha mora numa faixa, e a faixa tem um líder. Com controle otimista, a linha quente é pior ainda: em vez de fila, vira aborto e retry. A saída é a mesma do DynamoDB, [fatiar o contador](/blog/dynamodb-modelar-pelo-padrao-de-acesso/) em vários itens, ou tirar a disputa do caminho síncrono.
+
+## Localidade: o join que atravessa a rede
+
+A chave aleatória espalha a escrita e, de quebra, espalha os dados que você costuma ler juntos. O pedido numa máquina, os itens do pedido em três outras: o *join* que num nó só era uma leitura sequencial vira quatro viagens de rede.
+
+O Spanner tem a resposta mais antiga: a **intercalação** (*interleaving*). A tabela filha declara que vive dentro da mãe, e as linhas de `itens_pedido` ficam fisicamente junto da linha do pedido, na mesma faixa. Leitura do pedido com itens vira uma leitura local, e a transação que mexe num pedido e nos itens dele não atravessa faixas. A documentação dá o limite: intercalar é seguro quando uma única linha mãe não gera milhares de eventos por segundo, porque a família inteira é uma faixa só e herda o teto dela. No CockroachDB, `REGIONAL BY ROW` faz algo parecido no eixo geográfico: a linha do cliente de São Paulo mora em São Paulo.
+
+O que a Uber pagou é um bom retrato do custo quando a localidade não cabe no modelo: no Spanner, ela deixou a integridade referencial na aplicação (o que encarece as leituras) e escreveu um planejador de consultas próprio para compensar. O DSQL, que só ganhou chaves estrangeiras em agosto de 2026, tem hoje um *join* em lote para reduzir as viagens. **Na prática:** desenhe a chave primária das tabelas filhas começando pela chave da mãe (`pedido_id, item_id`), escolha a intercalação ou a localidade onde o produto oferece, e confira no plano de execução quantas leituras remotas cada consulta crítica faz.
+
+## Quase Postgres, quase MySQL: o que falta em cada um
+
+"Compatível com Postgres" quer dizer "fala o protocolo e entende boa parte do SQL". O que falta em cada um, em dezembro de 2026:
+
+| Produto | O que não tem ou muda | Fonte |
+|---|---|---|
+| Aurora DSQL | Isolamento fixo; DDL (comando que muda o esquema, como `CREATE` e `ALTER`) e DML (comando que muda os dados, como `INSERT` e `UPDATE`) em transações separadas, uma DDL por transação; até 3.000 linhas modificadas e 10 MiB por transação; transação de no máximo 5 minutos; conexão de 1 hora; um banco por cluster; só collation `C` (a regra de ordenação e comparação de texto byte a byte, que não segue as regras do português); sem tabela temporária; sem `TRUNCATE`; chave primária imutável. **Ganhou em 2026:** sequences e identity, JSONB, chave estrangeira, índice parcial e de expressão, PL/pgSQL, savepoints (16/12) e triggers (17/12) | [Compatibilidade](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-postgresql-compatibility-unsupported-features.html), [limites](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html), [notas de versão](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/release-notes.html) |
+| Spanner (interface Postgres) | Sem triggers, `SERIAL`, `SAVEPOINT`, DDL transacional, índice parcial, extensões, *foreign data wrappers*, tipos e funções definidos pelo usuário | [Visão geral da interface](https://docs.cloud.google.com/spanner/docs/reference/postgresql/overview) |
+| CockroachDB 26.4 | Sem range types, *foreign data wrappers*, funções XML, privilégio por coluna, advisory lock de sessão; `pg_dump` só exporta esquema; `/` entre inteiros devolve `decimal`; overflow de float vira infinito | [Compatibilidade com Postgres](https://docs.cockroachlabs.com/docs/stable/postgresql-compatibility) |
+| TiDB 8.5 | Sem stored procedures, triggers, events e funções definidas pelo usuário; `AUTO_INCREMENT` único mas não sequencial entre servidores | [Compatibilidade com MySQL](https://docs.pingcap.com/tidb/stable/mysql-compatibility/) |
+
+Duas leituras. A primeira: o DSQL de dezembro de 2026 não é o de 2025. Em doze meses ele ganhou chave estrangeira, PL/pgSQL, savepoints e triggers; uma lista de lacunas feita em 11 de dezembro diria "sem triggers" e teria envelhecido em seis dias. Qualquer lista de "o que falta" (inclusive esta) precisa ser conferida na semana da decisão. O que não mudou, e é o que pesa: isolamento fixo, os limites por transação e a DDL separada. Um *job* noturno que atualiza 50 mil linhas numa transação precisa ser quebrado em lotes de menos de 3.000; uma migração de esquema que mistura `ALTER TABLE` e `UPDATE` na mesma transação precisa ser reescrita.
+
+A segunda: a incompatibilidade que dói não é a que falha no deploy, é a que muda o resultado em silêncio. Uma função que falta quebra no primeiro teste. A divisão inteira que devolve `decimal` no CockroachDB, o isolamento que deixa passar write skew, o ID que deixa de ser sequencial e quebra um código que ordenava por ele: essas passam nos testes e aparecem em produção. Em 2020, a Storj contou que [adaptar o SQL para o CockroachDB](https://www.storj.io/blog/choosing-cockroach-db-for-horizontal-scalability) levou cerca de um mês de um desenvolvedor, e que a disputa entre transações foi bem maior que no Postgres. A compatibilidade melhorou muito desde então; a lição de reservar tempo para o comportamento, não para a sintaxe, continua.
+
+## Licença e porta de saída
+
+A série trata licença como risco de saída, não como questão moral, a mesma moldura de [Redis, Valkey ou outro em 2026](/blog/redis-valkey-ou-outro-em-2026/): ela quase nunca decide, mas às vezes fecha uma porta.
+
+- **CockroachDB.** Em 18 de novembro de 2024, a empresa [eliminou a edição Core](https://www.cockroachlabs.com/enterprise-license-update/) e ficou com uma licença só, a Enterprise. Ela é gratuita (Enterprise Free) para empresas e pessoas com receita anual abaixo de US$ 10 milhões, por um ano, renovável desde que a empresa cumpra as regras de elegibilidade em vigor na renovação, e exige telemetria, salvo clusters efêmeros de até sete dias. Em 19 de dezembro de 2026, a página não mostra mudança posterior. Para um time pequeno, isso quer dizer: hoje é grátis, mas a renovação anual é uma decisão da fornecedora, e a empresa que cresce acima do limite passa a pagar. Há uma porta de saída parcial: segundo a [FAQ de licenças](https://www.cockroachlabs.com/docs/dev/licensing-faqs), cada versão lançada sob a licença anterior (a BSL, que restringia oferecer o banco como serviço) vira Apache 2.0 três anos depois do lançamento, como a 23.1 em maio de 2026; os recursos Enterprise não entram nessa conversão. Para quem não quer operar, o CockroachDB Cloud mudou a tabela em 15 de setembro de 2026.
+- **Spanner e Aurora DSQL.** Proprietários e presos a uma nuvem. A porta de saída é o protocolo: os dois falam (um subconjunto do) Postgres, e um dado em tabelas relacionais se exporta. O Spanner Omni, em preview desde abril de 2026, promete rodar o Spanner fora do Google; em preview, não é porta de saída ainda.
+- **TiDB e YugabyteDB.** O [TiDB](https://github.com/pingcap/tidb) é Apache 2.0; o núcleo do [YugabyteDB](https://github.com/yugabyte/yugabyte-db) também, com a ferramenta de gestão (YugabyteDB Anywhere) sob outra licença. São as duas opções em que dá para operar sem depender da renovação de ninguém, ao preço de operar.
+
+Uma lacuna que vale registrar: o [Jepsen](https://jepsen.io/analyses), que testa se os bancos cumprem o que prometem, não publicou análise de nenhum desses cinco em 2025 ou 2026; as últimas de TiDB e YugabyteDB são de 2019. Isso não diz que há bug; diz que a confiança vem dos testes do próprio fornecedor.
+
+## Os casos, pelas seis perguntas
+
+Casos públicos de migração para SQL distribuído com fonte primária são mais raros do que o marketing sugere. Os quatro abaixo passam pelas mesmas perguntas (o limite que quebrou, as alternativas descartadas, o preço aceito, como provaram, o que mudou depois e o que um time enxuto tira dali); onde a fonte não dá a resposta, o texto diz.
+
+**Uber, plataforma de corridas e entregas no Spanner (2021, marco anterior à janela de 2023 a 2026).** O [post da Uber](https://www.uber.com/en-US/blog/building-ubers-fulfillment-platform/) conta que o sistema anterior, um NoSQL com sharding feito na aplicação, atendia cerca de 20 motoristas e entregadores on-line por núcleo de CPU, tinha hotspots em entidades muito ativas (um restaurante com muitos pedidos, um ônibus com mais de dez viagens) e usava sagas com compensação e, às vezes, intervenção manual. Avaliaram CockroachDB, FoundationDB, MySQL fatiado e Spanner por benchmark; o post diz que o Spanner atendeu os requisitos, escalou no teste e era gerenciado, sem explicar por que os outros perderam. O preço aceito está detalhado: cliente próprio, coalescedor de transações, integridade referencial na aplicação, planejador de consultas próprio, substituto próprio para a captura de mudanças (CDC, o fluxo das alterações do banco para outros sistemas) e para a expiração automática de linhas (TTL), latência extra na escrita multi-região, e uma configuração multi-região três a quatro vezes mais cara que a regional, com os nós respondendo por cerca de 80% do custo. Como provaram: benchmarks e testes do caminho de failover; o post não descreve a troca gradual de tráfego. Não achei post de acompanhamento depois de 2021. **Tradução:** o que se compra é transação entre entidades sem saga; o que se paga é engenharia de cliente. Um time enxuto não escreve cliente próprio de banco; se o driver padrão não serve, o produto não serve.
+
+**Figma, o "não" (2024).** A [parte 1](/blog/sharding-parte-1-fatiar-o-seu-banco/) conta o caso por dentro; aqui interessa só o critério. O time avaliou CockroachDB, TiDB, Spanner e Vitess e ficou no Postgres fatiado em casa: com poucos meses de folga, o risco de trocar o motor de armazenamento pesou mais que a elegância do destino. **Tradução:** o SQL distribuído é decisão para tomar com folga, não durante o incêndio. Quem está a três meses do teto fatia o que conhece.
+
+**Plaid, Aurora MySQL para TiDB (2025).** O [post da Plaid](https://plaid.com/blog/switching-to-tidb), de fevereiro de 2025, não está acessível na íntegra; o que segue vem de resumos dele e de páginas do fornecedor do TiDB, então trate como evidência de segunda mão. Segundo as páginas do fornecedor, os motivos foram o limite de escrita de um primário só no Aurora e o fim de vida do MySQL 5.7. O corte, descrito nos resumos do próprio post, é o que mais ensina: snapshot do banco importado no TiDB, um cluster MySQL de *rollback* restaurado do mesmo snapshot, replicação entre os três, e a troca atômica por *feature flag* num driver compartilhado, com caminho de volta pronto. Números de tamanho de equipe e de bancos migrados circulam em páginas do fornecedor do TiDB, e por isso ficam fora daqui. **Tradução:** o desenho do corte (destino, origem e rollback sincronizados; troca por flag no driver) serve para qualquer troca de banco, distribuído ou não.
+
+**Pinterest, HBase para TiDB e outras tecnologias (2024).** A [cobertura da InfoQ](https://www.infoq.com/news/2024/06/pinterest-deprecates-hbase) dá o limite: cerca de 50 clusters, 9.000 instâncias e mais de 6 PB em HBase, custo de manutenção proibitivo, falta de especialistas, versão cinco anos atrás e nenhuma transação distribuída, o que causava bugs e incidentes no serviço de grafo. Ela não descreve o método de migração nem as alternativas avaliadas, então o caso entra só pelo motivo. **Tradução:** a dor que empurrou para o SQL distribuído foi a falta de transação e de gente que soubesse operar o sistema antigo, não vazão. É o argumento mais comum, e o mais honesto, para essa troca.
+
+O padrão dos quatro: ninguém migrou por "escala" em abstrato. Migraram para ter transação entre entidades sem saga (Uber, Pinterest), para escapar do teto de escrita de um primário (Plaid), ou deixaram de migrar pelo risco do prazo (Figma).
+
+## Quando usar e quando evitar
+
+| Situação | SQL distribuído faz sentido | Evite |
+|---|---|---|
+| Escrita passa do teto de um primário | Depois dos degraus de [Escalar o relacional](/blog/escalar-o-relacional/), com folga de meses, e com transações que tocam várias entidades | Com poucos meses de folga (o caso Figma); com escrita concentrada numa linha só |
+| Transação entre entidades | Vários fluxos críticos viraram sagas com compensação manual | Quase toda transação cabe numa empresa cliente, num usuário, num tenant: o sharding da parte 1 é mais barato |
+| Multi-região ativo-ativo | Escrita local em várias regiões com perda zero exigida por contrato ou regulação | A exigência real é só recuperação de desastre: réplica entre regiões resolve por bem menos |
+| Time e operação | Ninguém quer operar shards e o produto gerenciado cabe no orçamento | O time depende de triggers, extensões ou transações longas que o destino não tem |
+| Começo de produto | DSQL pequeno, se o produto já nasce multi-região (o piso do Spanner multi-região é bem mais alto) | Por moda: um Postgres gerenciado atende anos de crescimento com menos surpresa |
+
+## Como falha em produção
+
+| Falha | Sinal que aparece antes | Correção |
+|---|---|---|
+| Tempestade de retry numa linha quente | 40001 concentrado numa rota; latência p99 sobe com a carga; no DSQL, `OccConflicts` e a fatura sobem juntos | Fatiar o contador; tirar a disputa do caminho síncrono; espera crescente com variação aleatória |
+| Efeito colateral repetido | Cliente recebe dois e-mails; cobrança duplicada no gateway; no Spanner, sem erro nenhum no log, porque a biblioteca repetiu sozinha | Outbox e chave de idempotência; nada externo dentro da função de transação |
+| Hotspot de inserção | Uma máquina com CPU alta e as outras ociosas; vazão de inserção parada mesmo adicionando nós | Chave aleatória, bits invertidos, `USING HASH`, `AUTO_RANDOM`; conferir os índices em coluna de tempo |
+| Write skew depois da migração | Regra entre linhas violada sem erro, só no destino (DSQL, TiDB) | `SELECT ... FOR UPDATE` nas linhas que sustentam a regra; contador materializado |
+| Commit lento entre regiões | Latência de escrita com piso de dezenas de ms; transações conversadoras multiplicam o piso | Localidade por linha; menos comandos por transação; procedimentos no banco; leitura antiga onde o produto aceita |
+| DDL abortando a aplicação | Pico de 40001 (OC001 no DSQL) durante o deploy de esquema | Migração de esquema em janela de pouco tráfego; retry também para OC001 |
+| Job que estoura o limite | Erro de limite de linhas, tamanho ou idade da transação no DSQL; `RETRY_COMMIT_DEADLINE_EXCEEDED` no CockroachDB | Lotes pequenos e idempotentes; encurtar a transação em vez de repetir |
+
+## Do tamanho do seu problema
+
+**O número que decide: o custo de gente do sharding na mão.** Quantas pessoas-mês por ano vão para resharding, roteamento, sagas entre shards e replicação entre regiões. Ele se compara com a fatura e com o custo, também em gente, de adaptar o código ao destino.
+
+Para a fatura, a mesma carga em quatro caminhos, em us-east-1 (ou Iowa, no Spanner), sob demanda, sem impostos, com as tabelas de preço lidas em dezembro de 2026 (as da AWS pela lista oficial de preços, registrada no mapa da série em 11 de dezembro). Duas cargas: a de referência da série, 100 escritas/s de 1 KB e 1.000 leituras/s de 4 KB com 50 GB, e dez vezes ela, com 500 GB. As contas são minhas, com as premissas ao lado; o objetivo é ordem de grandeza, não orçamento.
+
+| Caminho | Carga de referência | 10× a carga | Premissas |
+|---|---|---|---|
+| Aurora PostgreSQL (primário + réplica em outra zona) | ~US$ 460 a 515 | ~US$ 2.200 a 2.700 | `r7g.large` a US$ 0,276/h; na carga maior, `r7g.2xlarge` estimada em 4 × o preço da `large` (a mesma proporção da lista do RDS); armazenamento US$ 0,10/GB; I/O a US$ 0,20 por milhão, de 1 a 2 operações por escrita e leituras servidas do cache; na carga maior, 500 GB não cabem nos 64 GiB da instância, e se 10% das leituras forem ao disco são uns US$ 525 a mais por mês, o que faz o I/O-Optimized (sem cobrança por operação) ganhar |
+| Spanner Standard, regional | ~US$ 150 a 210 | ~US$ 940 a 1.140 | US$ 0,90 por nó-hora com três réplicas, em blocos de 100 PU (*processing units*, a unidade de computação do Spanner: 1.000 PU são um nó); vazão por nó da [documentação](https://docs.cloud.google.com/spanner/docs/performance) (22.500 leituras e 3.500 escritas/s, linha de 1 KB, CPU a 100%) com CPU mirando 65%; 200 a 300 PU e 1,2 a 1,5 nó; SSD US$ 0,30/GiB |
+| CockroachDB Cloud Standard | ~US$ 140 a 280 | ~US$ 1.150 a 1.700 | Preço de lista de US$ 0,092 por vCPU-hora e US$ 0,155/GiB-mês de armazenamento (o valor do exemplo da calculadora); 2 a 4 vCPUs e 16 a 24 vCPUs, estimativa minha, porque não há número oficial de vazão por vCPU; a página também anuncia "a partir de US$ 0,057" por vCPU-hora em outro trecho, sem explicar a diferença |
+| Aurora DSQL, uma região | ~US$ 366 | ~US$ 3.660 | US$ 8 por milhão de DPU (*distributed processing unit*, a unidade em que o DSQL mede o trabalho: CPU, bytes lidos e bytes escritos) e US$ 0,33/GB-mês, como aparecem nos exemplos da [página de preços](https://aws.amazon.com/rds/aurora/dsql/pricing/); escrita de 1 linha = 0,06175 DPU e leitura de 4 KB = 0,0105 DPU, pelas fórmulas e exemplos da [página de cobrança](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/billing-metering.html) (8 ms e 3 ms de CPU); sem índice secundário e sem conflito |
+
+A conta do DSQL, por exemplo, na carga de referência: 100 escritas/s são 262,8 milhões por mês (730 horas), que dão 16,2 milhões de DPU; 1.000 leituras/s são 2,63 bilhões, 27,6 milhões de DPU; somando e tirando a franquia de 100 mil, US$ 350, mais US$ 16 de armazenamento.
+
+O que a tabela ensina, e o que ela esconde:
+
+- **Na carga de referência, ninguém precisa de SQL distribuído, e ele também não é caro.** As quatro faturas ficam entre US$ 140 e 515. O DSQL custa o mesmo que o DynamoDB sob demanda na [mesma carga](/blog/dynamodb-modelar-pelo-padrao-de-acesso/) (~US$ 335 a 499) e tem o mesmo formato: cresce em linha reta com a requisição. É ótimo perto de zero e com tráfego em picos; com dez vezes a carga constante, vira a opção mais cara da tabela.
+- **O Spanner sai barato no papel, e o papel é otimista.** A própria documentação avisa que os números por nó são estimativas de operações de uma linha e não servem para dimensionar custo. Uma transação real, com vários comandos, índices e *joins*, consome mais CPU. Trate a coluna do Spanner como piso.
+- **Nenhuma linha inclui o retry.** No DSQL, cada transação abortada é cobrada; 10% de conflito nas escritas somam uns 10% à parte de escrita da fatura. Nos outros, o retry vira CPU e, portanto, nós ou vCPUs a mais.
+- **Multi-região multiplica.** No DSQL, cada região a mais com cópia completa cobra de novo a escrita: com duas regiões e uma testemunha, a carga maior passa de ~US$ 3.660 para ~US$ 4.900 (a escrita dobra e o armazenamento também). Desde 17 de dezembro de 2026 há também o desenho de [três regiões pares, sem testemunha](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/release-notes.html): cada escrita é cobrada duas vezes a mais e cada região guarda a cópia completa, o que leva a carga maior a uns US$ 6.100 (3.660, mais 2 × 1.050 de escrita, mais 2 × 165 de armazenamento). No Spanner, multi-região só existe na edição Enterprise Plus, a US$ 3,705 por nó-hora, cada nó atende menos (15.000 leituras por região e 2.700 escritas por segundo) e a CPU deve ficar abaixo de 45% por região: a carga maior pede uns 2,3 nós e parte de ~US$ 6.200 de computação. A Uber registrou a mesma ordem: multi-região três a quatro vezes a regional.
+- **A maior parcela não está na tabela.** Um engenheiro sênior custa, por mês, mais que qualquer linha acima. O sharding na mão do exemplo do começo, com três pessoas dedicadas, custa mais que a diferença entre a opção mais cara e a mais barata, e é esse o número que justifica (ou não) a troca.
+
+**A opção mais simples:** continuar num Postgres gerenciado e subir os degraus de [Escalar o relacional](/blog/escalar-o-relacional/), depois fatiar pela chave do tenant como na [parte 1](/blog/sharding-parte-1-fatiar-o-seu-banco/) quando a escrita esgotar. Se o produto já nasce multi-região, o DSQL é o ponto de partida pequeno, porque se paga por uso. O Spanner de 100 a 300 unidades de processamento custa US$ 66 a 197 por mês de computação, mas só na configuração regional; multi-região exige a edição Enterprise Plus (US$ 3,705 por nó-hora), o que levaria a mesma fração de nó a uns US$ 270 a 810 por mês, se a configuração multi-região aceitar menos de um nó (confirme antes de contar com isso).
+
+**A opção de escala:** SQL distribuído gerenciado na região principal, com a localidade desenhada desde o início, e multi-região só nas tabelas que precisam.
+
+**Os sinais de troca, com número** (os cortes são meus, ajuste ao seu caso):
+
+- mais de uma pessoa em tempo integral, o ano todo, só em resharding, roteamento e sagas entre shards;
+- mais de um resharding por ano, ou um resharding que leva mais de um trimestre;
+- mais de cinco fluxos críticos implementados como saga entre shards, ou um incidente de inconsistência entre shards por trimestre;
+- escrita do primário acima de 60% de CPU no pico na maior instância que o orçamento aceita, depois de pool, réplica e partição;
+- exigência contratual de escrita em duas regiões com perda zero.
+
+E os sinais de que o destino não serve, medidos no teste antes da troca: taxa de 40001 acima de 5% em rota crítica com a concorrência real; transações que passam de 3.000 linhas ou 5 minutos, se o destino for o DSQL; dependência de extensões ou de recursos que a tabela de compatibilidade lista como ausentes; e exigência de latência de escrita abaixo de 10 ms com réplicas em mais de uma região, que a física não entrega.
+
+## Como decidir (visão staff)
+
+O sênior sabe que o CockroachDB devolve 40001. O staff decide se o time está pronto para isso em toda transação, e prova antes de apostar.
+
+**Compare custo de gente com custo de gente.** A pergunta não é "SQL distribuído é caro?" (a tabela mostra que não é, nessas cargas). É "quantas pessoas-mês o sharding na mão consome por ano, e quantas a adaptação ao destino vai consumir uma vez?". Retry, idempotência, chave nova, lotes menores e o dialeto são trabalho finito; resharding a cada semestre é trabalho recorrente.
+
+**Escolha pelo isolamento e pela disputa, não pela marca.** Se o domínio tem muitas regras entre linhas e o time conta com serializabilidade, o CockroachDB ou o Spanner preservam isso; o DSQL e o TiDB pedem defesa explícita contra write skew. Se a carga tem pouca disputa e muita distância, o controle otimista do DSQL paga a rede uma vez por transação. Se a carga tem linha quente, nenhum deles resolve sem redesenho.
+
+**Prove com a carga real antes do corte.** Rode a aplicação contra o destino com tráfego espelhado (cópia das requisições reais enviada ao banco novo, sem afetar a resposta ao usuário, como em [Escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/)), e meça três números por rota: taxa de 40001, comandos por transação e latência p99 de commit. Desenhe o corte como a Plaid descreve, segundo os resumos do post: destino e origem sincronizados, caminho de volta pronto, troca por flag.
+
+**Escreva a localidade e a chave no documento de desenho.** "Usamos CockroachDB" não diz nada. "Tabelas de cliente em `REGIONAL BY ROW`, catálogo em `GLOBAL`, IDs UUIDv4, contador de estoque fatiado em 16 linhas, retry com limite de 5 tentativas em toda transação de escrita" diz o que o código pode assumir.
+
+**Trate a licença e o fornecedor como risco de saída.** Escreva como seria sair: para que destino, com que ferramenta de exportação, em quanto tempo. Para o CockroachDB autogerido, registre a data de renovação da licença e o limite de receita; para o Spanner e o DSQL, a dependência da nuvem.
+
+**Decida com folga.** O caso Figma é o lembrete: com poucos meses até o teto, o caminho conhecido vence o caminho elegante. A hora de avaliar SQL distribuído é quando o primeiro sinal de troca aparece, não quando o último estoura.
+
+Voltando à plataforma de cobrança do começo: a proposta de "nunca mais pensar em shard" estava errada no slogan e talvez certa na conta. Com três pessoas no sharding e uma dúzia de sagas entre empresas, a troca pode pagar. Mas o time vai continuar pensando em chave (agora primária e sem ordem), em disputa (agora 40001 em toda escrita) e em distância (agora no commit). A diferença é que essas decisões passam a ser de modelagem, feitas uma vez, em vez de projetos de resharding feitos todo semestre.
+
+## Para aprofundar
+
+- [Aurora DSQL: Scalable, Multi-Region OLTP](https://arxiv.org/abs/2607.13276), Marc Brooker e coautores, 2026, e o post [Snapshot Isolation vs Serializability](http://brooker.co.za/blog/2024/12/17/occ-and-isolation/) (2024): o argumento de quem desenhou o DSQL a favor de snapshot isolation e controle otimista.
+- Aurora DSQL: [controle de concorrência](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-concurrency-control.html), [limites](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html), [cobrança](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/billing-metering.html) e [notas de versão](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/release-notes.html) (confira antes de decidir: mudam todo mês).
+- CockroachDB 26.4: [erros de retry](https://docs.cockroachlabs.com/docs/stable/transaction-retry-error-reference), [configurações multi-região](https://docs.cockroachlabs.com/docs/stable/choosing-a-multi-region-configuration) e [índices com hash](https://docs.cockroachlabs.com/docs/stable/hash-sharded-indexes).
+- Spanner: [desenho de esquema e hotspots](https://docs.cloud.google.com/spanner/docs/schema-design), [transações](https://docs.cloud.google.com/spanner/docs/transactions), [TrueTime](https://docs.cloud.google.com/spanner/docs/true-time-external-consistency) e [desempenho por nó](https://docs.cloud.google.com/spanner/docs/performance).
+- TiDB: [isolamento](https://docs.pingcap.com/tidb/stable/transaction-isolation-levels/) e [compatibilidade com MySQL](https://docs.pingcap.com/tidb/stable/mysql-compatibility/).
+- [How Figma's databases team lived to tell the scale](https://www.figma.com/blog/how-figmas-databases-team-lived-to-tell-the-scale/) (2024) e [Building Uber's Fulfillment Platform for Planet-Scale using Google Cloud Spanner](https://www.uber.com/en-US/blog/building-ubers-fulfillment-platform/) (2021): o "não" e o "sim", com o preço de cada um.
+- O paper original do Spanner, [Corbett e coautores, OSDI 2012](https://www.usenix.org/conference/osdi12/technical-sessions/presentation/corbett), como marco histórico do TrueTime.
+- Nesta série: [Sharding, parte 1](/blog/sharding-parte-1-fatiar-o-seu-banco/), [Isolamento e anomalias](/blog/isolamento-e-anomalias/), [Escalar o relacional](/blog/escalar-o-relacional/) e [DynamoDB: modelar pelo padrão de acesso](/blog/dynamodb-modelar-pelo-padrao-de-acesso/).
