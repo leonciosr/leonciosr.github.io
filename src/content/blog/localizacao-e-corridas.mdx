@@ -1,0 +1,434 @@
+---
+title: 'Localização e corridas: a posição é descartável, a oferta não'
+description: 'Um app de corridas mistura três dados de naturezas opostas: a posição do motorista livre, que vale segundos; o trajeto da corrida, que é registro de cobrança; e a oferta, que não admite erro. Geohash, H3 e PostGIS, o pareamento em lote pelo tempo de chegada, a fatura do tempo de chegada que ninguém põe no quadro e a reserva atômica do motorista, da versão para 500 motoristas à de uma capital.'
+date: 2026-12-19
+tags: ['System Design', 'Sistemas Distribuídos', 'Concorrência', 'Custo']
+series: projetos-classicos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Em agosto de 2026, a Grab, aplicativo de corridas e entregas do Sudeste Asiático, publicou um texto com um título que parece uma desculpa: [a Grab nem sempre manda o motorista mais próximo](https://www.grab.com/sg/inside-grab/stories/matching-driver-partners-and-riders-allocation/). O sistema de despacho, segundo o texto, pesa mais de 40 fatores em tempo real além da distância: tempo estimado de chegada, preferências do motorista, regras locais (em Jacarta, o rodízio de placas pares e ímpares) e até uma checagem de fraude (o texto dá o exemplo de um par de celulares, do motorista e do passageiro, que é a mesma pessoa tentando enganar o sistema). A página da Uber que explica o pareamento ao público diz a mesma coisa em quatro palavras: [o mais próximo nem sempre é o mais rápido](https://www.uber.com/us/en/marketplace/matching/). E conta que, no começo, a Uber fazia exatamente isso, cada passageiro com o motorista livre mais perto, o que funcionava para a maioria e deixava alguns esperando muito, uma espera que, somada pela cidade, pesava.
+
+Três meses depois, em novembro, a [InfoQ resumiu como a DoorDash reconstruiu o seu despacho](https://infoq.com/news/2026/11/doordash-dispatch-redesign). O relato não cita banco nem índice geográfico; o limite que aparece é a otimização: os algoritmos antigos tinham custo quase quadrático, e no pico a demanda chegava perto de quatro vezes a capacidade de processamento. O motor passava a recorrer a atalhos e atribuía pedidos com informação incompleta.
+
+Os cursos de System Design apresentam esse caso como "achar o motorista mais próximo", e quase todo o tempo vai para a estrutura de dados que responde a essa pergunta: quadtree, geohash, hexágonos (três jeitos de dividir o mapa em células, explicados adiante). A estrutura importa, mas é a parte fácil. Quem construiu esses sistemas aponta para outros lugares: a posição que muda a cada segundo e não pode ser tratada como dado comum, o tempo de chegada pela rua de verdade, a decisão tomada em conjunto, e a regra mais simples de todas, que um motorista não pode aceitar duas corridas.
+
+A tese deste artigo:
+
+**Um app de corridas guarda três dados de naturezas opostas, e o desenho bom não os mistura. A posição do motorista livre vale segundos e pode se perder: mora em memória e é varrida pelo prazo. O trajeto da corrida é registro de cobrança: vai em lote para armazenamento barato. A oferta é pequena e não admite erro, um motorista para uma corrida: mora numa transação. E o pareamento não é achar o mais próximo, é decidir em lote pelo tempo de chegada, que é onde estão a qualidade e boa parte do custo.**
+
+## O problema de verdade
+
+Um exemplo hipotético para ter números na mão: um aplicativo de corridas regional, numa capital brasileira, que concorre com os grandes oferecendo taxa menor aos motoristas. Premissas, usadas em todas as contas do texto:
+
+- **30 mil motoristas online no pico** (fim de tarde em dia útil, madrugada de sábado) e **12 mil em média** ao longo das 24 horas.
+- **Cada motorista online envia a posição a cada 4 segundos**, livre ou em corrida.
+- **250 mil corridas por dia**, ou 7,5 milhões por mês, com **pico de mil pedidos por minuto** (uns 17 por segundo) na saída do trabalho.
+- **A corrida média dura 20 minutos.**
+- **O motorista tem 15 segundos para aceitar uma oferta**; se recusa ou deixa passar, o pedido volta para o pareamento.
+- **Os pontos quentes são conhecidos:** o aeroporto, a rodoviária, o estádio em dia de jogo e a arena de shows na saída do último bis.
+
+Antes de qualquer caixa no quadro, as perguntas que decidem o desenho:
+
+- **Quão velha pode ser a posição de um motorista para ele ainda ser candidato?** Cinco segundos, trinta, um minuto? Isso decide a frequência dos envios, a bateria do celular e a regra de expiração.
+- **O que o passageiro espera ver, e o que a empresa promete?** Tempo de chegada na tela antes de pedir, carro andando no mapa, preço fechado antes da corrida. Cada promessa é uma leitura a mais.
+- **Quem escolhe: o sistema ou o motorista?** Oferta para um motorista de cada vez, para vários ao mesmo tempo, ou uma lista em que o motorista escolhe. Cada modelo põe a disputa num lugar diferente.
+- **O que precisa ser provado depois?** Uma corrida contestada, um preço por distância, um acidente. Isso decide o que se guarda da posição e por quanto tempo.
+- **Como saber se o pareamento está bom?** Não "o serviço respondeu", e sim "o passageiro esperou pouco, o motorista não rodou vazio e ninguém recebeu duas corridas ao mesmo tempo".
+
+Nas entrevistas técnicas que conduzo, a maior parte das falhas vem de não focar no problema real. Neste caso, o desvio previsível é desenhar o índice geográfico com cuidado, discutir quadtree contra geohash por muito tempo e não perguntar o que acontece quando dois pedidos escolhem o mesmo motorista no mesmo segundo. O índice é a parte que aparece nos livros; a oferta é a parte que gera reclamação no dia seguinte.
+
+## A conta que manda: muitas escritas, pouco estado, uma fatura escondida
+
+A [conta de guardanapo](/blog/estimativa-de-guardanapo/) com as premissas do cenário:
+
+| O quê | Conta | Resultado |
+|---|---|---|
+| Escritas de posição no pico | 30 mil motoristas, uma a cada 4 s | **7.500 por segundo** |
+| Escritas de posição por dia | 12 mil motoristas em média × 21.600 envios por dia | **uns 259 milhões** |
+| Estado vivo do índice | 30 mil motoristas, na casa de 100 bytes cada (identificador, coordenadas, hora, estado) | **uns 3 MB** |
+| Pontos de trajeto de corrida por dia | 250 mil corridas × 20 min × 15 pontos por minuto | **75 milhões** |
+| Pedidos de corrida no pico | mil por minuto | **uns 17 por segundo** |
+| Cálculos de tempo de chegada por mês | 7,5 milhões de pedidos × 10 candidatos avaliados | **75 milhões** |
+
+A tabela desmonta duas intuições de uma vez.
+
+**A primeira: o índice geográfico não é um problema de armazenamento.** O estado que responde "quem está livre perto daqui" cabe em poucos megabytes. O que ele tem de difícil é a taxa de mudança: 7.500 escritas por segundo sobre os mesmos 30 mil registros, cada uma tornando a anterior inútil. É um dado que se sobrescreve, não um dado que se acumula.
+
+**A segunda: o custo não está onde o quadro costuma pôr.** Um nó de memória de tamanho médio dá conta do índice inteiro (a conta de preço está em "Do tamanho do seu problema"). A linha cara é a última da tabela: o tempo de chegada pela malha viária. Se cada pedido avaliar dez candidatos por uma API de rotas com trânsito, como a [Compute Route Matrix do Google](https://developers.google.com/maps/billing-and-pricing/pricing), na camada Pro (a que usa trânsito em tempo real) e com a tabela consultada em 19 de dezembro de 2026, os 75 milhões de pares por mês custam uns **US$ 72 mil por mês**. É muito mais do que o resto da infraestrutura do cenário somado (centenas de dólares, pelas contas de "Do tamanho do seu problema"), e é a linha que quase nunca aparece no quadro.
+
+Daí sai a ordem do artigo: primeiro a posição, que é muita e vale pouco; depois o índice; depois o pareamento e o tempo de chegada, onde estão a qualidade e o dinheiro; e por fim a oferta, que é pouca e vale tudo.
+
+## A versão inicial, com pouco recurso
+
+Com 500 motoristas e 3 mil corridas por dia, numa cidade média, eu não montaria nada disso. Eu usaria o Postgres que o produto já tem, com a extensão PostGIS:
+
+- **Uma tabela estreita só para a posição atual**, separada do cadastro do motorista: identificador, ponto geográfico e hora do último envio. Uma linha por motorista, sobrescrita a cada envio. O estado (`available`, `offered` e os outros) vive só na tabela `drivers`, e a busca une as duas.
+- **Um índice GiST na coluna do ponto** (o índice espacial do PostGIS) e a busca com [`ST_DWithin`](https://postgis.net/docs/ST_DWithin.html) sobre o tipo `geography`, que mede em metros e usa o índice para o recorte grosso, filtrando por envio recente e, pela união com `drivers`, por estado `available`.
+- **Os cinco mais próximos em linha reta viram candidatos**, e uma chamada à API de rotas ordena esses cinco pelo tempo de chegada de verdade; quantos candidatos avaliar é a decisão de produto que a seção "Do tamanho do seu problema" põe em dinheiro.
+- **A corrida e a reserva do motorista na mesma base**, com as escritas condicionais da seção "A oferta não é descartável".
+
+São 500 motoristas a cada 4 segundos: 125 atualizações por segundo. O Postgres faz isso sem perceber, e a vantagem é enorme: a posição, o estado do motorista e a corrida vivem no mesmo banco, com transação de verdade entre eles. [Postgres para quase tudo](/blog/postgres-para-quase-tudo/) defende esse ponto de partida em geral, e aqui ele vale em particular.
+
+Dois cuidados separam a versão inicial que dura da que vira incêndio em seis meses.
+
+**Não grave histórico na tabela de posição.** Cada envio é um `UPDATE`, nunca um `INSERT`. O histórico de onde o motorista livre andou não serve para o pareamento, e uma tabela que cresce 259 milhões de linhas por dia (no tamanho do cenário) vira o maior objeto do banco em uma semana.
+
+**Saiba o que cada `UPDATE` custa.** No Postgres, atualizar uma linha cria uma versão nova dela. Se nenhuma coluna indexada mudou, a versão nova pode ficar na mesma página sem tocar nos índices: é a atualização HOT (*heap-only tuple*), que a [documentação](https://www.postgresql.org/docs/current/storage-hot.html) descreve e que só vale quando nenhuma coluna referenciada por índice muda. A posição é justamente a coluna indexada, e muda em todo envio. Então cada envio grava uma versão nova da linha, uma entrada nova no índice espacial e o registro correspondente no log de escrita, e deixa para trás uma versão morta que o autovacuum precisa limpar. Com 125 por segundo, ninguém nota. Com 7.500 por segundo sobre 30 mil linhas, cada linha ganha uma versão morta a cada 4 segundos, e o banco passa a trabalhar para o vacuum.
+
+**Antes de tirar a posição do Postgres, duas alavancas baratas.** A primeira é criar a tabela de posição como `UNLOGGED`. A [documentação do `CREATE TABLE`](https://www.postgresql.org/docs/current/sql-createtable.html) diz o que se ganha e o que se perde: os dados não vão para o log de escrita, o que torna a tabela bem mais rápida, mas ela é esvaziada depois de uma queda do servidor e não é replicada para as réplicas. Para a posição do motorista livre, é a troca certa: uma tabela de posições vazia se refaz em 4 segundos, com os próximos envios. (Leituras de posição, então, só no primário.) A segunda é não indexar o ponto. Guarde também a célula grossa em que o motorista está, um geohash de 6 caracteres ou uma célula H3, e indexe só essa coluna; a busca pega a célula do passageiro e as vizinhas pelo índice e calcula a distância exata sobre poucas linhas. Como o motorista troca de célula só de vez em quando, a maior parte dos envios muda apenas colunas sem índice e volta a ser atualização HOT, desde que a página tenha espaço livre (o `fillfactor` da tabela reserva esse espaço); só a troca de célula paga o preço cheio.
+
+O sinal de troca é medível, e vale depois dessas duas alavancas: o autovacuum da tabela de posição não acompanha (o número de linhas mortas cresce entre uma passada e outra), a latência das buscas por raio sobe no pico, ou a tabela de posição começa a disputar o banco com as transações das corridas. Nesse ponto, a posição sai do banco relacional, e só ela.
+
+## A posição é descartável
+
+Em 2016, ao explicar por que criou o [Ringpop](https://www.uber.com/blog/ringpop-open-source-nodejs-library/), a Uber escreveu que guardar a localização dos motoristas num banco de dados seria inútil, tão passageiro é esse dado; o serviço que rastreava os motoristas mantinha tudo em memória. É um caso antigo, que vale como marco histórico, e a lição envelheceu bem: a posição do motorista livre não é um registro, é uma observação que perde o valor em segundos.
+
+Tratar a posição como descartável muda quatro decisões.
+
+**A frequência é uma decisão de produto e de bateria, não um detalhe.** O Android documenta a relação sem rodeio: [precisão, frequência e latência gastam bateria](https://developer.android.com/develop/sensors-and-location/location/battery), e a orientação é reservar intervalos de poucos segundos para uso em primeiro plano, usar o maior intervalo possível no resto e, quando a posição não é urgente, permitir que o sistema entregue os envios em lote, com atraso maior. Um aplicativo de motorista está no caso extremo: alta precisão, horas seguidas, muitas vezes com outro aplicativo na tela, como o de navegação. A mesma documentação diz que, em segundo plano, a localização é calculada e entregue só algumas vezes por hora; por isso esses aplicativos mantêm a coleta num serviço em primeiro plano, aquele que deixa uma notificação fixa na tela. E mesmo assim cabe ajuste: o motorista parado no posto não precisa enviar a cada 4 segundos, e o filtro por distância (só enviar se andou mais de 20 ou 30 metros, ou a cada 30 segundos se parado) corta uma fração grande dos envios sem perder nada útil. O diagrama do monólito da Lyft em 2012, na [palestra de Daniel Hochman na RedisConf de 2017](https://www.slideshare.net/slideshow/redisconf17-lyft-geospatial-at-scale-daniel-hochman/77087313), mostra um laço de 5 segundos no envio de posição. A Grab, num [texto de 2020](https://engineering.grab.com/pharos-searching-nearby-drivers-on-road-network-at-scale), lembra que um motorista pode passar de 20 metros por segundo, e por isso fala em envios de alta frequência, como um por segundo. Não há número certo: há quanto erro de posição você aceita (a 15 metros por segundo, 4 segundos são 60 metros) contra quanta bateria e quantas escritas você paga.
+
+**Perder um envio não é um problema; processar um envio velho é.** Se um envio se perde no 4G, o próximo chega em 4 segundos e o corrige. Não há por que confirmar, reenviar ou enfileirar posição com garantia de entrega. O risco é o contrário: o celular passa por um túnel, acumula envios e despeja todos quando a conexão volta, fora de ordem. Cada envio leva a hora e um número de sequência do aparelho, e o servidor descarta o que for mais velho que o último aceito daquele motorista. A última escrita vence, mas "última" é pela sequência, não pela ordem de chegada.
+
+**A posição tem prazo de validade, e quem a remove é o prazo.** O motorista que fechou o aplicativo, perdeu o sinal ou teve a bateria esgotada não avisa ninguém. Se a única forma de sair do índice for um aviso explícito, o índice se enche de fantasmas: motoristas que recebem ofertas, não respondem e fazem o passageiro esperar 15 segundos por nada. A regra boa é a inversa: o motorista só é candidato se o último envio tem menos de N segundos, e a limpeza de quem passou do prazo é contínua.
+
+**O canal pode ser simples.** Uma requisição HTTP curta a cada 4 segundos funciona e é fácil de operar. A conexão persistente (WebSocket ou um protocolo de mensagens) economiza cabeçalhos e handshakes e, mais importante, serve para o caminho de volta: é por ela que a oferta chega ao motorista em menos de um segundo. [Chat](/blog/chat/) trata das conexões persistentes e do que acontece quando milhares delas caem e voltam juntas. Para o caso de corridas, a lição que se transfere é a da reconexão em massa, que aparece de novo em "Como falha em produção".
+
+Uma exceção importante à regra da descartabilidade: **a posição do motorista em corrida não é descartável**. Ela vira o trajeto, e o trajeto é registro: é com ele que se cobra a corrida por distância, se responde à contestação do passageiro e se reconstrói o que aconteceu num incidente. Mas registro não quer dizer linha no banco transacional. Os 75 milhões de pontos por dia do cenário, gravados um a um numa tabela do Postgres, somariam na casa de 250 GB por mês (supondo uns 110 bytes por ponto, entre linha e índice), no disco mais caro da casa e brigando com as corridas. Agrupados por corrida e gravados em lote num armazenamento de objetos, em formato colunar e comprimido, com uns 30 bytes por ponto (uma suposição conservadora), ficam na casa de 70 GB por mês, uns US$ 1,60 de [S3 Standard](https://aws.amazon.com/s3/pricing/) por mês de dados novos. O resumo da corrida (distância, duração, um traçado simplificado para o recibo) vai para o banco; o trajeto completo vai para o armazenamento barato, apontado pela corrida.
+
+## O índice: grade quadrada, hexágono ou esfera
+
+Com a posição em memória, a pergunta é como achar os motoristas livres perto de um ponto sem olhar todos. O sistema que a Uber substituiu com o Ringpop fazia exatamente isso: percorria todos os carros em memória a cada pedido. Funcionou até a escala tornar a varredura insustentável.
+
+A ideia comum a todas as soluções é dividir o mapa em células, guardar cada motorista na célula em que está e, na busca, olhar só as células perto do ponto. As famílias diferem em como cortam o mapa.
+
+### Geohash: a grade que vira texto
+
+O geohash corta o mundo ao meio alternadamente, pela longitude e pela latitude, e anota cada corte como um bit: 1 se o ponto ficou na metade de cima (ou da direita), 0 se ficou na de baixo. Cada cinco bits viram um caractere. Quanto mais caracteres, menor a célula, e dois pontos que começam com os mesmos caracteres estão na mesma célula daquele tamanho. O código inteiro cabe em vinte linhas:
+
+```js
+const BASE32 = '0123456789bcdefghjkmnpqrstuvwxyz';
+
+function geohash(lat, lon, precision) {
+  let latMin = -90, latMax = 90, lonMin = -180, lonMax = 180;
+  let hash = '', bits = 0, value = 0, evenBit = true;
+  while (hash.length < precision) {
+    if (evenBit) {            // longitude bit
+      const mid = (lonMin + lonMax) / 2;
+      if (lon >= mid) { value = value * 2 + 1; lonMin = mid; } else { value *= 2; lonMax = mid; }
+    } else {                  // latitude bit
+      const mid = (latMin + latMax) / 2;
+      if (lat >= mid) { value = value * 2 + 1; latMin = mid; } else { value *= 2; latMax = mid; }
+    }
+    evenBit = !evenBit;
+    if (++bits === 5) { hash += BASE32[value]; bits = 0; value = 0; }
+  }
+  return hash;
+}
+```
+
+Perto do aeroporto de Congonhas, em São Paulo (latitude -23,63), as células têm estes tamanhos:
+
+| Caracteres | Célula perto de Congonhas | Uso típico |
+|---|---|---|
+| 5 | uns 4,5 km × 4,9 km | o nível que a Lyft usava para agrupar motoristas |
+| 6 | uns 1,1 km × 0,6 km | busca num raio de um ou dois quilômetros |
+| 7 | uns 140 m × 150 m | ponto de embarque, portão de terminal |
+
+O geohash tem duas virtudes práticas: é um texto, então vira chave de qualquer banco ou cache, e prefixo comum quer dizer célula comum, então uma busca por prefixo pega a célula inteira. É o que o Redis usa por dentro: o [`GEOADD`](https://redis.io/docs/latest/commands/geoadd/) intercala os bits de latitude e longitude num inteiro de 52 bits e o guarda como nota de um sorted set ([As estruturas do Redis como primitivas](/blog/redis-estruturas-como-primitivas/) detalha o tipo).
+
+E tem um defeito que todo desenho precisa tratar: **a borda.** Dois pontos na mesma latitude, a 2 metros um do outro, perto de Congonhas, caem em células de seis caracteres diferentes (`6gycd6` e `6gycdd`), enquanto um ponto a 1,2 km do primeiro cai na mesma célula dele. Prefixo comum garante proximidade; proximidade não garante prefixo comum. No pior caso, de cada lado da linha do Equador ou de um meridiano de corte grosso, dois pontos vizinhos não compartilham nem o primeiro caractere. Por isso nenhuma busca olha só a célula do passageiro: olha a célula e as oito vizinhas. O próprio Redis faz assim, segundo a documentação do `GEOADD`: cobre a forma buscada com 1 + 8 áreas e descarta o que ficou de fora.
+
+### Quadtree: a grade que se adapta à densidade
+
+A quadtree divide um quadrado em quatro só onde há muitos pontos: o centro da cidade vira células pequenas, a zona rural fica com células grandes. Para pontos que não se mexem (restaurantes, lojas, pontos de ônibus), é uma ótima estrutura: cada folha tem no máximo K pontos, e a busca desce até a folha certa. Para motoristas que mudam de lugar a cada 4 segundos, ela cobra um preço: mover pontos entre folhas, dividir folhas que encheram e juntar as que esvaziaram, 7.500 vezes por segundo, com concorrência. Nada impossível, mas é uma estrutura que você mantém, enquanto o geohash é uma função que você chama. Eu só iria de quadtree para motoristas se a densidade fosse tão desigual que nenhum tamanho fixo de célula servisse, e mesmo assim tentaria antes dois níveis de geohash.
+
+### H3: o hexágono e a distância única
+
+O [H3](https://www.uber.com/blog/h3/), publicado pela Uber em 2018, corta a Terra em hexágonos, em 16 resoluções. A razão está no texto de apresentação: o centro de um hexágono fica à mesma distância dos centros dos seis vizinhos, enquanto um quadrado tem duas distâncias (lado e diagonal) e um triângulo tem três. Calculado para um ponto perto de Congonhas:
+
+| Grade | Tamanho da célula | Distância do centro aos centros das vizinhas |
+|---|---|---|
+| Geohash de 6 caracteres | uns 1,1 km × 0,6 km | três valores: uns 610 m, 1.120 m e 1.275 m |
+| H3, resolução 8 | uns 0,74 km² | um valor, com variação pequena: de 900 m a 950 m |
+
+A diferença importa menos para buscar e mais para analisar. Quando a Uber mede oferta e demanda por célula para calcular o preço dinâmico, como o texto de 2018 descreve, e suaviza esse número entre células vizinhas, ter uma distância só simplifica a conta. Os anéis de vizinhança também são regulares: a célula e suas vizinhas imediatas são 7 hexágonos; com o segundo anel, 19; com o terceiro, 37.
+
+O H3 tem os seus preços, e o texto da Uber diz quais. Um hexágono não se divide em sete hexágonos menores exatos, então uma célula filha está só aproximadamente contida na célula mãe, e subir de resolução cortando o índice introduz uma distorção. E a esfera não se cobre só com hexágonos: em cada resolução existem exatamente 12 pentágonos, que a [tabela de resoluções](https://h3geo.org/docs/core-library/restable/) documenta, felizmente quase todos no meio do oceano.
+
+### S2: a esfera de verdade
+
+O S2, do Google, projeta as seis faces de um cubo sobre a esfera e divide cada face em quatro, de novo e de novo, até o nível 30. As células são numeradas por uma curva que percorre a esfera inteira, e a [documentação da hierarquia de células](http://s2geometry.io/devguide/s2cell_hierarchy) diz o que essa numeração garante: identificadores próximos querem dizer células próximas, mas células próximas não têm, necessariamente, identificadores próximos (o mesmo defeito de borda do geohash, por outro caminho). A vantagem é trabalhar na esfera, sem as distorções de uma projeção plana. Para uma capital brasileira, é uma vantagem que você não vai sentir.
+
+### O que eu escolheria
+
+Para buscar motoristas numa cidade, a escolha do índice importa muito menos do que a discussão sugere. Geohash (ou o tipo geográfico do Redis, que é geohash) resolve, desde que a busca olhe as vizinhas e a precisão combine com o raio. Atenção a um detalhe: o `GEOADD` não dá prazo por membro, porque o índice é um sorted set comum. O esquecimento automático da tese precisa de uma limpeza própria (o desenho da Lyft, mais adiante) ou de um registro por motorista com prazo de expiração ao lado do índice, conferido antes de oferecer. Eu usaria H3 pelo outro motivo, o analítico: contar oferta e demanda por célula, desenhar o mapa de calor para a operação, definir zonas de preço e de incentivo. Índice para buscar e grade para analisar são duas decisões; não precisam ser a mesma.
+
+## O pareamento: decidir em lote pelo tempo de chegada
+
+Com os candidatos em mãos, falta decidir quem vai buscar quem. A forma ingênua é a que a Uber diz ter usado no começo: cada pedido, ao chegar, leva o motorista livre mais próximo. Um exemplo pequeno mostra o problema. Dois passageiros, A e B, pedem com um segundo de diferença; dois motoristas livres, X e Y. Os tempos de chegada pela rua:
+
+| | Até A | Até B |
+|---|---|---|
+| Motorista X | 3 min | 4 min |
+| Motorista Y | 5 min | 10 min |
+
+Pela regra do mais próximo, A chega primeiro e leva X (3 minutos); sobra Y para B (10 minutos). Total de espera: 13 minutos, e um passageiro esperando 10. Decidindo os dois juntos, X vai para B (4 minutos) e Y vai para A (5 minutos): 9 minutos no total, e ninguém espera mais de 5. Um dos pares (Y para A) nem é o mais próximo de A, e mesmo assim o resultado é melhor para os dois passageiros juntos: a regra do mais próximo, aplicada em sequência, gasta o motorista bom no primeiro pedido que chega.
+
+É por isso que o pareamento sério acontece **em lote**: o sistema junta os pedidos e os motoristas livres de uma região durante uma janela curta e resolve a atribuição de uma vez. A página da Uber diz que esperar alguns segundos depois do pedido basta para acumular um conjunto de pares possíveis que melhora o resultado. A Grab descreveu a mesma formulação num [texto de 2021](https://engineering.grab.com/using-real-world-patterns-to-improve-matching), escrito com um pesquisador da Universidade Nacional de Singapura: passageiros de um lado, motoristas do outro, cada ligação pesando o tempo da rota mais rápida entre os dois, e o problema vira o de achar o emparelhamento de menor custo total num grafo bipartido (o grafo com dois lados, em que só há ligação entre lados diferentes), resolvido classicamente pelo algoritmo húngaro.
+
+O texto da Grab traz dois números que valem a leitura. O primeiro: nos lotes que a Grab espera no mundo real (menos de 1.500 de cada lado da matriz por rodada), **o que domina o tempo não é o algoritmo de atribuição, é calcular a matriz de tempos de chegada**; no experimento, a atribuição só passa a dominar acima de uns 2.500. O segundo é a observação que torna o cálculo viável: no emparelhamento ótimo, o passageiro de cada motorista quase sempre está entre os passageiros mais próximos dele, ainda que não seja o mais próximo. Então não é preciso calcular o tempo de todos para todos; basta calcular para os pares próximos, e é aí que o índice geográfico volta a ser útil, como filtro, não como decisão.
+
+A janela tem um preço, e ele é pago por todo passageiro: o pedido espera a janela fechar antes de qualquer oferta sair. Às 18h, com centenas de pedidos e motoristas por região, alguns segundos de espera compram pares muito melhores. Às 4h, com um pedido e três motoristas na região, a janela não compra nada, e o lote de um é a regra do mais próximo. A janela boa é adaptativa: fecha quando o lote tem participantes suficientes ou quando o prazo máximo vence, o que vier antes.
+
+E a função de custo raramente é só o tempo de chegada. O texto da Grab de 2026 lista o que entra lá: preferências do motorista (o destino da última corrida do dia, os tipos de corrida que ele costuma recusar), adequação do veículo (nas entregas, veículo maior para pedido maior), regras locais, fraude. A DoorDash, no relato da InfoQ, usa aprendizado por reforço com vários agentes para ajustar os pesos do objetivo de despacho conforme o retorno do mercado local (o congestionamento nos estabelecimentos, a ocupação dos entregadores); o ajuste chega ao nível de cada loja, decidindo quanto vale a velocidade contra o agrupamento de pedidos. Nenhuma dessas coisas é ponto de partida para o cenário. O ponto de partida é: tempo de chegada, uma penalidade pequena para o motorista que acabou de recusar (para não oferecer a mesma corrida de novo a quem disse não) e um teto de espera por passageiro.
+
+### Quando o pareamento vira o gargalo
+
+A DoorDash é o caso de quem chegou ao limite dessa parte. Segundo a InfoQ, o motor antigo era um monólito que juntava regras de negócio, estado logístico e otimização de rotas, com algoritmos de custo quase quadrático; no pico, a demanda chegava perto de quatro vezes a capacidade, e o motor passava a usar atalhos e decidir com informação incompleta. A reconstrução separou duas camadas: um **coordenador com estado**, dono do ciclo de vida de cada despacho, do estado logístico e da validação das regras, e **workers sem estado** que só calculam (otimização, heurísticas de rota, inferência de modelos), cada um recebendo do coordenador apenas a fatia de dados da sua região. O problema é dividido em grupos geográficos, e uma camada de reconciliação junta os resultados.
+
+O que mais me interessa no relato é como eles provaram a troca. As requisições de produção foram duplicadas: o motor antigo continuava fazendo as atribuições de verdade, e as decisões do novo eram registradas para comparação de qualidade, tempo de entrega e comportamento sob carga. Só depois de chegar à paridade vieram os experimentos de alternância (*switchback*: a mesma região alterna entre o sistema antigo e o novo em janelas de tempo, para comparar sob condições parecidas), com caminho de volta. O resultado relatado: dez vezes mais vazão de despacho e mais de 99,96% das rodadas de otimização terminando em até 20 segundos.
+
+Repare na forma do desenho: o estado que não pode ter dois donos (quem está com qual pedido) fica num lugar só, o coordenador; a computação pesada, que pode ser repetida e descartada, se espalha. É a mesma separação da tese, em escala de DoorDash.
+
+### O motorista que escolhe
+
+Há um modelo diferente, e ele tem um caso brasileiro recente. Em abril de 2026, o iFood lançou o [Rotas Disponíveis](https://www.mobiletime.com.br/noticias/08/04/2026/ifood-lanca-ferramenta/): em vez de só receber a rota atribuída, o entregador abre uma lista dos pedidos mais próximos, com o valor de cada entrega, e escolhe. Segundo a empresa, nos primeiros testes o tempo de alocação caiu 7%. O despacho automático continua; o que muda é que a última palavra vai para quem vai rodar.
+
+Esse modelo não elimina o problema da oferta; muda o lugar dele. Se vinte entregadores veem a mesma entrega na lista, vinte podem tocar em "aceitar" no mesmo segundo, e só um pode levar. A disputa sai do motorista e vai para o pedido, que é o assunto da próxima seção depois do tempo de chegada.
+
+## O tempo de chegada é onde mora o custo
+
+O índice geográfico mede linha reta, e a cidade não é linha reta. Um motorista a 400 metros do passageiro, do outro lado de um rio, de uma linha de trem ou de uma via expressa sem retorno, pode estar a 12 minutos. A Grab contou exatamente isso no texto de 2020 sobre o Pharos, o serviço que substituiu a busca por distância em linha reta (a fórmula de haversine, que mede a distância sobre a esfera) por uma busca sobre o grafo das ruas: o motorista mais perto em linha reta pode exigir um caminho longo, e o tempo de chegada é o que decide cancelamento e conclusão da corrida. Os números de produção que eles publicaram: percentil 99 de 10 ms para atualizar um motorista e de 50 ms para a busca de vizinhos, com o estado todo em memória, e uma escolha explícita de favorecer vazão em vez de consistência forte nos resultados da busca. É a tese em outra frase: a busca pode errar um pouco; ela só produz candidatos.
+
+Calcular o tempo de chegada tem duas partes. A Uber descreveu a sua em 2022, no texto sobre o [DeepETA](https://www.uber.com/blog/deepeta-how-uber-predicts-arrival-times/): um motor de rotas divide a malha em segmentos e estima o tempo da melhor rota com dados de mapa e de trânsito em tempo real; depois, um modelo de aprendizado de máquina prevê a diferença entre essa estimativa e o tempo que de fato acontece, e corrige. O mesmo texto conta que esse tempo é usado para calcular preço, estimar o embarque, parear passageiro e motorista e planejar entregas, que o modelo é o de maior volume de consultas da Uber e que precisa responder em poucos milissegundos.
+
+Para o cenário, a pergunta prática é quem calcula, e a resposta é uma conta.
+
+**Comprar o cálculo.** Uma API de rotas cobra por par origem-destino. Na [Compute Route Matrix](https://developers.google.com/maps/documentation/routes/usage-and-billing), o número de elementos cobrados é o número de origens multiplicado pelo de destinos, e usar trânsito em tempo real põe a chamada na camada Pro. Com a tabela consultada em 19 de dezembro de 2026, a camada Pro custa US$ 10 por mil elementos depois de 5 mil gratuitos, caindo por faixas até US$ 0,75 por mil acima de 5 milhões por mês. Os 75 milhões de elementos do cenário dão uns US$ 71,7 mil por mês. Sem trânsito, na camada Essentials (US$ 5 a US$ 0,38 por mil), uns US$ 36 mil, com estimativas que, numa capital brasileira às 18h, erram justamente quando o erro mais dói.
+
+**Calcular em casa.** Motores de rota abertos, como o OSRM sobre mapas do OpenStreetMap, têm um [serviço de tabela](https://project-osrm.org/docs/v5.24.0/api/) que devolve a matriz de tempos e distâncias de todos para todos pela rota mais rápida, e aceitam velocidades por segmento vindas de um arquivo seu. Aqui o trajeto das corridas, que a seção anterior mandou para o armazenamento barato, ganha um segundo uso: é dele que saem as velocidades reais por trecho e por horário, o seu dado de trânsito. A conta passa a ser de máquinas e de gente que entenda de grafos e de mapas, e a de máquinas é pequena perto de US$ 72 mil por mês.
+
+**Calcular menos.** Antes de escolher fornecedor, a alavanca mais barata é um funil. O índice devolve, digamos, 30 motoristas livres no raio. Uma estimativa barata, como a distância em linha reta multiplicada por um fator de sinuosidade da região e dividida pela velocidade típica do horário, ou um tempo médio guardado por par de células H3 e faixa de horário, corta para os 5 ou 10 mais promissores. Só esses vão para o cálculo caro. A observação de localidade da Grab diz que esse corte quase nunca joga fora o par ótimo. Cortar de 10 para 5 candidatos por pedido divide os elementos por dois (a fatura cai menos, por causa das faixas de preço: de uns US$ 72 mil para uns US$ 44 mil por mês no cenário); guardar em cache o tempo entre células para a tela de "seu carro chega em 4 minutos", que aparece em toda abertura do aplicativo e não só em todo pedido, evita uma fatura que pode ser maior que a do pareamento.
+
+Eu começaria comprando, com funil, e mediria duas coisas desde o primeiro mês: o erro da estimativa (tempo previsto contra tempo real de chegada ao embarque, por região e horário) e o custo de cálculo de tempo de chegada por corrida. Quando a segunda passar de alguns centavos por corrida e a primeira mostrar onde o fornecedor erra, a conta de trazer o motor para casa se faz sozinha.
+
+## A oferta não é descartável
+
+Tudo até aqui tolera erro. A posição pode ter 4 segundos de atraso, o índice pode devolver um candidato a mais, o tempo de chegada pode errar um minuto, o lote pode não ser ótimo. Nada disso gera reclamação que vire processo. Duas coisas geram: **um motorista com duas corridas ao mesmo tempo** e **uma corrida com dois motoristas a caminho.** Essa é a parte do sistema que não pode ser descartável, e ela é pequena: alguns milhares de mudanças de estado por minuto, contra 450 mil envios de posição.
+
+O jeito de não errar é tratar motorista e corrida como **máquinas de estado**, com transições explícitas e a regra de que cada transição só acontece se o estado atual é o esperado.
+
+| Motorista | Vai para | Quando |
+|---|---|---|
+| `offline` | `available` | fica online |
+| `available` | `offered` | o pareamento reserva o motorista para uma corrida, com prazo |
+| `offered` | `en_route` | o motorista aceita dentro do prazo |
+| `offered` | `available` | recusa, prazo vencido ou corrida cancelada |
+| `en_route` | `on_trip` | o passageiro embarca |
+| `on_trip` | `available` | a corrida termina |
+
+A corrida tem a sua: `matching` (procurando motorista), `accepted`, `in_progress`, `completed` e `canceled`, que pode vir de quase qualquer estado anterior a `completed`.
+
+### A reserva é uma escrita condicional
+
+O pareamento decidiu que o motorista 1 vai para a corrida 7. Entre a decisão e a escrita, outro processo pode ter decidido a mesma coisa para outra corrida (duas regiões vizinhas pareando ao mesmo tempo, um lote reprocessado depois de uma falha). A defesa não é um lock em volta da decisão: é a escrita só acontecer se o motorista ainda estiver livre, na fonte da verdade, numa operação só:
+
+```sql
+UPDATE drivers
+   SET state = 'offered',
+       ride_id = $1,
+       offer_expires_at = now() + interval '15 seconds'
+ WHERE id = $2
+   AND (state = 'available'
+        OR (state = 'offered' AND offer_expires_at <= now()))
+RETURNING ride_id;
+```
+
+Se a consulta devolve uma linha, a reserva é sua. Se devolve zero, alguém chegou antes, e o pareamento passa para o próximo candidato. A segunda linha da condição aceita também a oferta vencida, para a reserva não depender do processo que devolve esses motoristas a `available` (ele continua existindo, para o índice e para o painel).
+
+A garantia vem do banco, e depende do nível de isolamento. No padrão do Postgres (*read committed*), a [documentação](https://www.postgresql.org/docs/current/transaction-iso.html) descreve o que acontece: a segunda transação espera a trava da linha, reavalia a condição sobre a versão nova depois que a primeira confirma e, como não acha mais o motorista livre, não atualiza nada. No laboratório (PostgreSQL 17 num contêiner local, 50 sessões disputando o mesmo motorista para 50 corridas diferentes), uma sessão recebeu a linha e as outras 49 receberam zero. É fácil de reproduzir no seu banco, e vale reproduzir. Em *repeatable read*, a mesma documentação diz que a segunda transação é desfeita com erro de serialização, e o código precisa tentar de novo.
+
+Essa forma vale em qualquer banco que tenha escrita condicional: a expressão de condição do DynamoDB, um script Lua no Redis (que roda inteiro sem ser interrompido; [Atômico não é transacional](/blog/redis-atomico-nao-e-transacional/) mostra o que ele garante e o que não garante), uma coluna de versão comparada na escrita. O que eu evitaria é o lock distribuído separado da fonte da verdade, do tipo "pega a trava do motorista, lê, decide, escreve, solta": se o processo pausar com a trava vencida, dois donos escrevem. [Lock distribuído](/blog/redis-lock-distribuido/) conta por que isso acontece e por que a escrita condicional no próprio dado é a defesa que sobra.
+
+O índice em memória guarda uma cópia do estado do motorista, e essa cópia pode ficar velha: o motorista reservado há meio segundo ainda aparece como livre. Tudo bem, porque quem decide é sempre a escrita condicional. Candidato velho no índice custa uma tentativa a mais, não uma corrida duplicada. O índice só precisa ser atualizado logo depois de cada mudança de estado, para que as tentativas perdidas sejam raras.
+
+### O aceite mexe em dois registros, e os dois precisam concordar
+
+Quando o motorista toca em "aceitar", duas coisas precisam acontecer juntas: o motorista passa de `offered` para `en_route`, se a oferta ainda é desta corrida e não venceu; e a corrida passa de `matching` para `accepted`, se ainda não foi cancelada nem aceita por outro. As duas escritas condicionais vão na mesma transação, e se qualquer uma afetar zero linhas, a transação é desfeita e o aceite é recusado.
+
+Um detalhe do Postgres que pega quem tenta fazer isso num comando só: encadear as duas atualizações numa CTE (o `WITH` que modifica dados) não dá esse "tudo ou nada". A [documentação](https://www.postgresql.org/docs/current/queries-with.html) diz que as instruções que modificam dados dentro de um `WITH` executam exatamente uma vez e até o fim, leia ou não a consulta principal o que elas devolvem. Logo, se a corrida foi cancelada com a oferta aberta e o motorista aceita, a atualização do motorista passa, a da corrida não acha `matching` e não faz nada, e o motorista fica em `en_route` para uma corrida cancelada, fora do pareamento até alguém perceber. No laboratório, foi o que aconteceu. Com as duas escritas numa transação explícita, conferindo o resultado de cada uma, o aceite foi recusado; ali o cancelamento ainda não liberava o motorista, que ficou em `offered` até o prazo vencer, e é por isso que a terceira regra abaixo existe.
+
+Aceite e cancelamento também precisam travar as linhas na mesma ordem: por exemplo, sempre a corrida primeiro e o motorista depois. Em ordens opostas, cada transação pode segurar a linha de que a outra precisa, e o Postgres desfaz uma delas por *deadlock* (o impasse em que duas transações esperam uma pela outra). Tudo isso vale no nível de isolamento padrão, *read committed*.
+
+Três regras completam a parte da oferta:
+
+- **O aceite é idempotente.** O motorista no 4G toca em "aceitar", a resposta se perde e o aplicativo tenta de novo. A segunda tentativa não acha mais o motorista em `offered`; em vez de responder erro, o servidor confere o estado atual e, se a corrida já está aceita por esse motorista, responde sucesso. [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/) trata do padrão.
+- **O prazo vence no servidor, não no celular.** A condição `offer_expires_at > now()` está na escrita, e um processo devolve a `available` os motoristas com oferta vencida. O contador na tela do motorista é só informação.
+- **O cancelamento libera o motorista na mesma transação.** Cancelar a corrida e devolver o motorista ao estado livre são uma operação só, com a corrida travada primeiro, como no aceite; senão, o motorista do caso acima fica preso em `offered` até o prazo.
+
+### Oferta para vários ao mesmo tempo
+
+Se o produto oferecer a mesma corrida para três motoristas e ficar com o primeiro que aceitar (ou mostrar a entrega numa lista, como no modelo do iFood), a escrita condicional muda de lugar: o motorista não precisa ser reservado antes, mas a corrida sim. O aceite vira "a corrida passa de `matching` para `accepted` com este motorista, se ainda estiver em `matching`", e os outros dois recebem "essa corrida já foi aceita". O preço desse modelo é de produto, não de banco: motoristas que aceitam e perdem se frustram, e a taxa de "já foi" precisa ser medida.
+
+O caminho completo de um pedido, da posição ao aceite:
+
+<StepDiagram
+  caption="A posição entra num índice em memória que esquece sozinho; o pedido busca candidatos por célula, passa pelo funil de tempo de chegada e entra num lote; só a oferta e o aceite tocam a fonte da verdade, com escritas condicionais. O trajeto da corrida vai em lote para o armazenamento barato."
+  steps={[
+    { title: 'Posição', text: 'Cada motorista online envia a posição a cada 4 segundos. O envio substitui o anterior no índice em memória, organizado por célula. Envio perdido não importa; envio velho é descartado pela sequência; quem para de enviar sai do índice pelo prazo.' },
+    { title: 'Candidatos', text: 'O pedido chega e o índice devolve os motoristas livres e recentes da célula do passageiro e das vizinhas. É um filtro barato e um pouco impreciso, e tudo bem: ele só produz candidatos.' },
+    { title: 'Tempo de chegada', text: 'Uma estimativa barata corta os candidatos para os mais promissores, e só esses passam pelo cálculo caro do tempo de chegada pela malha viária, com trânsito. É a etapa que decide a qualidade e boa parte da fatura.' },
+    { title: 'Lote', text: 'Os pedidos e motoristas da região se acumulam por alguns segundos e a atribuição é resolvida de uma vez, minimizando a espera de todos, não a de cada um.' },
+    { title: 'Oferta', text: 'A reserva do motorista é uma escrita condicional no banco: só acontece se ele ainda estiver livre, e vem com prazo. Se outro processo chegou antes, o pareamento passa para o próximo candidato.' },
+    { title: 'Aceite e trajeto', text: 'O aceite atualiza motorista e corrida na mesma transação, ou não atualiza nenhum. Durante a corrida, a posição vira trajeto e vai em lote para o armazenamento de objetos.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 320" role="img" aria-label="Diagrama em três linhas. Na primeira, da esquerda para a direita: Ping do motorista, a cada 4 segundos; seta para Índice por célula, em memória e com prazo; seta para Pedido, célula e vizinhas. Do Pedido desce uma seta para a segunda linha, que vai da direita para a esquerda: Funil de tempo de chegada, pela malha viária; seta para Lote de segundos, atribuição conjunta; seta para Oferta atômica, um motorista e uma corrida. Da Oferta desce uma seta para a terceira linha: Aceite, transação no banco, ligado por uma linha tracejada a Trajeto em lote, armazenamento barato.">
+    <defs>
+      <marker id="dg-arrow-corridas" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <g data-from="1">
+      <rect class="dg-box dg-box--ghost" x="10" y="20" width="180" height="44" rx="6" />
+      <text class="dg-text" x="100" y="47" text-anchor="middle">Ping do motorista</text>
+      <text class="dg-text dg-text--soft" x="100" y="86" text-anchor="middle">a cada 4 s, pode perder</text>
+      <path class="dg-line dg-line--dashed" d="M190 42 L228 42" marker-end="url(#dg-arrow-corridas)" />
+      <rect class="dg-box dg-box--ghost" x="230" y="20" width="180" height="44" rx="6" />
+      <text class="dg-text" x="320" y="47" text-anchor="middle">Índice por célula</text>
+      <text class="dg-text dg-text--soft" x="320" y="86" text-anchor="middle">em memória, com prazo</text>
+    </g>
+    <g data-from="2">
+      <path class="dg-line" d="M410 42 L448 42" marker-end="url(#dg-arrow-corridas)" />
+      <rect class="dg-box dg-box--solid" x="450" y="20" width="180" height="44" rx="6" />
+      <text class="dg-text" x="540" y="47" text-anchor="middle">Pedido</text>
+      <text class="dg-text dg-text--soft" x="540" y="86" text-anchor="middle">célula e vizinhas</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line" d="M618 64 L618 128" marker-end="url(#dg-arrow-corridas)" />
+      <rect class="dg-box dg-box--solid" x="450" y="130" width="180" height="44" rx="6" />
+      <text class="dg-text" x="540" y="157" text-anchor="middle">Funil de chegada</text>
+      <text class="dg-text dg-text--soft" x="540" y="196" text-anchor="middle">pela malha viária</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M450 152 L412 152" marker-end="url(#dg-arrow-corridas)" />
+      <rect class="dg-box dg-box--solid" x="230" y="130" width="180" height="44" rx="6" />
+      <text class="dg-text" x="320" y="157" text-anchor="middle">Lote de segundos</text>
+      <text class="dg-text dg-text--soft" x="320" y="196" text-anchor="middle">atribuição conjunta</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line dg-line--thick" d="M230 152 L192 152" marker-end="url(#dg-arrow-corridas)" />
+      <rect class="dg-box dg-box--solid" x="10" y="130" width="180" height="44" rx="6" />
+      <text class="dg-text" x="100" y="157" text-anchor="middle">Oferta atômica</text>
+      <text class="dg-text dg-text--soft" x="100" y="196" text-anchor="middle">um motorista, uma corrida</text>
+    </g>
+    <g data-from="6">
+      <path class="dg-line dg-line--thick" d="M176 174 L176 238" marker-end="url(#dg-arrow-corridas)" />
+      <rect class="dg-box dg-box--solid" x="10" y="240" width="180" height="44" rx="6" />
+      <text class="dg-text" x="100" y="267" text-anchor="middle">Aceite</text>
+      <text class="dg-text dg-text--soft" x="100" y="306" text-anchor="middle">transação no banco</text>
+      <path class="dg-line dg-line--dashed" d="M190 262 L228 262" marker-end="url(#dg-arrow-corridas)" />
+      <rect class="dg-box" x="230" y="240" width="180" height="44" rx="6" />
+      <text class="dg-text" x="320" y="267" text-anchor="middle">Trajeto em lote</text>
+      <text class="dg-text dg-text--soft" x="320" y="306" text-anchor="middle">armazenamento barato</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+No desenho, o traço diz a natureza do dado: tracejado e caixa vazada para o que pode se perder (a posição), traço grosso para o que não pode (a oferta e o aceite).
+
+## Pontos quentes: o aeroporto, o show e o shard
+
+A demanda de uma cidade não é uniforme, e o desenho precisa de respostas para três concentrações diferentes.
+
+**O aeroporto vira fila, não geometria.** Duzentos motoristas parados no estacionamento de espera, a 50 metros uns dos outros, não têm "o mais próximo" que faça sentido. Os aplicativos resolvem com uma fila virtual por ordem de chegada: na página da Uber para motoristas no [aeroporto de Zurique](https://www.uber.com/global/en/r/airports/zrh/driver-information), entrar na zona de até 1 km em volta do embarque põe o motorista na fila do aplicativo, sem fila física, e o primeiro a chegar recebe a próxima corrida; ficar offline manda o motorista para o fim. No desenho, isso é uma regra que substitui o pareamento geográfico dentro de um polígono, com uma fila que é estado de verdade (posição na fila não é descartável: o motorista que esperou uma hora e perdeu o lugar por um erro do sistema vai reclamar com razão).
+
+**O show é um pico de demanda localizado, com hora marcada.** Vinte mil pessoas saem da arena em meia hora, e a célula da arena, que tinha cinco motoristas livres, recebe três mil pedidos. Não há desenho de banco que resolva falta de carro; o que resolve é atrair motoristas antes (aviso de evento, incentivo por zona) e o preço por célula, que é para o que a Uber usa o H3. O que o sistema precisa garantir é não cair: o lote dessa região fica enorme, a matriz de tempos de chegada cresce com o produto de pedidos por motoristas, e o funil de candidatos precisa de um teto, mesmo que o pareamento fique menos ótimo durante meia hora.
+
+**O shard quente é a armadilha da chave óbvia.** Shard é cada fatia do índice ou do banco, num nó. Quando o índice não cabe mais num nó, ou precisa de mais vazão de escrita do que um nó dá, a chave de divisão que todo mundo propõe é a cidade ou a região. A Lyft fez isso e conta o resultado na palestra de 2017: a região como chave criou shards quentes, porque a carga se concentra onde há demanda, e uma capital inteira num shard é a capital inteira num nó. Na mesma palestra, outro aprendizado da época: a expiração em massa de motoristas inativos travou o Redis por mais tempo que o esperado. O desenho a que a Lyft chegou é, em linhas gerais, o que este artigo vem descrevendo: um registro por motorista como fonte da posição, um sorted set por célula de geohash de 5 caracteres com os motoristas pontuados pela hora do último envio, a limpeza de quem passou de 30 segundos com `ZREMRANGEBYSCORE` a cada escrita, em vez de expirar tudo de uma vez, e a busca olhando as células vizinhas conforme o raio. As células se espalham pelos nós, e a cidade deixa de ser uma chave só. A palestra registra o tamanho a que isso chegou: de um cluster com 3 instâncias em 2015 para 50 clusters com 750 instâncias em 2017.
+
+Dividir por célula tem um custo que vale saber antes: a busca de um pedido toca a célula e as vizinhas, que podem estar em nós diferentes. Cada pedido vira um pequeno fan-out (uma busca que se abre em várias consultas e precisa esperar todas), e a latência da busca passa a ser a do nó mais lento ([Latência de cauda, fan-out e a Lei de Little](/blog/latencia-de-cauda-fan-out-e-lei-de-little/) faz essa conta). Para o cenário, 3 MB de estado e 7.500 escritas por segundo cabem num nó, com uma réplica; dividir antes de precisar é comprar esse problema sem motivo.
+
+## Como saber se está saudável
+
+Nas entrevistas, muitos candidatos não chegam a se perguntar como saberiam se a operação está saudável. Neste caso, o painel tem seis grupos: os primeiros acompanham as três naturezas de dado (posição, pareamento e oferta), e o último olha o servidor.
+
+- **Frescor da posição:** a idade do último envio dos motoristas livres, em p50 e p95 (o valor que 95% não ultrapassam), por região; e a fração de motoristas expirados pelo prazo, que sobe quando uma operadora de celular tem problema numa região.
+- **Fantasmas:** ofertas que vencem sem resposta, por motorista e por região. Uma taxa alta é quase sempre posição velha tratada como atual.
+- **Pareamento:** tempo do pedido à oferta aceita, em p50 e p95; número de ofertas por corrida até o aceite; taxa de recusa; tamanho dos lotes; pedidos que desistiram antes de qualquer oferta.
+- **Tempo de chegada:** o erro da estimativa (previsto contra real), por região e faixa de horário, e o custo de cálculo por corrida.
+- **A regra que não pode quebrar:** um processo que confere, a cada minuto, se existe motorista com duas corridas ativas ou corrida ativa com dois motoristas. O número esperado é zero, e qualquer coisa diferente de zero é alerta para acordar alguém.
+- **Do lado do servidor:** escritas de posição por segundo, latência das buscas por raio, a fila de trajetos esperando ir para o armazenamento e a memória do índice.
+
+## Como falha em produção
+
+As falhas da posição, do índice, do tempo de chegada e da oferta já apareceram junto das peças em que acontecem. Cinco ficaram de fora:
+
+- **A tempestade de reconexão.** A rede de uma operadora cai por dois minutos numa região, e 8 mil celulares voltam ao mesmo tempo, cada um com dezenas de envios acumulados. A taxa de escrita triplica por alguns segundos, e se o servidor processa os envios velhos antes dos novos, o índice fica atrasado justamente quando os motoristas reaparecem. Defesa: o motorista livre envia só a última posição ao reconectar; o motorista em corrida manda os pontos acumulados pelo caminho do trajeto, em lote e fora do índice, porque eles são registro de cobrança; os dois esperam um tempo aleatório antes de tentar; e o servidor descarta, no índice, envios mais velhos que o último aceito.
+- **O GPS que mente.** Em túnel, entre prédios altos ou perto de um viaduto, a posição pula 500 metros e volta. Um motorista que "anda" a 300 km/h por um envio pode ganhar uma oferta do outro lado da cidade. Defesa: descartar envios com velocidade impossível em relação ao anterior e, durante a corrida, ajustar o trajeto às ruas (o casamento com o mapa, que a Grab descreve no texto do Pharos como projetar a posição sobre os trechos de rua próximos) antes de cobrar por distância.
+- **O relógio do celular.** Celulares com hora errada mandam envios "do futuro" ou "do passado". Se a ordem e o prazo usam a hora do aparelho, um motorista com o relógio adiantado nunca expira. Defesa: o prazo usa a hora do servidor na chegada; a hora do aparelho só serve para ordenar envios do mesmo aparelho, junto com a sequência.
+- **O fornecedor de rotas fora do ar.** A API de tempo de chegada fica lenta ou devolve erro de cota no pico. Sem plano, o pareamento para. Defesa: o funil tem um degrau de reserva (linha reta vezes o fator de sinuosidade, ou o cache por par de células), e o sistema pareia pior, mas pareia. O alarme de cota é um alarme de produto.
+- **O lote que não termina.** No pico de um evento, o lote de uma região cresce, a matriz de tempos cresce mais, e a rodada de otimização passa do prazo. Os pedidos dessa região esperam a rodada seguinte, que é ainda maior. Defesa: teto de participantes por lote, divisão da região quando o teto é atingido e um prazo por rodada, depois do qual vale o melhor resultado parcial. É o problema que a DoorDash resolveu com a divisão em grupos geográficos e workers paralelos.
+
+## A versão em escala
+
+Quando o aplicativo passa do cenário em uma ou duas ordens de grandeza, o desenho ganha peças, mas mantém a separação do diagrama:
+
+**A posição vira um fluxo.** Os envios entram por conexões persistentes num serviço de borda e são publicados num log de eventos; o índice em memória, a gravação de trajetos e a análise de oferta e demanda consomem o mesmo fluxo, cada um no seu ritmo. Um consumidor atrasado (a análise) não atrasa o que importa (o índice).
+
+**O índice se divide por célula**, com as células distribuídas entre nós por hash consistente (um jeito de distribuir chaves em que a entrada ou a saída de um nó move pouca coisa), como no Ringpop da Uber, ou espalhadas por vários clusters, como a Lyft fez, e réplicas para sobreviver à perda de um nó. Perder um nó do índice é perder alguns segundos de posição de algumas células: os próximos envios o reconstroem. É a vantagem de um estado que se refaz sozinho.
+
+**O pareamento vira coordenador mais workers**, por região, no formato que a DoorDash descreve: o estado de quem está com qual pedido num lugar só, a computação espalhada e descartável.
+
+**O tempo de chegada vem de um motor próprio**, alimentado com as velocidades medidas nos trajetos, e corrigido por um modelo, como no DeepETA.
+
+**A oferta continua no banco transacional**, dividido por cidade se for preciso, porque cada corrida e cada motorista pertencem a uma cidade só, e uma escrita condicional nunca precisa atravessar cidades. Das três naturezas de dado, é a que menos muda com a escala.
+
+## Do tamanho do seu problema
+
+Preços consultados em 19 de dezembro de 2026: [Google Maps Platform](https://developers.google.com/maps/billing-and-pricing/pricing), [ElastiCache](https://aws.amazon.com/elasticache/pricing/) e [S3](https://aws.amazon.com/s3/pricing/), em dólares e na região da Virgínia. Trate como ordem de grandeza.
+
+**O mais simples: Postgres com PostGIS e uma API de rotas com funil.** Para 500 motoristas e 3 mil corridas por dia (90 mil por mês), o banco é o que o produto já tem, e a posição custa quase nada. A linha que aparece é a do tempo de chegada: com 5 candidatos por pedido e trânsito, 450 mil elementos por mês na camada Pro dão uns US$ 3,8 mil por mês; com 3 candidatos, uns US$ 2,3 mil; sem trânsito, na camada Essentials, com 3 candidatos, uns US$ 1,1 mil. Para um aplicativo desse tamanho, é dinheiro relevante, e a decisão de quantos candidatos avaliar com trânsito é uma decisão de produto, a ser medida no erro de estimativa.
+
+**A versão do cenário, numa capital.** O índice de posição sai do Postgres para um nó de Valkey (a bifurcação de código aberto do Redis) ou Redis com réplica: um `cache.r7g.large` aparece na página de preços do ElastiCache a US$ 0,1752 por hora, num exemplo da própria página, uns US$ 128 por mês por nó, uns US$ 256 com a réplica; a página diz que os nós de Valkey custam 20% menos que os de outros motores. A memória sobra (3 MB de estado num nó de 13 GB); o que se paga é CPU e rede. Os trajetos vão em lote para o S3, uns US$ 1,60 a mais por mês a cada mês de dados. As corridas e as ofertas continuam no Postgres. E a fatura de tempo de chegada, com 10 candidatos por pedido, fica em uns US$ 72 mil por mês comprando com trânsito, que cai para uns US$ 44 mil com funil de 5 candidatos e para uma fração disso com motor próprio. A infraestrutura de posição custa centenas de dólares; o tempo de chegada custa dezenas de milhares. A conversa de arquitetura deveria gastar o tempo na mesma proporção.
+
+**Os sinais de troca:**
+
+- **Da posição no Postgres para memória:** mesmo com a tabela `UNLOGGED` e o índice por célula grossa, o autovacuum da tabela de posição não acompanha, ou as buscas por raio pesam nas transações das corridas. Sem as duas alavancas, isso vem na casa de milhares de atualizações por segundo; com elas, mais tarde. Meça no seu banco antes de migrar.
+- **De um nó de índice para vários:** a memória ou a vazão de escrita de um nó não dá mais conta, ou a perda do nó custa mais que alguns segundos de pareamento ruim. Divida por célula, nunca por cidade.
+- **Do mais próximo para o lote:** a espera média dos passageiros no pico está alta enquanto há motoristas livres a poucos minutos. É o sinal de que decisões individuais estão atrapalhando umas às outras.
+- **Da API de rotas para motor próprio:** o custo de cálculo de tempo de chegada por corrida ficou relevante perto da margem da corrida, e você tem trajetos suficientes para medir velocidades por trecho e horário.
+- **O sinal para descer:** se a cidade tem poucos motoristas e pedidos espaçados, o lote é um lote de um, e o índice em memória é complexidade sem retorno. Volte para o Postgres e para a regra do mais próximo pelo tempo de chegada.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de um aplicativo de corridas ou de entregas, eu começaria separando os dados pela natureza, antes de qualquer tecnologia. O que pode se perder (a posição do motorista livre), o que precisa ser guardado mas não precisa ser transacional (o trajeto) e o que não admite erro (a oferta, o aceite, a corrida). Boa parte dos problemas desse tipo de sistema vem de um dado tratado com a natureza do outro: posição gravada linha a linha no banco das corridas, ou oferta decidida com um lock em memória.
+
+A segunda pergunta é onde está a regra "um motorista, uma corrida". A resposta certa é uma frase: numa escrita condicional, na fonte da verdade, com prazo. Se a resposta envolve "o serviço de despacho garante" ou "temos um lock", eu pediria o teste com cinquenta processos disputando o mesmo motorista, e o teste da corrida cancelada no meio do aceite.
+
+A terceira é quanto custa o tempo de chegada por corrida e quanto ele erra. São os dois números que decidem a qualidade e a fatura, e são os que menos aparecem no quadro. Se ninguém sabe, a discussão sobre H3 contra geohash pode esperar.
+
+A quarta é como o pareamento decide: o mais próximo, o lote, ou o motorista escolhendo. As três são válidas em tamanhos diferentes, e a pergunta que separa uma da outra é quanta espera total o sistema está desperdiçando no pico. E, se o pareamento for mudar, como vamos provar antes de virar a chave: o caminho da DoorDash, decidir em paralelo sem efeito, comparar e depois alternar por região e janela de tempo, cabe num time pequeno.
+
+A quinta é o que acontece no aeroporto, no fim do show e quando a operadora cai numa região. São os momentos em que o sistema aparece para a cidade inteira.
+
+Só então o índice, a grade e o banco. O que Uber, Lyft, Grab e DoorDash mostram juntos, em escalas que um aplicativo regional não vai ter, é uma regra que vale em qualquer tamanho: a posição pode ser rápida e esquecida, desde que a oferta seja lenta o bastante para ser certa.
+
+## Para aprofundar
+
+- [Resumo da InfoQ sobre a reconstrução do despacho da DoorDash](https://infoq.com/news/2026/11/doordash-dispatch-redesign), novembro de 2026. O limite que quebrou, a separação entre coordenador com estado e workers sem estado, e a prova com tráfego duplicado e alternância por região.
+- [Grab doesn't always assign the nearest driver to you, here's why](https://www.grab.com/sg/inside-grab/stories/matching-driver-partners-and-riders-allocation/), Grab, agosto de 2026. Os fatores além da distância, com exemplos de regra local e de fraude.
+- [Matching](https://www.uber.com/us/en/marketplace/matching/), página da Uber sobre pareamento. O pareamento em lote explicado ao público, e por que o mais próximo nem sempre é o mais rápido.
+- [Using real-world patterns to improve matching in theory and practice](https://engineering.grab.com/using-real-world-patterns-to-improve-matching), Grab, 2021. O pareamento como grafo bipartido, o custo da matriz de tempos e a localidade que deixa calcular menos.
+- [DeepETA: How Uber Predicts Arrival Times Using Deep Learning](https://www.uber.com/blog/deepeta-how-uber-predicts-arrival-times/), Uber, 2022. Motor de rotas mais correção por modelo, e onde o tempo de chegada é usado.
+- [Pharos: Searching Nearby Drivers on Road Network at Scale](https://engineering.grab.com/pharos-searching-nearby-drivers-on-road-network-at-scale), Grab, 2020. Busca sobre o grafo das ruas em vez da linha reta, em memória, com vazão acima de consistência.
+- [Optimize location for battery](https://developer.android.com/develop/sensors-and-location/location/battery), Android. Precisão, frequência e latência como custo de bateria.
+- [H3: tabela de resoluções](https://h3geo.org/docs/core-library/restable/) e [H3: Uber's Hexagonal Hierarchical Spatial Index](https://www.uber.com/blog/h3/), Uber, 2018. Tamanhos de célula, pentágonos e o motivo do hexágono.
+- [GEOADD](https://redis.io/docs/latest/commands/geoadd/) e [GEOSEARCH](https://redis.io/docs/latest/commands/geosearch/), documentação Redis. O geohash dentro do sorted set, a busca com 1 + 8 áreas e o erro do modelo esférico.
+- [Heap-Only Tuples](https://www.postgresql.org/docs/current/storage-hot.html), documentação PostgreSQL. Por que atualizar a coluna indexada a cada envio custa mais do que parece.
+- [Geospatial Indexing at Scale: The 15 Million QPS Redis Architecture Powering Lyft](https://www.slideshare.net/slideshow/redisconf17-lyft-geospatial-at-scale-daniel-hochman/77087313), Daniel Hochman, RedisConf 2017. Marco histórico: o lock global, o shard quente por região, a expiração em massa e o sorted set por célula.
+- [Ringpop](https://www.uber.com/blog/ringpop-open-source-nodejs-library/), Uber, 2016. Marco histórico: a busca que percorria todos os carros e a posição como estado em memória.
+- [As estruturas do Redis como primitivas](/blog/redis-estruturas-como-primitivas/), [Atômico não é transacional](/blog/redis-atomico-nao-e-transacional/) e [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/), neste blog. O tipo geográfico do Redis, o que um script atômico garante e o aceite que pode chegar duas vezes.

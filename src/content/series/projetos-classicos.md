@@ -35,6 +35,7 @@ items:
   - title: Localização e corridas
     level: S+
     summary: Índice geoespacial, atualizações de posição em massa e o pareamento motorista e passageiro.
+    slug: localizacao-e-corridas
   - title: Métricas e alertas
     level: S+
     summary: Séries temporais, cardinalidade e o alerta que acorda alguém por um bom motivo.
