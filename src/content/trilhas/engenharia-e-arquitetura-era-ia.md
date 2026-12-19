@@ -1,0 +1,17 @@
+---
+title: 'Engenharia e Arquitetura na Era da IA (2027)'
+description: 'Como mudar o fluxo de engenharia quando escrever código ficou barato e como desenhar produtos com componentes probabilísticos confiáveis em produção.'
+order: 4
+draft: true
+steps:
+  - title: 'Trabalhando com IA na Engenharia'
+    seriesId: ia-na-engenharia
+    unlocks: 'Muda o gargalo de geração para especificação, verificação determinística, testes como sinal e revisão por risco no fluxo cotidiano.'
+  - title: 'Padrões de Agentes de IA'
+    unlocks: 'Separa fluxos determinísticos de loops autônomos, memória, uso seguro de ferramentas e coordenação entre múltiplos agentes.'
+  - title: 'System Design na Era da IA'
+    seriesId: system-design-era-ia
+    unlocks: 'Integra custo de tokens, latência de inferência, roteamento de modelos, avaliação contínua, cache semântico e guardrails na arquitetura.'
+---
+
+Em 2027, o engenheiro experiente atua dos dois lados da mudança trazida pelos modelos de linguagem: muda a **forma de construir software** (como especificar, revisar e travar qualidade no repositório) e muda o **tipo de sistema construído** (componentes probabilísticos convivendo com contratos determinísticos, orçamento e segurança). Esta trilha cobre essas duas metades em sequência.

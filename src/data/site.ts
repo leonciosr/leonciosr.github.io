@@ -11,6 +11,7 @@ export const SITE = {
   },
   nav: [
     { label: 'Início', href: '/' },
+    { label: 'Trilhas', href: '/trilhas/', requires: 'trilhas' },
     { label: 'Séries', href: '/series/', requires: 'series' },
     { label: 'Blog', href: '/blog/' },
     { label: 'Sobre', href: '/sobre/' },

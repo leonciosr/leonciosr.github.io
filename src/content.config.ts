@@ -42,4 +42,26 @@ const series = defineCollection({
     }),
 });
 
-export const collections = { blog, series };
+const trilhas = defineCollection({
+  loader: glob({ pattern: '**/*.{md,mdx}', base: './src/content/trilhas' }),
+  schema: ({ image }) =>
+    z.object({
+      title: z.string(),
+      description: z.string(),
+      order: z.number().int().min(1),
+      cover: image().optional(),
+      /** Etapas na ordem recomendada de estudo; omita `seriesId` quando a série ainda estiver planejada. */
+      steps: z
+        .array(
+          z.object({
+            title: z.string(),
+            unlocks: z.string(),
+            seriesId: z.string().optional(),
+          }),
+        )
+        .min(1),
+      draft: z.boolean().default(false),
+    }),
+});
+
+export const collections = { blog, series, trilhas };

@@ -1,0 +1,15 @@
+---
+title: 'Decisão, Governança e Multiplicação Staff+'
+description: 'Do código ao impacto de negócio: como um Staff+ decide sob incerteza, escreve para alinhar times e escala boas decisões sem burocracia.'
+order: 5
+draft: true
+steps:
+  - title: 'Engenharia Staff+ Hoje'
+    seriesId: engenharia-staff-hoje
+    unlocks: 'Desenvolve visão de produto, decisão sob incerteza, escrita de RFCs/ADRs, influência sem autoridade, conversas difíceis e liderança técnica sem politicagem.'
+  - title: 'Observabilidade, Plataforma e Operação Moderna'
+    seriesId: observabilidade-plataforma-e-operacao
+    unlocks: 'Completa a alavanca de multiplicação organizacional com condução madura de incidentes, caminhos pavimentados enxutos e governança automatizada no pipeline.'
+---
+
+Ser Staff+ na trilha puramente técnica exige muito mais do que profundidade em uma única stack: exige escolher o problema certo antes do código, sustentar decisões reversíveis e irreversíveis com evidência, multiplicar times via plataforma enxuta e transformar regras arquiteturais em travas automáticas no pipeline, não em comitês lentos.

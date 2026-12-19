@@ -1,3 +1,4 @@
+import type { ImageMetadata } from 'astro';
 import { getCollection, type CollectionEntry } from 'astro:content';
 import {
   positionOf,
@@ -7,9 +8,16 @@ import {
   type Position,
   type ResolvedItem,
 } from './series';
+import {
+  resolveTrackSteps,
+  trackProblems,
+  trackProgress,
+  type ResolvedTrackStep,
+} from './tracks';
 
 export type Post = CollectionEntry<'blog'>;
 export type Series = CollectionEntry<'series'>;
+export type Track = CollectionEntry<'trilhas'>;
 
 const visible = ({ data }: { data: { draft: boolean } }) =>
   import.meta.env.PROD ? !data.draft : true;
@@ -56,6 +64,50 @@ export async function getSeriesViews(): Promise<SeriesView[]> {
 export interface PostSeries {
   view: SeriesView;
   position: Position;
+}
+
+let trackConsistency: Promise<void> | undefined;
+
+/** Falha o build se uma trilha apontar para uma série inexistente. */
+function ensureTracksConsistent(): Promise<void> {
+  trackConsistency ??= (async () => {
+    const [tracks, series] = await Promise.all([getCollection('trilhas'), getCollection('series')]);
+    const problems = trackProblems(tracks, new Set(series.map((s) => s.id)));
+    if (problems.length > 0) throw new Error(`Trilhas inconsistentes:\n- ${problems.join('\n- ')}`);
+  })();
+  return trackConsistency;
+}
+
+export interface TrackView {
+  track: Track;
+  steps: ResolvedTrackStep[];
+  progress: ReturnType<typeof trackProgress>;
+  firstCover?: ImageMetadata;
+}
+
+/** Trilhas visíveis, cruzando suas etapas com as séries visíveis e ordenadas por `order`. */
+export async function getTrackViews(): Promise<TrackView[]> {
+  await ensureTracksConsistent();
+  const [tracks, seriesViews] = await Promise.all([
+    getCollection('trilhas', visible),
+    getSeriesViews(),
+  ]);
+  const seriesById = new Map(seriesViews.map((v) => [v.series.id, v]));
+
+  return tracks
+    .sort((a, b) => a.data.order - b.data.order)
+    .map((track) => {
+      const steps = resolveTrackSteps(track.data.steps, seriesById);
+      const firstSeriesCover = steps
+        .map((step) => (step.seriesId ? seriesById.get(step.seriesId)?.series.data.cover : undefined))
+        .find(Boolean);
+      return {
+        track,
+        steps,
+        progress: trackProgress(steps),
+        firstCover: track.data.cover ?? firstSeriesCover,
+      };
+    });
 }
 
 /** A série do post e a posição dele no roteiro, se ele pertencer a uma série visível. */
