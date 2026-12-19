@@ -110,3 +110,23 @@ Prevalecem sobre as seções acima.
 **Recusado:** nada.
 
 **Retirado por falta de fonte:** "um pós-incidente bem investigado toma um a dois dias".
+
+## Correções após a rodada 2 (19/12/2026)
+
+Prevalecem sobre as seções acima.
+
+| Ponto | O que foi conferido | Mudança no artigo |
+|---|---|---|
+| "Como falha em produção" repetia seções anteriores | MTTR era desqualificado três vezes (causa raiz, "Medir", falha 5). | Seção virou quatro parágrafos curtos por sintoma, remetendo às seções de origem. Saiu a falha "Meta de MTTR"; o incentivo ruim (declarar menos, encerrar cedo, rebaixar severidade) foi para "Medir", que remete à VOID em vez de repeti-la. A estatística fica só na seção de causa raiz. |
+| Siglas | P0 a P3 vêm de Lunney 2017; SRE não era expandido. | P1/P3 explicados como escala do Google de P0 (mais alta) a P3 (mais baixa). SRE expandido na primeira ocorrência. "Colapso congestivo" explicado. |
+| Diagnóstico sob fogo | Item da série 20 sem `slug`. | Citado como "artigo futuro", sem link e sem data. |
+| Atlassian 2022 | O próprio artigo já traz Google Cloud 2025 e Cloudflare 2026 sobre comunicação. | No corpo, "sem substituto à altura" virou "fica aqui como marco: poucos relatos públicos mostram tão claramente o efeito de perder a lista de contatos". Em "Para aprofundar", mantida como marco histórico (2022) e reescrita: "o caso em que os contatos dos clientes foram apagados junto com os sites". "Script de limpeza" virou "script que removia um aplicativo legado". |
+| Comandante menos sênior | O guia do Google diz que os papéis seguem conhecimento e contexto, não a cadeia de reporte; o caso do Workbook passa o comando a quem tinha **mais** prática com o método. | Título virou "não precisa ser a pessoa mais sênior", marcado como leitura do autor; o caso do Workbook descrito como prática com o método, não cargo. |
+| Exageros | Google Cloud: clientes "lost their signal". InfoQ/VOID: MTTR "unreliable". | "Sem sinal nenhum" virou "perderam o sinal"; "não confiável para acompanhar melhora" virou "não confiável como medida". |
+| CrowdStrike, horários | Relatório preliminar conferido hoje: 04:09 UTC liberação, 05:27 UTC reversão. | Link para o [relatório preliminar](https://www.crowdstrike.com/en-us/blog/falcon-content-update-preliminary-post-incident-report/) junto dos horários. |
+| Allspaw 2012 | A página da Etsy responde 403 ao acesso automatizado; trechos indexados pela busca da própria página confirmam o contraste entre primeira e segunda história (via Dekker) e a busca da segunda história sem punição. Selo: **Abstract**. | Link para `https://www.etsy.com/codeascraft/blameless-postmortems` acrescentado. "O marco que formou a prática atual" virou "um dos marcos da prática atual". |
+| Outros | Howie Guide: a página fala em preparar entrevistas e calibrar documento. | "Centrado em preparar entrevistas com quem participou". "Os quatro casos são de provedores" virou "quase todos os casos são de fornecedores de que outras empresas dependem". "Quando usar" abre com gatilhos concretos (cliente antes do alerta, perda de dados, intervenção manual, SLO estourado). |
+
+**Recusado:** troca dos rótulos dos três blocos de "Como decidir" (B3): a palavra "lentes" não aparece e o padrão é o mesmo dos outros artigos da série; mudar só aqui quebraria a consistência. Variação de "Na minha leitura" feita uma vez ("Eu leio assim").
+
+**Não verificado:** texto integral de Allspaw 2012 (só trechos indexados); "4 ou 8 semanas" do handbook da Atlassian (página renderizada por JavaScript, confirmada só por resultados de busca); conteúdo de Mace, "Generic mitigations" (403); relatório original da VOID.
