@@ -21,6 +21,7 @@ items:
   - title: Influência sem autoridade
     level: S+
     summary: Mover decisões com evidência, clareza e confiança.
+    slug: influencia-sem-autoridade
   - title: Priorização e ambiguidade
     level: S+
     summary: Escolher o que não fazer quando tudo parece urgente.
