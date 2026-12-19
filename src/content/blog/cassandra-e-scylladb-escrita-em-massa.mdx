@@ -1,0 +1,340 @@
+---
+title: 'Cassandra e ScyllaDB: escrita em massa e o que se perde'
+description: 'Cassandra e ScyllaDB aceitam escrita em volume que quase nenhum outro banco aguenta, e cobram em modelagem por consulta, lápides, compactação e reparo. Partição larga, níveis de consistência e o que prometem de verdade, o zumbi que volta depois de dez dias, LWT e Accord em dezembro de 2026, a licença do ScyllaDB, o Discord pelo protocolo de seis perguntas e a conta de Keyspaces contra cluster próprio.'
+date: 2026-12-19
+tags: ['Bancos de Dados', 'Sistemas Distribuídos', 'Arquitetura', 'Custo']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma empresa de rastreamento de frotas (o cenário e os números são hipotéticos). São 50 mil veículos, cada um mandando a posição a cada 5 segundos: 10 mil escritas por segundo, o dia inteiro, todo dia. A tela principal mostra o trajeto de um veículo num intervalo de tempo. O time escolheu o Apache Cassandra pelos motivos certos: a carga é quase só escrita, o volume não cabe confortavelmente num servidor, a leitura é sempre "este veículo, deste horário até aquele", e o plano é ter dois datacenters, em São Paulo e na Virgínia, cada um escrevendo localmente. Seis meses depois, o banco está no ar, aguentando a carga sem esforço.
+
+Aí chegam três problemas no mesmo mês. A operação pede uma tela com "todos os veículos parados há mais de 10 minutos, na frota inteira", e ninguém sabe como responder sem ler tudo. A fila de comandos para os veículos (bloquear motor, trocar rota), guardada numa tabela de onde cada comando é apagado depois de entregue, começa a dar timeout na leitura de "próximos comandos", e o log do servidor fala em lápides. E um nó que ficou 12 dias fora por troca de hardware volta ao cluster; dias depois, comandos já entregues e apagados reaparecem na fila e são reenviados aos caminhões.
+
+Nada disso é defeito do Cassandra. É o contrato dele, e os três problemas são os três itens que mais pesam nesse contrato: o esquema é a consulta, apagar é escrever, e a consistência só se mantém com uma manutenção que alguém precisa fazer. A tese deste artigo:
+
+**Cassandra e ScyllaDB compram escrita barata, distribuída e em várias regiões, e pagam com quatro coisas que não aparecem no teste de carga: o esquema vira a lista de consultas, a exclusão vira uma escrita que cobra na leitura, a consistência vira uma promessa por requisição que só vale com reparo em dia, e a operação (compactação, reparo, lápides) vira trabalho permanente de alguém. A troca vale quando a escrita domina, as leituras são poucas e por partição, e existe quem opere, ou quem seja pago para operar. Junção, transação geral e consulta ad hoc ficam para trás, e não voltam baratas.**
+
+Este artigo pressupõe dois anteriores da série. [Por dentro: B-tree, LSM e o preço de cada escrita](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) explica o motor LSM que os dois usam (memtable, SSTable, filtro de Bloom, compactação) e não vou repetir. [DynamoDB: modelar pelo padrão de acesso](/blog/dynamodb-modelar-pelo-padrao-de-acesso/) explica a modelagem pela lista de perguntas; aqui o foco é onde o Cassandra se parece com o DynamoDB e, principalmente, onde não se parece.
+
+## O que muda em relação ao DynamoDB: quem opera
+
+Os dois bancos descendem da mesma ideia (o artigo do Dynamo, da Amazon, de 2007) e pedem o mesmo exercício: escrever as consultas antes do esquema. A diferença que decide quase tudo é outra. No DynamoDB, a AWS opera as partições, divide as que esquentam, repara réplicas, compacta e apaga. No Cassandra e no ScyllaDB, cada uma dessas tarefas é sua, a menos que você pague um serviço gerenciado para fazê-las.
+
+| | DynamoDB | Cassandra e ScyllaDB (autogerenciados) |
+|---|---|---|
+| Partição que esquenta | Capacidade adaptativa isola itens e divide partições sozinha (até o teto de 1.000 escritas/s por partição) | A partição inteira mora nas mesmas réplicas; nada divide uma partição por você |
+| Partição que cresce | Coleção sem teto prático (exceto com índice local, 10 GB); item até 400 KB | Partição cresce sem limite automático; o aviso de tamanho existe, mas vem desligado |
+| Outra forma de consultar | Índice global gerenciado, eventual, cobrado por escrita | Outra tabela, escrita pela aplicação; views materializadas experimentais; índice SAI (índice secundário anexado ao armazenamento) no 5.0 |
+| Consistência | Forte ou eventual, por leitura, numa região | Nível por requisição, na escrita e na leitura, com consciência de datacenter |
+| Várias regiões | Tabelas globais | Replicação por datacenter nativa, escrita local em cada um |
+| Exclusão | Apaga | Grava uma lápide, que cobra na leitura até ser limpa |
+| Transação | Até 100 itens, 4 MB | Escrita condicional numa partição (LWT, "transação leve", explicada adiante); a geral (Accord) só existe em versão de testes da 6.0, ainda sem lançamento |
+| Modelo de custo | Por requisição e GB | Por nó e por disco, mais gente para operar (ou por requisição, no Keyspaces) |
+
+A linha da partição merece a primeira seção, porque é onde o hábito do DynamoDB engana.
+
+## O modelo: a consulta vira tabela, e a partição precisa de teto
+
+No Cassandra, a chave primária tem duas partes. A **chave de partição** decide em quais nós a linha mora: o banco calcula um hash (com o particionador Murmur3) e cada nó responde por faixas desse anel de valores. As **colunas de agrupamento** (*clustering columns*) ordenam as linhas dentro da partição. Uma consulta eficiente informa a chave de partição inteira e, opcionalmente, uma faixa das colunas de agrupamento; vira uma leitura contígua em poucas réplicas. Uma consulta sem a chave de partição precisa perguntar ao cluster inteiro.
+
+A [documentação de modelagem](https://cassandra.apache.org/doc/5.0/cassandra/developing/data-modeling/data-modeling_rdbms.html) é direta: não há junção, e desnormalizar, repetindo o mesmo dado em várias tabelas, é o normal. Na prática, cada consulta importante ganha a sua tabela, e a aplicação grava em todas. No DynamoDB, o índice global faz essa cópia por você e cobra por ela; no Cassandra, a cópia é código seu, com as falhas parciais de qualquer escrita em dois lugares (a primeira tabela gravou, a segunda deu timeout). As views materializadas prometiam automatizar isso, mas o próprio `cassandra.yaml` da versão 5.0 as traz desligadas e avisa que são experimentais e não recomendadas para produção.
+
+A partição é o ponto em que o hábito do DynamoDB engana. Lá, uma coleção de itens que cresce é dividida pelo serviço quando esquenta. Aqui, a partição é a unidade: todas as linhas de um valor de chave ficam juntas, nas mesmas réplicas, para sempre. Uma partição que cresce sem teto vira um problema de memória na compactação, de latência na leitura e de desequilíbrio de disco entre nós. O `cassandra.yaml` tem um aviso de tamanho de partição (`partition_size_warn_threshold`), mas ele vem desligado e só olha cada arquivo isoladamente, então uma partição espalhada por vários arquivos passa sem aviso.
+
+O remédio é pôr o tempo na chave de partição, o que se chama de *bucketing* (agrupar em baldes). O Discord, no [post de 2017](https://discord.com/blog/how-discord-stores-billions-of-messages) sobre a mudança para o Cassandra, guardava as mensagens de cada canal em baldes de uns 10 dias, dimensionados para ficar abaixo de 100 MB por partição. Para a frota hipotética, o desenho que eu proporia:
+
+```sql
+CREATE TABLE positions_by_vehicle_day (
+  vehicle_id uuid,
+  day        date,
+  ts         timestamp,
+  lat double, lon double, speed float,
+  PRIMARY KEY ((vehicle_id, day), ts)
+) WITH CLUSTERING ORDER BY (ts DESC)
+  AND default_time_to_live = 2592000  -- 30 days
+  AND compaction = {'class': 'TimeWindowCompactionStrategy',
+                    'compaction_window_unit': 'DAYS',
+                    'compaction_window_size': 1};
+```
+
+O `default_time_to_live` é o TTL (tempo de vida) da tabela: cada linha expira sozinha 30 dias depois de gravada. A compactação por janela de tempo (TWCS) agrupa as linhas por dia em arquivos separados; com TTL de 30 dias e janela de 1 dia, cada arquivo expira inteiro e é descartado de uma vez, sem que a leitura atravesse lápide por lápide (a seção sobre lápides explica por que isso importa).
+
+A conta de guardanapo confere o teto: uma posição a cada 5 segundos dá 17.280 linhas por veículo por dia; a uns 200 bytes cada, são uns 3,5 MB por partição. Se a chave fosse só o veículo, com 30 dias de retenção a partição chegaria a uns 104 MB, e sem retenção cresceria para sempre. O balde por dia tem um preço: o trajeto de "ontem às 22h até hoje às 2h" vira duas consultas, uma por dia, que a aplicação junta. Esse é o tipo de custo que a modelagem por consulta empurra para o código, e vale escrever no documento de desenho.
+
+E a tela "veículos parados há mais de 10 minutos, na frota inteira"? Não existe chave para ela nessa tabela. As saídas, da mais barata à mais cara: uma tabela `last_position_by_fleet` com a última posição de cada veículo, atualizada a cada escrita (mais 10 mil escritas por segundo, e a pergunta vira "ler a frota", não "ler a história"); um processador de fluxo que calcula "parado" fora do banco; ou exportar para um banco analítico. A tentação de ligar um índice secundário e consultar sem a chave de partição é o assunto da seção sobre o que se perde.
+
+**A partição quente.** Sem divisão automática, uma chave que recebe tráfego demais é problema de todas as réplicas dela. O Discord descreve, no [post de 2023](https://discord.com/blog/how-discord-stores-trillions-of-messages), o efeito que mais dói: um canal muito movimentado esquentava a partição, os nós que a guardavam ficavam lentos, e como a empresa lia e escrevia com nível de consistência de quórum (explicado a seguir), toda requisição que dependia daqueles nós também ficava lenta, inclusive as de outros canais. A partição quente não derruba só a si mesma; contamina a cauda de latência (o tempo das requisições mais lentas) de quem divide réplica com ela.
+
+## Consistência ajustável: o que ONE, QUORUM e LOCAL_QUORUM prometem de verdade
+
+[Consistência por operação](/blog/consistencia-por-operacao/) já explicou o quórum, por que R + W > N não basta para consistência forte e como o reparo na leitura do Cassandra evita a leitura que volta no tempo. Aqui interessa a parte prática, que costuma ser mal entendida.
+
+A [documentação da arquitetura](https://cassandra.apache.org/doc/5.0/cassandra/architecture/dynamo.html) tem a frase que desfaz o mal-entendido mais comum: a escrita é sempre enviada a todas as réplicas, qualquer que seja o nível de consistência. O nível só diz quantas respostas o coordenador (o nó que recebeu a requisição) espera antes de responder ao cliente. Escrever com `ONE` não grava numa réplica só; grava nas três e responde depois da primeira confirmação.
+
+Com o desenho da frota, dois datacenters com fator de replicação 3 em cada (seis cópias de cada linha), os níveis ficam assim:
+
+| Nível | Quantas respostas espera | O que promete | O que custa |
+|---|---|---|---|
+| `ONE` / `LOCAL_ONE` | 1 (em qualquer datacenter / no local) | Que a escrita chegou a uma réplica | Uma leitura em `ONE` pode devolver valor velho |
+| `LOCAL_QUORUM` | 2 de 3 no datacenter local | Escrita e leitura em `LOCAL_QUORUM` no mesmo datacenter: a leitura vê a escrita confirmada | O outro datacenter recebe depois, sem prazo garantido |
+| `QUORUM` | 4 de 6, somando os dois datacenters | Escrita e leitura em `QUORUM` se cruzam em qualquer lugar | Quase toda requisição espera resposta do outro lado do continente |
+| `EACH_QUORUM` | 2 de 3 em cada datacenter | Escrita confirmada nos dois | Escrita lenta e sujeita à rede entre regiões |
+| `ALL` | 6 de 6 | Todas as cópias | Uma réplica fora derruba a operação |
+
+O par `LOCAL_QUORUM` na escrita e na leitura é o padrão de fato em quem roda vários datacenters, e é o único nível de escrita que o Amazon Keyspaces aceita, segundo a [documentação dele](https://docs.aws.amazon.com/keyspaces/latest/devguide/consistency.html). Ele dá ler o que escreveu dentro de uma região, com latência local. O que ele não dá, e que precisa estar escrito no desenho:
+
+- **Ler o que escreveu em outra região.** O motorista que troca de rota pelo aplicativo em São Paulo e cujo despachante consulta na Virgínia pode ver a rota velha por um tempo sem limite garantido.
+- **Decisão única entre escritores concorrentes.** Duas escritas na mesma célula são resolvidas por "a última escrita vence", e "última" é o carimbo de tempo de quem escreveu. Relógio adiantado ganha. Nenhum dos dois recebe erro.
+- **Saber o que aconteceu num timeout.** Como a escrita foi enviada a todas as réplicas, um timeout em `LOCAL_QUORUM` quer dizer "não recebi duas confirmações a tempo", não "não gravou". A linha pode estar numa réplica, e o reparo (mais adiante) vai espalhá-la para as outras. A escrita precisa ser idempotente (repetir a operação produz o mesmo resultado) para que a nova tentativa seja segura (análise minha a partir do mecanismo; [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/) trata do padrão).
+
+E há o efeito colateral que o Discord descreveu: quórum põe o nó mais lento entre os que você precisa ouvir no caminho de cada requisição. Subir o nível compra garantia e cobra latência de cauda.
+
+A conclusão prática é a mesma do artigo de consistência, aplicada a este banco: escolha o nível por operação. Na frota, posição em `LOCAL_ONE` na escrita (perder uma posição entre milhões não importa) e trajeto em `LOCAL_ONE` na leitura; o comando de bloqueio de motor, que não pode ser perdido nem duplicado, merece outro tratamento, e o Cassandra tem um mecanismo próprio para ele, que veremos na seção de transações.
+
+## Apagar é escrever: lápides e o incidente típico de leitura
+
+Num motor LSM, nada é alterado no lugar, e isso inclui a exclusão. A [documentação de lápides](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/compaction/tombstones.html) descreve assim: o Cassandra trata uma exclusão como uma inserção de uma marca com carimbo de tempo, a **lápide** (*tombstone*). Linha com TTL (tempo de vida) também vira lápide quando expira. A lápide existe por causa da distribuição: se uma réplica simplesmente apagasse o dado, outra réplica que ainda o tem o "devolveria" na próxima comparação. A lápide é a prova de que o dado foi apagado depois de ter sido escrito.
+
+Ela não pode sumir logo, porque precisa chegar a todas as réplicas. Por isso só é removida na compactação depois de um prazo, o `gc_grace_seconds`, que por padrão é 864.000 segundos: 10 dias. Até lá, toda leitura que passa pela faixa apagada precisa ler as lápides para saber o que não devolver.
+
+**O incidente típico.** A fila de comandos da frota foi modelada como uma tabela com o veículo na chave de partição e o horário nas colunas de agrupamento. O serviço lê os próximos comandos pendentes, entrega e apaga. Num veículo ativo, em dez dias, a partição acumula milhares de comandos apagados à frente do primeiro pendente. A leitura de "próximos 10 comandos" atravessa todas essas lápides antes de achar 10 linhas vivas.
+
+O `cassandra.yaml` da versão 5.0 tem dois limiares para isso: `tombstone_warn_threshold`, 1.000, que só registra um aviso, e `tombstone_failure_threshold`, 100.000, que aborta a consulta. O comentário no próprio arquivo explica por quê: as lápides vistas numa varredura ficam em memória para serem devolvidas ao coordenador, e com cargas que geram muitas lápides isso pode esgotar a memória do servidor. O roteiro do incidente costuma ser este: o aviso aparece no log por semanas e ninguém olha, a latência da leitura sobe aos poucos, e um dia uma partição passa de 100 mil e a consulta começa a falhar só para aquele veículo, o que torna o problema difícil de achar.
+
+A fila em cima de um LSM é o antipadrão de manual, citado pelo próprio arquivo de configuração. Os remédios, do melhor ao pior:
+
+- **Não usar o Cassandra como fila.** Um broker de mensagens ou um Redis com estruturas de fila fazem isso por natureza. Na frota, os comandos iriam para um broker, e o Cassandra guardaria só o histórico de comandos entregues, que nunca é apagado.
+- **Modelar para não apagar linha por linha.** Dado com prazo vai com TTL, numa tabela com compactação por janela de tempo (TWCS), para que arquivos inteiros expirem e sejam descartados de uma vez, sem que a leitura atravesse lápide por lápide. Ou o balde de tempo na chave de partição, de forma que a leitura nunca passe pelos baldes velhos.
+- **Esconder a exclusão atrás de uma camada.** A Netflix, ao apresentar em [setembro de 2024](https://netflixtechblog.com/introducing-netflixs-key-value-data-abstraction-layer-1ea8a0a11b30) a camada de abstração de chave-valor que usa sobre o Cassandra, conta que a exclusão de um registro inteiro gera uma só lápide, mas a exclusão de itens individuais gera muitas, e que a camada a transforma em expiração por TTL com uma variação aleatória (*jitter*), para espalhar a limpeza no tempo.
+
+**O zumbi.** O terceiro problema do começo (comandos apagados que voltam) é a outra face da lápide, e o diagrama mostra o mecanismo passo a passo.
+
+<StepDiagram
+  caption="Como um dado apagado volta: a lápide expira antes de chegar à réplica que estava fora. Exemplo hipotético com fator de replicação 3 e o gc_grace_seconds padrão de 10 dias."
+  steps={[
+    { title: 'A escrita chega às três réplicas', text: 'O comando é gravado às 10h. Qualquer que seja o nível de consistência, a escrita vai para as três réplicas da partição.' },
+    { title: 'A exclusão, com uma réplica fora', text: 'Às 11h o comando é entregue e apagado. A réplica C está fora do ar para troca de disco. A e B gravam a lápide; C continua com o comando das 10h.' },
+    { title: 'Dez dias depois, a lápide some', text: 'Passado o gc_grace_seconds, a compactação em A e B remove a lápide junto com o dado. A e B não têm mais nenhum registro de que o comando existiu.' },
+    { title: 'C volta, e o comando também', text: 'C volta ao cluster no 12º dia. O reparo (ou uma leitura que compara réplicas) vê o comando só em C, não vê lápide em lugar nenhum e copia o comando de volta para A e B. O dado apagado ressuscitou.' },
+    { title: 'O remédio é o calendário', text: 'Se um reparo tivesse rodado antes de 10 dias, a lápide teria chegado a C. A regra: nenhum nó fica fora mais que o gc_grace_seconds sem ser reconstruído, e o ciclo de reparo é sempre mais curto que ele.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 260" role="img" aria-label="Três réplicas, A, B e C. Um comando é gravado nas três; depois é apagado com C fora do ar, e só A e B recebem a lápide; dez dias depois a compactação remove a lápide de A e B; quando C volta, o reparo copia o comando antigo de C para A e B, e o dado apagado reaparece. O remédio é reparar antes do prazo de 10 dias.">
+    <defs>
+      <marker id="dg-arrow-cass" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text" x="110" y="28" text-anchor="middle">Réplica A</text>
+    <text class="dg-text" x="320" y="28" text-anchor="middle">Réplica B</text>
+    <text class="dg-text" x="530" y="28" text-anchor="middle">Réplica C</text>
+    <rect class="dg-box" x="20" y="40" width="180" height="70" rx="6" />
+    <rect class="dg-box" x="230" y="40" width="180" height="70" rx="6" />
+    <rect class="dg-box" x="440" y="40" width="180" height="70" rx="6" />
+    <g data-to="1">
+      <text class="dg-text dg-text--mono" x="110" y="80" text-anchor="middle">comando 10h</text>
+      <text class="dg-text dg-text--mono" x="320" y="80" text-anchor="middle">comando 10h</text>
+      <text class="dg-text dg-text--mono" x="530" y="80" text-anchor="middle">comando 10h</text>
+      <text class="dg-text dg-text--soft" x="320" y="150" text-anchor="middle">a escrita vai para as três réplicas</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text dg-text--mono" x="110" y="80" text-anchor="middle">lápide 11h</text>
+      <text class="dg-text dg-text--mono" x="320" y="80" text-anchor="middle">lápide 11h</text>
+      <text class="dg-text dg-text--mono" x="530" y="72" text-anchor="middle">comando 10h</text>
+      <text class="dg-text dg-text--soft" x="530" y="94" text-anchor="middle">fora do ar</text>
+      <text class="dg-text dg-text--soft" x="320" y="150" text-anchor="middle">C não recebe a exclusão</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text dg-text--soft" x="110" y="80" text-anchor="middle">nada</text>
+      <text class="dg-text dg-text--soft" x="320" y="80" text-anchor="middle">nada</text>
+      <text class="dg-text dg-text--mono" x="530" y="72" text-anchor="middle">comando 10h</text>
+      <text class="dg-text dg-text--soft" x="530" y="94" text-anchor="middle">fora do ar</text>
+      <text class="dg-text dg-text--soft" x="320" y="150" text-anchor="middle">10 dias depois: a compactação remove a lápide</text>
+    </g>
+    <g data-from="4">
+      <rect class="dg-box dg-box--solid" x="20" y="40" width="180" height="70" rx="6" />
+      <rect class="dg-box dg-box--solid" x="230" y="40" width="180" height="70" rx="6" />
+      <text class="dg-text dg-text--on dg-text--mono" x="110" y="80" text-anchor="middle">comando voltou</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="320" y="80" text-anchor="middle">comando voltou</text>
+      <text class="dg-text dg-text--mono" x="530" y="80" text-anchor="middle">comando 10h</text>
+      <path class="dg-line dg-line--thick" d="M440 75 L414 75" marker-end="url(#dg-arrow-cass)" />
+      <path class="dg-line dg-line--dashed" d="M530 112 Q320 170 112 114" marker-end="url(#dg-arrow-cass)" />
+      <text class="dg-text dg-text--soft" x="320" y="192" text-anchor="middle">o reparo copia o dado de C para A e B</text>
+    </g>
+    <g data-from="5">
+      <text class="dg-text" x="320" y="226" text-anchor="middle">Remédio: reparar antes do prazo leva a lápide até C</text>
+      <text class="dg-text dg-text--soft" x="320" y="248" text-anchor="middle">ciclo de reparo sempre menor que 10 dias</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+A documentação de lápides descreve exatamente esse caso e dá nome a ele: um dado apagado que persiste é chamado de zumbi. Se um nó fica fora mais tempo que o `gc_grace_seconds`, o dado que ele ainda tem é reparado de volta para os outros nós e reaparece no cluster. Na frota, o caminhão recebe de novo uma ordem de bloqueio de motor que já foi cumprida e cancelada. É um incidente que nenhum teste de carga pega, porque depende do calendário.
+
+## Reparo: a manutenção que ninguém vê até faltar
+
+O Cassandra tem dois mecanismos que corrigem réplicas atrasadas sem ninguém pedir. A **dica** (*hinted handoff*): quando uma réplica está fora, o coordenador guarda a escrita que ela perdeu e entrega quando ela volta. O **reparo na leitura** (*read repair*): uma leitura que consulta várias réplicas e encontra divergência corrige as atrasadas. A documentação é explícita: os dois são só de melhor esforço. Dica tem prazo de validade e se perde; reparo na leitura só corrige o que alguém leu.
+
+O que garante que as réplicas convergem é o **reparo antientropia**, o `nodetool repair`: as réplicas montam árvores de Merkle (resumos em árvore de hashes, que permitem achar a faixa divergente sem comparar linha por linha) e trocam só as diferenças. E, na versão 5.0, ele [não roda sozinho](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/repair.html): alguém precisa agendar. A regra mínima da documentação é a do diagrama: o reparo precisa rodar com frequência suficiente para que o prazo de 10 dias nunca expire sobre dado não reparado; com o padrão, ela sugere reparar cada nó pelo menos a cada 7 dias. Como ponto de partida, sugere reparo incremental (só o que mudou desde o último, o tipo padrão) a cada 1 a 3 dias e reparo completo a cada 1 a 3 semanas, porque o incremental não volta a olhar o que já marcou como reparado e não pega corrupção antiga.
+
+Sem reparo, três coisas acontecem em silêncio: leituras em `ONE` devolvem valores velhos indefinidamente nas faixas que ninguém lê em quórum; dados apagados voltam como zumbis depois de qualquer queda longa; e, quando alguém finalmente roda um reparo depois de meses, ele precisa transferir uma montanha de diferenças, competindo com a produção por disco e rede.
+
+O caso público mais útil aqui é o da Uber, de [julho de 2023](https://www.uber.com/blog/how-uber-optimized-cassandra-operations-at-scale/). A empresa descreve uma frota de dezenas de milhares de nós, em centenas de clusters de 6 a 450 nós, servindo dezenas de milhões de consultas por segundo. Reparos lentos estavam causando dados inconsistentes. A equipe construiu um agendador de reparo dentro do próprio Cassandra, com histórico guardado numa tabela replicada, que repara o anel nó a nó, vários de uma vez, e repete falhas transitórias. O resultado relatado: o p99 da duração de um ciclo de reparo caiu de dezenas de dias para um dígito de dias. Na minha leitura, um ciclo de dezenas de dias, com prazo de lápide de 10, é a receita do zumbi em escala (o post fala em dados inconsistentes, não em zumbi).
+
+A CEP-37, a proposta de levar o reparo agendado para dentro do Cassandra, foi escrita por um dos autores do post e o cita como prova de que o desenho já rodou em escala. O resultado chegou ao projeto: a [documentação](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/auto_repair.html) diz que o Auto Repair foi introduzido na 6.0 e trazido de volta para a 5.0.8. Mas vem desligado por padrão e, na 5.0.8, exige uma flag na inicialização da JVM que não pode ser revertida depois. Para quem opera o Cassandra 5.0 hoje, a pergunta "quem agenda o reparo e como sabemos que ele terminou dentro do prazo?" continua sendo do time, não do banco.
+
+## Compactação: escolher onde pagar, e ter disco para isso
+
+O artigo sobre [B-tree e LSM](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) explica as quatro estratégias, quando a documentação indica cada uma e a tempestade de compactação. Aqui fica só o custo operacional de cada escolha:
+
+| Estratégia | O que custa operar |
+|---|---|
+| STCS (por tamanho) | Junta arquivos grandes e só apaga os velhos no fim, então pede muita folga de disco; leituras consultam mais arquivos |
+| LCS (por níveis) | Escreve muito mais em disco; o disco e o SSD se gastam mais rápido |
+| TWCS (janela de tempo) | Ótima se o dado só entra e expira; ruim se chegam escritas atrasadas ou exclusões no meio |
+| UCS (unificada, 5.0) | A [documentação](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/compaction/overview.html) a recomenda para cargas novas; um ajuste a mais para entender; nova, com menos histórico em produção |
+
+Um detalhe de configuração conta a história da 5.0: o `cassandra.yaml` de fábrica ainda usa STCS e o Paxos antigo, por compatibilidade; o arquivo alternativo `cassandra_latest.yaml`, que vem junto, liga a UCS, o Paxos v2 e o formato novo de arquivo. Quem sobe um cluster novo com o arquivo padrão herda escolhas pensadas para quem está atualizando um cluster de anos atrás. Vale escolher de propósito.
+
+O custo operacional que mais aparece nos relatos é a compactação que fica para trás, e o caso do Discord (mais adiante, e com detalhe no artigo de B-tree e LSM) mostra como isso vira rotina manual de plantão. Nenhum benchmark mostra isso.
+
+## Transações: LWT, Paxos e o Accord em dezembro de 2026
+
+O comando de bloqueio de motor precisa de uma garantia que "a última escrita vence" não dá: ser gravado uma vez só e não ser sobrescrito por uma escrita concorrente. Para isso o Cassandra tem as **transações leves** (*lightweight transactions*, LWT): escritas condicionais do tipo `INSERT ... IF NOT EXISTS` ou `UPDATE ... IF status = 'pending'`, implementadas com Paxos, um protocolo de consenso, e lineares dentro de uma partição. [Consistência por operação](/blog/consistencia-por-operacao/) mostra a ideia; aqui vai o preço.
+
+- **Uma partição só.** A condição e a escrita valem para linhas de uma mesma partição. "Baixar o estoque e criar o pedido" em partições diferentes não é LWT.
+- **Várias idas e voltas.** O Paxos clássico faz várias rodadas entre réplicas por operação. A versão 4.1, de dezembro de 2022, trouxe o Paxos v2, que segundo o [anúncio](https://cassandra.apache.org/_/blog/Cassandra-4.1-is-here.html) corta pela metade as idas e voltas e melhora o desempenho das LWT em 50%. Um teste independente da Instaclustr, com o orquestrador de fluxos Cadence, não viu diferença significativa na latência média de escrita condicional (uns 105 ms com o Paxos v1 contra uns 108 ms com o v2), numa carga só. E o v2 não é o padrão no `cassandra.yaml` da 5.0; é no `cassandra_latest.yaml`.
+- **Disputa custa caro.** Várias LWT disputando a mesma partição entram em conflito e repetem rodadas. LWT é para a operação rara que precisa de decisão única, não para o caminho quente.
+- **Implementações erram.** O Jepsen testou o ScyllaDB 4.2-rc3 em [dezembro de 2020](https://jepsen.io/analyses/scylla-4.2-rc3) e encontrou LWT com "cérebro dividido" (a mesma chave com duas histórias independentes) num cluster saudável, por um bug corrigido na 4.2; achou também que escritas comuns, sem LWT, em várias células, não eram isoladas nem com nível `ALL`, e que contadores e views materializadas não eram confiáveis, como no Cassandra. É um teste de 2020, de uma versão antiga, e o que ele ensina vale hoje: leia o que o banco promete por operação, não por marca. A Uber, no post de 2023, conta que os erros de LWT dela disparavam a cada duas semanas por causa de um bug no protocolo de fofoca (*gossip*) entre nós, corrigido por ela.
+
+**E o Accord?** É a proposta CEP-15: transações gerais, em várias partições, com isolamento estritamente serializável. Em dezembro de 2026, a [página de downloads](https://cassandra.apache.org/_/download.html) lista a 5.0.9 (agosto de 2026) como a última versão estável e nenhuma 6.0. A 6.0 só saiu em versões alpha (de testes, sem garantia de compatibilidade). Um texto técnico da AxonOps sobre o [estado na 6.0-alpha3](https://axonops.com/blog/apache-cassandra-6-0-accord-transactions/), de junho de 2026 e revisado em setembro, é o retrato mais recente que encontrei: dentro dessa alpha, o Accord vem marcado como beta, desligado por padrão (`accord.enabled: false`), sem suporte a tabelas de contador, rejeitando `LOCAL_QUORUM` dentro da transação e exigindo reparo completo e reparo de Paxos para migrar uma tabela existente. A minha leitura: é a mudança mais importante do Cassandra em uma década, e ainda não é base para decisão. Um desenho de 2027 que depende de transação entre partições no Cassandra está apostando numa versão sem data.
+
+## O que se perde, e o que se faz no lugar
+
+A lista do título. Para cada perda, o substituto que se usa na prática e quanto ele custa:
+
+| O que se perde | O que se faz no lugar | O preço do substituto |
+|---|---|---|
+| Junção | Desnormalizar: uma tabela por consulta, gravada pela aplicação | Escrita multiplicada; falha parcial entre tabelas; reconciliação |
+| Transação entre partições | Modelar para que a mudança caiba numa partição; LWT; saga na aplicação | Rodadas de Paxos; código de compensação |
+| Consulta ad hoc | Exportar para um banco analítico; Spark sobre o cluster | Pipeline a operar; atraso; carga no cluster durante a leitura |
+| Índice secundário barato | Tabela de consulta; SAI no 5.0, de preferência junto com a chave de partição | Sem a chave, o SAI faz uma leitura distribuída por faixas do anel, em rodadas, e o custo cresce com o cluster |
+| Unicidade (e-mail único) | LWT com `IF NOT EXISTS` numa tabela cuja chave é o valor único | Paxos em toda criação |
+| Contagem exata | Contar fora do banco; contadores do Cassandra com ressalvas | O relatório do Jepsen os trata como inseguros, no Cassandra e no ScyllaDB |
+| Apagar barato | TTL com TWCS, baldes de tempo, tabela por período | Desenho feito no dia 1; difícil de mudar depois |
+| Integridade referencial | Código da aplicação e jobs de conferência | Inconsistência descoberta tarde |
+
+O SAI (*Storage-Attached Index*, índice anexado ao armazenamento), que chegou na 5.0, merece uma nota, porque muda parte da conversa. Ele é bem mais eficiente que o índice secundário antigo (que, aliás, continua sendo o padrão do `CREATE INDEX` no `cassandra.yaml` da 5.0, a menos que se peça o SAI). Mas a [documentação](https://cassandra.apache.org/doc/5.0/cassandra/developing/cql/indexing/sai/sai-concepts.html) descreve a consulta sem chave de partição como uma leitura distribuída, que percorre as faixas do anel em rodadas até juntar o que pediu. Com a chave de partição, o SAI filtra dentro de uma partição e é ótimo. Sem ela, é uma pergunta ao cluster inteiro, e o custo cresce com o número de nós. "Agora tem índice secundário" não transforma o Cassandra num banco de consulta ad hoc.
+
+## ScyllaDB: o mesmo contrato, outro motor e outra licença
+
+O ScyllaDB fala o mesmo protocolo e a mesma linguagem (CQL) do Cassandra e aceita os mesmos drivers. O que muda é o motor: escrito em C++ sobre o Seastar (uma biblioteca para programas assíncronos de alto desempenho, do mesmo fornecedor), sem a máquina virtual Java e, portanto, sem pausas de coleta de lixo, e com a arquitetura *shard-per-core*: cada núcleo de processador é dono de uma fatia dos dados e a atende sem dividir estado com os outros núcleos. A promessa é usar o hardware inteiro com latência de cauda previsível. Hoje, segundo a documentação, o padrão de distribuição são os [tablets](https://docs.scylladb.com/manual/stable/architecture/tablets.html): pedaços de tabela que o banco divide, junta e move sozinho entre nós e entre núcleos, conforme o tamanho e a carga, no lugar dos intervalos fixos de token por nó.
+
+O que **não** muda: a modelagem por consulta, a lápide, o `gc_grace_seconds`, o reparo (o ScyllaDB traz reparo melhor integrado, mas a regra do prazo é a mesma), a ausência de junção e a LWT por partição. O ScyllaDB troca o motor que executa o contrato; o contrato é o mesmo.
+
+**A licença mudou, e isso entra na decisão.** Em [18 de dezembro de 2024](https://www.scylladb.com/2024/12/18/license/), Dor Laor, cofundador e CEO, anunciou que o ScyllaDB OSS 6.2, sob AGPL, seria a última versão open source, e que a linha única a partir do 2025.1 passaria a ser *source-available* (código visível, uso com restrições). O motivo dado foi manter duas linhas de produto que competiam entre si. O [FAQ da licença](https://www.scylladb.com/source-available-faq) define o nível gratuito: até 50 vCPUs e 10 TB de espaço total em disco de todos os servidores ScyllaDB da organização, sem distinção entre produção e teste, com cumprimento "por confiança" por enquanto. Repare na unidade: é disco instalado, não dado guardado. Um cluster de três nós com 3,75 TB de disco cada já passa dos 10 TB, ainda que guarde 1 TB. O contrato atual, a [versão 1.1, atualizada em 12 de abril de 2026](https://www.scylladb.com/scylladb-software-license-agreement/) (consultada em 19 de dezembro de 2026), acrescenta duas cláusulas que importam para a saída: proíbe oferecer o banco como serviço, e o nível gratuito só vale para quem não teve relação comercial paga com a empresa nos últimos 12 meses. Quem sai do ScyllaDB Cloud para rodar o próprio cluster de graça precisa esperar um ano (fora de produção, como integração contínua, o uso é permitido dentro do limite).
+
+A moldura de [Redis, Valkey ou outro em 2026](/blog/redis-valkey-ou-outro-em-2026/) vale aqui: a licença quase nunca decide, mas às vezes fecha uma porta. No ScyllaDB, a porta fechada é crescer de graça: acima do limite, a conversa é comercial, e a alternativa de saída é o Cassandra, que segue Apache 2.0 e compatível no protocolo.
+
+## O Discord, pelas seis perguntas
+
+O caso mais citado da família é a saída do Discord do Cassandra para o ScyllaDB, contada por Bo Ingram em [março de 2023](https://discord.com/blog/how-discord-stores-trillions-of-messages). [Como sistemas famosos começaram pequenos](/blog/como-sistemas-famosos-comecaram-pequenos/) conta a trajetória; aqui, as seis perguntas que eu faria antes de usar o caso como argumento numa reunião.
+
+**1. Que limite quebrou, com número?** No começo de 2022, o cluster de mensagens tinha 177 nós de Cassandra, com uma média de 4 TB por nó (eram 12 nós em 2017). O plantão era acionado com frequência. Três dores: partição quente com leitura e escrita em quórum espalhando lentidão; compactação atrasada, com uma rotina manual de tirar nós do tráfego para compactar (a "gossip dance", descrita no artigo de B-tree e LSM); e pausas de coleta de lixo da JVM longas o bastante para exigir reiniciar nós à mão. O p99 (o tempo abaixo do qual ficam 99% das requisições) da leitura de mensagens antigas variava de 40 a 125 ms.
+
+**2. Que alternativas descartaram?** O texto não descreve uma comparação ampla na hora da troca, e isso é informação: em 2020, todos os outros bancos do Discord já tinham ido para o ScyllaDB, e o cluster de mensagens era o último. O ScyllaDB foi escolhido pelo desempenho, pelo reparo mais rápido e pelo isolamento de carga do *shard-per-core*. O último bloqueio era técnico: as consultas em ordem reversa eram lentas demais no ScyllaDB, e o fornecedor as melhorou.
+
+**3. Que preço novo aceitaram?** Dependência de um fornecedor menor que a comunidade do Cassandra, e uma camada nova para escrever e manter: serviços de dados em Rust entre a API e o banco, com cerca de um endpoint gRPC (protocolo de chamada remota) por consulta, sem regra de negócio. Esses serviços fazem **coalescência de requisições** (se muitos usuários pedem a mesma linha ao mesmo tempo, o banco é consultado uma vez e a resposta vai para todos) e roteamento pelo identificador do canal (um hash dele escolhe sempre a mesma instância), para que as requisições de um canal caiam na mesma instância e a coalescência funcione.
+
+**4. Como provaram antes de virar 100%?** Escrita dupla nos dois bancos; cópia do histórico por faixas de token. O migrador em Spark tinha estimativa de três meses; a equipe estendeu a biblioteca dos serviços de dados num migrador em Rust, escrito numa tarde, que gravava o progresso por faixa num SQLite e copiou tudo em nove dias, a até 3,2 milhões de mensagens por segundo. A migração travou em 99,9999%: as últimas faixas tinham, nas palavras do post, faixas gigantes de lápides que o Cassandra nunca tinha compactado. Compactar aquela faixa resolveu. Antes da virada, uma pequena porcentagem das leituras ia aos dois bancos e os resultados eram comparados. O ScyllaDB virou o banco principal em maio de 2022.
+
+**5. O que mudou depois?** O cluster terminou com 72 nós de ScyllaDB, com 9 TB cada. O p99 da leitura histórica caiu para 15 ms, e o da inserção, de 5 a 70 ms para 5 ms estáveis. Na final da Copa de 2022, o gráfico de mensagens teve um pico para cada gol e para os pênaltis, sem incidente. O post não tem continuação pública depois de 2023, e um fato posterior muda a leitura: em dezembro de 2024 o ScyllaDB deixou de ser open source.
+
+**6. Como isso se traduz para um time enxuto?** Duas leituras que quase ninguém faz. A primeira: "177 para 72 nós" circula como prova da eficiência do motor, mas o próprio post mostra que o disco por nó foi de 4 para 9 TB. Na capacidade, o cluster novo tem uns 648 TB contra uns 708 TB do antigo (conta minha, com os números do post; o texto não diz se os 4 TB são dado ou disco, então leia como ordem de grandeza). Isso quer dizer que quase toda a redução de nós é densidade: o fator de 177 para 72 é 2,46, e o de 4 para 9 TB por nó é 2,25, uns 91% dele. Com nós de 4 TB, 648 TB pediriam uns 162 nós, não 72. Mas parte dessa densidade é mérito do próprio motor: nós de 9 TB são difíceis de operar no Cassandra, porque compactação, reparo e reconstrução de um nó desse tamanho levam tempo e pesam na JVM. O que o ScyllaDB comprou foi nó denso, cauda de latência estável e o fim do plantão. O número "177 para 72" fala mais de quanto cada nó carrega do que de quantos servidores a mesma carga exige. A segunda: a alavanca mais barata do caso não é o banco. É a camada de serviços de dados com coalescência e roteamento por chave, que protege qualquer banco de partição quente e que um time pequeno consegue construir antes de pensar em trocar de motor. O mesmo padrão aparece na camada de abstração da Netflix de 2024, que esconde partições largas, divide valores grandes em pedaços, pagina por bytes e troca exclusões por TTL. Os dois casos dizem a mesma coisa: em escala, ninguém deixa o resto da empresa falar CQL direto com o cluster.
+
+## Quando usar e quando evitar
+
+| Situação | Cassandra ou ScyllaDB se paga | Cobra caro |
+|---|---|---|
+| Forma da carga | Escrita contínua e dominante, em volume que um primário relacional não absorve | Leitura dominante, ou escrita moderada que um Postgres absorve |
+| Leituras | Poucas, por partição e por faixa (tempo, ordem) | Filtros variados, relatórios, busca |
+| Exclusão | Rara, ou por prazo, em blocos (TTL com TWCS, baldes) | Fila, estado que muda e é apagado o tempo todo |
+| Regiões | Escrita local em várias regiões, convivendo com consistência eventual entre elas | Uma região só e necessidade de transação |
+| Volume | Vários TB ativos, crescendo, com retenção | Algumas centenas de GB |
+| Time | Alguém dono de reparo, compactação e capacidade, ou orçamento para serviço gerenciado | Ninguém para operar, e a expectativa de que "o banco escala sozinho" |
+
+## Como falha em produção
+
+- **A fila no LSM.** Comandos, tarefas ou mensagens apagados depois de lidos. As lápides crescem à frente do primeiro item vivo, o aviso de 1.000 lápides aparece no log e, um dia, a consulta passa de 100 mil e falha, só para as partições mais ativas.
+- **O zumbi depois da troca de hardware.** Um nó volta depois de mais de 10 dias e dados apagados reaparecem. Ou o ciclo de reparo, sem dono, passou a levar mais que o prazo de lápide.
+- **A partição sem teto.** Chave sem tempo (o veículo, o canal, o usuário) que cresce para sempre. Compactação lenta naquela partição, leituras lentas para aquela chave, disco desequilibrado.
+- **O quórum que espalha a lentidão.** Uma partição quente deixa lentos os nós que a guardam, e toda requisição em quórum que depende deles herda a lentidão.
+- **O `QUORUM` com dois datacenters.** Quem migrou de um datacenter para dois sem trocar `QUORUM` por `LOCAL_QUORUM` passa a esperar resposta do outro continente em quase toda requisição.
+- **O timeout tratado como falha.** A aplicação recebe timeout, assume que não gravou e grava de novo com outro identificador: duplicata. A escrita pode ter sido aplicada numa réplica e espalhada pelo reparo.
+- **O relógio adiantado.** Dois serviços escrevem a mesma célula; o de relógio adiantado ganha sempre, inclusive contra escritas mais novas.
+- **O índice que virou varredura.** Uma consulta por índice secundário sem a chave de partição entra num caminho de usuário e cresce com o número de nós.
+- **A compactação atrás.** Carga em massa ou backfill despeja arquivos mais rápido do que a compactação junta; leituras pioram e o disco enche, porque a compactação precisa de folga para trabalhar.
+- **O padrão de fábrica herdado.** Cluster novo com o `cassandra.yaml` padrão: STCS, Paxos v1, views materializadas desligadas (ainda bem) e reparo que ninguém agendou.
+
+## Do tamanho do seu problema
+
+Antes do preço, a pergunta que define se este artigo se aplica a você. A carga de referência da série (100 escritas por segundo e 1.000 leituras por segundo) não precisa de Cassandra: um Postgres gerenciado de uns US$ 372 por mês, com Multi-AZ, absorve com folga, como o [artigo-mapa](/blog/sql-ou-nosql-a-pergunta-errada/) mostrou. O resto desta seção usa a carga da frota: **10 mil escritas por segundo de uns 200 bytes, retenção de 30 dias**. Isso dá 172,8 GB por dia e uns 5,2 TB de dado lógico guardado, antes de compressão (não medi a taxa de compressão; ela reduz o disco, não a contagem de escritas).
+
+**A opção mais simples, que você deve testar antes de qualquer outra:** um Postgres com particionamento declarativo por dia, inserção em lote e retenção por `DROP` de partição, como em [Escalar o relacional](/blog/escalar-o-relacional/). Não vou cravar se uma instância aguenta 10 mil inserções por segundo dessa linha: depende do tamanho da linha, dos índices e do disco, e é exatamente o teste de uma tarde que evita meses de operação de cluster. Se aguentar o pico com folga de duas vezes, você ficou com junção, transação e consulta ad hoc de graça. Se a carga for série temporal com agregação, o artigo sobre bancos de nicho desta série trata das alternativas especializadas.
+
+**Quando o Postgres não aguenta**, três caminhos com o mesmo modelo de dados:
+
+Todas as contas abaixo valem para **uma região**, com três cópias. O cenário do começo tem dois datacenters; a última linha da tabela mostra o que isso faz com a fatura.
+
+| Caminho | Custo mensal na carga da frota, uma região (us-east-1) | O que está e o que não está na conta |
+|---|---|---|
+| Amazon Keyspaces, sob demanda | Escrita ~US$ 16.425 + expiração por TTL ~US$ 7.227 + armazenamento ~US$ 2.255 = **~US$ 25.900** | Sem leituras e sem backup contínuo (PITR, +US$ 0,20 por GB-mês, uns US$ 1.800). Sem nó, sem reparo, sem compactação para operar |
+| Amazon Keyspaces, provisionado mirando 70% | Escrita ~US$ 6.779 + TTL ~US$ 7.227 + armazenamento ~US$ 2.255 = **~US$ 16.260** | Idem; exige conhecer o tráfego |
+| Cluster próprio: 9 × `i4i.4xlarge` em 3 zonas | **~US$ 9.021** sob demanda; **~US$ 5.854** com reserva de 1 ano | Só instâncias. Fora da conta: tráfego entre zonas, backup, monitoração e as pessoas |
+| Com a segunda região do cenário | Keyspaces: de ~US$ 42.300 (só a escrita dobrando) a ~US$ 51.800 (tudo dobrando), sob demanda. Cluster próprio: 18 nós, ~US$ 18.040 sob demanda ou ~US$ 11.710 com reserva | No cluster próprio, some a transferência entre regiões, que não calculei; no Keyspaces com replicação multirregião, a AWS diz não cobrar essa transferência |
+| ScyllaDB Cloud, Astra DB | Sem preço público em dezembro de 2026 | Calculadora ou cotação |
+
+As contas. Keyspaces, pela [lista oficial de preços da AWS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonMCS/current/us-east-1/index.json) (publicação de 14 de setembro de 2026, consultada em 19 de dezembro de 2026): 10 mil escritas por segundo em 730 horas são 26,28 bilhões de escritas por mês; a US$ 0,625 por milhão, US$ 16.425. No provisionado, 14.286 unidades de escrita (10 mil ÷ 0,7) a US$ 0,00065 por hora, US$ 6.779. Armazenamento: os 200 bytes por linha são o dado; o Keyspaces cobra o [tamanho codificado](https://docs.aws.amazon.com/keyspaces/latest/devguide/calculating-row-size.html), que soma 100 bytes de metadados por linha e, com TTL, mais 16 bytes por coluna comum (são três na tabela do exemplo). Uns 350 bytes cobrados por linha, numa estimativa minha seguindo a fórmula da AWS, levam os 5.184 GB lógicos a uns 9.000 GB, ou uns US$ 2.255 a US$ 0,25. A linha que surpreende é a expiração: o Keyspaces cobra US$ 0,275 por milhão de exclusões por TTL; a [página de preços](https://aws.amazon.com/keyspaces/pricing/) conta uma exclusão por KB de cada linha expirada, então cada linha de menos de 1 KB é uma exclusão: outras 26,28 bilhões por mês e uns US$ 7.227, quase metade da fatura de escrita sob demanda. Uma alternativa de desenho, conta minha a conferir: uma tabela por dia, apagada inteira depois de 30 dias, troca a expiração linha a linha por uma operação de tabela, que não aparece na lista de preços como cobrança por linha. A [documentação de diferenças funcionais](https://docs.aws.amazon.com/keyspaces/latest/devguide/functional-differences.html) diz o que você ganha: não há cluster, e as configurações de compactação, cache e coleta de lixo são ignoradas. E um detalhe a respeitar: o Keyspaces só aceita escrita em `LOCAL_QUORUM`, então a escolha "posição em `LOCAL_ONE`" da seção de consistência vale só para o cluster próprio. Com duas regiões, a mesma página diz que a escrita é cobrada em cada região do keyspace multirregião; por isso a faixa da última linha da tabela: a escrita dobra com certeza, e a expiração e o armazenamento, que não confirmei, dobram se forem cobrados por região.
+
+Cluster próprio, dimensionado pelo disco, porque é o disco que manda nessa carga: 5,2 TB lógicos vezes 3 réplicas são 15,6 TB; mantendo cada disco abaixo de metade do uso (regra de bolso minha, conservadora para a STCS; com UCS ou LCS dá para apertar), são uns 31 TB brutos. Uma `i4i.4xlarge` tem 16 vCPUs, 128 GiB de memória e 3.750 GB de NVMe (disco SSD local, ligado direto à máquina), a US$ 1,373 por hora sob demanda ou US$ 0,891 com reserva de 1 ano (preços de us-east-1, Linux, segundo o agregador [Vantage](https://instances.vantage.sh/aws/ec2/i4i.4xlarge), consultado em 19 de dezembro de 2026). Oito nós dariam 30 TB, um pouco menos que os 31 TB necessários; nove, além de cobrir o disco (uns 34 TB, com o uso em 46%), dividem por igual três zonas de disponibilidade. Nove vezes 1,373 vezes 730 horas dá US$ 9.021; com reserva, US$ 5.854.
+
+Três leituras da tabela. Primeiro, o cluster próprio parece o mais barato e só é se a conta de pessoas couber na diferença: com reserva, ele economiza uns US$ 10.400 por mês contra o Keyspaces provisionado, numa região, e isso precisa pagar o tempo de quem agenda reparo, acompanha compactação, troca nó e acorda de madrugada. Segundo, esse cluster tem 144 vCPUs e uns 34 TB de disco instalado: está muito acima do nível gratuito do ScyllaDB (50 vCPUs e 10 TB), e trocar o motor pelo ScyllaDB autogerenciado aqui é conversa comercial. Terceiro, sobre os preços que faltam: o ScyllaDB Cloud [não publica tabela](https://scylladb.com/pricing) (só calculadora, com assinatura anual que pode economizar "até 70% ou mais", segundo a página), e o Astra DB, o Cassandra gerenciado da DataStax, ficou sem página de preço própria depois que a IBM concluiu a compra da DataStax, em maio de 2025: o endereço antigo hoje redireciona para a página do watsonx.data, sem preço do Astra. Para esses, o número entra no documento de desenho depois da cotação.
+
+**Os sinais de troca, com número** (os cortes são meus; ajuste ao seu caso):
+
+- **Para entrar:** o teste com Postgres particionado não sustenta o pico de escrita com folga de 2 vezes, ou o dado ativo passa de alguns TB com leitura só por chave e faixa de tempo, ou o produto precisa de escrita local em mais de uma região.
+- **Para repensar o modelo:** mais de uma tabela de consulta nova por trimestre em dois trimestres seguidos (o produto está descobrindo perguntas, e o relacional responderia de graça).
+- **Para agir já:** o aviso de 1.000 lápides aparece numa tabela do caminho do usuário; o ciclo completo de reparo passa de 7 dias com o `gc_grace_seconds` padrão; um nó fica fora mais de 3 dias sem plano de reconstrução; algum disco passa de 60% de uso.
+- **Para trocar de motor:** o p99 varia mais de 2 vezes sem mudança de carga e a causa é coleta de lixo ou compactação, não a modelagem. Foi o sinal do Discord, e ele veio depois de anos de modelagem bem feita.
+
+## Como decidir (visão staff)
+
+O sênior desenha as tabelas certas para as consultas que recebeu. O staff responde a três perguntas antes disso: quem opera, o que o banco promete por operação e quanto custa a próxima pergunta.
+
+**Escreva quem é dono da manutenção, com nome, antes de escolher.** Reparo agendado e monitorado, compactação acompanhada, plano para nó que cai, limiar de lápide com alarme. Se o documento de desenho não tem um nome ao lado de cada item, a decisão real é por um serviço gerenciado, e a conta é a do Keyspaces ou de uma cotação, não a das instâncias. O caso da Uber mostra o tamanho dessa conta numa empresa que tem um time inteiro para isso: mesmo lá, o ciclo de reparo chegou a dezenas de dias.
+
+**Exija o nível de consistência por operação no documento.** Para cada escrita e leitura: o nível, o que acontece num timeout e se a operação é idempotente. "Usamos `LOCAL_QUORUM`" não é resposta; "a posição vai em `LOCAL_ONE` porque perder uma não importa, o comando vai por LWT e é idempotente por identificador" é.
+
+**Prove a carga que vai doer, não a que é fácil.** O teste de carga de escrita é o que o Cassandra passa sempre. O teste que importa inclui exclusões no padrão real, um nó fora por mais tempo que o prazo de lápide, uma partição quente e uma carga em massa concorrendo com a produção. O Discord só descobriu as faixas de lápides não compactadas porque migrou; num teste, você descobre antes.
+
+**Ponha uma camada entre a empresa e o cluster.** Discord e Netflix chegaram ao mesmo lugar: serviços de dados que expõem consultas, não CQL; que coalescem requisições, limitam o tamanho da página, escondem lápides e tornam a troca de motor uma troca de implementação. É também o que mantém a saída barata, como mostrou o roteiro de [escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/).
+
+**Não planeje em cima de versão sem data.** O Accord e o Auto Repair mudam a operação do Cassandra; em dezembro de 2026, um só existe na 6.0-alpha3, marcado como beta e desligado por padrão, e o outro existe na 5.0.8 atrás de uma flag irreversível. O desenho de hoje funciona sem eles; se um dia chegarem estáveis, são simplificação, não pré-requisito.
+
+**Leia a licença como risco de saída.** Cassandra é Apache 2.0, e o Keyspaces fala o mesmo protocolo. ScyllaDB é source-available com limite por disco instalado. Nenhum desses fatos decide sozinho, mas a pergunta "se o fornecedor mudar o preço, para onde vamos, e quanto custa?" precisa ter resposta escrita antes do primeiro nó.
+
+Voltando à frota do começo: o banco estava certo para as posições. Faltou o contrato inteiro. A tela da frota teria nascido como uma tabela de última posição ou como um fluxo fora do banco; os comandos teriam ido para um broker, com o histórico no Cassandra; e o nó que ficou 12 dias fora teria sido reconstruído do zero, porque alguém teria escrito, no dia 1, que nenhum nó volta depois do prazo de lápide sem isso.
+
+## Para aprofundar
+
+- [How Discord Stores Trillions of Messages](https://discord.com/blog/how-discord-stores-trillions-of-messages), Bo Ingram, Discord, março de 2023. A troca de motor, com a migração, as lápides não compactadas e os serviços de dados.
+- [How Uber Optimized Cassandra Operations at Scale](https://www.uber.com/blog/how-uber-optimized-cassandra-operations-at-scale/), Runtian Liu, Gopal Mor e Jaydeepkumar Chovatia, Uber, julho de 2023. Troca de nó, LWT e o agendador de reparo que a CEP-37 cita como prova de escala.
+- [Introducing Netflix's Key-Value Data Abstraction Layer](https://netflixtechblog.com/introducing-netflixs-key-value-data-abstraction-layer-1ea8a0a11b30), Vidhya Arvind, Rajasekhar Ummadisetty, Joey Lynch e Vinay Chella, Netflix, setembro de 2024. Como esconder partição larga e lápide atrás de uma API.
+- Documentação do Cassandra 5.0: [arquitetura e consistência](https://cassandra.apache.org/doc/5.0/cassandra/architecture/dynamo.html), [lápides](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/compaction/tombstones.html), [reparo](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/repair.html), [Auto Repair](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/auto_repair.html) e [compactação](https://cassandra.apache.org/doc/5.0/cassandra/managing/operating/compaction/overview.html).
+- [Cassandra 6.0 Accord Transactions](https://axonops.com/blog/apache-cassandra-6-0-accord-transactions/), Hayato Shimizu, AxonOps, 2026. O estado do Accord na 6.0-alpha3, com as limitações.
+- [ScyllaDB license](https://www.scylladb.com/2024/12/18/license/), Dor Laor, dezembro de 2024, e o [FAQ da licença](https://www.scylladb.com/source-available-faq). O que mudou e o limite do nível gratuito.
+- [Amazon Keyspaces: functional differences](https://docs.aws.amazon.com/keyspaces/latest/devguide/functional-differences.html) e [consistency levels](https://docs.aws.amazon.com/keyspaces/latest/devguide/consistency.html), AWS. O que o serviço gerenciado tira da sua mão e o que não aceita.
+- [Jepsen: Scylla 4.2-rc3](https://jepsen.io/analyses/scylla-4.2-rc3), dezembro de 2020. Uma análise de versão antiga, útil pelo método: o que o banco promete por operação e o que entrega.
+- Neste blog: [Por dentro: B-tree, LSM e o preço de cada escrita](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/), [DynamoDB: modelar pelo padrão de acesso](/blog/dynamodb-modelar-pelo-padrao-de-acesso/) e [Consistência por operação, não por banco](/blog/consistencia-por-operacao/).

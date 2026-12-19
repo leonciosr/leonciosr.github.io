@@ -43,6 +43,7 @@ items:
   - title: 'Cassandra e ScyllaDB: escrita em massa e o que se perde'
     level: S+
     summary: Wide-column, quórum, tombstones e quando a troca vale.
+    slug: cassandra-e-scylladb-escrita-em-massa
   - title: 'Sharding, parte 1: fatiar o seu Postgres ou MySQL'
     level: Staff
     summary: A chave de shard, Citus e Vitess, e o que Instagram, Notion, Figma e Shopify fizeram.
