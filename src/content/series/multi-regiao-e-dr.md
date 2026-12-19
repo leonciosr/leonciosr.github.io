@@ -19,6 +19,7 @@ items:
   - title: 'A escada: backup, pilot light, warm standby, ativo-passivo e ativo-ativo'
     level: S+
     summary: O que cada degrau entrega, quanto custa em espera e o que precisa ser verdade no dia.
+    slug: a-escada-de-estrategias-de-recuperacao
   - title: 'Estabilidade estática: o sistema que não precisa mudar para sobreviver'
     level: Staff
     summary: Folga por zona, fallback que nunca rodou e por que uma região bem feita vem antes de duas.
