@@ -47,6 +47,7 @@ items:
   - title: 'Brasil: São Paulo, Virgínia e onde o dado pode morar'
     level: S+
     summary: Uma região por nuvem no país, a segunda região, latência, preço e o dado que cruza a fronteira.
+    slug: brasil-onde-o-dado-pode-morar
   - title: 'Game day e teste de recuperação: provar antes do dia'
     level: S+
     summary: Restaurar, trocar de região e desligar dependências de propósito, com pessoas e calendário.
