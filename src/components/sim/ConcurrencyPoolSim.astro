@@ -1,0 +1,449 @@
+---
+/**
+ * Simulador: concorrência sem teto, semáforo com fila infinita e backpressure com
+ * fila curta + load shedding (503/429) diante de um banco com capacidade finita.
+ * Lógica pura e testada em src/lib/concurrency-pool.ts.
+ */
+import { DEFAULT_POOL_CONFIG, initialPoolState, meanLatency } from '../../lib/concurrency-pool';
+
+const config = DEFAULT_POOL_CONFIG;
+const state = initialPoolState(config);
+---
+
+<concurrency-pool-sim class="cp">
+  <figure class="cp__figure">
+    <div class="cp__head">
+      <p class="cp__label t-meta">Banco de dados · pool e execução</p>
+      <p class="cp__summary t-meta" data-summary>
+        0 ativas · teto saudável: {config.dbCapacity} · orçamento efetivo: {state.lastDbThroughput} unid./passo
+      </p>
+    </div>
+
+    <ol class="cp__slots" data-slots aria-label="Consultas em execução no banco">
+      {
+        Array.from({ length: config.dbCapacity }, (_, i) => (
+          <li class="cp__slot is-free">
+            <span class="cp__slot-tag">Slot {i + 1}</span>
+            <span class="cp__slot-val">livre</span>
+          </li>
+        ))
+      }
+    </ol>
+
+    <div class="cp__queue-box">
+      <div class="cp__head">
+        <p class="cp__label t-meta">Fila na memória da aplicação</p>
+        <p class="cp__summary t-meta" data-queue-meta>0 aguardando</p>
+      </div>
+      <p class="cp__queue-list" data-queue>Fila vazia</p>
+    </div>
+
+    <dl class="cp__stats" data-stats>
+      <div><dt>Passo</dt><dd data-stat="step">0</dd></div>
+      <div><dt>Chegaram</dt><dd data-stat="arrived">0</dd></div>
+      <div><dt>No prazo (goodput)</dt><dd data-stat="succeeded">0</dd></div>
+      <div><dt>Timeouts</dt><dd data-stat="timedOut">0</dd></div>
+      <div><dt>Trabalho desperdiçado</dt><dd data-stat="wastedWork">0</dd></div>
+      <div><dt>Rejeitados rápido (503)</dt><dd data-stat="shed">0</dd></div>
+      <div><dt>Latência média</dt><dd data-stat="latency">{meanLatency(state.stats)}p</dd></div>
+    </dl>
+
+    <form class="cp__controls" data-controls hidden>
+      <fieldset class="cp__mode">
+        <legend>Estratégia na aplicação</legend>
+        <label>
+          <input type="radio" name="mode" value="unbounded" checked />
+          Sem teto (tudo disparado em paralelo direto no banco)
+        </label>
+        <label>
+          <input type="radio" name="mode" value="queue_only" />
+          Semáforo no teto do banco + fila sem limite na memória
+        </label>
+        <label>
+          <input type="radio" name="mode" value="backpressure" />
+          Semáforo + fila curta + descarte rápido (503/429 e prazo conferido)
+        </label>
+      </fieldset>
+
+      <div class="cp__sliders">
+        <label class="cp__range">
+          <span>Chegada por passo: <output data-out="arrivalRate">{config.arrivalRate}</output> req/passo</span>
+          <input type="range" name="arrivalRate" min="1" max="10" value={config.arrivalRate} />
+        </label>
+        <label class="cp__range">
+          <span>Capacidade saudável do banco: <output data-out="dbCapacity">{config.dbCapacity}</output> slots</span>
+          <input type="range" name="dbCapacity" min="2" max="8" step="2" value={config.dbCapacity} />
+        </label>
+        <label class="cp__range">
+          <span>Prazo (timeout do cliente): <output data-out="timeoutSteps">{config.timeoutSteps}</output> passos</span>
+          <input type="range" name="timeoutSteps" min="3" max="10" value={config.timeoutSteps} />
+        </label>
+        <label class="cp__range">
+          <span>Teto da fila curta (backpressure): <output data-out="maxQueue">{config.maxQueue}</output></span>
+          <input type="range" name="maxQueue" min="2" max="16" step="2" value={config.maxQueue} />
+        </label>
+      </div>
+
+      <div class="cp__buttons">
+        <button type="button" class="cp__btn cp__btn--main" data-action="play">Iniciar</button>
+        <button type="button" class="cp__btn" data-action="step">Avançar um passo</button>
+        <button type="button" class="cp__btn" data-action="reset">Reiniciar</button>
+      </div>
+    </form>
+
+    <p class="cp__status sr-only" aria-live="polite" data-status></p>
+    <p class="cp__nojs">
+      O simulador interativo usa JavaScript. O texto e o diagrama em passos do artigo demonstram os três comportamentos.
+    </p>
+    <figcaption class="cp__caption">
+      Modelo didático: cada consulta saudável custa 2 passos de banco (com 4 slots, a vazão máxima sustentável é 2 req/passo). Borda dupla com "!" indica consulta cujo cliente já desistiu por timeout, mas que segue gastando banco.
+    </figcaption>
+  </figure>
+</concurrency-pool-sim>
+
+<script>
+  import {
+    DEFAULT_POOL_CONFIG,
+    advancePool,
+    effectiveWorkBudget,
+    initialPoolState,
+    meanLatency,
+    type ConcurrencyMode,
+    type PoolConfig,
+    type PoolState,
+  } from '../../lib/concurrency-pool';
+
+  const TICK_MS = 650;
+
+  class ConcurrencyPoolSim extends HTMLElement {
+    private config: PoolConfig = { ...DEFAULT_POOL_CONFIG };
+    private state: PoolState = initialPoolState(this.config);
+    private timer: number | undefined;
+
+    connectedCallback() {
+      if (this.dataset.ready) return;
+      this.dataset.ready = 'true';
+      const form = this.querySelector<HTMLFormElement>('[data-controls]')!;
+      form.hidden = false;
+      form.addEventListener('submit', (e) => e.preventDefault());
+      form.addEventListener('input', () => this.readControls(form));
+      this.querySelector('[data-action="play"]')!.addEventListener('click', () => this.toggle());
+      this.querySelector('[data-action="step"]')!.addEventListener('click', () => {
+        this.stop();
+        this.tick();
+      });
+      this.querySelector('[data-action="reset"]')!.addEventListener('click', () => this.reset());
+      this.render();
+    }
+
+    disconnectedCallback() {
+      this.stop();
+    }
+
+    private readControls(form: HTMLFormElement) {
+      const data = new FormData(form);
+      const nextMode = (data.get('mode') as ConcurrencyMode) ?? 'unbounded';
+      const arrivalRate = Number(data.get('arrivalRate'));
+      const dbCapacity = Number(data.get('dbCapacity'));
+      const timeoutSteps = Number(data.get('timeoutSteps'));
+      const maxQueue = Number(data.get('maxQueue'));
+
+      const modeChanged = nextMode !== this.config.mode || dbCapacity !== this.config.dbCapacity;
+      this.config = { mode: nextMode, arrivalRate, dbCapacity, timeoutSteps, maxQueue };
+
+      for (const key of ['arrivalRate', 'dbCapacity', 'timeoutSteps', 'maxQueue'] as const) {
+        const out = this.querySelector<HTMLOutputElement>(`[data-out="${key}"]`);
+        if (out) out.value = String(this.config[key]);
+      }
+
+      if (modeChanged) {
+        this.stop();
+        this.state = initialPoolState(this.config);
+      }
+      this.render();
+    }
+
+    private toggle() {
+      if (this.timer !== undefined) {
+        this.stop();
+      } else {
+        this.querySelector('[data-action="play"]')!.textContent = 'Pausar';
+        this.timer = window.setInterval(() => this.tick(), TICK_MS);
+      }
+    }
+
+    private stop() {
+      if (this.timer !== undefined) {
+        clearInterval(this.timer);
+        this.timer = undefined;
+      }
+      const btn = this.querySelector('[data-action="play"]');
+      if (btn) btn.textContent = 'Iniciar';
+    }
+
+    private reset() {
+      this.stop();
+      this.state = initialPoolState(this.config);
+      this.render(true);
+    }
+
+    private tick() {
+      this.state = advancePool(this.state, this.config);
+      this.render(true);
+    }
+
+    private render(announce = false) {
+      const { inFlight, queue, stats, step } = this.state;
+      const budget =
+        inFlight.length === 0
+          ? this.config.dbCapacity
+          : effectiveWorkBudget(inFlight.length, this.config.dbCapacity);
+
+      this.querySelector('[data-summary]')!.textContent =
+        `${inFlight.length} ativas · teto saudável: ${this.config.dbCapacity} · orçamento efetivo: ${budget} unid./passo`;
+
+      const slotsEl = this.querySelector<HTMLOListElement>('[data-slots]')!;
+      const totalSlots = Math.max(this.config.dbCapacity, Math.min(inFlight.length, 16));
+      const items: string[] = [];
+      for (let i = 0; i < totalSlots; i++) {
+        const req = inFlight[i];
+        if (!req) {
+          items.push(
+            `<li class="cp__slot is-free"><span class="cp__slot-tag">Slot ${i + 1}</span><span class="cp__slot-val">livre</span></li>`,
+          );
+        } else {
+          const expired = req.age >= this.config.timeoutSteps;
+          const overload = i >= this.config.dbCapacity;
+          const cls = expired ? 'cp__slot is-expired' : 'cp__slot is-active';
+          const tag = overload ? `Extra +${i - this.config.dbCapacity + 1}` : `Slot ${i + 1}`;
+          const label = expired ? `#${req.id} ! vencido` : `#${req.id} (${req.age}p)`;
+          items.push(
+            `<li class="${cls}"><span class="cp__slot-tag">${tag}</span><span class="cp__slot-val">${label}</span></li>`,
+          );
+        }
+      }
+      if (inFlight.length > 16) {
+        items.push(
+          `<li class="cp__slot is-expired"><span class="cp__slot-tag">Contenção</span><span class="cp__slot-val">+${inFlight.length - 16} ativas</span></li>`,
+        );
+      }
+      slotsEl.innerHTML = items.join('');
+
+      const queueMeta = this.querySelector('[data-queue-meta]')!;
+      if (this.config.mode === 'unbounded') {
+        queueMeta.textContent = 'desligada (tudo bate direto no banco)';
+      } else if (this.config.mode === 'backpressure') {
+        queueMeta.textContent = `${queue.length} de ${this.config.maxQueue} vagas`;
+      } else {
+        queueMeta.textContent = `${queue.length} aguardando (sem limite)`;
+      }
+
+      const queueEl = this.querySelector('[data-queue]')!;
+      if (queue.length === 0) {
+        queueEl.textContent = 'Fila vazia';
+      } else {
+        const preview = queue
+          .slice(0, 12)
+          .map((q) => (q.age >= this.config.timeoutSteps ? `#${q.id}!` : `#${q.id}(${q.age}p)`))
+          .join(' · ');
+        queueEl.textContent = queue.length > 12 ? `${preview} … (+${queue.length - 12})` : preview;
+      }
+
+      const setStat = (name: string, val: string) => {
+        const el = this.querySelector(`[data-stat="${name}"]`);
+        if (el) el.textContent = val;
+      };
+      setStat('step', String(step));
+      setStat('arrived', String(stats.arrived));
+      setStat('succeeded', String(stats.succeeded));
+      setStat('timedOut', String(stats.timedOut));
+      setStat('wastedWork', String(stats.wastedWork));
+      setStat('shed', String(stats.shed));
+      setStat('latency', `${meanLatency(stats)}p`);
+
+      if (announce) {
+        this.querySelector('[data-status]')!.textContent =
+          `Passo ${step}: ${stats.succeeded} entregues no prazo, ${stats.timedOut} timeouts, ${stats.wastedWork} consultas desperdiçadas, ${stats.shed} rejeitadas rápido.`;
+      }
+    }
+  }
+
+  if (!customElements.get('concurrency-pool-sim')) {
+    customElements.define('concurrency-pool-sim', ConcurrencyPoolSim);
+  }
+</script>
+
+<style>
+  .cp {
+    display: block;
+    margin: var(--space-6) 0;
+  }
+  .cp__figure {
+    margin: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: var(--space-5);
+  }
+  .cp__head {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--space-4);
+    flex-wrap: wrap;
+  }
+  .cp__label,
+  .cp__summary {
+    margin: 0;
+    color: var(--text-soft);
+  }
+  .cp__slots {
+    list-style: none;
+    margin: var(--space-3) 0 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+    gap: var(--space-2);
+  }
+  .cp__slots :global(.cp__slot),
+  .cp__slot {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    padding: var(--space-2) var(--space-3);
+    border-radius: var(--radius-sm);
+    font-size: var(--fs-300);
+    transition:
+      background var(--dur-fast) var(--ease),
+      color var(--dur-fast) var(--ease);
+  }
+  .cp__slots :global(.is-free),
+  .cp__slot.is-free {
+    border: 1px dashed var(--text-soft);
+    background: transparent;
+    color: var(--text-soft);
+  }
+  .cp__slots :global(.is-active) {
+    border: 1px solid var(--strong);
+    background: var(--strong);
+    color: var(--on-strong);
+  }
+  /* Estado distinguido por borda dupla e rótulo "! vencido", nunca só por cor. */
+  .cp__slots :global(.is-expired) {
+    border: 3px double var(--strong);
+    background: var(--bg-alt);
+    color: var(--text);
+    font-weight: var(--fw-bold);
+  }
+  .cp__slots :global(.cp__slot-tag),
+  .cp__slot-tag {
+    font-size: var(--fs-200);
+    opacity: 0.85;
+  }
+  .cp__slots :global(.cp__slot-val),
+  .cp__slot-val {
+    font-family: var(--font-mono);
+    font-size: var(--fs-200);
+  }
+  .cp__queue-box {
+    margin-top: var(--space-4);
+    padding: var(--space-3);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-alt);
+  }
+  .cp__queue-list {
+    margin: var(--space-2) 0 0;
+    font-family: var(--font-mono);
+    font-size: var(--fs-200);
+    color: var(--text);
+    word-break: break-word;
+  }
+  .cp__stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(8rem, 1fr));
+    gap: var(--space-3);
+    margin: var(--space-5) 0 0;
+  }
+  .cp__stats dt {
+    color: var(--text-soft);
+    font-size: var(--fs-200);
+  }
+  .cp__stats dd {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: var(--fs-600);
+  }
+  .cp__controls {
+    display: grid;
+    gap: var(--space-4);
+    margin-top: var(--space-5);
+    padding-top: var(--space-5);
+    border-top: 1px solid var(--border);
+    font-size: var(--fs-300);
+  }
+  .cp__controls[hidden] {
+    display: none;
+  }
+  .cp__mode {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: var(--space-2);
+  }
+  .cp__mode legend {
+    margin-bottom: var(--space-2);
+    font-weight: var(--fw-medium);
+  }
+  .cp__sliders {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+    gap: var(--space-3);
+  }
+  .cp__range {
+    display: grid;
+    gap: var(--space-1);
+  }
+  .cp__range input {
+    accent-color: var(--strong);
+  }
+  .cp__buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+  .cp__btn {
+    min-height: var(--control);
+    padding: 0 var(--space-4);
+    border: 1px solid var(--strong);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+  .cp__btn--main,
+  .cp__btn:hover {
+    background: var(--strong);
+    color: var(--on-strong);
+  }
+  .cp__nojs {
+    margin: var(--space-4) 0 0;
+    font-size: var(--fs-300);
+    color: var(--text-soft);
+  }
+  :global(.js) .cp__nojs {
+    display: none;
+  }
+  .cp__caption {
+    margin-top: var(--space-4);
+    color: var(--text-soft);
+    font-size: var(--fs-200);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .cp__slots :global(.cp__slot),
+    .cp__slot {
+      transition: none;
+    }
+  }
+</style>

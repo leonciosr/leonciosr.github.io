@@ -1,0 +1,252 @@
+---
+title: 'Como não falir com a fatura de observabilidade: cardinalidade, amostragem e retenção'
+description: 'Quando monitorar passa a custar um terço da conta de nuvem: como controlar a explosão de cardinalidade em métricas, operar amostragem na cauda no OpenTelemetry Collector, adotar retenção em camadas e cortar telemetria que ninguém consulta.'
+date: 2026-12-15
+tags: ['Observabilidade', 'FinOps', 'Arquitetura']
+series: observabilidade-plataforma-e-operacao
+cover: ../../assets/blog/fatura-de-observabilidade-cardinalidade-e-amostragem.jpeg
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Quase toda empresa descobre tarde demais uma regra silenciosa da nuvem moderna: **a conta de computação cresce de forma visível com o tráfego, mas a conta de observabilidade cresce por multiplicadores escondidos**. Não é incomum encontrar organizações onde monitoramento, logs e rastreamento distribuído passaram a consumir **entre 25% e 35% da fatura mensal total de infraestrutura**. O caso mais emblemático dessa era veio a público em maio de 2023 e foi confirmado pelo *The Pragmatic Engineer*: a Coinbase acumulou uma conta anual estimada em **US$ 65 milhões no Datadog** antes de renegociar contratos e repensar sua arquitetura de telemetria.
+
+O padrão que fabrica essas faturas raramente nasce de má-fé. Ele surge quando times adotam o padrão de [eventos largos com OpenTelemetry](/blog/opentelemetry-e-eventos-largos/) — ou ligam instrumentação automática em dezenas de microsserviços — **sem colocar um porteiro econômico entre a aplicação e o destino final**. Sem controle de cardinalidade, sem amostragem inteligente na saída e sem camadas de retenção, você paga preço de busca em tempo real por milhões de eventos saudáveis idênticos e por painéis que ninguém abre há meses.
+
+A tese deste artigo é prática: **cortar 60% a 85% da fatura de observabilidade sem perder a capacidade de diagnosticar falhas raras exige atacar três alavancas em ordem** — impedir a explosão combinatória em métricas, mover a decisão de descarte para a amostragem na cauda no **OpenTelemetry Collector** e dissociar o arquivo frio barato do índice quente de curto prazo.
+
+## A matemática cruel dos medidores multiplicativos
+
+Plataformas comerciais de observabilidade raramente cobram por um único número simples. A fatura cresce porque **medidores independentes se multiplicam**: número de servidores ou contêineres monitorados, volume de dados ingeridos na entrada, quantidade de eventos indexados para busca rápida, dias de retenção nesse índice quente e, principalmente, **séries ativas de métricas customizadas**.
+
+É aqui que ocorre o erro mais caro de quem confunde ferramentas. Como vimos no primeiro artigo desta série, um **evento largo** estruturado suporta alta cardinalidade (milhões de usuários, pedidos ou chaves únicas) porque cada requisição gera apenas uma linha proporcional ao tráfego. Já uma **métrica de série temporal** funciona pelo produto cartesiano de seus rótulos (*labels* ou *tags*):
+
+- Suponha uma métrica simples de latência com 20 rotas normalizadas, 4 métodos HTTP e 5 códigos de status. Isso gera **400 séries ativas** — quase de graça.
+- Agora adicione um único rótulo inofensivo à primeira vista, como o identificador de organização (`tenant_id`) para 2.000 clientes e o identificador do contêiner efêmero no Kubernetes (`pod_name`) que gira 3 vezes ao dia.
+- De repente, aquelas 400 séries viram **2,4 milhões de séries ativas** concorrendo por memória RAM e faturamento mensal.
+
+A própria documentação oficial do **Prometheus** traz um aviso direto contra colocar identificadores de usuário, e-mails, endereços IP brutos ou parâmetros dinâmicos de URL em rótulos de métricas, justamente porque cada nova combinação inaugura uma série independente no banco de séries temporais e provoca exaustão de memória ou *churn* (rotatividade constante de séries efêmeras que continuam pesando no índice muito depois de o contêiner morrer).
+
+Em tabelas públicas conferidas em **dezembro de 2026**, o impacto financeiro é imediato:
+
+| Dimensão de custo | Como a cobrança escala (referências públicas dez/2026) | Onde a fatura explode em silêncio |
+|---|---|---|
+| **Métricas customizadas / séries ativas** | No **Datadog**, o excedente fora da franquia por servidor sai a **US$ 5,00 por 100 séries/mês** (calculado pela média horária de combinações únicas). No **Grafana Cloud**, o plano Pro parte de **US$ 19/mês** (10 mil séries incluídas) com excedente em torno de **US$ 6,50 por 1.000 séries ativas** medidas no percentil 95 em janelas de 20 minutos. | Um único `user_id`, `order_id` ou URL sem normalização (`/orders/8812` em vez de `/orders/:id`) colocado como rótulo de métrica multiplica a conta da noite para o dia. |
+| **Ingestão vs. Indexação de logs/eventos** | No **Datadog**, ingerir e rotear custa cerca de **US$ 0,10 por GB**, enquanto indexar para busca rápida por 15 dias custa entre **US$ 1,70 e US$ 2,55 por milhão de eventos** (compromisso anual vs. sob demanda). | Mandar 100% dos logs `INFO` de sucesso, checagens de saúde e depuração (`DEBUG`) direto para o índice quente faz a indexação custar de 5× a 15× mais que a ingestão bruta. |
+| **Traces / APM por volume e retenção** | Cobrança combinada por volume ingerido, trechos (*spans*) indexados e duração da janela de retenção quente. | Guardar 100% dos traces de requisições `200 OK` que levaram 12 milissegundos apenas para confirmar que o sistema estava saudável. |
+
+A regra arquitetural é inegociável: **métricas servem apenas para dimensões limitadas e previsíveis** (serviço, rota normalizada, classe de status, região, versão ativa); **toda dimensão de alta cardinalidade pertence ao evento largo ou ao trace**.
+
+## Amostragem na entrada vs. amostragem na cauda
+
+Quando o volume de eventos largos e traces dispara, o instinto inicial é ligar uma taxa fixa de amostragem na aplicação. Na especificação do **OpenTelemetry**, existem dois momentos radicalmente diferentes para tomar essa decisão:
+
+### Amostragem na entrada (*Head Sampling*)
+
+Na amostragem na entrada, a decisão de guardar ou descartar o trace acontece **no exato milissegundo em que a requisição chega ao primeiro serviço**, dentro do SDK da aplicação (tipicamente combinando a política baseada no pai com uma razão determinística sobre o `trace_id`, como guardar 5% ou 10% do tráfego). O primeiro serviço carimba essa decisão no cabeçalho padrão W3C (`traceparent`) e todos os serviços seguintes obedecem: ou todos registram aquela jornada, ou nenhum registra.
+
+- **A vantagem:** é extremamente barata em CPU, memória e rede, porque 90% a 95% do tráfego descartado nem sequer é serializado nem sai do processo da aplicação.
+- **O defeito fatal:** no momento em que a requisição entra, **ninguém sabe ainda se ela vai falhar 800 ms depois ou disparar 90 consultas SQL**. Se você amostrar 5% na entrada e um defeito grave atingir 0,8% dos clientes pagantes, você descarta 95% das provas antes mesmo de o erro acontecer.
+
+### Amostragem na cauda (*Tail Sampling*)
+
+Na amostragem na cauda, todos os serviços enviam seus trechos (*spans*) completos para o **OpenTelemetry Collector**, que funciona como uma câmara de compensação fora da aplicação. O processador `tail_sampling` segura todos os pedaços do mesmo `trace_id` na memória por uma janela configurada (o tempo de espera de decisão, `decision_wait`, normalmente entre 10 e 30 segundos) até a jornada distribuída terminar. Só então, olhando o filme completo, ele aplica regras de retenção:
+
+1. **Descartar ruído conhecido:** qualquer chamada a rotas de verificação de saúde ou métricas internas é jogada fora imediatamente.
+2. **Guardar 100% das anomalias:** qualquer trace que contenha erro de aplicação, código HTTP `5xx`, exceção registrada ou latência acima do limiar definido (por exemplo, acima de 2 segundos) é preservado integralmente.
+3. **Guardar 1% a 5% da linha de base saudável:** apenas uma amostra pequena das requisições `200 OK` rápidas segue para o índice, o suficiente para comparar comportamento normal contra anomalias e validar distribuições sem pagar por milhões de cópias idênticas.
+
+### O preço oculto da amostragem na cauda (e o modelo híbrido)
+
+Na literatura promocional, o *tail sampling* parece almoço grátis. Na prática de engenharia de plataforma, **ele transfere estado para a camada de coleta e cobra dois preços operacionais reais**:
+
+1. **Memória proporcional aos traces em voo:** se o sistema recebe 5.000 novas requisições por segundo e o `decision_wait` é de 10 segundos, o cluster de Collectors precisa segurar **50.000 traces completos simultaneamente em memória RAM** (`num_traces` multiplicado pelo tamanho médio de cada trace).
+2. **Roteamento consistente obrigatório por `trace_id`:** se você escalar o Collector horizontalmente atrás de um balanceador comum (*round-robin*), o *span* de entrada do API Gateway cai no Pod A e o *span* de erro no serviço de pagamentos cai no Pod B. O Pod A não vê o erro e descarta o começo da história; o Pod B vê um erro órfão sem origem. Para escalar além de um único nó, você precisa da **arquitetura de Collector em duas camadas**: uma primeira camada sem estado rodando o exportador `loadbalancing` (que calcula um hash determinístico do `trace_id` e descobre os IPs dos pods via DNS *headless* no Kubernetes) para entregar todos os pedaços do mesmo rastro ao mesmo nó da segunda camada, onde moram o `memory_limiter` e o `tail_sampling`.
+
+*(Quando a vazão cresce para dezenas ou centenas de milhares de requisições por segundo e o custo de banda interna entre aplicações e Collectors começa a pesar, entra a **combinação híbrida**: aplica-se uma amostragem leve na entrada — por exemplo, descartando 50% de rotas triviais de leitura estática ou usando a especificação recente do OpenTelemetry de amostragem probabilística consistente via cabeçalho W3C — antes de entregar o restante ao filtro fino na cauda.)*
+
+<StepDiagram
+  caption="Arquitetura de redução de custo em duas camadas no OpenTelemetry Collector: corte de ruído, roteamento consistente por trace_id, amostragem na cauda e destino em camadas."
+  steps={[
+    {
+      title: '1. O vazamento clássico: tudo vai para o índice caro',
+      text: 'Sem porteiro no meio, serviços mandam 100% dos traces saudáveis, logs DEBUG e métricas com rótulos ilimitados direto ao fornecedor. A fatura cresce por multiplicação.',
+    },
+    {
+      title: '2. Camada 1 do Collector: corta ruído e roteia por trace_id',
+      text: 'Coletores sem estado eliminam /healthz, barram rótulos proibidos em métricas e usam o exportador loadbalancing para enviar todos os spans do mesmo trace_id ao mesmo nó seguinte.',
+    },
+    {
+      title: '3. Camada 2 do Collector: memória protegida e decisão no fim',
+      text: 'O memory_limiter evita morte por falta de memória em picos; o tail_sampling aguarda o fim da jornada (decision_wait) e retém 100% dos erros/lentos mais 1–5% do tráfego normal.',
+    },
+    {
+      title: '4. Destino em camadas: 5–10% no índice quente, 100% no arquivo frio',
+      text: 'Apenas o subconjunto diagnóstico vai para busca rápida (7–15 dias); os eventos brutos compactados vão para armazenamento em objeto barato (S3) para auditoria ou consulta pontual.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 280"
+    role="img"
+    aria-label="Diagrama em quatro passos mostrando a transição de um envio sem filtro para uma arquitetura de OpenTelemetry Collector em duas camadas com balanceamento por trace_id, amostragem na cauda e armazenamento em camadas quente e fria"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-cost"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-to="1">
+      <rect class="dg-box dg-box--ghost" x="24" y="44" width="196" height="50" rx="6" />
+      <text class="dg-text" x="122" y="66" text-anchor="middle">100% Traces + Logs</text>
+      <text class="dg-text dg-text--mono" x="122" y="84" text-anchor="middle">/healthz · DEBUG · 200 OK</text>
+
+      <rect class="dg-box dg-box--ghost" x="24" y="114" width="196" height="50" rx="6" />
+      <text class="dg-text" x="122" y="136" text-anchor="middle">Métricas sem trava</text>
+      <text class="dg-text dg-text--mono" x="122" y="154" text-anchor="middle">user_id + pod_name</text>
+
+      <rect class="dg-box dg-box--ghost" x="24" y="184" width="196" height="50" rx="6" />
+      <text class="dg-text" x="122" y="206" text-anchor="middle">Retenção única 30d</text>
+      <text class="dg-text dg-text--soft" x="122" y="224" text-anchor="middle">tudo no mesmo índice</text>
+
+      <path class="dg-line dg-line--dashed" d="M220 139 L336 139" marker-end="url(#dg-arrow-cost)" />
+
+      <rect class="dg-box" x="342" y="80" width="314" height="118" rx="6" />
+      <text class="dg-text" x="499" y="116" text-anchor="middle">Fatura de 25% a 35% da nuvem</text>
+      <text class="dg-text dg-text--soft" x="499" y="144" text-anchor="middle">milhões de séries ativas + indexação</text>
+      <text class="dg-text dg-text--soft" x="499" y="168" text-anchor="middle">de dados nunca consultados</text>
+    </g>
+
+    <g data-from="2">
+      <rect class="dg-box" x="14" y="88" width="96" height="104" rx="6" />
+      <text class="dg-text" x="62" y="122" text-anchor="middle">Serviços</text>
+      <text class="dg-text dg-text--mono" x="62" y="144" text-anchor="middle">OTLP 100%</text>
+      <text class="dg-text dg-text--soft" x="62" y="166" text-anchor="middle">bruto</text>
+
+      <path class="dg-line" d="M110 140 L140 140" marker-end="url(#dg-arrow-cost)" />
+
+      <rect class="dg-box" x="144" y="42" width="166" height="196" rx="6" />
+      <text class="dg-text" x="227" y="68" text-anchor="middle">Collector Camada 1</text>
+      <text class="dg-text dg-text--soft" x="227" y="88" text-anchor="middle">sem estado (borda)</text>
+      <text class="dg-text dg-text--mono" x="227" y="122" text-anchor="middle">- corta /healthz</text>
+      <text class="dg-text dg-text--mono" x="227" y="144" text-anchor="middle">- limpa tags soltas</text>
+      <text class="dg-text dg-text--mono" x="227" y="166" text-anchor="middle">- hash(trace_id)</text>
+      <text class="dg-text dg-text--soft" x="227" y="204" text-anchor="middle">loadbalancing</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M310 140 L342 140" marker-end="url(#dg-arrow-cost)" />
+
+      <rect class="dg-box" x="346" y="42" width="166" height="196" rx="6" />
+      <text class="dg-text" x="429" y="68" text-anchor="middle">Collector Camada 2</text>
+      <text class="dg-text dg-text--soft" x="429" y="88" text-anchor="middle">com estado (tail)</text>
+      <text class="dg-text dg-text--mono" x="429" y="122" text-anchor="middle">1. memory_limiter</text>
+      <text class="dg-text dg-text--mono" x="429" y="144" text-anchor="middle">2. wait 10s–30s</text>
+      <text class="dg-text dg-text--mono" x="429" y="168" text-anchor="middle">100% erros/lentos</text>
+      <text class="dg-text dg-text--mono" x="429" y="190" text-anchor="middle">1–5% 200 OK</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M512 96 L544 96" marker-end="url(#dg-arrow-cost)" />
+      <rect class="dg-box dg-box--solid" x="548" y="42" width="118" height="96" rx="6" />
+      <text class="dg-text dg-text--on" x="607" y="72" text-anchor="middle">Índice Quente</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="607" y="96" text-anchor="middle">5–10% críticos</text>
+      <text class="dg-text dg-text--on" x="607" y="118" text-anchor="middle">7–15 dias</text>
+
+      <path class="dg-line dg-line--dashed" d="M310 218 L544 218" marker-end="url(#dg-arrow-cost)" />
+      <rect class="dg-box dg-box--ghost" x="548" y="156" width="118" height="82" rx="6" />
+      <text class="dg-text" x="607" y="186" text-anchor="middle">Arquivo Frio</text>
+      <text class="dg-text dg-text--mono" x="607" y="206" text-anchor="middle">100% em S3</text>
+      <text class="dg-text dg-text--soft" x="607" y="226" text-anchor="middle">reidrata sob demanda</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## Retenção em camadas e a limpeza do dado que ninguém lê
+
+Mesmo com amostragem na cauda impecável, você continua desperdiçando dinheiro se tratar toda telemetria como se precisasse de **busca instantânea em disco SSD por 30 ou 90 dias**. Na prática de operação, mais de 90% das investigações de produção olham para as últimas **24 horas a 7 dias**. O restante existe por dois motivos distintos: auditoria/conformidade regulatória ou investigação retrospectiva rara de um incidente antigo.
+
+A arquitetura moderna separa esse problema em três camadas claras (padrão consolidado em recursos como *Logging without Limits* / *Flex Logs* e em pipelines próprios com armazenamento em objeto):
+
+1. **Camada quente (3 a 7 dias, ou 15 dias em sistemas financeiros):** apenas métricas essenciais de SLO, eventos largos amostrados na cauda (100% das falhas e lentidões + amostra do tráfego saudável) e alertas críticos. É o único lugar onde se paga indexação cara por evento.
+2. **Camada morna / consulta sob demanda (30 a 90 dias):** logs de auditoria ou segurança mantidos fora do índice de alta velocidade (por exemplo, armazenados em formato colunar compactado ou em níveis de armazenamento flexível onde a cobrança de guarda cai para cerca de **US$ 0,05 por milhão de eventos/mês** antes do custo eventual de varredura por consulta).
+3. **Camada fria (180 dias a anos, em armazenamento de objeto como Amazon S3):** a Camada 1 do Collector envia uma cópia compactada em lote para o seu próprio bucket de objeto, particionada por serviço e data. Se um auditor ou um pós-incidente precisar exatamente dos registros da terça-feira de quatro meses atrás entre 14h e 15h, você usa busca direta no arquivo ou **reidrata apenas aquela fatia de uma hora** de volta para o índice, pagando uma fração mínima do custo anual.
+
+Antes mesmo de mexer em camadas de armazenamento, porém, existe uma limpeza que costuma devolver **10% a 30% da fatura na primeira semana** sem trocar uma linha de arquitetura: **auditar o que ninguém nunca consulta**.
+
+- **Métricas zumbis e painéis órfãos:** consulte os registros de uso da plataforma de observabilidade nos últimos 60 a 90 dias. Toda métrica customizada que teve zero consultas em painéis ou regras de alerta nesse período é candidata imediata ao corte.
+- **Ruído padrão de frameworks e infraestrutura:** exportadores padrão de Kubernetes (`kube-state-metrics`), runtimes JVM/Node/Go e balanceadores de carga despejam centenas de séries técnicas por pod e milhares de linhas de `GET /healthz` por minuto. Manter apenas o conjunto explícito necessário para alerta e diagnóstico elimina uma fatia gigante da conta de ingestão.
+- **Conversão de log repetitivo em métrica:** se dezenas de milhares de eventos são mantidos apenas para contar quantas vezes uma regra de negócio disparou, transforme essa contagem em um contador enxuto no Collector e descarte a linha bruta de sucesso.
+
+## Como falha em produção
+
+Reduzir conta de telemetria às pressas quebra exatamente nas piores noites do ano. Os cinco modos de falha reais mais recorrentes são:
+
+### 1. Traces partidos ao escalar o Collector sem roteamento consistente
+
+O time habilita `tail_sampling` num *Deployment* do Kubernetes com 4 réplicas atrás de um *Service* padrão. Como o balanceamento padrão distribui conexões ou pacotes sem olhar o conteúdo, metade dos *spans* de um pagamento com erro vai para uma réplica e a outra metade vai para outra. O resultado é silencioso e perverso: **você perde os traces justamente dos fluxos mais distribuídos e complexos** e só descobre durante um incidente real.
+
+### 2. O Collector morre por falta de memória (`OOMKill`) durante o pico de erro
+
+Em operação normal, 98% dos traces duram 80 ms e quase não acumulam pressão. Durante uma queda de banco de dados em que a latência sobe para 12 segundos e o volume de *retries* triplica o tráfego de entrada, o buffer em memória do `tail_sampling` explode. Se o processador `memory_limiter` não estiver posicionado **antes** do `tail_sampling` para descartar excesso de forma controlada sob pressão, todas as réplicas da Camada 2 morrem em cascata — e a sala de crise fica cega no momento exato em que o sangramento começou.
+
+### 3. Perder um incidente raro por *head sampling* agressivo demais
+
+Cortar a amostragem na entrada da aplicação para 1% reduz a conta em minutos, mas cria uma falsa sensação de economia: falhas que afetam apenas um cliente específico ou um método de pagamento secundário simplesmente desaparecem das buscas. O time volta a "depurar por intuição" e gasta horas de engenharia muito mais caras que a economia da fatura.
+
+### 4. Explosão por rotatividade (*churn*) de rótulos efêmeros
+
+Mesmo sem colocar `user_id` numa métrica, basta incluir `container_id`, `pod_name` completo com hash de deploy ou um número de versão completo numa etiqueta de métrica com alta frequência de *autoscaling* e dezenas de deploys por dia. No Grafana Cloud ou no Datadog, cada nova combinação dentro da janela de faturamento inaugura uma nova série cobrada no ciclo, enquanto as antigas permanecem pesando nos índices de memória.
+
+### 5. Reidratação indiscriminada do arquivo frio no meio da crise
+
+Arquivar 100% em S3 sem particionamento por serviço e ambiente funciona bem até o dia em que alguém precisa reidratar uma janela de sete dias inteiros para procurar uma agulha. Reidratar gigabytes desorganizados volta a acionar cobrança de varredura mais cobrança integral de indexação quente de uma só vez. O arquivamento frio precisa nascer particionado por data, hora e serviço para permitir restauração cirúrgica.
+
+## Do tamanho do seu problema
+
+Os números abaixo usam preços públicos de referência conferidos em **dezembro de 2026** e evitam importar arquitetura de hiperescala antes da hora:
+
+| Porte do sistema | Arquitetura recomendada | Ordem de grandeza de custo (dez/2026) | Sinal de que chegou a hora de evoluir |
+|---|---|---|---|
+| **Começo / time enxuto** (até ~10M requisições/mês; poucos serviços) | **Sem Collector em duas camadas:** SDK OTel exportando direto ou passando por **1 único Collector simples** só para limpar PII, cortar `/healthz` e barrar `DEBUG`. Mantenha *head sampling* alto (ou 100% se couber na franquia) e trava rígida de no máximo 4–5 rótulos de baixa cardinalidade nas métricas. | **US$ 0 a ~US$ 50–150/mês** (Grafana Cloud Free entrega 10 mil séries, 50 GB de logs e 50 GB de traces; plano Pro a US$ 19/mês + ~US$ 6,50 por 1.000 séries extras). | Fatura de logs/traces passar de US$ 500/mês ou surgirem as primeiras ocorrências de séries customizadas estourando a franquia. |
+| **Escala intermediária** (20M a 300M requisições/mês; múltiplos serviços) | **OTel Collector em duas camadas** (Camada 1 com `loadbalancing` por `trace_id` + Camada 2 com `memory_limiter` e `tail_sampling` guardando 100% de erros/lentos e 2–5% dos `200 OK`) + **retenção em camadas** (7 dias no índice quente; 100% bruto particionado em S3). | Corte típico de **70% a 85% na fatura de indexação** (reduzindo centenas de milhões de eventos indexados para dezenas de milhões úteis, enquanto o arquivo frio em S3 custa centavos por GB/mês). | Banda interna entre serviços e Collectors passar a pesar ou a gestão de memória da Camada 2 exigir ajustes constantes nos deploys. |
+| **Alta escala** (bilhões de eventos/mês; dezenas de times) | **Amostragem híbrida** (redução leve coordenada na entrada + *tail sampling* adaptativo na cauda), armazenamento analítico próprio ou BYOC (*Bring Your Own Cloud*, como **ClickHouse** com compressão colunar de ~10× + S3 frio), além de cotas automatizadas por time e cobrança interna (*showback*). | Redução drástica no preço unitário por milhão de eventos, trocada pelo custo fixo de **engenharia de plataforma** para operar o cluster analítico com alta disponibilidade. | Só justifica abandonar SaaS por plataforma própria quando a economia anual paga com folga uma equipe dedicada e seu plantão — caso contrário, otimizar o funil antes do SaaS vence no custo total. |
+
+## Quando usar e quando evitar
+
+**Invista em amostragem na cauda e duas camadas de Collector quando:**
+- A fatura mensal de observabilidade já supera 10% a 15% da infraestrutura e você não pode perder a visibilidade de erros raros ou regressões de latência de cauda.
+- Vários serviços compartilham o mesmo rastro distribuído e você precisa de governança central para cortar rótulos perigosos antes que cheguem ao fornecedor.
+
+**Evite (ou simplifique) quando:**
+- **Você está em escala inicial:** montar roteamento por hash em duas camadas de Collectors para economizar US$ 40/mês cria um sistema distribuído adicional para quebrar durante um deploy. Comece com um Collector único ou filtros simples na origem.
+- **Eventos de faturamento, trilha financeira ou auditoria legal:** **nunca aplique amostragem probabilística em logs de auditoria, transações financeiras ou trilhas de segurança**. Esses registros pertencem a um fluxo separado, roteado diretamente para armazenamento frio imutável e particionado, fora da política de descarte dos traces de desempenho.
+
+## Como decidir (visão staff)
+
+Aplicando as três lentes práticas de decisão técnica no dia a dia:
+
+1. **Onde olhar primeiro antes de aprovar qualquer corte:** abra a tela de faturamento do fornecedor e separe os gastos em três linhas — *séries ativas de métricas*, *indexação de logs/eventos* e *traces*. Em quase toda empresa fora de controle, 80% do estouro vem de **três culpados específicos**: uma única métrica com rótulo de alta cardinalidade (`user_id`, `pod_name` ou URL dinâmica), logs de sucesso repetitivo (`/healthz`, `DEBUG`, `200 OK`) sendo indexados por 30 dias, e painéis legados consultando métricas que ninguém lê há mais de 90 dias.
+2. **A alavanca simples feita cedo:** antes de desenhar arquiteturas complexas de *tail sampling*, coloque uma lista branca de rótulos permitidos para métricas no Collector (ou nas regras do Prometheus) e proíba rótulos livres como `user_id` ou rotas sem parametrização. Essa única trava impede que um único commit errado fabrique uma surpresa de cinco dígitos na fatura no fim do mês — e depois vira verificação automática no pipeline (tema do Artigo 6 desta série).
+3. **Como provar antes de apostar:** nunca desligue retenção nem troque políticas de amostragem no escuro. Rode a nova configuração do Collector em paralelo (ou em modo sombra marcando os eventos que seriam mantidos vs. descartados) por uma semana e verifique dois números: se **100% dos incidentes e alertas dos últimos 30 dias continuariam visíveis** com todos os seus atributos de diagnóstico, e se durante um *restart* programado dos pods da Camada 2 os traces em voo não se perdem silenciosamente.
+
+No próximo artigo da série, com o volume de telemetria enxuto e rico finalmente sob controle financeiro, damos o passo seguinte da operação moderna: como amarrar cada evento largo ao identificador exato de deploy e às *feature flags* ativas para atribuir qualquer degradação de produção em minutos.
+
+## Para aprofundar
+
+- OpenTelemetry Documentation, [Sampling](https://opentelemetry.io/docs/concepts/sampling/) (documentação oficial viva) — guia conceitual completo comparando amostragem na entrada, amostragem na cauda e composição híbrida.
+- OpenTelemetry Collector Contrib, [Tail Sampling Processor (`tailsamplingprocessor`)](https://github.com/open-telemetry/opentelemetry-collector-contrib/blob/main/processor/tailsamplingprocessor/README.md) e [Collector Architecture](https://opentelemetry.io/docs/collector/) (documentação oficial viva) — parâmetros de memória (`decision_wait`, `num_traces`), ordem obrigatória do `memory_limiter` e topologia em duas camadas com balanceamento por `trace_id`.
+- Prometheus Documentation, [Metric and Label Naming](https://prometheus.io/docs/practices/naming/) (documentação oficial viva) — o alerta oficial sobre explosão de cardinalidade e por que dimensões ilimitadas pertencem a logs e traces, nunca a séries temporais.
+- Gergely Orosz (*The Pragmatic Engineer*), [Datadog's $65M/year customer mystery solved](https://newsletter.pragmaticengineer.com/p/datadog-65m-year-customer-mystery-solved) (maio de 2023) — marco recente da indústria que escancarou como medidores multiplicativos em SaaS fazem a observabilidade competir com o custo inteiro da nuvem.
+- Datadog Documentation, [Logging without Limits & Flex Logs](https://docs.datadoghq.com/logs/) e Grafana Cloud [Pricing & Active Series](https://grafana.com/pricing/) (documentações e tabelas vivas de mercado, conferidas em dezembro de 2026) — para conferir na fonte como a dissociação entre ingestão, armazenamento flexível/frio e indexação altera a conta em escala.

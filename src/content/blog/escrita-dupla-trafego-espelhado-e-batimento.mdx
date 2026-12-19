@@ -1,0 +1,305 @@
+---
+title: 'Escrita dupla, tráfego espelhado e batimento: provar antes de virar a chave'
+description: 'Como validar um sistema novo sob carga e dados reais sem duplicar cobranças, evitar corridas silenciosas na escrita dupla com CDC e marcas d’água, classificar divergências no batimento contínuo e fazer o corte em quatro fases sem perder o caminho de volta.'
+date: 2026-12-19
+tags: ['Arquitetura', 'Legado', 'Sistemas Distribuídos']
+series: modernizacao-e-migracoes-em-escala
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma fintech que decide trocar o motor legado de conciliação e saldo de contas por um serviço novo com banco próprio. Nos últimos meses, o time seguiu a cartilha: caracterizou o código antigo com gabaritos de referência, montou um roteador fino na borda no estilo *Strangler Fig* e passou todas as suítes de homologação sem nenhuma falha. Na terça-feira em que vira 10% do tráfego de escrita para o sistema novo, nenhum alarme dispara. Os códigos de resposta continuam positivos e a latência até melhora. Cinco dias depois, no fechamento contábil da semana, o time financeiro encontra centenas de contas com centavos ou lançamentos inteiros divergentes entre a base antiga e a nova. Pior: ao tentar voltar o tráfego para o legado, descobre que as operações gravadas apenas no sistema novo durante aqueles cinco dias precisariam ser reconstruídas à mão.
+
+Nos dois primeiros artigos desta série, vimos como [fotografar o comportamento atual com testes de caracterização](/blog/arqueologia-e-testes-de-caracterizacao/) e como [interceptar a borda com o padrão *Strangler Fig* sem deixar os últimos 10% eternizados](/blog/strangler-fig-na-trincheira-e-os-ultimos-10-por-cento/). Lá, a reversão em segundos no roteador era o seguro. Só que esse seguro vale para a **rota**, não para a **escrita**: virar o roteador de volta não devolve ao legado o que foi gravado só no banco novo. Em sistemas com estado crítico, saldo financeiro ou regras concorrentes, testes sintéticos e roteamento rápido não provam equivalência em produção.
+
+A tese deste artigo: **provar antes de virar a chave exige três redes complementares, cada uma respondendo a uma pergunta diferente.** Espelhamento e leitura em sombra validam comportamento e latência no fluxo quente sem expor o usuário. A captura de mudanças no log de transações (*change data capture*, CDC), ou uma escrita ordenada por versão, mantém o alvo sincronizado sem corrida silenciosa. E o batimento automatizado contínuo confere até os dados históricos frios antes de inverter a fonte da verdade. As três se apoiam umas nas outras: a leitura em sombra só faz sentido se o CDC mantém o banco novo em dia, e o batimento só é confiável se respeita o atraso desse mesmo CDC. Por cima delas, nenhuma virada está pronta se a fase de inversão não mantiver uma sincronia reversa para o legado, que permite voltar em minutos com perda limitada ao que ainda estava em trânsito nessa ponte.
+
+## Leitura dupla assíncrona: comparar no caminho quente sem punir o usuário
+
+A forma mais segura de começar a provar um caminho novo em produção é comparar leituras e cálculos puros em paralelo, mantendo o sistema legado como único responsável pelo que volta ao cliente. Esse modelo recebe o nome de **leitura em sombra** (*shadow read*), uma variação prática do [*Dark Launching*](https://martinfowler.com/bliki/DarkLaunching.html) (lançamento às escuras: Martin Fowler descreve como chamar o comportamento novo em produção, para usuários reais, sem que ele apareça na interface).
+
+Foi numa reescrita de vários anos do código de permissões que o GitHub criou a biblioteca *Scientist*, contada num [post de 2016, atualizado em 2020](https://blog.github.com/developer-skills/application-development/scientist/). A ferramenta tem uma década, mas três de seus princípios, mais um cuidado que ela não resolve, continuam sendo a régua mínima para qualquer comparação controlada dentro da aplicação:
+
+1. **O controle decide; o candidato só observa.** Cada consulta elegível executa o caminho antigo (controle) e o caminho novo (candidato), mas a resposta entregue ao usuário, ou a exceção lançada em caso de erro de negócio, vem **exclusivamente do controle**. Se o candidato falhar, estourar o tempo limite ou devolver um resultado diferente, o cliente não sente nada.
+2. **Ordem de execução embaralhada.** Rodar sempre o controle antes do candidato mascara defeitos de cache quente, disputa por conexão ou memória compartilhada alterada. Ao sortear quem roda primeiro em cada requisição, o experimento mostra se o caminho novo está mais lento só porque ainda não aqueceu o cache, ou se está estragando um estado que o controle lê logo depois.
+3. **Orçamento isolado de tempo e concorrência** (este é acréscimo meu; o *Scientist* roda os dois caminhos na mesma chamada). O erro clássico da leitura dupla dentro do processo é executá-la de forma síncrona, na mesma espera da resposta ao cliente. Se o serviço novo travar por três segundos, a experiência do usuário degrada junto. A chamada ao candidato precisa rodar de forma assíncrona, ou com tempo limite estrito e um disjuntor próprio (*circuit breaker*, que para de chamar o serviço lento por um tempo), descartando a comparação sempre que a latência ou a fila ameaçar a operação principal.
+4. **Nada de efeito colateral.** O próprio post do GitHub avisa que o *Scientist* não serve para código com efeitos colaterais: um candidato que grava no mesmo banco do controle é perigoso e incorreto, e por isso eles o usam só em leituras. Eu estendo a regra, por conta própria, a cobrança, e-mail, webhook e invalidação de cache compartilhado.
+
+O ponto cego da leitura dupla dentro da aplicação é claro: você precisa alterar o código chamador (ou a abstração interna) para disparar os dois caminhos, e ela só testa a fatia que passa por aquele ponto. Quando o objetivo é submeter um serviço inteiro (roteamento HTTP, serialização, conjunto de conexões, comportamento sob carga real) ao tráfego vivo antes de mudar a aplicação cliente, a comparação sobe um degrau, para a camada de rede.
+
+## Espelhamento de tráfego na borda e o perigo da cobrança duplicada
+
+O **espelhamento de tráfego** (*traffic mirroring*) move a duplicação para o proxy de entrada. Em arquiteturas sobre Kubernetes com malha de serviço (*service mesh*, a camada de proxies que cuida do tráfego entre serviços) baseada no Envoy, um proxy de rede de código aberto muito usado na borda, esse recurso faz parte do ferramental padrão: no Envoy, pela [política de espelhamento da rota](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto#envoy-v3-api-msg-config-route-v3-routeaction-requestmirrorpolicy) (*RequestMirrorPolicy*); na Kubernetes Gateway API, pelo [filtro de espelhamento de requisições](https://gateway-api.sigs.k8s.io/guides/http-request-mirroring/), que a especificação marca como suporte estendido (nem toda implementação oferece).
+
+A mecânica na borda segue o modelo de **disparo sem espera** (*fire-and-forget*):
+
+- O proxy encaminha a requisição original ao serviço legado, aguarda a resposta e a devolve normalmente ao cliente.
+- Em paralelo, uma cópia da requisição vai para o serviço novo, com amostragem configurável no Envoy (por exemplo, 5% ou 25% do volume, subindo até 100% conforme a capacidade do destino; sem a fração configurada, tudo é espelhado).
+- O cliente nunca vê o que o espelho respondeu: a especificação da Gateway API manda o gateway ignorar essa resposta. O Envoy, por padrão, acrescenta o sufixo `-shadow` ao cabeçalho de host da cópia, para que o serviço novo saiba na entrada que aquela chamada é um ensaio.
+- **O proxy não compara as respostas.** Para validar comportamento, o serviço novo precisa registrar o que respondeu, com o identificador da requisição, e um comparador (um script, um job ou uma ferramenta de comparação de tráfego) junta isso com o que o legado respondeu. Sem esse passo, o espelho mede carga e taxa de erro, não equivalência. E cuide de dados pessoais nesses registros: eles guardam corpo de requisição real, com o mesmo peso de privacidade da produção.
+
+O espelho parece grátis, mas tem duas contas escondidas:
+
+1. **Memória no proxy.** Para mandar a cópia a um destino que pode estar mais lento, o proxy retém o corpo da requisição em memória (o Envoy tem um limite de buffer do corpo da requisição por rota, hoje o campo `request_body_buffer_limit`; o campo antigo que ele substituiu era descrito como valendo para retentativas e espelhamento, então confira como o limite se aplica ao espelho na sua versão). Espelhar rotas com corpos grandes (anexos, relatórios, lotes extensos) sem dimensionar esse limite pode saturar a memória do próprio roteador de entrada e derrubar o tráfego primário.
+2. **A cobrança dupla fantasma.** O proxy duplica bytes HTTP na entrada, mas não enxerga o que o serviço novo faz depois. Se você liga espelhamento numa rota de criação de pedido, aprovação de pagamento, emissão de nota fiscal ou envio de webhook, o serviço candidato processa a requisição viva e aciona o provedor de pagamento, o serviço de e-mail ou o mesmo banco antigo pela segunda vez.
+
+Por isso, **nunca ligue espelhamento na borda para rotas que alteram estado externo sem isolar a saída**. Existem duas formas seguras de usar espelhamento em rotas de escrita: espelhar contra um ambiente sombra ligado a adaptadores simulados (que gravam em log ou banco isolado toda cobrança, mensagem ou webhook, sem credenciais de produção), ou restringir o espelhamento às rotas de leitura e deixar a sincronização de escritas para um mecanismo de dados desenhado para preservar ordem. É dele que trata a próxima seção.
+
+## A armadilha da escrita dupla síncrona: por que CDC ou versão monotônica vencem
+
+Quando o serviço novo precisa acumular estado próprio antes da virada, o reflexo da maioria dos times é colocar uma **escrita dupla** (*dual write*) dentro da aplicação: gravar no banco legado e, logo em seguida, no banco novo. Como já vimos em [Publicar sem perder: dual write, Outbox e CDC](/blog/outbox-e-cdc/) no contexto de mensageria, duas gravações em sistemas distintos não compartilham transação atômica. Na migração entre dois bancos, essa escolha abre quatro falhas silenciosas:
+
+1. **Falha parcial.** A gravação no legado confirma; a gravação no novo falha por queda de rede, bloqueio ou erro de esquema. O cliente recebe sucesso (o legado confirmou), mas o banco novo perdeu o registro, e nenhuma exceção chega a ninguém.
+2. **Corrida por intercalação (ordem invertida).** Duas atualizações legítimas para a mesma conta chegam quase juntas: A muda o limite para um valor, B, milissegundos depois, para outro. No legado, A confirma antes de B. Mas uma pausa de rede ou de coletor de lixo atrasa o envio de A ao banco novo, e B chega antes. Resultado: o legado termina com B (correto), o novo termina com A (obsoleto), sem erro em nenhum log.
+3. **Atropelamento pela carga retroativa (*backfill*).** A escrita dupla cuida só dos registros tocados daqui para frente; os anos de histórico precisam ser copiados por um processo em segundo plano. Se esse processo lê uma foto antiga de um registro, uma requisição viva atualiza o registro nos dois bancos e o processo lento grava a foto antiga por cima no banco novo, o histórico acabou de apagar uma alteração viva do cliente.
+4. **Acoplamento de disponibilidade e latência.** Se as duas gravações rodam de forma síncrona na requisição, qualquer lentidão do banco novo derruba a taxa de sucesso e estica a latência de cauda do legado que estava estável.
+
+Há duas saídas, e uma terceira para quando nenhuma das duas cabe:
+
+- **Captura de mudanças pelo log de transações (CDC).** Em vez de coordenar dois bancos, a aplicação continua gravando **apenas no legado**. Um leitor de log, como o Debezium lendo o log do PostgreSQL ou do MySQL, extrai as alterações confirmadas na ordem em que o banco as efetivou e as entrega ao banco novo, que aplica cada uma de forma idempotente (tema de [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/)). Quando o modelo novo é muito diferente do antigo, a variante é a tabela de saída (*outbox*): a aplicação grava, na mesma transação local, um evento já traduzido, e o CDC publica esse evento em vez da linha crua.
+- **Carga retroativa com marcas d'água (*watermarks*).** Para unir histórico e fluxo vivo sem corrida nem bloqueio de tabela, o padrão atual são os **snapshots incrementais com marcas d'água**, descritos pela Netflix no [DBLog](https://arxiv.org/abs/2010.12597) (2020) e presentes no Debezium, que dispara esses snapshots por [sinal](https://debezium.io/documentation/reference/stable/configuration/signalling.html). O mecanismo lê a tabela em pequenas fatias por chave primária, registrando uma marca no log antes de ler a fatia e outra logo depois. Se algum evento vivo alterar uma chave daquela fatia entre as duas marcas, a cópia histórica dessa chave é descartada e vale o evento vivo. O fluxo mais novo nunca é atropelado pela cópia velha.
+- **Quando a escrita dupla na aplicação é inevitável** (o banco de origem não expõe log de replicação, ou a entrada depende de lógica complexa antes de persistir): o alvo **nunca aceita uma gravação cega**. Toda escrita no banco novo, inclusive da carga retroativa, carrega uma **versão monotônica** (um número que só cresce) vinda da fonte da verdade, e o banco novo só aceita a gravação se a versão for maior que a já armazenada. A carga retroativa, por sua vez, precisa de um limitador de taxa ligado à saúde do banco primário, como o controle por aumento aditivo e redução multiplicativa (o mesmo princípio do controle de congestionamento do TCP) que a Uber descreve no relato citado adiante, para não virar um ataque interno contra a própria produção.
+
+## Batimento automatizado contínuo: janela de carência e triagem de divergências
+
+Escrita ordenada, CDC e leitura em sombra em produção ainda deixam uma pergunta aberta: **como você sabe que os milhões de registros que ninguém acessou nesta semana também estão idênticos?**
+
+Leitura em sombra e espelhamento validam apenas o **tráfego quente**, a fração de usuários ou contratos consultados durante a janela do experimento. Contas antigas, saldos parados e contratos anuais dormem no banco por meses até o dia do vencimento. No [relato da Uber de 2024](https://www.uber.com/en-US/blog/migrating-from-dynamodb-to-ledgerstore/) sobre a migração de mais de um trilhão de entradas contábeis do DynamoDB para o *LedgerStore*, a validação em sombra com tráfego de produção duplicado foi combinada com **reconciliação offline em lote** (o maior conjunto tinha cerca de 70 TB compactados, e um único job comparou 760 bilhões de registros no Apache Spark, um motor de processamento distribuído de dados). A meta era que a carga retroativa ficasse ao menos 99,99% completa e correta, medida pela validação em sombra; o lote offline cobria o que o tráfego quase não toca. A razão é a mesma deste artigo: exatidão contábil não admite confiar só no que foi acessado recentemente. Num marco mais antigo, de 2020, o [Slack](https://slack.engineering/scaling-datastores-at-slack-with-vitess/) construiu, para migrar tabelas para o Vitess (que em 2020 já servia 2,3 milhões de consultas por segundo no pico), um sistema de carga retroativa com escrita dupla pela aplicação e outro de comparação por leitura dupla.
+
+Você não precisa da escala da Uber para precisar de um **motor de batimento contínuo**. Precisa do mesmo desenho lógico, em escala proporcional ao seu banco:
+
+1. **Cobertura quente e fria.** Um fluxo compara amostras de leituras e escritas recentes; outro varre em fatias lentas (por intervalo de chave primária ou partição de data, com freio automático se a latência do banco subir) todo o estoque histórico, até completar ciclos inteiros da base.
+2. **Janela de carência (*grace window*) e rechecagem.** Quando o destino é atualizado de forma assíncrona (CDC, fila), existe um atraso natural de milissegundos a alguns segundos. Comparar as duas bases no mesmo instante sem respeitar esse atraso transforma todo registro recém-alterado em falso alarme. O batimento saudável ignora registros modificados dentro da janela de propagação esperada e, diante de uma diferença fora dela, agenda uma **segunda leitura** momentos depois antes de abrir alerta.
+3. **Classificação em três baldes.** Um batimento que despeja "14.320 linhas diferentes" num painel único paralisa o time e ensina todo mundo a ignorar o alerta. Toda divergência persistente sai classificada:
+
+| Tipo de divergência | Exemplo na migração | Ação automatizada recomendada |
+|---|---|---|
+| **Transiente (em trânsito)** | O registro acabou de ser alterado no legado e o evento de CDC ainda está na fila, dentro do atraso normal. | Esperar a janela de carência e revalidar; não contar como erro. |
+| **Esperada (ruído de contrato)** | Precisão decimal além do contrato, ordem diferente numa lista sem ordem garantida, campo novo ainda ausente, ou dado antigo corrompido que o sistema novo higienizou por decisão explícita. | Normalizar na camada de comparação com regra documentada (acordada com Produto quando muda o que o usuário vê) para o painel ficar em zero ruído. |
+| **Regressão real** | Saldo divergente, status oposto, imposto diferente acima da tolerância, registro ausente depois da janela. | Alerta acionável com chave e campo divergente. Enquanto o legado for a verdade, regravar a partir dele, **só depois de investigar a causa** para não mascarar bug no cálculo novo. |
+
+Um cuidado decisivo sobre essa autocorreção: regravar do banco antigo para o novo limpa o estoque depois de um incidente pontual, mas **não substitui corrigir o código candidato**. Se você repara o sintoma toda madrugada sem zerar a taxa de divergências novas nascidas a cada dia, vai virar a chave com o motor novo ainda produzindo dados errados.
+
+## O corte em quatro fases e o botão de volta para os dados
+
+Com as três redes em pé, a virada deixa de ser um salto de fé e vira uma sequência em **quatro fases**. Elas são uma adaptação minha do relato clássico da Stripe, [*Online migrations at scale*](https://stripe.com/blog/online-migrations) (2017, centenas de milhões de objetos de assinatura migrados sem parada). A Stripe separa escrita dupla, troca das leituras, troca das escritas (passa a escrever primeiro no novo e arquivar no antigo) e remoção do dado antigo; fazia a escrita dupla no próprio código da aplicação, com o *Scientist* comparando leituras. Aqui troco a escrita dupla por CDC, pelos motivos da seção anterior, e acrescento o batimento do estoque frio e a ponte reversa.
+
+<StepDiagram
+  caption="O corte em quatro fases (cada caixa é serviço e banco juntos): cada transição só avança com o batimento zerado, e a Fase 3 mantém a ponte reversa para preservar o caminho de volta."
+  steps={[
+    {
+      title: 'Fase 1: sincronia para o novo e carga retroativa freada',
+      text: 'O legado segue como única fonte da verdade em leitura e escrita. Alterações vivas fluem para o banco novo por CDC com marcas d’água (ou escrita ordenada por versão); a carga retroativa copia o histórico com limitador de taxa.',
+    },
+    {
+      title: 'Fase 2: leitura em sombra e batimento até zerar regressões',
+      text: 'O usuário continua recebendo só a resposta do legado. A leitura dupla assíncrona valida latência e contrato no tráfego quente enquanto o batimento varre dados quentes e frios, respeitando a janela de carência, até zerar regressões reais.',
+    },
+    {
+      title: 'Fase 3: virada da leitura e inversão da escrita com ponte reversa',
+      text: 'As leituras sobem por rampa no novo até 100%, e o novo assume a escrita primária. Durante a janela de estabilização, ele continua replicando as gravações de volta para o legado: o retorno leva minutos, com perda limitada ao que ainda estava na fila da ponte.',
+    },
+    {
+      title: 'Fase 4: bloqueio de acessos residuais e desligamento',
+      text: 'Só a ponte reversa ainda escreve no legado; qualquer outro acesso de escrita é bloqueado para expor consumidores ou rotinas esquecidas. Depois de um ciclo completo sem divergência nem erro, a ponte é esvaziada e desligada, o legado fica somente leitura por um tempo, o código de transição sai e o banco antigo é desligado.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 280"
+    role="img"
+    aria-label="Diagrama em quatro fases: na Fase 1 o legado é a fonte da verdade e envia dados por CDC com marcas d'água ao novo, enquanto a carga retroativa freada copia o histórico; na Fase 2 o novo recebe leitura em sombra e um motor de batimento compara dados quentes e frios entre os dois; na Fase 3 o novo vira fonte da verdade e mantém escrita reversa para o legado, permitindo voltar em minutos com perda limitada ao atraso da ponte; na Fase 4 só o novo opera, a ponte é esvaziada e desligada e o legado fica bloqueado até ser desligado"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-dv"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="102" width="128" height="72" rx="6" />
+    <text class="dg-text" x="80" y="132" text-anchor="middle">Aplicação /</text>
+    <text class="dg-text" x="80" y="152" text-anchor="middle">Borda</text>
+
+    <g data-to="1">
+      <path class="dg-line dg-line--thick" d="M144 122 L226 68" marker-end="url(#dg-arrow-dv)" />
+      <text class="dg-text dg-text--soft" x="150" y="76" text-anchor="middle">100% vivo</text>
+
+      <rect class="dg-box dg-box--solid" x="230" y="28" width="176" height="74" rx="6" />
+      <text class="dg-text dg-text--on" x="318" y="56" text-anchor="middle">Legado</text>
+      <text class="dg-text dg-text--on" x="318" y="78" text-anchor="middle">fonte da verdade</text>
+
+      <path class="dg-line dg-line--dashed" d="M318 102 L318 170" marker-end="url(#dg-arrow-dv)" />
+      <text class="dg-text dg-text--mono" x="330" y="134" text-anchor="start">CDC +</text>
+      <text class="dg-text dg-text--mono" x="330" y="150" text-anchor="start">marcas d'água</text>
+
+      <rect class="dg-box" x="230" y="174" width="176" height="74" rx="6" />
+      <text class="dg-text" x="318" y="202" text-anchor="middle">Novo</text>
+      <text class="dg-text dg-text--soft" x="318" y="224" text-anchor="middle">cópia em formação</text>
+
+      <path class="dg-line" d="M472 211 L410 211" marker-end="url(#dg-arrow-dv)" />
+      <rect class="dg-box dg-box--ghost" x="476" y="156" width="188" height="96" rx="6" />
+      <text class="dg-text" x="570" y="184" text-anchor="middle">Carga retroativa</text>
+      <text class="dg-text dg-text--soft" x="570" y="206" text-anchor="middle">lotes por chave</text>
+      <text class="dg-text dg-text--mono" x="570" y="228" text-anchor="middle">freio adaptativo</text>
+    </g>
+
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--thick" d="M144 122 L226 68" marker-end="url(#dg-arrow-dv)" />
+      <path class="dg-line dg-line--dashed" d="M144 154 L226 208" marker-end="url(#dg-arrow-dv)" />
+      <text class="dg-text dg-text--soft" x="150" y="214" text-anchor="middle">sombra</text>
+
+      <rect class="dg-box dg-box--solid" x="230" y="28" width="176" height="74" rx="6" />
+      <text class="dg-text dg-text--on" x="318" y="56" text-anchor="middle">Legado</text>
+      <text class="dg-text dg-text--on" x="318" y="78" text-anchor="middle">responde ao cliente</text>
+
+      <path class="dg-line dg-line--dashed" d="M318 102 L318 170" marker-end="url(#dg-arrow-dv)" />
+      <text class="dg-text dg-text--mono" x="330" y="142" text-anchor="start">CDC</text>
+
+      <rect class="dg-box" x="230" y="174" width="176" height="74" rx="6" />
+      <text class="dg-text" x="318" y="202" text-anchor="middle">Novo</text>
+      <text class="dg-text dg-text--soft" x="318" y="224" text-anchor="middle">sem efeito externo</text>
+
+      <path class="dg-line dg-line--dashed" d="M406 65 L472 112" marker-end="url(#dg-arrow-dv)" />
+      <path class="dg-line dg-line--dashed" d="M406 211 L472 164" marker-end="url(#dg-arrow-dv)" />
+
+      <rect class="dg-box" x="476" y="74" width="188" height="128" rx="6" />
+      <text class="dg-text" x="570" y="104" text-anchor="middle">Batimento contínuo</text>
+      <text class="dg-text dg-text--soft" x="570" y="128" text-anchor="middle">quente + estoque frio</text>
+      <text class="dg-text dg-text--soft" x="570" y="150" text-anchor="middle">janela de carência</text>
+      <text class="dg-text dg-text--mono" x="570" y="174" text-anchor="middle">ruído vs regressão</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--thick" d="M144 154 L226 208" marker-end="url(#dg-arrow-dv)" />
+      <text class="dg-text dg-text--soft" x="150" y="214" text-anchor="middle">rampa 100%</text>
+
+      <rect class="dg-box" x="230" y="28" width="176" height="74" rx="6" />
+      <text class="dg-text" x="318" y="56" text-anchor="middle">Legado</text>
+      <text class="dg-text dg-text--soft" x="318" y="78" text-anchor="middle">reserva sincronizada</text>
+
+      <path class="dg-line dg-line--thick" d="M318 174 L318 106" marker-end="url(#dg-arrow-dv)" />
+      <text class="dg-text dg-text--mono" x="330" y="138" text-anchor="start">escrita reversa</text>
+      <text class="dg-text dg-text--soft" x="330" y="154" text-anchor="start">durante a janela</text>
+
+      <rect class="dg-box dg-box--solid" x="230" y="174" width="176" height="74" rx="6" />
+      <text class="dg-text dg-text--on" x="318" y="202" text-anchor="middle">Novo</text>
+      <text class="dg-text dg-text--on" x="318" y="224" text-anchor="middle">nova fonte da verdade</text>
+
+      <rect class="dg-box dg-box--ghost" x="476" y="74" width="188" height="128" rx="6" />
+      <text class="dg-text" x="570" y="104" text-anchor="middle">Retorno em minutos</text>
+      <text class="dg-text dg-text--soft" x="570" y="128" text-anchor="middle">perda limitada</text>
+      <text class="dg-text dg-text--soft" x="570" y="150" text-anchor="middle">ao atraso da ponte</text>
+      <text class="dg-text dg-text--mono" x="570" y="174" text-anchor="middle">bloqueia leitor antigo</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M144 154 L226 208" marker-end="url(#dg-arrow-dv)" />
+
+      <rect class="dg-box dg-box--ghost" x="230" y="28" width="176" height="74" rx="6" />
+      <text class="dg-text dg-text--soft" x="318" y="56" text-anchor="middle">Legado bloqueado</text>
+      <text class="dg-text dg-text--mono" x="318" y="78" text-anchor="middle">bloqueado / depois off</text>
+
+      <rect class="dg-box dg-box--solid" x="230" y="174" width="176" height="74" rx="6" />
+      <text class="dg-text dg-text--on" x="318" y="202" text-anchor="middle">Novo (100%)</text>
+      <text class="dg-text dg-text--on" x="318" y="224" text-anchor="middle">operação única viva</text>
+
+      <rect class="dg-box dg-box--ghost" x="476" y="92" width="188" height="92" rx="6" />
+      <text class="dg-text" x="570" y="122" text-anchor="middle">Transição removida</text>
+      <text class="dg-text dg-text--soft" x="570" y="146" text-anchor="middle">sem escrita dupla</text>
+      <text class="dg-text dg-text--mono" x="570" y="168" text-anchor="middle">ponte desligada</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Vale parar na **Fase 3**, porque é nela que um plano rigoroso nas Fases 1 e 2 costuma deixar de cobrir a crise. Muitos times executam com capricho as Fases 1 e 2: replicam para o novo, comparam em sombra, zeram o batimento e então "viram a chave" das escritas, desligando a atualização do banco antigo no mesmo minuto para simplificar o código.
+
+Ao fazer isso, você cria um **ponto de não retorno**: se três horas depois surgir uma anomalia de concorrência, um índice ausente sob pico ou uma regra fiscal quebrada no serviço novo, não dá mais para voltar ao legado sem perder as operações gravadas naquelas três horas. A disciplina que mantém o caminho de volta é **inverter o sentido da replicação antes de assumir o corte como definitivo**: o novo passa a confirmar as gravações, mas continua alimentando o legado por CDC reverso ou escrita assíncrona ordenada durante uma janela fechada (alguns dias, ou um ciclo semanal de faturamento), com alertas ou erros para caçar qualquer leitor perdido que ainda consulte as tabelas antigas diretamente.
+
+A ponte reversa traz três armadilhas próprias. A primeira é o **eco**: uma gravação que o novo manda de volta ao legado é capturada de novo pelo CDC do legado e volta ao novo, em laço infinito, a menos que cada evento carregue a origem e cada leitor ignore o que ele mesmo produziu. A segunda é o **conflito de escritores**: se ainda existir alguém escrevendo no legado, os dois lados alteram a mesma linha, e é preciso uma regra de quem ganha (por exemplo, versão maior vence) definida antes da virada, não durante o incidente. A terceira é o que **só existe no modelo novo**: um campo ou uma funcionalidade sem lugar no esquema antigo não volta. Congele lançamentos que dependam disso durante a janela e confira quem gera os identificadores, para que os criados no novo não colidam com os do legado se você precisar voltar.
+
+Se tudo correr bem, entra a Fase 4. Se algo quebrar na Fase 3, você reverte a chave de leitura e escrita para o legado, que continuou vivo e atualizado com o atraso da ponte reversa. Meça esse atraso como métrica de primeira classe: ele é, literalmente, o tamanho da sua perda possível no pior momento. A Uber, no relato citado acima, seguiu uma versão dessa prudência: no início, a leitura recorria ao DynamoDB quando um registro não era encontrado no banco novo, e o DynamoDB continuou recebendo escrita por mais um mês depois da virada; só então vieram a parada das escritas, o backup final e a remoção da tabela. É, na prática, uma ponte para o banco antigo mantida por um ciclo inteiro.
+
+## Quando usar e quando evitar
+
+**Invista em leitura em sombra, CDC e batimento contínuo quando:**
+- O custo de uma divergência silenciosa (saldo errado, permissão vazada, cobrança duplicada, pedido perdido) é alto o bastante para exigir prova objetiva antes da virada.
+- O sistema não aceita uma janela de parada longa para exportar e importar o banco de uma vez.
+- Há dados históricos e regras acumuladas de anos, e os testes de homologação não cobrem a sujeira real acumulada na produção.
+
+**Evite (ou simplifique muito) quando:**
+- **Uma janela curta de manutenção resolve.** Se o sistema aceita trinta minutos de parada de madrugada num domingo, fazer um retrato limpo do banco, migrar, conferir contagens e virar o roteador custa uma fração do esforço de construir ponte reversa e motor de batimento, e elimina uma categoria inteira de defeitos distribuídos.
+- **Os dados são efêmeros ou reconstruíveis em minutos.** Caches, sessões curtas e índices de busca derivados da fonte primária não precisam de escrita dupla nem batimento; basta aquecer o novo índice e trocar a chave de leitura.
+- **Você ainda não desacoplou quem escreve direto nas tabelas antigas.** Se outros serviços ainda alteram as mesmas linhas no legado sem passar pelo serviço novo (tema do próximo artigo desta série), a inversão da Fase 3 vira conflito de escritores no mesmo dia.
+
+## Como falha em produção
+
+### 1. O espelho que cobra o cliente duas vezes
+
+Imagine um time que ativa o filtro de espelhamento no gateway para testar o novo serviço de pedidos com tráfego real. O serviço novo ainda usa a mesma credencial do provedor de pagamento ou a mesma fila de emissão de notas, porque "só queria ver os logs". Em poucos minutos, clientes reais recebem cobranças duplicadas ou notas fiscais repetidas. **Regra prática:** tráfego espelhado para sistemas com saída externa exige ambiente isolado com adaptadores simulados ou restrição a caminhos de leitura pura.
+
+### 2. Divergência silenciosa por corrida de intercalação
+
+Imagine dois pedidos de alteração no mesmo contrato com poucos milissegundos de diferença. Na escrita dupla síncrona dentro da aplicação, os dois gravam na ordem correta no banco antigo, mas o primeiro atrasa a caminho do banco novo e sobrescreve o segundo. O batimento não existe, ou olha só a contagem total de linhas, que bate perfeitamente. Semanas depois da virada, clientes reaparecem com planos cancelados ou limites desatualizados.
+
+### 3. Carga retroativa que derruba o banco primário ou apaga dados vivos
+
+Sem limitador de taxa nem leitura em réplica, o job de carga retroativa dispara dezenas de leituras pesadas no banco primário, esgota as conexões ou satura o disco e derruba clientes reais em horário comercial. Na variante oposta, o job lê de uma réplica atrasada e grava no banco novo sem versão monotônica, sobrescrevendo alterações legítimas feitas minutos antes pelo fluxo vivo.
+
+### 4. A ponte reversa que ecoa ou chega tarde
+
+O time liga a ponte reversa na Fase 3, mas os eventos não carregam a origem: cada gravação volta do legado para o novo, que grava de novo e devolve outra vez. A fila cresce, o atraso da ponte sobe de segundos para horas e ninguém olha, porque o painel acompanha só o serviço novo. No dia em que precisam voltar, o legado está horas atrás, e a "reversão rápida" vira reconciliação manual.
+
+### 5. Virar a Fase 3 sem ponte reversa e perder o botão de volta
+
+Ao desligar o fluxo para o banco antigo no instante em que o novo vira fonte da verdade, o primeiro incidente pós-virada obriga a escolher entre dois desastres: perder horas de dados de clientes ao voltar para o legado, ou improvisar correções no sistema novo com a produção sangrando. Sem ponte reversa na Fase 3, você não tem plano de volta, tem esperança.
+
+## Do tamanho do seu problema
+
+Nem toda migração justifica reconciliação em lote com Spark ou dois bancos replicando em sentidos opostos por semanas. O arsenal de prova precisa ser proporcional ao custo do erro:
+
+| Cenário | Sombra e sincronia na medida | Batimento e reversão | Quando este degrau não basta |
+|---|---|---|---|
+| **Troca de algoritmo ou consulta num único banco** (sem mudar dono nem banco físico) | Leitura dupla assíncrona dentro do processo (no estilo do *Scientist*, com ordem embaralhada e tempo limite curto); a escrita continua única. | Log estruturado de divergências com amostragem e troca reversível por chave de configuração, sem novo deploy. | O módulo novo exige modelo de dados incompatível na mesma tabela, ou vai para outro banco físico. |
+| **Extração de serviço ou troca de banco em operação média** (dezenas de milhares a alguns milhões de registros) | Espelhamento de leitura na borda (Envoy ou Gateway API) com saída externa bloqueada; sincronia por CDC (Debezium com snapshots incrementais, ou um serviço gerenciado) ou escrita dupla com versão monotônica. | Script agendado em fatias com janela de carência, contagem e resumo dos campos críticos, e ponte reversa por alguns dias na Fase 3. | O volume passa das centenas de milhões de linhas, ou o erro tem impacto regulatório ou contábil direto. |
+| **Plataforma crítica de alta vazão ou dados financeiros** (Stripe, Slack com Vitess, Uber *LedgerStore*) | CDC ou fila idempotente, carga retroativa com controle adaptativo de taxa e leitura dupla sob pico real. | Reconciliação em lote do estoque inteiro, classificação automática de ruído e regressão, ponte reversa com atraso monitorado e travas contra leitores residuais antes da Fase 4. | Não desligue o legado antes de atravessar um ciclo de fechamento completo (mensal ou fiscal) sem divergência real. |
+
+O custo de cada degrau, em ordem de grandeza:
+
+- **Primeiro degrau:** dias de trabalho de uma pessoa, sem infraestrutura nova. O custo é o código do experimento e o tempo de olhar o log de divergências.
+- **Segundo degrau:** semanas de engenharia, mais o que roda em paralelo. A sincronia, por incrível que pareça, é a parte barata: o Debezium é software livre (você paga a máquina e a operação do Kafka Connect que o hospeda), e um serviço gerenciado de replicação como o AWS DMS custa, numa instância pequena, cerca de US$ 0,075 por hora (`dms.t3.medium`, uns US$ 55 por mês) e, numa média com mais memória, US$ 0,176 por hora (`dms.r5.large`, uns US$ 130 por mês), em uma zona só, região us-east-1, pela [tabela de preços da AWS](https://aws.amazon.com/dms/pricing/) publicada em 10 de dezembro de 2026 (alta disponibilidade em duas zonas dobra o valor). O item caro é outro: o ambiente sombra do serviço novo rodando com carga real por semanas, que no período, em ordem de grandeza, dobra a conta daquele serviço, e as horas de quem investiga divergência.
+- **Terceiro degrau:** meses de um time, dois sistemas de armazenamento pagos em paralelo e um cluster de processamento em lote para a reconciliação. A Uber não publica quanto custou a migração no relato; o que ele mostra é o tamanho da prudência: um mês com o banco antigo ainda recebendo escrita depois da virada, antes de pará-lo, tirar o backup final e apagá-lo.
+
+O sinal de troca de degrau não é o volume em si, é o preço de um erro que ninguém viu. Se uma divergência vira ligação de cliente, você está no segundo degrau; se vira multa, auditoria ou balanço refeito, no terceiro.
+
+## Como decidir (visão staff)
+
+Antes de assinar o plano de virada de uma migração crítica, exija respostas concretas para estas cinco perguntas:
+
+1. **Onde qualquer efeito colateral externo está fisicamente bloqueado durante a sombra?** Se o espelho ou o caminho candidato ainda consegue cobrar cartão, disparar webhook ou mandar e-mail com credenciais reais, o experimento não vai para produção.
+2. **Qual mecanismo impede que duas atualizações concorrentes ou a carga retroativa deixem um dado velho no banco novo?** Sem captura ordenada de log (CDC com marcas d'água) ou versão monotônica rejeitando chegadas atrasadas, a escrita dupla vai gerar divergência silenciosa.
+3. **Como provamos equivalência nos registros frios, os que não recebem tráfego ao vivo esta semana (em muita base, a maioria)?** Leitura em sombra só vê quem usa o sistema hoje; sem batimento em lote com janela de carência, o erro dorme até o fechamento do mês.
+4. **O que garante que conseguimos voltar em poucos minutos na Fase 3, e quanto perdemos se voltarmos no pior momento?** A resposta precisa trazer a ponte reversa, a proteção contra eco, a regra de conflito e o atraso medido da ponte. Se o plano desliga a sincronia com o legado no instante da virada, não existe volta segura.
+5. **Qual métrica objetiva e qual data fechada encerram a arquitetura de transição na Fase 4?** Escrita dupla, espelho e ponte reversa são andaimes caros: entram com critério numérico de avanço e data marcada para serem demolidos junto com o banco antigo.
+
+Na minha leitura, a pergunta 4 é a que mais separa um plano de migração de uma aposta. As três primeiras provam que o novo está certo; a quarta admite que você pode estar errado mesmo assim, e paga antes pelo caminho de volta.
+
+## Para aprofundar
+
+- Uber Engineering, [Migrating a Trillion Entries of Uber's Ledger Data from DynamoDB to LedgerStore](https://www.uber.com/en-US/blog/migrating-from-dynamodb-to-ledgerstore/) (2024): validação em sombra com tráfego duplicado, carga retroativa com controle de taxa por aumento aditivo e redução multiplicativa, reconciliação offline em Spark e a retirada gradual do banco antigo.
+- Envoy, [RequestMirrorPolicy](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto#envoy-v3-api-msg-config-route-v3-routeaction-requestmirrorpolicy): documentação viva do espelhamento por rota, com fração de amostragem, sufixo de host e limite de buffer.
+- Kubernetes Gateway API, [HTTP Request Mirroring](https://gateway-api.sigs.k8s.io/guides/http-request-mirroring/): guia oficial do filtro de espelhamento em rotas HTTP, incluindo a regra de ignorar a resposta do espelho.
+- Debezium, [Signalling](https://debezium.io/documentation/reference/stable/configuration/signalling.html) e [Outbox Event Router](https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html): como disparar snapshots incrementais com marcas d'água e publicar eventos de uma tabela de saída a partir do log do banco.
+- AWS, [preços do Database Migration Service](https://aws.amazon.com/dms/pricing/): referência para o custo de um serviço gerenciado de replicação contínua.
+- Ian Cartwright, Rob Horn e James Lewis, [Patterns of Legacy Displacement](https://martinfowler.com/articles/patterns-legacy-displacement/) (martinfowler.com, atualizado em 2024), e Martin Fowler, [Dark Launching](https://martinfowler.com/bliki/DarkLaunching.html): execução paralela e lançamento às escuras dentro de uma arquitetura de transição com saída planejada.
+- Andreas Andreakis e Ioannis Papapanagiotou, [DBLog: A Watermark Based Change-Data-Capture Framework](https://arxiv.org/abs/2010.12597) (Netflix, 2020): a base das marcas d'água que intercalam leitura histórica e log vivo sem bloquear escritas.
+- Marcos históricos: Jacqueline Xu, [Online migrations at scale](https://stripe.com/blog/online-migrations) (Stripe, 2017: escrita dupla, troca de leituras, troca de escritas e remoção, com escrita dupla na aplicação); Slack Engineering, [Scaling Datastores at Slack with Vitess](https://slack.engineering/scaling-datastores-at-slack-with-vitess/) (2020: escrita dupla com carga retroativa e comparação por leitura dupla); e Jesse Toth, [Scientist: Measure Twice, Cut Once](https://blog.github.com/developer-skills/application-development/scientist/) (GitHub, 2016, atualizado em 2020: comparação controlada em leitura dentro da aplicação).

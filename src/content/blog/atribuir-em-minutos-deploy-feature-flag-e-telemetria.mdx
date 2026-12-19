@@ -1,0 +1,390 @@
+---
+title: 'Atribuir em minutos: amarrar deploy, feature flag e telemetria'
+description: 'Reverter leva segundos; o caro é descobrir qual mudança quebrou quando deploys, feature flags e filas convivem. Como carimbar versão e flags em cada evento, comparar a coorte saudável com a degradada e governar kill switches.'
+date: 2026-12-19
+tags: ['Observabilidade', 'Entrega Contínua', 'Arquitetura']
+series: observabilidade-plataforma-e-operacao
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma quinta-feira, 14h25. A taxa de erro `500` na finalização de compra sai de 0,1% para 4,3% em quatro minutos. Você abre o painel e vê um marcador de deploy às 14h10, com seis *pull requests* de quatro pessoas diferentes. O time faz o que o reflexo manda: reverte o deploy das 14h10, sobe a versão anterior em três minutos e respira aliviado. Às 14h35 o gráfico continua nos mesmos 4,3%. A mudança causadora não veio no deploy das 14h10. Veio às 14h19, quando alguém no painel de produto subiu de 5% para 15% o público de uma *feature flag* (um interruptor que liga ou desliga um comportamento sem novo deploy) que estava parada no código desde a semana anterior. Nenhum gráfico registrou essa virada.
+
+Este artigo continua de onde parou a [parte 2 da revisão de PR na era da IA](/blog/revisao-de-pr-na-era-da-ia-parte-2/). Lá ficaram as ferramentas da entrega atribuível: lotes pequenos com marcador de deploy, canário (a versão nova servindo só uma fatia pequena do tráfego) comparado com uma linha de base nova, flag por mudança e busca automática da mudança causadora. Tudo isso supõe que a mudança passa pelo pipeline de deploy. Aqui o assunto é o que escapa dele: a flag virada no painel, a configuração gerada por outro sistema, a mensagem que esperou cinco horas numa fila.
+
+Os dois artigos anteriores desta série cuidaram de juntar o contexto de uma requisição num único [evento largo com OpenTelemetry](/blog/opentelemetry-e-eventos-largos/) (um registro por requisição, com dezenas de campos, em vez de dezenas de linhas soltas de log) e de impedir que a [fatura de observabilidade](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/) saia do controle. Telemetria rica e barata ainda deixa o plantão no escuro se não responder, em poucos minutos, uma pergunta só: **qual mudança está presente nas requisições que falham e ausente nas que funcionam?**
+
+O DORA, o programa de pesquisa do Google sobre entrega de software, mede o custo de não saber responder. Uma das suas cinco métricas é o [tempo de recuperação de deploy com falha](https://dora.dev/guides/dora-metrics/): o tempo para se recuperar de um deploy que falhou e pediu intervenção imediata. Outra é a taxa de retrabalho de deploy, a proporção de deploys não planejados, feitos por causa de um incidente em produção. O [relatório de 2025](https://dora.dev/dora-report-2025/), dedicado ao desenvolvimento assistido por IA, descreve a IA como amplificadora: a adoção agora aparece associada a mais vazão de entrega, e a [instabilidade continua subindo junto](https://www.infoq.com/news/2025/09/dora-state-of-ai-in-dev-2025). O DORA não mede a atribuição em si. Na minha leitura, porém, a conta é direta: mais mudanças por hora significam mais candidatas a cada incidente, e cada minuto gasto escolhendo entre elas é minuto de recuperação.
+
+A tese é esta: **reverter é barato e atribuir é o que custa; atribuição rápida não nasce da disciplina de cada pessoa, nasce de carimbo automático de versão e de flags em cada evento, de marcadores que incluem mudanças sem deploy, de comparação entre a população que falha e a que funciona e de um estoque de flags governado.**
+
+## Por que deploy pequeno com marcador não basta
+
+Lotes pequenos e marcadores verticais no gráfico resolvem boa parte do problema, como a parte 2 mostrou: se cada deploy carrega uma mudança e o pipeline desenha uma linha na hora da publicação, o olho aproxima causa e efeito. A premissa quebra em três situações comuns em times com vários serviços.
+
+**Mudança sem deploy.** Um sistema pode mudar de comportamento dezenas de vezes num dia sem um único *build*. Uma flag passa de público interno para 25% dos clientes, uma regra de roteamento por região muda, um arquivo de configuração é regenerado por outro serviço. O código em execução é o mesmo da semana passada, e nenhum marcador de integração contínua aparece no gráfico.
+
+**Deploys e canários sobrepostos.** Durante uma janela de entrega progressiva convivem no mesmo cluster a versão estável, o canário recém-subido e instâncias antigas ainda drenando conexões. Se o gráfico agrega tudo numa linha de latência p99 (o tempo abaixo do qual ficam 99% das requisições), a degradação que atinge 5% do tráfego some na média ou parece um pico aleatório.
+
+**Efeito atrasado por fila ou cache.** O código defeituoso não falha na hora da mudança. Ele grava uma mensagem torta numa fila, aquece um cache com dado errado ou só dispara quando um trabalho agendado roda de madrugada. O marcador ficou horas para trás, e a pista do horário vira armadilha.
+
+Nos três casos, a pergunta "o que mudou no repositório perto desse horário?" leva ao lugar errado. A pergunta útil vai para a telemetria de cada requisição: **qual versão do processo e qual combinação de variantes de flags rodaram dentro deste pedido?**
+
+## Um caso público: a mudança que não era deploy
+
+O [post-mortem da Cloudflare sobre a queda de 18 de novembro de 2025](https://blog.cloudflare.com/18-november-2025-outage/) é o melhor exemplo recente que conheço do primeiro caso, e vale ler inteiro. O resumo, com os horários do próprio relato (UTC):
+
+- **11h05:** entra uma mudança de permissões num cluster de ClickHouse (o banco colunar que alimenta, entre outras coisas, o módulo de gestão de bots). A mudança tornou visíveis os metadados de tabelas de um segundo banco, o `r0`.
+- A consulta que gera o arquivo de *features* (as características que o modelo de bots usa para pontuar cada requisição) não filtrava pelo nome do banco. Passou a devolver colunas duplicadas, e o arquivo dobrou de tamanho.
+- O proxy reserva memória para no máximo 200 *features*; o uso normal era de cerca de 60. O arquivo inflado passou do limite, o erro não tratado derrubou o processo e o proxy passou a responder 5xx. O impacto começou por volta de 11h20 a 11h28.
+- O arquivo era regenerado a cada cinco minutos, e a consulta só produzia o arquivo ruim quando rodava num nó do cluster já atualizado. Durante um tempo, arquivos bons e ruins se alternaram, e a rede se recuperava e voltava a cair.
+- Esse vaivém, somado à página de status fora do ar (hospedada fora da Cloudflare, uma coincidência), levou parte do time a suspeitar de um ataque de negação de serviço de grande escala.
+- **13h37:** o time ganha confiança de que o arquivo de bots é o gatilho. **14h24:** para a geração e a propagação de arquivos novos. **14h30:** um arquivo bom conhecido é distribuído, e o grosso do tráfego volta. **17h06:** todos os serviços dependentes estão restaurados.
+
+O limite que quebrou tem número (200 *features*, com folga de mais de três vezes sobre o uso normal), e mesmo assim quebrou, porque a entrada dobrou por um caminho que ninguém olhava. Entre o início do impacto e a confiança sobre o gatilho passaram pouco mais de duas horas. Na minha leitura, três coisas do caso tocam diretamente o tema deste artigo:
+
+1. **A mudança causadora não era código nem flag:** era uma permissão de banco, que produziu uma configuração gerada, que se espalhou sozinha a cada cinco minutos. Nenhum marcador de deploy do proxy apontaria para ela.
+2. **O sinal oscilante enganou.** Falha intermitente sugere causa externa; aqui era uma mudança interna em implantação gradual. Uma pergunta como "a versão do arquivo de configuração é diferente entre as requisições que falham e as que funcionam?" separa os dois cenários.
+3. **As ações listadas pela própria Cloudflare** incluem tratar arquivos de configuração gerados internamente com o mesmo rigor de entrada de usuário e ampliar os *kill switches* globais por funcionalidade (interruptores de emergência que desligam uma funcionalidade inteira). Os dois temas aparecem adiante.
+
+O post não diz como a configuração gerada era rotulada na telemetria, então não vou supor. A lição que eu tiro para um time enxuto é modesta e barata: toda configuração que muda o comportamento em produção, venha de flag, de arquivo gerado ou de painel, precisa de uma versão que apareça no evento da requisição e de um marcador na linha do tempo, como um deploy.
+
+## Carimbo automático: versão e flags em cada evento
+
+Se a resposta depender de alguém lembrar de escrever uma linha de log ao criar um `if` de flag, ela vai faltar justamente nos trechos feitos com pressa. O carimbo precisa nascer em duas camadas padronizadas e independentes de fornecedor.
+
+### Identidade de versão e de implantação no recurso
+
+No OpenTelemetry, o recurso é o conjunto de atributos que descreve o processo que emite a telemetria; ele vai junto com cada span (o trecho de um rastro que representa uma operação), log e métrica que o processo produz. Três chaves formam a assinatura mínima, duas estáveis e uma ainda em desenvolvimento nas convenções semânticas:
+
+- **[`service.version`](https://opentelemetry.io/docs/specs/semconv/registry/attributes/service/)** (estável): a versão do artefato em execução. Prefira o identificador curto do commit ou a tag imutável da imagem a um número manual que alguém esquece de subir.
+- **[`deployment.environment.name`](https://opentelemetry.io/docs/specs/semconv/registry/attributes/deployment/)** (estável): o ambiente, como `production` ou `staging`, para que eventos de homologação não contaminem a análise.
+- **`deployment.id`** (em desenvolvimento, então o nome pode mudar): o identificador da implantação (a convenção dá só o exemplo `1208`; atrelá-lo à revisão do controlador de rollout é escolha minha). Enquanto `service.version` diz qual código está rodando, usado assim o `deployment.id` separa uma implantação normal de um canário ou de uma reinicialização que só trocou variável de ambiente.
+
+O SDK não descobre a versão sozinho. Ela vem do pipeline de build, em geral pela variável `OTEL_RESOURCE_ATTRIBUTES` ou pela configuração do recurso, e é essa disciplina feita uma vez no pipeline que substitui a disciplina de cada pessoa. Feito isso, todo span e todo evento largo já nasce carimbado, sem uma linha na regra de negócio.
+
+### Avaliações de flag com OpenFeature
+
+O [OpenFeature](https://openfeature.dev/), projeto da CNCF (a fundação que abriga o Kubernetes e o OpenTelemetry), é uma interface padrão entre o código e o fornecedor de flags, seja um serviço gerenciado como o LaunchDarkly, uma ferramenta aberta como flagd ou Unleash, ou um serviço interno. A aplicação passa a chave da flag, um valor padrão seguro e um contexto de avaliação com as propriedades que a regra de segmentação usa (organização, plano, região).
+
+O ponto que interessa à atribuição são os *hooks*, ganchos que rodam em estágios do ciclo de cada avaliação. O [Appendix D da especificação](https://openfeature.dev/specification/appendix-d/) define que a telemetria é emitida no estágio `finally`, que, pela [especificação de hooks](https://openfeature.dev/specification/sections/hooks), roda inclusive quando o provedor falha e a aplicação recebe o valor padrão. Um gancho registrado uma vez na inicialização cobre todas as avaliações do serviço.
+
+Os atributos seguem as [convenções de feature flags do OpenTelemetry](https://opentelemetry.io/docs/specs/semconv/feature-flags/). Só `feature_flag.key` é obrigatório. A variante (`feature_flag.result.variant`) é obrigatória quando o provedor a fornece, e o valor bruto entra quando não há variante. O motivo da decisão (`feature_flag.result.reason`: casou uma regra, caiu no padrão, deu erro), o provedor e o `feature_flag.context.id` (a chave opaca de segmentação, nunca dado pessoal) são recomendados. Ou seja: o pacote mínimo é pequeno, e o resto você escolhe.
+
+Onde registrar a avaliação tem três respostas no Appendix D, cada uma com custo próprio:
+
+| Forma | Vantagem | Custo |
+|---|---|---|
+| Evento no span ativo | Usa o rastreamento que já existe, não cria spans novos | Exige span ativo; avaliação fora de requisição fica sem registro |
+| Evento de log | Funciona sem rastreamento | Exige exportador de eventos configurado; fica separado dos spans |
+| Span próprio por avaliação | Mede o tempo de cada avaliação | Polui a árvore do rastro e pesa em escala |
+
+O Appendix D ainda recomenda o evento no span, mas avisa que o OpenTelemetry caminha para aposentar os eventos de span em favor dos eventos de log, e a convenção do [`feature_flag.evaluation`](https://opentelemetry.io/docs/specs/semconv/feature-flags/feature-flags-events/) já está escrita como evento de log, num documento ainda em desenvolvimento. Confira o que o SDK da sua linguagem e o seu backend suportam hoje antes de escolher.
+
+Para atribuir, na minha leitura, nenhuma das três basta sozinha, porque o evento só ajuda se o backend o trata como coluna que se agrupa e filtra. O que resolve é o gancho também anotar no evento largo da requisição um resumo curto das flags avaliadas naquela passagem: o par chave e variante de cada uma. Com isso, a consulta do incidente agrupa os erros por `service.version`, `deployment.id` e flags numa tabela só.
+
+| Mecanismo | O que identifica | Onde falha sozinho |
+|---|---|---|
+| Atributos de recurso (`service.version`, `deployment.id`) | Qual binário e qual entrega geraram o evento | Cego a mudanças feitas no painel de flags ou em configuração remota |
+| Gancho do OpenFeature com resumo no evento largo | Qual variante de cada flag rodou naquela requisição | Não mostra a ordem das mudanças no tempo |
+| Marcadores de deploy e de virada de flag | O instante de cada mudança | Induz a apontar a mudança mais próxima no horário quando há várias |
+
+## Comparar coortes: a população que falha contra a que funciona
+
+Com versão, deploy e flags em cada evento, a investigação muda de natureza. Em vez de abrir quinze gráficos e testar hipóteses uma a uma, você compara duas coortes (grupos de requisições com algo em comum) da mesma janela: a coorte degradada (erro ou lentidão) e a coorte saudável.
+
+O primeiro passo é o marcador. Marcador de mudança não pode registrar só deploy: o painel precisa receber também um marcador automático toda vez que uma flag muda de estado, de percentual ou de regra. Os provedores de flags costumam avisar mudanças por *webhook* (uma chamada HTTP que o provedor faz para um endereço seu), e os backends aceitam marcadores por API; o Honeycomb, por exemplo, documenta [marcadores](https://docs.honeycomb.io/configure/datasets/manage-markers) que servem tanto para deploy quanto para virada de flag.
+
+O segundo é a comparação. O [BubbleUp do Honeycomb](https://docs.honeycomb.io/investigate/analyze/identify-outliers/) é o exemplo mais conhecido: você seleciona no gráfico os pontos anormais, e ele compara cada campo dessa seleção com o restante dos pontos e mostra, campo a campo, quais valores aparecem mais (ou menos) na seleção do que fora dela. Dá para reproduzir o mesmo raciocínio com uma consulta de comparação num banco colunar como o ClickHouse. Com números ilustrativos:
+
+- Se `service.version = 9b41e0` está em 98% dos erros e em 4% dos sucessos, a mudança causadora é o canário ou o último deploy.
+- Se `service.version` aparece por igual nos dois grupos, mas a flag `calculo_frete_v3` na variante `novo_motor` está em 94% das requisições com erro e em 12% das saudáveis, a flag está isolada, mesmo que tenha sido ligada há dois dias e só agora tenha atingido um perfil específico de cliente.
+- Se nada se concentra (versões, variantes e nós aparecem na mesma proporção nos dois grupos), a mudança causadora provavelmente não é sua: olhe dependência externa, banco ou saturação.
+
+O terceiro resultado é tão valioso quanto os dois primeiros, porque encerra em minutos a caça por um deploy que não existe.
+
+### E o canário?
+
+A parte 2 já mostrou como o Kayenta e o Argo Rollouts comparam o canário com uma linha de base nova, subida junto com ele para tirar da comparação os efeitos de máquina recém-iniciada ([reveja aquela seção](/blog/revisao-de-pr-na-era-da-ia-parte-2/)). Não vou repetir o mecanismo. O que esta parte acrescenta é o limite dele: **o canário só atribui a mudança que passa por ele.** Uma flag virada dias depois de o rollout terminar não passa por canário nenhum, e uma configuração gerada que se espalha a cada cinco minutos também não. Por isso o carimbo de flags no evento largo é a metade que falta: ele leva para o incidente de terça o mesmo raciocínio de coortes que o canário aplicou no deploy de segunda.
+
+<StepDiagram
+  caption="Do ponto cego à ação: o marcador de deploy aponta para o lugar errado, o carimbo em cada evento permite comparar a coorte degradada com a saudável e a ação certa é desligar a flag, sem reverter o deploy."
+  steps={[
+    {
+      title: '1. O ponto cego',
+      text: 'O deploy v42 tem marcador no gráfico; a virada da flag calculo_frete_v3 às 14h19 não tem. Guiado pelo horário, o time reverte a mudança que não causou nada.',
+    },
+    {
+      title: '2. Carimbo na origem',
+      text: 'O recurso do OpenTelemetry leva service.version e deployment.id; o gancho do OpenFeature, no estágio finally, anota a chave e a variante de cada flag avaliada no evento largo.',
+    },
+    {
+      title: '3. Comparação de coortes',
+      text: 'Na mesma janela, a variante novo_motor da flag calculo_frete_v3 está em 94% das requisições com erro e em 12% das saudáveis; a versão do serviço aparece por igual nos dois grupos.',
+    },
+    {
+      title: '4. Ação cirúrgica',
+      text: 'O plantão desliga a flag causadora em minutos, sem reverter o deploy v42. Depois de estabilizar, a flag de lançamento ganha data para sair do código.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 280"
+    role="img"
+    aria-label="Quatro passos: o marcador de deploy leva à reversão errada; o carimbo de versão e de flags em cada evento; a comparação mostra a variante novo_motor em 94% dos erros e 12% das requisições saudáveis; o plantão desliga a flag sem reverter o deploy"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-attr"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-to="1">
+      <rect class="dg-box dg-box--ghost" x="20" y="42" width="190" height="52" rx="6" />
+      <text class="dg-text" x="115" y="64" text-anchor="middle">Deploy v42 (6 PRs)</text>
+      <text class="dg-text dg-text--mono" x="115" y="82" text-anchor="middle">14h10, com marcador</text>
+
+      <rect class="dg-box dg-box--ghost" x="20" y="114" width="190" height="52" rx="6" />
+      <text class="dg-text" x="115" y="136" text-anchor="middle">Flag calculo_frete_v3</text>
+      <text class="dg-text dg-text--soft" x="115" y="154" text-anchor="middle">5% para 15% às 14h19</text>
+
+      <rect class="dg-box dg-box--ghost" x="20" y="186" width="190" height="52" rx="6" />
+      <text class="dg-text" x="115" y="208" text-anchor="middle">Nenhum marcador</text>
+      <text class="dg-text dg-text--soft" x="115" y="226" text-anchor="middle">para a virada da flag</text>
+
+      <path class="dg-line dg-line--dashed" d="M210 140 L330 140" marker-end="url(#dg-arrow-attr)" />
+
+      <rect class="dg-box" x="336" y="78" width="324" height="124" rx="6" />
+      <text class="dg-text" x="498" y="116" text-anchor="middle">Reversão guiada pelo horário</text>
+      <text class="dg-text dg-text--soft" x="498" y="144" text-anchor="middle">desfaz v42 às 14h28, mas o erro</text>
+      <text class="dg-text dg-text--soft" x="498" y="168" text-anchor="middle">continua em 4,3%</text>
+    </g>
+
+    <g data-from="2">
+      <rect class="dg-box" x="14" y="46" width="154" height="188" rx="6" />
+      <text class="dg-text" x="91" y="72" text-anchor="middle">Carimbo na origem</text>
+      <text class="dg-text dg-text--mono" x="91" y="106" text-anchor="middle">service.version</text>
+      <text class="dg-text dg-text--mono" x="91" y="128" text-anchor="middle">deployment.id</text>
+      <text class="dg-text dg-text--soft" x="91" y="162" text-anchor="middle">+ OpenFeature</text>
+      <text class="dg-text dg-text--mono" x="91" y="184" text-anchor="middle">feature_flag.key</text>
+      <text class="dg-text dg-text--mono" x="91" y="206" text-anchor="middle">result.variant</text>
+
+      <path class="dg-line" d="M168 140 L204 140" marker-end="url(#dg-arrow-attr)" />
+    </g>
+
+    <g data-from="3">
+      <rect class="dg-box" x="208" y="46" width="236" height="86" rx="6" />
+      <text class="dg-text" x="326" y="72" text-anchor="middle">Coorte degradada (erro 500)</text>
+      <text class="dg-text dg-text--mono" x="326" y="96" text-anchor="middle">novo_motor: 94%</text>
+      <text class="dg-text dg-text--mono" x="326" y="116" text-anchor="middle">service.version: igual</text>
+
+      <rect class="dg-box dg-box--ghost" x="208" y="148" width="236" height="86" rx="6" />
+      <text class="dg-text" x="326" y="174" text-anchor="middle">Coorte saudável</text>
+      <text class="dg-text dg-text--mono" x="326" y="198" text-anchor="middle">novo_motor: 12%</text>
+      <text class="dg-text dg-text--soft" x="326" y="218" text-anchor="middle">mesma janela, mesmo tráfego</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M444 140 L488 140" marker-end="url(#dg-arrow-attr)" />
+
+      <rect class="dg-box dg-box--solid" x="492" y="54" width="172" height="172" rx="6" />
+      <text class="dg-text dg-text--on" x="578" y="88" text-anchor="middle">Ação cirúrgica</text>
+      <text class="dg-text dg-text--on" x="578" y="116" text-anchor="middle">desliga a flag</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="578" y="140" text-anchor="middle">calculo_frete_v3</text>
+      <text class="dg-text dg-text--on" x="578" y="172" text-anchor="middle">sem reverter v42</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="578" y="200" text-anchor="middle">e marca a remoção</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## Atribuir através de uma fila
+
+Numa chamada síncrona, a versão que processou a requisição é a mesma que respondeu. Quando o caminho passa por uma fila, o tempo separa quem tomou a decisão de quem sofreu o erro. A [observabilidade de sistemas assíncronos](/blog/observar-sistemas-assincronos/) já mostrou onde a dor aparece (idade da mensagem, fila de mensagens mortas, a DLQ, para onde vão as mensagens que falharam várias vezes). O problema aqui é outro: na hora de atribuir, o evento do consumidor aponta para a versão errada.
+
+Um exemplo, com horários inventados. Às 10h00, o serviço produtor, rodando a sua `v14` e com a flag `novo_formato_fatura` ligada para 10% dos clientes, publica uma mensagem malformada. A mensagem fica parada até um reprocessamento às 15h30. Nesse meio-tempo o consumidor, que tem numeração própria, recebeu três deploys e está na `v19`. Às 15h31, a `v19` falha ao processar a mensagem antiga. Quem olha só o evento largo do consumidor vê `v19` em todas as falhas e passa meia hora procurando o que a `v19` quebrou, quando o defeito nasceu cinco horas antes, na `v14` do produtor.
+
+<StepDiagram
+  caption="A mesma falha vista com e sem o carimbo de origem: sem ele, a suspeita cai na versão do consumidor; com ele, o evento largo mostra quem executou e quem publicou."
+  steps={[
+    {
+      title: '1. O tempo separa as versões',
+      text: 'O produtor v14 publica às 10h00 com a flag novo_formato_fatura ligada. A mensagem espera na fila até 15h30; o consumidor já está na v19.',
+    },
+    {
+      title: '2. Sem carimbo de origem',
+      text: 'O evento largo do consumidor só traz service.version = v19. A investigação procura um defeito na v19 que não existe.',
+    },
+    {
+      title: '3. Com os dois carimbos',
+      text: 'O produtor põe a própria versão e as flags da jornada nos cabeçalhos da mensagem; o consumidor copia as chaves esperadas para o evento largo, separadas da sua própria versão.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 260"
+    role="img"
+    aria-label="Linha do tempo de uma mensagem: produtor v14 publica às 10h00, a mensagem espera na fila até 15h30 e o consumidor v19 falha às 15h31; sem carimbo de origem o evento só mostra v19; com carimbo o evento mostra v19 como quem executou e v14 como quem publicou"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-fila"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <rect class="dg-box" x="20" y="30" width="200" height="84" rx="6" />
+      <text class="dg-text" x="120" y="56" text-anchor="middle">Produtor, 10h00</text>
+      <text class="dg-text dg-text--mono" x="120" y="80" text-anchor="middle">service.version = v14</text>
+      <text class="dg-text dg-text--mono" x="120" y="100" text-anchor="middle">novo_formato_fatura</text>
+
+      <path class="dg-line" d="M220 72 L256 72" marker-end="url(#dg-arrow-fila)" />
+
+      <rect class="dg-box dg-box--ghost" x="260" y="30" width="160" height="84" rx="6" />
+      <text class="dg-text" x="340" y="56" text-anchor="middle">Fila</text>
+      <text class="dg-text dg-text--soft" x="340" y="80" text-anchor="middle">mensagem parada</text>
+      <text class="dg-text dg-text--soft" x="340" y="100" text-anchor="middle">até 15h30</text>
+
+      <path class="dg-line" d="M420 72 L456 72" marker-end="url(#dg-arrow-fila)" />
+
+      <rect class="dg-box" x="460" y="30" width="200" height="84" rx="6" />
+      <text class="dg-text" x="560" y="56" text-anchor="middle">Consumidor, 15h31</text>
+      <text class="dg-text dg-text--mono" x="560" y="80" text-anchor="middle">service.version = v19</text>
+      <text class="dg-text dg-text--soft" x="560" y="100" text-anchor="middle">três deploys depois</text>
+    </g>
+
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--dashed" d="M560 114 L560 146" marker-end="url(#dg-arrow-fila)" />
+      <rect class="dg-box dg-box--ghost" x="400" y="150" width="260" height="84" rx="6" />
+      <text class="dg-text" x="530" y="176" text-anchor="middle">Evento largo do consumidor</text>
+      <text class="dg-text dg-text--mono" x="530" y="200" text-anchor="middle">service.version = v19</text>
+      <text class="dg-text dg-text--soft" x="530" y="220" text-anchor="middle">a suspeita cai na v19</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--dashed" d="M120 114 L120 146" marker-end="url(#dg-arrow-fila)" />
+      <path class="dg-line dg-line--dashed" d="M560 114 L560 146" marker-end="url(#dg-arrow-fila)" />
+      <rect class="dg-box dg-box--solid" x="40" y="150" width="600" height="90" rx="6" />
+      <text class="dg-text dg-text--on" x="340" y="176" text-anchor="middle">Evento largo do consumidor, com os dois carimbos</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="340" y="202" text-anchor="middle">service.version = v19 (quem executou)</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="340" y="224" text-anchor="middle">producer.service.version = v14 (quem publicou)</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O OpenTelemetry já resolve parte disso. As [convenções de mensageria](https://opentelemetry.io/docs/specs/semconv/messaging/messaging-spans/) ligam o span do consumidor ao contexto de criação da mensagem por um *link* de span. A convenção não fixa como esse contexto viaja; na prática, as instrumentações costumam levá-lo no cabeçalho `traceparent` (o padrão do W3C que carrega o identificador do rastro). Se o rastro do produtor foi guardado, a `service.version` dele está lá, a um clique. O problema é a amostragem: com amostragem na cauda, como a que a [fatura de observabilidade](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/) recomenda, a maior parte dos rastros saudáveis do produtor é descartada, e o rastro das 10h00 provavelmente não existe mais quando a falha aparece às 15h31. É exatamente o encontro entre os dois artigos: a economia que a amostragem trouxe tira de você a ligação de que a atribuição precisa.
+
+A saída é o produtor carregar a própria identidade na mensagem. Há dois caminhos: cabeçalhos ou atributos próprios da mensagem (Kafka e RabbitMQ têm cabeçalhos; o SQS tem atributos de mensagem, com limite pequeno por mensagem) ou o *baggage*, o mecanismo do W3C para carregar pares chave-valor junto com o contexto do rastro por todos os saltos. Os nomes que uso aqui, como `producer.service.version`, são sugestão minha: o OpenTelemetry não define atributos para a versão do produtor. Defina os seus e escreva no padrão da casa.
+
+Dois cuidados que costumam faltar:
+
+**O baggage não vira atributo sozinho.** A [página oficial do baggage](https://opentelemetry.io/docs/concepts/signals/baggage/) diz que ele é um armazenamento separado, sem ligação com os atributos de spans, logs ou métricas. Alguém precisa copiar as chaves para o evento largo do consumidor; várias linguagens têm um processador de baggage que faz isso, e a mesma página recomenda usá-lo com uma lista das chaves esperadas. Sem a lista, quem chama o seu serviço injeta atributos arbitrários na sua telemetria, porque o baggage não tem verificação de integridade.
+
+**Decida se a flag acompanha a jornada ou é reavaliada.** Num fluxo longo, uma flag de regra de negócio pode precisar acompanhar o pedido inteiro, propagada desde a entrada, para que a nota fiscal saia pela mesma regra que calculou o preço. Já um *kill switch* operacional (um interruptor de emergência para cortar uma chamada a um parceiro fora do ar) deve ser reavaliado na ponta, porque o que importa é o estado de agora. Escolher sem dizer qual é a regra deixa metade do fluxo na regra nova e metade na velha.
+
+## Governar o estoque de flags
+
+Carimbar flags só dá velocidade com segurança se o estoque não virar campo minado. Quando agentes de código e ferramentas de produtividade facilitam criar flags, dois problemas crescem calados: flags temporárias que nunca morrem e *kill switches* que falham justamente no incêndio.
+
+A taxonomia de partida é a de Pete Hodgson no texto [Feature Toggles](https://martinfowler.com/articles/feature-toggles.html), um marco de 2017 que continua a melhor separação que conheço: flags de lançamento, de experimento, de operação e de permissão. A coluna de regra de vida é minha proposta, não prática verificada:
+
+| Categoria | Vida esperada | Regra de vida (proposta) | Controle |
+|---|---|---|---|
+| Lançamento | Dias a poucas semanas | Nasce com dono e data de vencimento; a 100% estável, a remoção do código entra na fila | Removida por limpeza assistida |
+| Experimento (teste A/B) | Até a decisão do experimento | Encerrada com a decisão; a variante vencedora vira o comportamento único | Nunca reaproveitada como botão operacional |
+| Operação (*kill switch*) | Enquanto a dependência existir | Isenta de vencimento; na minha leitura, uma revisão a cada seis meses confirma que ainda protege algo vivo | Alteração em produção restrita por papel, valor padrão seguro, exercício periódico |
+| Permissão ou plano | Longo prazo | Tratada como regra comercial, fora da rotina de entrega | Separada das flags de engenharia |
+
+Três travas evitam que isso vire papel:
+
+**Metadado obrigatório e limpeza assistida.** Toda flag temporária nasce com dono, categoria e vencimento; passado o prazo depois de chegar a 100%, um alerta abre pendência. A ideia de automatizar a remoção tem um marco claro: o [Piranha](https://www.uber.com/blog/piranha/), que a Uber apresentou em março de 2020. Ele lê a árvore sintática do código e gera um diff apagando o ramo morto da flag e os testes ligados a ela; o diff vai para quem criou a flag, que aceita, ajusta ou recusa. O post fala em cerca de duas mil flags removidas e lista o difícil: flag abaixo de 100% pode estar num experimento em andamento, e flag a 100% pode estar servindo de *kill switch*. Por isso a categoria importa: a ferramenta não adivinha a intenção. Na minha leitura, agentes de código tornam esse diff mais fácil de gerar, mas a conferência humana continua necessária, pelo mesmo motivo. E nunca reaproveite o nome de uma flag aposentada; o caso da Knight Capital, contado na [parte 2](/blog/revisao-de-pr-na-era-da-ia-parte-2/), mostra o preço.
+
+**Kill switch que funciona com o provedor fora do ar.** O pior momento para descobrir que o serviço trava sem o provedor de flags é durante uma queda de rede. O SDK deve avaliar em memória, com o estado sincronizado por *streaming* ou cache persistido, e não com uma chamada HTTP bloqueante por requisição. Todo *kill switch* precisa de um valor padrão seguro para quando o estado não puder ser lido.
+
+**Exercício de verdade.** Um *kill switch* que passa oito meses sem uso apodrece: o caminho alternativo pode ter quebrado numa refatoração ou depender de um campo que mudou. Exercitar os interruptores críticos em *game days* (simulações combinadas de falha) confirma que virar a chave reduz erro em segundos sem derrubar o resto.
+
+## Quando usar e quando evitar
+
+**Vale montar o conjunto completo** (carimbo de versão e flags, marcadores de virada de flag, comparação de coortes e carimbo de origem em filas) quando o time faz vários deploys por dia ou muda comportamento em produção por flag ou configuração sem commit novo; quando fluxos críticos cruzam serviços ou filas e causa e efeito se separam por minutos ou horas; e quando o custo dos incidentes recentes não está no comando de reversão, mas no tempo para descobrir qual mudança reverter. Meça isso no seu histórico antes de decidir: se esse tempo está na casa das dezenas de minutos, há o que ganhar.
+
+**Simplifique** quando a aplicação tem um deploy por dia, nenhuma flag dinâmica e pouco tráfego. Análise estatística de coortes e propagação por baggage viram peças móveis sem ganho. Carimbar `service.version` no evento e marcar os deploys no gráfico resolve.
+
+**Evite** usar flag para disfarçar mudança destrutiva de esquema ou de contrato. Desligar a flag não devolve uma tabela truncada nem conserta um evento com campo incompatível já gravado; mudança irreversível continua pedindo expansão e contração em etapas. E evite transformar flags em motor de configuração de regra de negócio: uma regra que o time comercial muda toda semana, com dezenas de combinações permanentes por cliente, pertence a uma tabela de configuração versionada no domínio, não a centenas de condicionais no código.
+
+## Como falha em produção
+
+### 1. Avaliar flag fora da requisição, ou anotar flags demais
+
+Se um módulo lê cinquenta flags na inicialização do processo e guarda em variáveis globais, o gancho não tem requisição para anotar, e mudar a flag exige reiniciar o servidor. No extremo oposto, anexar a todo evento largo as oitenta flags ativas da empresa, mesmo em rotas que nunca as consultam, infla cada registro sem ajudar a separar nada. A regra é avaliar dentro do contexto da requisição e registrar só as flags avaliadas naquela passagem.
+
+### 2. Dado pessoal e cabeçalho estourado no baggage
+
+O baggage viaja em texto nos cabeçalhos de todos os saltos seguintes, e a documentação lembra que qualquer serviço ou proxy que recebe esses cabeçalhos pode lê-los, inclusive APIs de terceiros se ninguém filtrar. Colocar o objeto inteiro do usuário (e-mail, nome, CPF, lista de permissões) no baggage "para avaliar flags lá na frente" expõe dado pessoal e, com o tamanho, pode render o erro HTTP `431` (cabeçalho grande demais). No baggage vão só chaves opacas e poucas: a versão de origem e duas ou três flags de jornada.
+
+### 3. Canário comparado com a média global
+
+Comparar os últimos cinco minutos do canário com a média da última hora da produção inteira gera abortos falsos quando o tráfego muda de perfil ao longo do dia e deixa passar regressões leves quando o canário recebe 1% de tráfego atípico. A parte 2 explica a linha de base nova; o modo de falha aqui é o time desistir da automação depois de três alarmes falsos e voltar a decidir no olho.
+
+### 4. DLQ reprocessada com a mudança errada sob suspeita
+
+Uma mensagem gerada por uma variante experimental cai na DLQ, fica dois dias parada e é reprocessada depois que o código daquela variante já mudou ou saiu. Sem a versão do produtor e o estado da flag de origem na mensagem, o plantão perde horas depurando o consumidor atual por causa de um formato que nem é mais emitido.
+
+### 5. Kill switch que abre um incidente novo
+
+Um *kill switch* escrito às pressas há um ano para desligar a busca externa nunca foi exercitado. Na noite da crise, alguém vira a chave e o serviço entra em laço de exceções, porque o caminho alternativo não trata um campo obrigatório adicionado meses depois. Interruptor sem exercício é sensação de segurança, não segurança.
+
+### 6. Configuração gerada sem versão
+
+É o caso da Cloudflare em pequeno: um arquivo ou tabela de configuração produzido por outro processo muda a cada poucos minutos, e nada no evento da requisição diz qual versão dele estava carregada. A comparação de coortes não encontra a diferença porque o campo não existe. Trate a versão de toda configuração carregada em tempo de execução como trata a do binário.
+
+## Do tamanho do seu problema
+
+Ninguém precisa de uma plataforma de entrega progressiva antes de o volume justificar. Os preços abaixo são das tabelas públicas consultadas em dezembro de 2026, em dólares, e servem como ordem de grandeza; confira antes de decidir.
+
+| Porte | O que montar | Custo aproximado (dez/2026) | Sinal de troca |
+|---|---|---|---|
+| **Time enxuto** (até uns 15 deploys por semana, 1 a 3 serviços) | `service.version` e `deployment.environment.name` vindos do pipeline; marcadores de deploy e de virada de flag no mesmo painel; flags atrás do OpenFeature com o resumo no evento largo; flag temporária com dono e data | Licença zero: OpenTelemetry, OpenFeature e flagd são abertos; o [Unleash aberto](https://www.getunleash.io/pricing) é gratuito auto-hospedado (1 projeto, 2 ambientes); o plano [Developer do LaunchDarkly](https://launchdarkly.com/pricing/) é gratuito até 5 conexões de serviço; o [plano gratuito do Honeycomb](https://www.honeycomb.io/pricing) vai até 20 milhões de eventos por mês, com BubbleUp. Esforço: alguns dias para padronizar o middleware | O time passa mais de 15 minutos discutindo "o que subiu?" antes de agir num incidente |
+| **Intermediário** (dezenas de deploys por dia, vários serviços e filas) | Tudo acima, mais `deployment.id`, comparação de coortes como rotina do plantão, canário com linha de base (Argo Rollouts, aberto) e carimbo de origem nas filas | Honeycomb Pro a partir de US$ 150 por mês (até 750 milhões de eventos); LaunchDarkly Foundation a US$ 10 por conexão de serviço por mês no plano anual, e cada réplica e cada ambiente conta (20 réplicas em 2 ambientes dão 40 conexões; descontadas as 5 gratuitas, cerca de US$ 350 por mês, sem contar os usuários mensais de aplicações cliente, cobrados à parte); Unleash pago a US$ 75 por usuário por mês. O custo maior é o tempo de quem embute o padrão nos modelos de serviço | Flags vencidas se acumulam às dezenas por repositório, ou regressões atravessam filas e aparecem horas depois |
+| **Alta escala** (centenas de entregas por dia, dezenas de times e agentes abrindo PRs) | Padrão embutido no caminho pavimentado da plataforma, comparação de coortes disparada junto com o alerta, limpeza assistida de flags vencidas e verificação no pipeline que barra flag sem dono, sem vencimento ou sem valor padrão seguro | Planos Enterprise sob consulta nos três fornecedores; o custo dominante é um time de plataforma dedicado e os *game days* | A taxa de retrabalho de deploy sobe junto com a vazão, ou um *kill switch* sem exercício derruba mais de um time |
+
+## Como decidir (visão staff)
+
+Eu faria três coisas, nesta ordem.
+
+**Nos primeiros cinco minutos de um incidente, eu não começaria pelos commits.** Abriria a consulta sobre os eventos largos da janela afetada, separaria a coorte degradada da saudável e olharia a distribuição de poucos campos: `service.version`, `deployment.id`, as flags avaliadas e, se houver fila, a versão do produtor. Se os erros se concentram numa versão ou variante, a alavanca de mitigação apareceu. Se estão espalhados por igual, eu pararia de procurar a mudança causadora na entrega e olharia dependência externa, banco ou saturação. Essa segunda resposta, negativa, é a que mais economiza tempo, porque corta a caça a um deploy que não tem relação com o erro.
+
+**A alavanca simples, feita cedo, são duas regras.** A primeira: um middleware compartilhado que põe a versão e o deploy no recurso e liga um gancho único de avaliação de flags ao evento largo. A segunda: toda flag nasce classificada, temporária com dono e vencimento, ou interruptor permanente com valor padrão testado. Na minha leitura, essas duas regras tiram a maior parte da cegueira, e cabem num time de três pessoas. Se o seu sistema carrega configuração gerada por outro processo, acrescente a versão dela ao mesmo recurso.
+
+**Antes de confiar, prove.** Não confie que o carimbo funciona lendo a configuração. Ponha na esteira de testes de integração uma verificação que dispara uma requisição numa rota crítica, e uma mensagem numa fila de teste, com uma flag conhecida ligada, e confere se o evento largo traz `service.version`, `deployment.id`, a flag avaliada e, no consumidor, a versão do produtor. E, para cada *kill switch* de fluxo crítico, vire a chave num ensaio com a dependência degradada antes da madrugada em que você vai precisar dele.
+
+Com o evento largo rico, a fatura sob controle e a atribuição em minutos, falta o lado humano do incidente. A próxima parte da série trata de conduzir incidentes graves e de escrever pós-incidentes que viram trava no sistema, em vez de teatro.
+
+## Para aprofundar
+
+- Cloudflare, [post-mortem da queda de 18 de novembro de 2025](https://blog.cloudflare.com/18-november-2025-outage/) (2025): o relato completo, com linha do tempo, o limite de 200 *features* e as ações de correção.
+- OpenFeature, [Appendix D: Observability](https://openfeature.dev/specification/appendix-d/) (especificação viva): as três formas de registrar avaliações, o estágio `finally` e os níveis de cada atributo.
+- OpenTelemetry, [Feature Flags](https://opentelemetry.io/docs/specs/semconv/feature-flags/) e [Feature Flag Events](https://opentelemetry.io/docs/specs/semconv/feature-flags/feature-flags-events/) (convenções vivas, em desenvolvimento): os atributos `feature_flag.*` e o evento `feature_flag.evaluation`.
+- OpenTelemetry, registro de atributos [deployment](https://opentelemetry.io/docs/specs/semconv/registry/attributes/deployment/) e [service](https://opentelemetry.io/docs/specs/semconv/registry/attributes/service/) (vivo): estabilidade de `deployment.id`, `deployment.environment.name` e `service.version`.
+- OpenTelemetry, [Baggage](https://opentelemetry.io/docs/concepts/signals/baggage/) (vivo): por que o baggage não vira atributo sozinho e os cuidados de segurança.
+- Honeycomb, [Markers](https://docs.honeycomb.io/configure/datasets/manage-markers) e [Identify Outliers (BubbleUp)](https://docs.honeycomb.io/investigate/analyze/identify-outliers/) (documentação viva): marcadores de mudança e comparação da seleção contra o restante.
+- DORA, [guia das métricas de entrega](https://dora.dev/guides/dora-metrics/) (atualizado em janeiro de 2026) e o [relatório de 2025](https://dora.dev/dora-report-2025/): as cinco métricas e a IA como amplificadora.
+- Uber, [Introducing Piranha](https://www.uber.com/blog/piranha/) (março de 2020, marco histórico): remoção automatizada de flags obsoletas pela árvore sintática, e por que flag a 100% pode ser *kill switch*.
+- Pete Hodgson, [Feature Toggles](https://martinfowler.com/articles/feature-toggles.html) (2017, marco histórico): a taxonomia de flags de lançamento, experimento, operação e permissão.

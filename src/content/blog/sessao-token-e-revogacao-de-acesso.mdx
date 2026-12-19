@@ -1,0 +1,226 @@
+---
+title: 'Sessão, token e o problema real de revogar acesso'
+description: 'Token autossuficiente não elimina o estado da sessão: só transfere a conta da leitura diária para o minuto em que uma conta invadida precisa cair agora. Sessão opaca, rotação de família na RFC 9700, a corrida real no 4G, BFF na RFC 10017 e freios de emergência.'
+date: 2026-12-14
+tags: ['Segurança', 'Arquitetura', 'Sistemas Distribuídos']
+cover: ../../assets/blog/sessao-token-e-revogacao-de-acesso.jpeg
+series: seguranca-autorizacao-e-privacidade
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Sexta-feira, 17h40. O time de segurança descobre que um analista com acesso a dados de clientes anexou um arquivo `.har` de diagnóstico do navegador num chamado externo — dentro dele foi o cabeçalho de autenticação vivo, o mesmo mecanismo que atingiu [134 organizações no incidente de suporte da Okta em 2023](https://sec.okta.com/harfiles). O administrador abre o painel interno, clica em "Desativar usuário e encerrar sessões" e recebe confirmação de sucesso. Três minutos depois, os registros de auditoria mostram que a conta desativada continua baixando relatórios em lote. O bloqueio cadastral no banco funcionou; acontece que dois anos antes alguém decidiu emitir tokens JWT (*JSON Web Tokens*, credenciais assinadas verificadas sem consultar o banco) com validade de 24 horas "para a API ficar sem estado e escalar melhor". Até sábado às 17h40, aquele crachá assinado continua abrindo todas as portas que validam apenas a assinatura.
+
+A tese deste artigo cabe numa frase: **token autossuficiente não elimina o estado da sessão — só transfere o custo dele da leitura cotidiana para a hora da revogação**. A pergunta arquitetural madura não é "sessão ou JWT?", como aparece em discussões rasas de rede social. É responder com número: **qual janela máxima de exposição cada operação do negócio tolera depois de uma revogação, o que viaja para fora da sua fronteira de rede e onde fica o freio de emergência quando você precisa derrubar um usuário — ou todos os usuários — agora?**
+
+## O falso dilema do "sem estado" e o que mudou até a RFC 10017
+
+Entre 2015 e 2022 formou-se um reflexo quase automático em muitos times web: toda aplicação com *frontend* separado ganhava um par de JWTs guardado no navegador, mesmo quando só existiam um monolito e um banco Postgres no mesmo domínio. O argumento era sempre evitar "bater no banco a cada requisição".
+
+Dois fatos mudaram essa conversa na engenharia séria.
+
+O primeiro é que a própria IETF (o órgão que padroniza os protocolos da internet) fechou em agosto de 2026 a [RFC 10017 (*OAuth 2.0 for Browser-Based Applications*)](https://www.rfc-editor.org/rfc/rfc10017). Logo nas seções iniciais e na seção 6.3.4, a especificação deixa claro dois pontos que desmontam anos de complexidade desnecessária:
+1. Se o seu *frontend* web e a sua API pertencem ao mesmo sistema e domínio, **você frequentemente nem precisa de OAuth entre o navegador e o seu próprio backend** — pode usar OpenID Connect apenas no instante do login federado ("Entrar com Google/SSO corporativo") e manter dali em diante uma sessão comum por cookie `HttpOnly`.
+2. Mesmo isolando tokens num *Web Worker* ou amarrando-os a uma chave criptográfica local via DPoP (*Demonstrating Proof of Possession*, RFC 9449), qualquer código malicioso que consiga rodar na origem da página (um ataque de XSS ou pacote npm comprometido) ainda pode iniciar silenciosamente um fluxo novo contra o servidor de autorização e obter tokens frescos para si. Por isso a RFC 10017 desencoraja clientes OAuth puros no navegador para aplicações de negócio ou com dados sensíveis.
+
+O segundo fato é que as quatro arquiteturas que realmente sobrevivem em produção pagam o estado em lugares diferentes:
+
+| Arquitetura | O que fica com o cliente externo | Custo na requisição comum | Tempo para cortar o acesso | Onde dói operar |
+|---|---|---|---|---|
+| **1. Sessão opaca no servidor** (Postgres/Redis + cookie `__Host-`) | Identificador opaco sem significado fora do servidor | 1 leitura indexada por chave primária (ou cache curto em memória) | **Imediato** (`UPDATE` ou `DELETE`) | Exige defesa de CSRF na web e compartilhamento/replicação se houver dezenas de serviços ou regiões. |
+| **2. Access token curto + Refresh token rotativo** (RFC 9700, comum em mobile/SDKs) | JWT curto (5–15 min) + *refresh token* de renovação | Zero I/O de banco nos serviços durante os 5–15 min do JWT | **Até o prazo do JWT** (5–15 min), salvo freio extra | Corridas de renovação em múltiplas abas ou 4G instável derrubando usuários legítimos. |
+| **3. BFF / Phantom Token na borda** (RFC 10017 + tradução no gateway) | Cookie/token opaco lá fora; JWT curto só da borda para dentro | 1 consulta na borda (com cache); zero banco nos microsserviços internos | **Imediato a poucos segundos** (invalida na borda) | O BFF (*Backend for Frontend*) ou gateway vira peça crítica no caminho síncrono. |
+| **4. JWT curto + lista invertida de revogados / época** | Combina com os modelos 2 ou 3 | Memória local sincronizada por evento ou leitura mínima no Redis | **Segundos** (e imediato nas rotas críticas) | Decidir se o sistema abre ou fecha (*fail-open* vs *fail-closed*) quando o canal de revogação atrasa. |
+
+## Sessão opaca bem-feita: o ponto de partida subestimado
+
+Antes de adicionar três peças na arquitetura, olhe o quanto uma tabela `sessions` bem desenhada no Postgres (ou no Redis, respeitando os limites de persistência vistos em [o que o Redis promete quando cai](/blog/redis-quando-cai/)) aguenta. Uma busca por chave primária que cabe na memória compartilhada do Postgres leva frações de milissegundo — muitas vezes menos que o resto das consultas que a própria rota já vai fazer.
+
+Há, porém, três detalhes que separam uma sessão opaca profissional de uma implementação ingênua:
+
+1. **Separar identificador público e verificador secreto (nunca guardar a credencial pura no banco):** se a tabela de sessões armazena o valor exato do cookie em texto claro, qualquer pessoa que consiga ler uma réplica de relatório, um backup ou explorar uma falha de leitura no banco sequestra todas as sessões abertas da empresa. O [guia de gestão de sessões da OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) recomenda dividir a credencial entregue ao cliente em duas partes: um identificador público de busca e um segredo verificador de alta entropia (pelo menos 128 bits gerados por fonte criptográfica segura). O banco guarda o identificador como chave primária e **apenas o resumo criptográfico (`SHA-256`) do verificador**, comparado em tempo constante na chegada. Como o verificador tem entropia aleatória alta — ao contrário de uma senha escolhida por humano — um hash rápido basta e consome microssegundos de processamento, tornando vazamentos de leitura do banco inúteis para sequestro de sessão.
+2. **Dois relógios independentes, não um só:** toda sessão precisa de um prazo por **inatividade** (*idle timeout*, renovado de forma espaçada — por exemplo, só quando já passou parte relevante da janela, evitando gravar no banco a cada clique de leitura) e um **teto absoluto** (*absolute timeout*, após o qual o usuário precisa se autenticar novamente mesmo em uso contínuo — referência da NIST SP 800-63B-4: até 24 horas em nível padrão AAL2, ou 12 horas em nível alto AAL3).
+3. **Cookie blindado por escopo de host (`__Host-`):** na web, o uso do prefixo `__Host-` aliado às bandeiras de transporte seguro, bloqueio de leitura por scripts da página (`HttpOnly`) e restrição entre origens (`SameSite`) obriga o navegador a exigir HTTPS e impede que um subdomínio vizinho mal protegido plante um cookie de sessão válido para a aplicação principal (*cookie tossing*).
+
+## Rotação de *refresh token* (RFC 9700) — e a corrida que derruba cliente no 4G
+
+Quando você atende aplicativos móveis nativos, CLIs ou tem dezenas de serviços internos que não podem consultar o banco central a cada salto, entra a dupla **access token curto (5 a 15 minutos) + refresh token de longa duração**.
+
+Se o *refresh token* for fixo por 30 dias e vazar do aparelho, o invasor renova *access tokens* em silêncio pelo mês inteiro. Para fechar essa brecha em clientes públicos sem segredo de servidor, a [RFC 9700 (*Best Current Practice for OAuth 2.0 Security*, janeiro de 2025, seção 4.14.2)](https://www.rfc-editor.org/rfc/rfc9700) padronizou a **rotação com detecção de reuso por família**:
+
+- No login nasce uma família (`family_id`), com um teto máximo fixo (a rotação **não** deve estender a vida total para sempre, alerta a RFC 10017 §6.3.2). O cliente recebe o `RT_1` (geração 1).
+- Ao renovar, o servidor marca `RT_1` como consumido e entrega `RT_2` (geração 2 da mesma família).
+- Se cinco minutos depois alguém apresentar `RT_1` de novo, existem dois portadores com cópias da mesma raiz: ou o ladrão renovou antes da vítima, ou a vítima renovou antes do ladrão. Como o servidor não tem bola de cristal para saber quem é quem, ele **revoga a família inteira na hora**, forçando novo login com múltiplos fatores.
+
+No papel o algoritmo é cristalino. **Em produção, quem implementa a RFC ao pé da letra descobre na primeira semana que milhares de clientes legítimos começam a ser deslogados do nada.**
+
+Existem dois cenários cotidianos que produzem exatamente a mesma assinatura de um ataque de repetição (*replay*):
+1. **Duas abas acordando juntas:** o usuário abre o notebook pela manhã com o *access token* vencido em três abas abertas. A Aba 1 e a Aba 2 leem `RT_1` do armazenamento e disparam `POST /token` com 30 milissegundos de diferença. A Aba 1 gira para `RT_2`; quando a requisição da Aba 2 encosta no servidor com `RT_1`, o detector de fraude dispara e derruba a conta.
+2. **Resposta perdida no 4G:** o aplicativo no celular entra no elevador e manda `RT_1`. O servidor gira para `RT_2` e faz `COMMIT`, mas o sinal cai antes de os bytes da resposta HTTP chegarem ao aparelho. O cliente móvel tenta de novo honestamente com o único token que tem (`RT_1`) — e é expulso do sistema.
+
+<StepDiagram
+  caption="Família de refresh tokens: como distinguir uma queda de 4G ou aba concorrente de um roubo real."
+  steps={[
+    {
+      title: '1. Login abre a família (geração 1)',
+      text: 'Servidor cria a família fam_9a (teto fixo de 12h) e entrega AT_1 (10 min) + RT_1. Durante esses 10 min, serviços validam AT_1 localmente pela assinatura.',
+    },
+    {
+      title: '2. Renovação limpa gira de RT_1 para RT_2',
+      text: 'AT_1 vence. O cliente envia RT_1; numa transação atômica o servidor marca RT_1 como substituído no instante T e devolve AT_2 + RT_2 (geração 2).',
+    },
+    {
+      title: '3. Corrida real (aba vizinha ou retry no 4G em 150 ms)',
+      text: 'Uma segunda chamada legítima chega logo atrás ainda com RT_1. Com trava de voo único no cliente e janela leeway curta (ex.: 5s só para N-1) no servidor, a sessão sobrevive.',
+    },
+    {
+      title: '4. Reuso malicioso fora da janela (ou de geração avô N-2)',
+      text: 'Minutos depois (ou quando a família já avançou para RT_3), uma cópia roubada de RT_1 tenta renovar. Não é mais perda de pacote recente: há dois portadores ativos.',
+    },
+    {
+      title: '5. Freio total na família fam_9a',
+      text: 'O servidor invalida toda a família fam_9a (matando inclusive o RT atual do invasor) e emite alerta de segurança. Na expiração curta do AT, o acesso cessa por completo.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 250"
+    role="img"
+    aria-label="Diagrama da família de refresh tokens fam_9a: geração 1 avança para geração 2; uma repetição em milissegundos dentro da janela leeway de 5 segundos é tolerada, enquanto o uso tardio de um token antigo revoga toda a família"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-tok"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="20" y="34" width="136" height="62" rx="6" />
+    <text class="dg-text dg-text--mono" x="88" y="60" text-anchor="middle">fam_9a · RT_1</text>
+    <text class="dg-text dg-text--soft" x="88" y="82" text-anchor="middle">AT_1 (10 min)</text>
+
+    <g data-from="2">
+      <path class="dg-line" d="M156 65 L234 65" marker-end="url(#dg-arrow-tok)" />
+      <rect class="dg-box" x="238" y="34" width="146" height="62" rx="6" />
+      <text class="dg-text dg-text--mono" x="311" y="60" text-anchor="middle">RT_2 (ativo)</text>
+      <text class="dg-text dg-text--soft" x="311" y="82" text-anchor="middle">RT_1 usado em T</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--dashed" d="M88 96 L88 158 L234 158" marker-end="url(#dg-arrow-tok)" />
+      <rect class="dg-box dg-box--ghost" x="238" y="130" width="236" height="58" rx="6" />
+      <text class="dg-text dg-text--mono" x="356" y="154" text-anchor="middle">RT_1 em T + 150ms (&lt; 5s)</text>
+      <text class="dg-text dg-text--soft" x="356" y="176" text-anchor="middle">N-1 dentro do leeway → tolerado</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M88 96 L88 164 L234 164" marker-end="url(#dg-arrow-tok)" />
+      <rect class="dg-box" x="238" y="134" width="210" height="62" rx="6" />
+      <text class="dg-text dg-text--mono" x="343" y="160" text-anchor="middle">RT_1 em T + 8 min (!)</text>
+      <text class="dg-text dg-text--soft" x="343" y="182" text-anchor="middle">fora do leeway / geração N-2</text>
+    </g>
+
+    <g data-from="5">
+      <path class="dg-line dg-line--thick" d="M448 165 L492 165" marker-end="url(#dg-arrow-tok)" />
+      <path class="dg-line dg-line--dashed" d="M384 65 L572 65 L572 114" marker-end="url(#dg-arrow-tok)" />
+      <rect class="dg-box dg-box--solid" x="496" y="118" width="164" height="90" rx="6" />
+      <text class="dg-text dg-text--on" x="578" y="146" text-anchor="middle">REVOGA fam_9a</text>
+      <text class="dg-text dg-text--on" x="578" y="170" text-anchor="middle">RT_2 morre junto</text>
+      <text class="dg-text dg-text--on" x="578" y="192" text-anchor="middle">exige novo login</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Para operar rotação de *refresh token* sem derrubar usuário honesto, você precisa coordenar **as duas pontas**:
+
+- **No cliente (voo único / *single-flight*):** dentro do mesmo aplicativo ou processo, se uma renovação já está em andamento, qualquer outra requisição que esbarre em token vencido deve aguardar essa mesma renovação terminar em vez de abrir outra chamada paralela. No navegador com várias abas abertas (quando não se usa BFF), mecanismos nativos de coordenação entre abas (como a [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API)) serializam a troca: a segunda aba assume apenas depois que a primeira já salvou a credencial nova e nem precisa ir à rede.
+- **No servidor (janela curta `leeway` restrita à geração `N-1`):** documentada por provedores maduros como o [Auth0 (*Rotation Overlap Period*)](https://auth0.com/docs/secure/tokens/refresh-tokens/configure-refresh-token-rotation) — onde vem desligada por padrão e pega muita gente de surpresa. Se a geração atual da família é `N` e alguém apresenta a geração imediatamente anterior (`N-1`) dentro de uma janela estreita (por exemplo, **5 a 10 segundos** após a rotação), o servidor trata como reenvio de rede e devolve um *access token* válido sem matar a família. Se chegar fora desses 5 segundos, **ou** se a família já estiver em `N` e alguém apresentar `N-2` (sinal inequívoco de que duas linhas paralelas avançaram), a família inteira é revogada na mesma transação.
+
+## BFF e *Phantom Token*: opaco da porta para fora, estruturado da porta para dentro
+
+Quando a empresa cresce para quinze microsserviços internos e também quer manter zero tokens expostos no navegador, aparece a combinação que virou referência corporativa entre 2024 e 2026: o **BFF de autenticação** (RFC 10017 §6.1) somado ao padrão [**Phantom Token**](https://curity.io/resources/learn/phantom-token-pattern/) (popularizado pela Curity) no gateway de borda.
+
+A divisão de papéis é limpa:
+1. **Da internet até a borda:** o navegador (ou app) só enxerga um cookie `__Host-` ou um token completamente **opaco**. Se vazar num log de CDN ou no cliente, não revela estrutura interna de permissões, e para revogá-lo basta apagar uma entrada na borda.
+2. **Na borda (gateway ou BFF):** o componente valida a sessão/token opaco (com cache curto invalidado por evento) e troca o cabeçalho por um **JWT interno de vida curtíssima** (por exemplo, 60 segundos), assinado por chave privada interna, contendo `sub`, `tenant_id` e escopos verificados.
+3. **Da borda para dentro (entre microsserviços):** os quinze serviços internos validam a assinatura do JWT localmente em microssegundos, sem depender todos do mesmo banco de sessão a cada salto interno.
+
+O preço dessa elegância não é zero — e precisa entrar na conta antes de copiar o desenho. O BFF/gateway passa a ser peça crítica de disponibilidade no caminho de 100% das chamadas, exige proteção estrita contra CSRF (*Cross-Site Request Forgery*, requisições forjadas de outro site aproveitando o cookie automático: `SameSite`, verificação de `Origin` e cabeçalho customizado em mutações) e pede lista branca rígida de rotas para não virar um proxy aberto para dentro da rede privada.
+
+## Como matar um JWT que ainda tem 10 minutos de vida
+
+Mesmo com *access token* curto de 10 minutos, dez minutos são uma eternidade se uma conta automatizada está drenando dados ou movendo dinheiro. Você fecha essa janela sem abrir mão da validação rápida combinando três freios baratos:
+
+1. **Duas velocidades por risco da rota:** 95% das rotas (ler dashboard, listar pedidos, navegar catálogo) confiam na assinatura local do JWT de 5 a 10 minutos. Os 5% de rotas irreversíveis ou sensíveis (transferir saldo, alterar conta bancária de repasse, exportar base de clientes, emitir chave de API, mudar senha/MFA) consultam sempre o estado vivo da sessão/usuário no banco primário — e podem exigir `auth_time` recente (*step-up authentication*).
+2. **Lista invertida de revogados (*deny-list*) com TTL residual:** quem diz que "revogar JWT no Redis dá no mesmo que ter sessão no Redis" erra a ordem de grandeza. Se você tem 400 mil usuários conectados ao mesmo tempo, guardar sessões ativas são 400 mil chaves. Guardar **apenas os `sid` (identificadores de sessão) ou `jti` revogados nos últimos 10 minutos** (com expiração automática igual ao tempo que falta para o `exp` do token, `TTL = exp - agora`) significa ter **uma dúzia de chaves minúsculas**. Melhor ainda: um canal de pub/sub ou polling leve a cada 2 segundos replica esse conjunto minúsculo para a memória RAM de cada pod da API, mantendo a checagem em zero chamadas de rede!
+3. **Época de segurança por usuário (`security_stamp` / `token_version`):** um inteiro na tabela `users` (embutido no token na emissão) que sobe `+1` toda vez que o usuário troca senha, perde aparelho, sofre rebaixamento de papel ou é desligado. Derruba todos os dispositivos de uma pessoa num único `UPDATE`.
+
+## Como falha em produção
+
+### 1. Não ter um botão testado para invalidar 100% das sessões (a lição do GitHub)
+
+Como caso histórico que consolidou na indústria a exigência de um "botão vermelho" global, em março de 2021 o [GitHub descobriu uma condição de corrida rara no tratamento interno de sessões](https://github.blog/2021-03-18-how-we-found-and-fixed-a-rare-race-condition-in-our-session-handling/) que, sob circunstâncias específicas de exceção, podia entregar o cookie de sessão de um usuário na resposta de outro. Para estancar qualquer risco residual após corrigir o bug, o GitHub tomou a decisão drástica e correta: **invalidou todas as sessões autenticadas do GitHub.com de uma só vez**. Faça o teste mental agora no seu sistema: se um bug grave de autenticação ou o vazamento de uma chave acontecer às 3h da manhã, vocês conseguem invalidar toda a base mudando um segredo/época global sem derrubar o banco com uma tempestade simultânea de logins na volta?
+
+### 2. Vazamento da chave privada que assina tokens (o caso Storm-0558)
+
+Quando tudo confia cegamente numa assinatura criptográfica local, **a chave privada vira o reino inteiro**. Na investigação pública do incidente *Storm-0558* (2021–2023, analisado pelo *Cyber Safety Review Board* dos EUA), atacantes obtiveram uma chave privada de assinatura da Microsoft e passaram a **forjar tokens aceitos como autênticos sem nunca passar por login, senha ou MFA**. Chaves que assinam tokens de acesso nunca devem morar em variáveis de ambiente espalhadas em dezenas de máquinas ou em imagens Docker: moram num serviço de gerenciamento de chaves (KMS/HSM) onde a chave privada não é exportável, com identificador de chave (`kid`) e rotação periódica automatizada.
+
+### 3. Sessão guardada num Redis configurado como cache (`allkeys-lru`)
+
+Como alertado na série de Redis, se o time aponta o armazenamento de sessões (ou das famílias de *refresh tokens*) para a mesma instância Redis do cache de páginas configurada com `maxmemory-policy allkeys-lru`, um pico de cache num relatório grande faz o Redis **despejar sessões ativas para abrir espaço**, deslogando clientes no meio do checkout. Armazenamento de sessão exige instância ou política sem despejo silencioso (`noeviction`) e dimensionamento explícito.
+
+### 4. Logout cosmético (que só apaga o cookie no navegador)
+
+Se a rota `/logout` só responde `Set-Cookie: __Host-sid=; Max-Age=0` (ou `Clear-Site-Data: "cookies"`) sem marcar a sessão ou a família do *refresh token* como revogada no servidor — **incluindo qualquer token anterior que ainda esteja nos 5 segundos de `leeway`**, como lembra a OWASP —, o arquivo `.har` ou token copiado antes do clique continua funcionando normalmente.
+
+### 5. Inchar o JWT com permissões até quebrar o proxy com `431` / `502`
+
+Começa inocente: alguém põe a lista de `roles` e `workspaces` do usuário dentro do JWT para não consultar nada. Dois anos depois, um consultor que atende 180 empresas clientes na sua plataforma SaaS faz login; o cookie ou cabeçalho `Authorization` passa de 8 KB (ou 16 KB) e o Nginx, o CloudFront ou o ALB rejeita todas as chamadas daquele melhor cliente com `431 Request Header Fields Too Large` ou `502 Bad Gateway` — um defeito que só afeta justamente os usuários mais valiosos. Token de autenticação carrega **quem é o sujeito e qual é a sessão**, não o banco de permissões inteiro (tema do Artigo 2).
+
+## Do tamanho do seu problema
+
+Comparar "fazer em casa" com provedores gerenciados de identidade exige ler as letras miúdas das tabelas de preço — conferidas em **dezembro de 2026** — porque recursos básicos de sessão costumam morar nos planos mais caros:
+
+| Cenário e porte | Escolha pragmática | Custo mensal estimado e pegadinhas reais (dez/2026) | Sinal para mudar de degrau |
+|---|---|---|---|
+| **Monolito ou 2–4 serviços no mesmo domínio** (até dezenas de milhares de usuários ativos) | **Sessão opaca no próprio Postgres** (`id` + `SHA-256` do verificador, cookie `__Host-`, cache local opcional de 30s para leitura comum) + bibliotecas auditadas de OIDC/WebAuthn/MFA. | **US$ 0 extras** de infraestrutura (usa o Postgres Multi-AZ que já existe). Revogação imediata num `UPDATE`, zero corrida de rotação no navegador. | Necessidade de aplicativos móveis nativos, múltiplos domínios independentes ou dezenas de conexões SAML/SSO corporativas (Okta/Entra ID) pedidas por clientes Enterprise. |
+| **Produto com Web + Mobile e login social/B2C** (ex.: 25.000 usuários ativos no mês) | Provedor gerenciado (**Amazon Cognito** ou **Clerk**) ou serviço central próprio enxuto com rotação RFC 9700 + `leeway`. | **Atenção às travas de plano:** no Cognito, o plano *Lite* (10 mil MAUs grátis, depois US$ 0,0055/MAU → ~US$ 82/mês em 25k) **não inclui rotação de refresh token**; ela exige o plano *Essentials* (US$ 0,015/MAU → **~US$ 225/mês**). No Clerk, o plano *Hobby* gratuito trava a duração da sessão em 7 dias fixos; controlar tempo de sessão exige o *Pro* (US$ 25/mês p/ 10k MRUs + US$ 0,02/MRU extra → **~US$ 325/mês** em 25k MRUs). | Fatura por usuário ativo crescendo mais rápido que a margem (comum em produtos B2C gratuitos) ou exigência de controle fino sobre latência/residência no Brasil. |
+| **SaaS B2B Multi-tenant com SSO SAML e microsserviços** | **BFF / Gateway com Phantom Token** para o próprio produto + federação SAML/OIDC dedicada (própria ou B2B gerenciado) + *deny-list* rápida em memória/Redis. | No **Auth0**, recursos avançados de revogação federada como *OIDC Back-Channel Logout* e proteção contínua de sessão ficam restritos ao plano **Enterprise** (sob cotação, acima dos planos *Essentials* de US$ 35+ e *Professional* de US$ 240+). Muitas empresas nessa faixa mantêm a sessão interna sob controle próprio e usam federação só na fronteira do login SSO. | Múltiplas aplicações independentes consumindo um IdP externo onde a demissão no RH do cliente precisa derrubar a sessão no seu SaaS em segundos via eventos (*OpenID SSF / CAEP*). |
+
+## Quando usar e quando evitar
+
+**Use sessão opaca (direto no backend ou via BFF) quando:**
+- O consumidor é um navegador web falando com o seu próprio produto. É mais simples, revoga no ato e segue a direção recomendada pela RFC 10017 em 2026.
+
+**Use JWT curto (5–10 min) + refresh token rotativo (com *single-flight* e `leeway`) quando:**
+- O consumidor não é um navegador no mesmo domínio (aplicativos iOS/Android, apps desktop, CLIs) ou você traduz o token opaco na borda (*Phantom Token*) para evitar I/O repetido num *fan-out* interno de muitos microsserviços.
+
+**Evite sem exceção:**
+- **JWTs de horas ou dias sem mecanismo de revogação no servidor**, especialmente sob a desculpa de "economizar uma consulta por chave primária" num sistema que mal faz 100 requisições por segundo.
+- **Rotação de *refresh token* com `leeway = 0` e sem coordenação de chamadas concorrentes no cliente:** você vai punir justamente o usuário em rede móvel ruim.
+
+## Como decidir (visão staff)
+
+Na revisão arquitetural de autenticação de qualquer produto, trave estas quatro respostas por escrito antes de aprovar o desenho:
+
+1. **Qual é o tempo máximo de sobrevivência de um acesso revogado (RTO de revogação) por classe de operação?** Se o negócio aceita até 5 minutos para leitura de painel e exige **zero segundos** para movimentação financeira, exportação de dados e troca de credenciais, desenhe exatamente essas duas velocidades em vez de pagar o custo extremo em 100% das rotas ou deixar o dinheiro exposto por 5 minutos.
+2. **Qual é o procedimento de "botão vermelho" às 3h da manhã?** Existe um mecanismo testado em *game day* para invalidar (a) todas as sessões de um usuário específico, (b) todas as sessões de um cliente empresarial (*tenant*) e (c) 100% das sessões globais e girar a chave de assinatura sem derrubar o banco na reconexão?
+3. **Como migramos sem deslogar a base inteira?** Se você precisa sair hoje de *refresh tokens* fixos (ou JWTs longos) para rotação com família ou BFF, faça transição gradual na renovação: aceite o formato antigo apenas no endpoint de renovação durante uma janela de transição, emita a nova família rotativa na resposta e apague o token legado daquele dispositivo. E ao ligar uma *deny-list* ou `leeway` novo, rode primeiro por uma semana em **modo sombra/auditoria** (contando em métrica quantos clientes teriam caído por corrida de aba ou 4G) antes de devolver `401` real.
+4. **O que acontece se o banco ou Redis de revogação piscar?** Documente explicitamente quais rotas operam *fail-open* por até 5 minutos (confiando na assinatura do JWT curto para não tirar o site inteiro do ar numa oscilação do Redis) e quais rotas críticas operam *fail-closed* (preferindo recusar uma transferência de dinheiro por 30 segundos a autorizar às cegas).
+
+## Para aprofundar
+
+- IETF, [RFC 10017: OAuth 2.0 for Browser-Based Applications](https://www.rfc-editor.org/rfc/rfc10017) (agosto de 2026) — leitura obrigatória atual sobre por que o padrão BFF com cookies `HttpOnly` superou clientes OAuth puros no navegador para aplicações sensíveis.
+- IETF, [RFC 9700: Best Current Practice for OAuth 2.0 Security](https://www.rfc-editor.org/rfc/rfc9700) (janeiro de 2025) — documento normativo vigente que consolida rotação de *refresh tokens*, detecção de reuso por família e depreciação de fluxos inseguros.
+- OWASP, [Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) (guia vivo mantido continuamente) — referência prática sobre entropia, divisão identificador/verificador com hash no banco, expiração e invalidação completa no logout.
+- Curity, [The Phantom Token Approach](https://curity.io/resources/learn/phantom-token-pattern/) (padrão de arquitetura mantido) — explicação clara de como entregar tokens opacos para fora da rede e JWTs curtos para os microsserviços internos.
+- GitHub Engineering, [How we found and fixed a rare race condition in our session handling](https://github.blog/2021-03-18-how-we-found-and-fixed-a-rare-race-condition-in-our-session-handling/) (2021 — estudo de caso histórico sobre corrida de sessão e o precedente operacional da revogação global em uma plataforma desse porte).

@@ -1,0 +1,255 @@
+---
+title: 'Autorização em sistemas distribuídos: RBAC, ABAC e ReBAC (Zanzibar)'
+description: 'Papel, atributo ou grafo de relações: onde a decisão deve morar entre PEP e PDP, como um cache desatualizado vaza dados no New Enemy Problem e por que a listagem paginada costuma quebrar migrações para Zanzibar.'
+date: 2026-12-15
+tags: ['Segurança', 'Arquitetura', 'Sistemas Distribuídos']
+series: seguranca-autorizacao-e-privacidade
+cover: ../../assets/blog/autorizacao-distribuida-rbac-abac-e-zanzibar.jpeg
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+No [artigo anterior sobre sessão e revogação](/blog/sessao-token-e-revogacao-de-acesso/), vimos o que acontece quando um time empurra permissões para dentro do token de autenticação: o cabeçalho HTTP incha até estourar o limite dos proxies e uma revogação fica presa esperando o relógio do token vencer. Na Carta, plataforma financeira que manteve cinco sistemas de permissão conflitantes antes de construir o próprio serviço centralizado, uma tentativa inicial de carregar permissões em tokens distribuídos chegou perto de **1 megabyte** para usuários avançados, travando a geração de credenciais e a latência das chamadas.
+
+Separar identidade de permissão resolve o inchaço do crachá, mas abre a pergunta mais cara da arquitetura de acesso: **onde mora a decisão de autorização e como garantir que ela esteja certa em milissegundos depois que alguém perde o acesso?** No [OWASP Top 10:2025](https://owasp.org/Top10/2025/A01_2025-Broken_Access_Control/), falhas de controle de acesso (*Broken Access Control*, categoria `A01:2025`, que na edição de 2025 passou a englobar também requisições forjadas do lado do servidor) mantiveram o **primeiro lugar** entre os riscos mais críticos de aplicações. Elas raramente nascem de criptografia quebrada; nascem de regras espalhadas em dez serviços diferentes, modelos de dados que não acompanham exceções reais do negócio ou caches de permissão que respondem rápido demais com a verdade de cinco minutos atrás.
+
+A tese deste artigo é direta: **autorização distribuída não falha por falta de um grafo estilo Zanzibar; falha quando o time confunde o modelo da regra com a topologia onde os dados vivem — duplicando regras em serviços de borda ou separando o banco de permissões do banco do produto sem resolver consistência causal e busca paginada.**
+
+## Papel, atributo ou grafo: o que cada modelo realmente resolve
+
+Quase toda discussão sobre autorização trava porque os times tratam RBAC, ABAC e ReBAC como estágios obrigatórios de maturidade, como se todo produto precisasse evoluir até um grafo distribuído. Na prática, cada modelo responde a uma pergunta estrutural diferente — e sistemas maduros frequentemente combinam dois deles na mesma requisição.
+
+| Dimensão | RBAC (baseado em papéis) | ABAC (baseado em atributos) | ReBAC / modelo Zanzibar (baseado em relações) |
+|---|---|---|---|
+| **Pergunta que responde** | Qual papel fixo este usuário ocupa neste contexto? | A combinação de atributos do usuário, do recurso e do ambiente satisfaz a política? | Existe um caminho válido de relações entre este usuário e este recurso específico? |
+| **Exemplo concreto** | Administrador da organização pode convidar membros e excluir projetos. | Gerente financeiro aprova pagamento até determinado teto, durante o horário comercial e fora de conta suspensa. | Ana é editora da pasta mãe, portanto herda leitura e escrita nos documentos criados dentro dela. |
+| **Onde entrega simplicidade** | Produtos B2B em que permissões valem para toda a empresa ou espaço de trabalho (*workspace*). | Regras de alçada, conformidade regulatória, estado de fluxo, país de origem e risco em tempo real. | Compartilhamento granular por item, pastas aninhadas, times dentro de times e delegação em cascata. |
+| **Onde começa a quebrar** | **Explosão de papéis:** criar dezenas de papéis artificiais para representar exceções por objeto individual. | **Auditoria reversa difícil:** responder rapidamente quem consegue enxergar um documento específico exige avaliar regras dinâmicas contra toda a base. | **Acoplamento operacional:** exige sincronizar relacionamentos fora do banco transacional e complica buscas com filtros mistos e paginação. |
+
+O sinal clássico de que o **RBAC** puro atingiu o teto não é a quantidade de usuários — é a **explosão de papéis artificiais**. Enquanto o produto tem administrador, editor e leitor por organização, três linhas numa tabela relacional resolvem tudo. No dia em que o negócio pede que um usuário seja leitor da organização inteira, editor apenas de dois projetos específicos e bloqueado num único documento confidencial daquele projeto, times presos ao RBAC começam a inventar papéis como `editor_projeto_sem_faturamento`. A tabela de papéis vira ilegível e ninguém tem coragem de apagar uma permissão antiga com medo de quebrar um cliente antigo.
+
+Quando a exceção depende de **contexto dinâmico** — por exemplo, limite de valor da transação, status do contrato, região geográfica ou nível de confiança da sessão — o modelo certo é o **ABAC** (*Attribute-Based Access Control*, controle baseado em atributos), hoje representado por motores declarativos de política como código (*policy-as-code*), a exemplo do [Open Policy Agent (OPA)](https://www.openpolicyagent.org/) e do [Cedar](https://www.cedarpolicy.com/). Políticas declarativas funcionam muito bem quando os atributos já chegam prontos no contexto da chamada ou cabem num pacote pequeno em memória.
+
+Já quando a regra depende de **cadeias de relacionamento entre objetos** — documentos dentro de pastas, pastas dentro de equipes, equipes dentro de unidades de negócio, compartilhamentos diretos por vínculo ou link — tentar escrever todas essas travessias como atributos estáticos transforma a política num labirinto lento. É aí que entra o **ReBAC** (*Relationship-Based Access Control*, controle baseado em relações), popularizado na indústria pelo artigo fundador do [Google Zanzibar (USENIX ATC, 2019)](https://www.usenix.org/conference/atc19/presentation/pang) e implementado hoje em projetos abertos maduros como o [OpenFGA](https://openfga.dev/) (graduado a projeto *Incubating* na CNCF em outubro de 2025) e o [SpiceDB](https://authzed.com/docs/spicedb/concepts/consistency). Em vez de perguntar qual papel estático alguém tem, o sistema armazena fatos elementares na forma de tuplas — sujeito, relação e objeto — e percorre o grafo para deduzir o acesso herdado.
+
+Na vida real, os modelos se complementam: um motor ReBAC responde se a analista pertence ao grupo de aprovadores daquela conta corporativa, enquanto uma política ABAC verifica na sequência se o valor da transferência está dentro da alçada dela e se a sessão foi autenticada recentemente.
+
+## Onde a decisão mora: PEP versus PDP em quatro topologias
+
+Escolher o modelo lógico (papel, atributo ou relação) resolve metade do problema. A outra metade é escolher a **topologia física** onde essa decisão acontece. A literatura de autorização separa dois papéis claros:
+
+- **PEP (*Policy Enforcement Point*, ponto de aplicação):** o ponto do caminho da requisição — o API Gateway, um middleware HTTP ou a camada de aplicação — que intercepta a chamada, reúne quem está pedindo e qual recurso está sendo tocado, pergunta se pode seguir e bloqueia com erro de acesso proibido quando a resposta é negativa.
+- **PDP (*Policy Decision Point*, ponto de decisão):** o motor que recebe a pergunta do ponto de aplicação, consulta regras e relacionamentos e devolve a resposta de permitir ou negar.
+
+A diferença entre uma arquitetura ágil e um gargalo crônico está em **onde você posiciona o PDP em relação ao PEP**:
+
+| Topologia | Onde roda o motor de decisão | Latência típica por checagem | Maior vantagem | Preço oculto em produção |
+|---|---|---|---|---|
+| **1. Embutido no código e banco do serviço** | Dentro do próprio processo e da mesma transação SQL do produto. | Sub-milissegundo a poucos milissegundos. | Consistência forte nativa e filtragem direta em listagens paginadas sem sincronização externa. | Quebra quando vários serviços independentes precisam decidir sobre o mesmo recurso sem duplicar regras. |
+| **2. Biblioteca no mesmo processo** (ex.: SDK do Cedar) | Compilado ou carregado em memória dentro da aplicação. | Microssegundos a menos de 1 ms (zero salto de rede). | Sem ponto único de falha na rede; fácil de testar em unidade junto ao código. | Exige pipeline confiável para distribuir atualizações de políticas para todas as instâncias e manter paridade entre linguagens. |
+| **3. Processo auxiliar local / *sidecar*** (ex.: OPA ou filtro `ext_authz` no Envoy) | Processo vizinho na mesma máquina ou pod, respondendo em `localhost`. | ~0,5 ms a 2 ms pela interface local. | Desacopla linguagem da aplicação da linguagem da política e permite atualizar regras sem redeploy do serviço. | Requer memória replicada em todo pod; sofre se os dados necessários para decidir ultrapassarem dezenas de megabytes por instância. |
+| **4. PDP centralizado pela rede** (ex.: OpenFGA, SpiceDB, Himeji, Verified Permissions) | Serviço dedicado acessado via gRPC ou HTTP, com armazenamento e cache próprios. | ~2 ms a 15 ms (rede + grafo/cache). | Única opção que sustenta grafos enormes de relacionamentos compartilhados entre dezenas de serviços. | Salto de rede no caminho crítico, dependência de alta disponibilidade, desafio de busca paginada e risco de consistência em cache. |
+
+A lição do **Airbnb** ao construir o [Himeji](https://medium.com/airbnb-engineering/himeji-a-scalable-centralized-system-for-authorization-at-airbnb-341664924574) (2021) ilustra exatamente o erro mais comum nessa escolha topológica. Quando a empresa migrou do monolito em Rails para uma arquitetura orientada a serviços, os times colocaram checagens de permissão nos serviços de apresentação — a camada que agregava dados para montar as telas. O resultado foi duplo desastre: código de permissão duplicado com regras divergentes entre telas diferentes e *fan-out* lento na leitura para juntar contexto antes de decidir. O Airbnb resolveu o problema tirando a autorização da camada de apresentação, empurrando-a para os serviços de dados e consolidando o Himeji como PDP centralizado — chegando a mais de **850 mil checagens por segundo**, latência **p99 de 12 ms**, **99,999% de disponibilidade** e cerca de **98% de acerto no cache** alimentado por eventos de mudança de dados (*SpinalTap* sobre Kafka).
+
+## O *New Enemy Problem* e por que permissão revogada continua valendo
+
+No minuto em que você tira a autorização do banco transacional único e coloca um **cache** ou uma **réplica de leitura** na frente do PDP, nasce uma classe sutil de vulnerabilidade que o artigo do Google Zanzibar batizou de **problema do novo inimigo (*New Enemy Problem*)**.
+
+A maioria dos engenheiros acha que cache desatualizado apenas causa um pequeno atraso inofensivo após remover alguém. O cenário clássico descrito pelo Zanzibar mostra por que o estrago pode ser muito pior:
+
+1. No instante **T1**, Beto tem acesso de leitura à pasta compartilhada `Financeiro`. Tanto o banco primário de autorização quanto o cache distribuído (ou réplica de leitura) refletem esse estado.
+2. No instante **T2**, Alice descobre que Beto mudou de área — ou foi desligado — e remove Beto da pasta `Financeiro`. O banco primário registra a revogação em **T2**.
+3. No instante **T3** (um segundo depois), Alice confia que a pasta está limpa e sobe o arquivo sigiloso `Demissões-2027` dentro dela.
+4. Beto tenta abrir o arquivo novo. A checagem de permissão cai numa réplica ou cache ainda parado no estado **T1**. Como o cache continua enxergando que Beto tinha acesso à pasta mãe em **T1**, ele autoriza a leitura do arquivo criado em **T3**. **Beto acaba de ler um segredo que nunca existiu enquanto ele tinha acesso.**
+
+A raiz do problema é a quebra de **ordenamento causal** entre duas operações independentes (a revogação da pasta e a criação do documento novo) quando uma leitura enxerga o passado. O mesmo mecanismo também produz o defeito inverso, o erro de *read-your-writes* ("ler as próprias escritas"): um usuário cria um workspace ou recebe um convite e toma erro `403` na tela seguinte porque o cache ainda guarda a negativa anterior.
+
+<StepDiagram
+  caption="O problema do novo inimigo (New Enemy) e como um token de consistência (zookie / ZedToken) fecha a janela de cache."
+  steps={[
+    {
+      title: '1. Estado inicial em T1',
+      text: 'Beto tem permissão de leitura na pasta Financeiro. Tanto o banco primário de autorização quanto o cache ou réplica estão sincronizados no instante T1.',
+    },
+    {
+      title: '2. Alice revoga Beto em T2 e recebe um zookie',
+      text: 'Alice remove Beto da pasta. O primário grava a revogação no marco T2 e devolve um token opaco de versão (zookie ou ZedToken igual a T2). O cache vizinho ainda está atrasado em T1.',
+    },
+    {
+      title: '3. Alice cria um documento novo em T3 amarrado a T2',
+      text: 'Um segundo depois, Alice sobe o arquivo secreto Doc B na mesma pasta e o banco do produto guarda junto ao recurso o token mínimo de consistência T2 (ou T3).',
+    },
+    {
+      title: '4. Sem token de consistência: o cache velho vaza Doc B',
+      text: 'Beto pede para abrir Doc B. Se a checagem perguntar apenas se Beto pode ler sem exigir versão mínima, a réplica parada em T1 responde que Beto ainda é leitor da pasta e libera o arquivo novo.',
+    },
+    {
+      title: '5. Com zookie T2: o cache atrasado é ignorado e Beto é barrado',
+      text: 'A aplicação envia o token T2 junto à checagem exigindo estado pelo menos tão recente quanto T2. O cache em T1 percebe que está atrás da marca, é ignorado e o motor lê o estado T2 ou superior, negando o acesso.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 264"
+    role="img"
+    aria-label="Diagrama em cinco passos do problema do novo inimigo: revogação de Beto no primário em T2 gera zookie T2; criação do Doc B em T3; sem zookie o cache atrasado em T1 libera o novo documento indevidamente; com zookie exigindo snapshot maior ou igual a T2 o cache atrasado é ignorado e o acesso é negado."
+  >
+    <defs>
+      <marker
+        id="dg-arrow-authz"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="18" width="176" height="58" rx="6" />
+    <text class="dg-text dg-text--mono" x="104" y="42" text-anchor="middle">1. Pasta em T1</text>
+    <text class="dg-text dg-text--soft" x="104" y="62" text-anchor="middle">Beto = leitor</text>
+
+    <rect class="dg-box" x="242" y="18" width="188" height="58" rx="6" />
+    <text class="dg-text dg-text--mono" x="336" y="42" text-anchor="middle">Primário AuthZ</text>
+    <text class="dg-text dg-text--soft" x="336" y="62" text-anchor="middle">fonte de verdade</text>
+
+    <path class="dg-line dg-line--dashed" d="M430 47 L476 47" marker-end="url(#dg-arrow-authz)" />
+    <rect class="dg-box" x="480" y="18" width="184" height="58" rx="6" />
+    <text class="dg-text dg-text--mono" x="572" y="42" text-anchor="middle">Cache / Réplica</text>
+    <text class="dg-text dg-text--soft" x="572" y="62" text-anchor="middle">ainda parado em T1</text>
+
+    <g data-from="2">
+      <rect class="dg-box" x="16" y="102" width="176" height="58" rx="6" />
+      <text class="dg-text dg-text--mono" x="104" y="126" text-anchor="middle">2. Revogação (T2)</text>
+      <text class="dg-text dg-text--soft" x="104" y="146" text-anchor="middle">Alice remove Beto</text>
+
+      <path class="dg-line" d="M192 131 L238 131" marker-end="url(#dg-arrow-authz)" />
+
+      <rect class="dg-box" x="242" y="102" width="188" height="58" rx="6" />
+      <text class="dg-text dg-text--mono" x="336" y="126" text-anchor="middle">Primário grava T2</text>
+      <text class="dg-text dg-text--soft" x="336" y="146" text-anchor="middle">emite zookie = T2</text>
+    </g>
+
+    <g data-from="3">
+      <rect class="dg-box" x="16" y="186" width="176" height="58" rx="6" />
+      <text class="dg-text dg-text--mono" x="104" y="210" text-anchor="middle">3. Novo Doc B (T3)</text>
+      <text class="dg-text dg-text--soft" x="104" y="230" text-anchor="middle">guarda zookie = T2</text>
+    </g>
+
+    <g data-from="4" data-to="4">
+      <path class="dg-line dg-line--dashed" d="M572 76 L572 98" marker-end="url(#dg-arrow-authz)" />
+      <rect class="dg-box dg-box--ghost" x="480" y="102" width="184" height="58" rx="6" />
+      <text class="dg-text dg-text--mono" x="572" y="126" text-anchor="middle">4. Sem zookie (T1)</text>
+      <text class="dg-text dg-text--soft" x="572" y="146" text-anchor="middle">ALLOW → VAZA Doc B</text>
+    </g>
+
+    <g data-from="5">
+      <path class="dg-line dg-line--thick" d="M192 215 L238 215" marker-end="url(#dg-arrow-authz)" />
+      <rect class="dg-box" x="242" y="186" width="188" height="58" rx="6" />
+      <text class="dg-text dg-text--mono" x="336" y="210" text-anchor="middle">Exige snapshot ≥ T2</text>
+      <text class="dg-text dg-text--soft" x="336" y="230" text-anchor="middle">pula cache de T1</text>
+
+      <path class="dg-line dg-line--thick" d="M430 215 L476 215" marker-end="url(#dg-arrow-authz)" />
+      <rect class="dg-box dg-box--solid" x="480" y="186" width="184" height="58" rx="6" />
+      <text class="dg-text dg-text--on dg-text--mono" x="572" y="210" text-anchor="middle">5. Com zookie T2</text>
+      <text class="dg-text dg-text--on" x="572" y="230" text-anchor="middle">lê T2+ → DENY Beto</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Os motores modernos de autorização oferecem três estratégias concretas para fechar essa janela, cada uma com um custo diferente:
+
+1. **Token de consistência causal (`zookie` no Zanzibar / `ZedToken` no SpiceDB):** toda escrita no motor devolve um token opaco representando aquele ponto da linha do tempo. A aplicação salva esse token junto do registro do recurso no banco do produto (ou na resposta do fluxo de escrita) e o envia nas leituras seguintes no modo `at_least_as_fresh`. Leituras normais continuam batendo no cache em memória quando o cache já atingiu aquela marca; só o que está mais atrasado que o token desvia para o primário ou espera a replicação alcançar o snapshot. Para operações extremas (como revogar um administrador global), o modo `fully_consistent` força leitura direta na fonte de verdade.
+2. **Controle explícito de frescor por requisição (OpenFGA):** a [documentação oficial de consistência do OpenFGA](https://openfga.dev/docs/interacting/consistency) expõe dois modos por consulta: `MINIMIZE_LATENCY` (padrão, usa o cache interno para manter latência baixa em checagens cotidianas) e `HIGHER_CONSISTENCY` (ignora o cache e consulta o armazenamento subjacente diretamente nas operações sensíveis ou imediatamente após uma mudança crítica de permissão).
+3. **Invalidação ativa em fluxo de eventos (estilo Himeji):** em vez de esperar um TTL cego expirar, cada mutação no banco de permissões dispara um evento via captura de mudanças (*CDC*, como *SpinalTap* + Kafka no Airbnb) que apaga ou atualiza as chaves afetadas na camada de cache distribuído. Diminui drasticamente a janela de divergência para milissegundos sem abandonar o cache, ao custo de operar uma malha de streaming de alta confiabilidade — e ainda exige cuidado durante quedas ou atrasos do consumidor de eventos.
+
+## O problema que todo mundo esquece: *ListObjects* e busca paginada
+
+Responder se Alice pode editar o documento 42 é barato — mesmo num grafo profundo, a consulta parte de dois pontos conhecidos e converge rápido. O que pega de surpresa quem migra para um PDP externo é a segunda tela mais comum de qualquer SaaS: ***"mostre os 20 documentos mais recentes contendo a palavra orçamento que Alice pode visualizar, ordenados por data de modificação".***
+
+Quando tudo morava no mesmo Postgres, uma única consulta combinava o filtro de texto, a ordenação por data, a paginação e a junção com a tabela de permissões. Quando você separa o banco do produto (onde vivem títulos, datas e buscas) do banco de autorização (onde vivem as relações), os dois lados não se cruzam mais numa junção relacional nativa.
+
+A [documentação de busca com permissões do OpenFGA](https://openfga.dev/docs/interacting/search-with-permissions) cataloga exatamente os três caminhos possíveis — e nenhum deles é grátis:
+
+1. **Buscar primeiro no produto e filtrar depois (`BatchCheck`):** o banco do produto devolve candidatos filtrados por texto e data, e a API envia um lote ao PDP para remover o que Alice não pode ver. Funciona bem quando o filtro de negócio já reduz o universo para poucas dezenas de itens. Quebra na paginação se uma página de 20 candidatos tiver 19 proibidos — forçando laços sucessivos de busca até completar a página — e vaza indiretamente totais se você exibir contagens antes de filtrar.
+2. **Pedir a lista de IDs permitidos ao PDP primeiro (`ListObjects` / `LookupResources`) e filtrar no banco:** funciona enquanto cada usuário tem acesso a algumas centenas de objetos. Se um diretor ou conta de auditoria tiver acesso indireto a 150 mil documentos, enumerar todos os IDs permitidos no grafo a cada carregamento de tela satura memória, estoura o tamanho de lista na consulta ao banco do produto e derruba a latência de cauda. A própria documentação do SpiceDB alerta para usar `LookupResources` com parcimônia em caminhos quentes de produção e preferir limites ou filtragem estruturada.
+3. **Materializar um índice local consumindo o fluxo de mudanças (`/changes` ou CDC):** o serviço de busca mantém um índice sincronizado de permissões resolvido junto ao índice de texto. Devolve paginação e ordenação perfeitas em milissegundos, mas reintroduz consistência eventual entre o grafo e o índice de busca — exigindo, para itens críticos, uma checagem pontual de confirmação antes de abrir o conteúdo completo.
+
+Se o seu produto depende fortemente de listagens complexas combinando permissões finas, busca textual e paginação exata, pense nesse ponto **antes** de tirar a autorização do banco do produto.
+
+## Como falha em produção
+
+### 1. Empurrar permissões para dentro do JWT até estourar cabeçalhos e congelar revogações
+
+O padrão começa inofensivo: colocar a lista de organizações e papéis do usuário nas *claims* do token de acesso para evitar consultas de autorização. Meses depois, um consultor externo ou conta de suporte com acesso a 180 clientes entra no sistema; o cabeçalho `Authorization` passa do limite padrão de 8 KB a 16 KB em proxies e balanceadores de carga, gerando erros `431` ou `502` exclusivamente para os clientes mais valiosos — o mesmo limite que levou a Carta a ver tokens encostando em 1 MB antes de migrar para o AuthZ. Pior: qualquer remoção de papel continua invisível até o token expirar.
+
+### 2. Replicar regras de autorização na camada de apresentação ou no gateway sem fonte única
+
+Quando cada BFF, micro-frontend ou serviço de borda implementa seus próprios testes de acesso, uma exceção corrigida no aplicativo móvel fica aberta na API de exportação CSV ou no endpoint legado de webhooks. Pelo [guia de autorização da OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html), a aplicação nunca deve confiar apenas na interface nem em validações parciais na borda: toda operação precisa aplicar política explícita de **negar por padrão (*deny by default*)** e validar posse ou relação no servidor, junto da camada dona do recurso.
+
+### 3. Separar banco do produto e banco de permissões sem sincronização transacional
+
+O usuário cria uma nova fatura no Postgres e, na linha seguinte da aplicação, o serviço tenta gravar a tupla de dono no SpiceDB ou OpenFGA pela rede. A segunda chamada sofre um *timeout* de rede. O registro existe no produto sem dono registrado no grafo de autorização — e o criador toma erro de acesso negado no próprio item (*registro órfão de permissão*). Escritas entre banco transacional e PDP externo precisam de padrão *Outbox* / CDC confiável ou compensação idempotente, nunca de duas chamadas soltas em sequência sem recuperação.
+
+### 4. Ligar cache de autorização com TTL fixo para "melhorar o p99"
+
+Colocar um cache de 5 minutos em frente ao PDP sem invalidação ativa nem token de consistência (*zookie* / `ZedToken`) transforma qualquer revogação de usuário demitido numa janela aberta de cinco minutos — incluindo para documentos novos criados depois da remoção (*New Enemy Problem*).
+
+### 5. Desenhar o PDP centralizado sem modo degradado definido (*fail-closed* cego ou *fail-open* irresponsável)
+
+Se quinze microsserviços passam a depender síncronamente de um único serviço centralizado de autorização sem cache local protegido nem distinção por risco de rota, uma queda de 40 segundos no cluster de autorização derruba 100% da empresa. E o oposto é igualmente catastrófico: configurar *fail-open* ("se o PDP der timeout, deixe passar") abre a porta inteira da plataforma para qualquer atacante que consiga saturar o serviço de decisão.
+
+## Do tamanho do seu problema
+
+Os custos abaixo refletem tabelas públicas de fornecedores e referências operacionais verificadas em **dezembro de 2026**, para ajudar a comparar a conta real antes de adotar um motor externo:
+
+| Porte e desenho do produto | Escolha pragmática | Custo e esforço operacional reais (dez/2026) | Sinal objetivo para subir de degrau |
+|---|---|---|---|
+| **Monolito modular ou 2–5 serviços no mesmo domínio**, papéis por empresa/projeto (`admin`, `editor`, `viewer`) | **RBAC no próprio Postgres do produto** (tabelas relacionais indexadas + camada única de autorização ou RLS por tenant) e cache curto opcional invalidado por evento. | **US$ 0 extras** de licença ou serviço gerenciado. Consistência ACID nativa, zero problema do novo inimigo e filtragem direta em buscas paginadas. | Surgimento de compartilhamento granular por item com hierarquias profundas (pastas/subgrupos) ou mais de 5–8 serviços independentes precisando decidir sobre os mesmos objetos sem acesso ao mesmo banco. |
+| **Vários serviços com regras ricas de negócio e contexto dinâmico** (alçadas, horário, região, status, conformidade) | **ABAC em biblioteca embutida ou *sidecar*** (**Cedar** SDK ou **OPA** com bundles) ou serviço gerenciado **Amazon Verified Permissions** (baseado em Cedar). | OPA e Cedar são open-source (**US$ 0 de licença**; custo apenas de CPU/memória nos pods e pipeline de bundles). No **Amazon Verified Permissions**, requisições simples (`IsAuthorized`) custam **US$ 5,00 por milhão de chamadas** (US$ 0,000005/chamada, sem mensalidade mínima; faixas separadas para chamadas em lote e gestão de políticas). | Quando as regras passam a depender de grafos de relacionamentos entre milhares ou milhões de objetos (quem herda o quê de quem), tornando o pacote de fatos grande demais para carregar em memória local. |
+| **Produto colaborativo ou plataforma multi-serviço com herança em grafo** (estilo Drive, equipes aninhadas, permissões por objeto) | **ReBAC estilo Zanzibar** com **OpenFGA** (CNCF, Apache-2.0) ou **SpiceDB** (Apache-2.0 / **AuthZed Cloud**). | **Auto-hospedado (OpenFGA ou SpiceDB):** licença gratuita, mas exige operar Postgres/CockroachDB em alta disponibilidade, backups, métricas de profundidade de grafo, CDC/Outbox e rotação de snapshots (**custo real de engenharia de plataforma**, tipicamente justificando ao menos dedicação parcial contínua). **Gerenciado (AuthZed Cloud):** cobrança baseada em capacidade computacional (vCPU/região, partindo em torno de **US$ 2/hora** no modelo sob demanda) em vez de cobrar por tupla ou checagem. | Escala extrema multi-região (centenas de milhares de checagens por segundo) exigindo camada de cache distribuído particionada e invalidação por CDC em tempo real no estilo Himeji. |
+
+## Quando usar e quando evitar
+
+**Mantenha RBAC simples no banco do produto (ou biblioteca local) quando:**
+- As permissões pertencem ao nível de organização, conta ou projeto, sem herança recursiva arbitrária entre objetos.
+- Busca textual, ordenação e paginação exata sobre grandes listagens são parte central da experiência do produto e dependem de filtros combinados no mesmo banco relacional.
+
+**Use ABAC (OPA / Cedar / Verified Permissions) quando:**
+- O núcleo da decisão envolve políticas auditáveis, alçadas financeiras, atributos temporais, conformidade regulatória ou políticas que times de risco/segurança revisam como código com verificação automatizada.
+
+**Use ReBAC estilo Zanzibar (OpenFGA / SpiceDB) quando:**
+- O domínio é naturalmente um grafo de compartilhamento e herança entre entidades (pastas, documentos, times aninhados, contas de parceiros) distribuído por vários serviços que não podem compartilhar o mesmo banco transacional.
+
+**Evite sem exceção:**
+- **Copiar Zanzibar em um SaaS B2B pequeno** que só tem dono, administrador e membro por empresa: você troca uma consulta SQL de 0,4 ms com consistência forte por sincronização assíncrona, erro de listagem paginada e dois bancos para reconciliar.
+- **Guardar a árvore completa de permissões dentro do JWT** (pior ainda com expiração longa): além de quebrar cabeçalhos de proxy com clientes grandes, trava revogações imediatas.
+- **Usar cache de autorização sem estratégia explícita para revogação e *New Enemy*** (*zookie*/`ZedToken`, `HIGHER_CONSISTENCY` após mutação ou invalidação determinística).
+
+## Como decidir (visão staff)
+
+Antes de aprovar o desenho de autorização de uma plataforma ou aprovar a extração de um serviço de permissões, aplique as quatro travas práticas de revisão:
+
+1. **Onde olhar primeiro antes de escolher tecnologia:** meça duas coisas na sua base atual — (a) qual o **fan-out de permissões** do seu maior usuário ativo hoje (quantos projetos, pastas ou empresas ele enxerga?) e (b) quantas rotas do produto fazem **listagem paginada filtrada por permissão** comparadas a checagens pontuais de um único objeto. Se o maior cliente enxerga centenas de milhares de itens e 80% do tráfego são listagens paginadas com busca textual, um grafo remoto sem índice local materializado vai virar gargalo no dia 1.
+2. **A alavanca simples feita cedo:** separe desde o primeiro dia **autenticação** (token enxuto identificando usuário e sessão) de **autorização**, e concentre as regras de negócio numa **única fronteira de decisão testável** com negação por padrão (*deny by default*). Se usar banco relacional, garanta que todo recurso sensível carregue o identificador da organização (`tenant_id`) e testes automatizados de tentativa de acesso cruzado (IDOR) no pipeline de integração contínua.
+3. **Como provar antes de apostar numa migração de autorização:** nunca vire um sistema de permissões novo com fé cega. Siga o roteiro usado em migrações reais como a da Carta e documentado pelos motores modernos:
+   - Modele o esquema declarativo e escreva suíte de testes com todos os casos de borda herdados.
+   - Execute carga retroativa (*backfill*) idempotente das relações existentes ligando antes a captura contínua de eventos novos (Outbox/CDC).
+   - Rode em **modo sombra (*shadow mode*)**: a regra antiga continua decidindo a resposta ao usuário, enquanto uma porcentagem controlada (1% → 10% → 100%) dispara a checagem paralela no motor novo e registra qualquer divergência (`ALLOW` versus `DENY`) com sujeito, objeto, relação e latência p99.
+   - Só vire a chave (*cutover*) depois de observar uma janela contínua (por exemplo, sete dias completos) com **zero divergências inexplicáveis** entre o legado e o motor novo — e mantenha o desligamento reversível por *feature flag* por pelo menos um ciclo completo antes de aposentar as tabelas antigas.
+4. **Defina a falha graciosa e o próximo elo:** documente o comportamento do PEP se o PDP piscar (rejeitar por segurança — *fail-closed* — em mutações e dados sensíveis; cache de curtíssima duração apenas onde o risco permitir) e lembre que, quando agentes de IA passam a operar ferramentas em nome do usuário, autorização fina sozinha não basta sem delegação explícita de escopo e identidade — o tema do próximo artigo desta série.
+
+## Para aprofundar
+
+- OpenFGA (CNCF Incubating), [Query Consistency Modes](https://openfga.dev/docs/interacting/consistency) e [Search with Permissions](https://openfga.dev/docs/interacting/search-with-permissions) — documentação viva atualizada sobre como equilibrar latência de cache com consistência forte (`HIGHER_CONSISTENCY`) e os três padrões arquiteturais para busca paginada com permissões.
+- AuthZed / SpiceDB, [Consistency Concepts & ZedTokens](https://authzed.com/docs/spicedb/concepts/consistency) — referência viva detalhando como `ZedTokens`, `at_least_as_fresh` e `fully_consistent` eliminam o *New Enemy Problem* sobre bancos relacionais comuns.
+- OWASP, [Authorization Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html) e [OWASP Top 10:2025 — A01 Broken Access Control](https://owasp.org/Top10/2025/A01_2025-Broken_Access_Control/) — guias vivos e classificação de 2025 consolidando negação por padrão, validação no servidor e centralização da decisão.
+- [Open Policy Agent (OPA)](https://www.openpolicyagent.org/) e [Cedar Policy](https://www.cedarpolicy.com/) ([preços do Amazon Verified Permissions](https://aws.amazon.com/verified-permissions/pricing/)) — referências vivas para políticas ABAC avaliadas em processo, *sidecar* ou serviço gerenciado.
+- Airbnb Engineering, [Himeji: A Scalable Centralized System for Authorization at Airbnb](https://medium.com/airbnb-engineering/himeji-a-scalable-centralized-system-for-authorization-at-airbnb-341664924574) (2021) e Building Carta, [AuthZ: Carta's highly scalable permissions system](https://medium.com/building-carta/authz-cartas-highly-scalable-permissions-system-782a7f2c840f) e [User authorization in less than 10 milliseconds](https://medium.com/building-carta/user-authorization-in-less-than-10-milliseconds-f20d277fec47) (2021) — estudos de caso práticos de saída do monolito e limites reais de tokens inchados.
+- Google, [Zanzibar: Google's Consistent, Global Authorization System](https://www.usenix.org/conference/atc19/presentation/pang) (USENIX ATC, 2019 — **marco fundador histórico** que formalizou o modelo de tuplas ReBAC, o *New Enemy Problem* e os *zookies* em escala global sobre Spanner).

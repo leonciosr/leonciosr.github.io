@@ -1,0 +1,279 @@
+---
+title: 'Pools de conexão, keep-alive e o esgotamento silencioso'
+description: 'Por que serviços com 20% de CPU travam com ETIMEDOUT, portas efêmeras em TIME_WAIT ou pausas exatas de 5 segundos no Kubernetes, e como calibrar pools HTTP, DNS e multiplexadores de banco.'
+date: 2026-12-15
+tags: ['Performance', 'Sistemas Distribuídos', 'Arquitetura', 'Bancos de Dados']
+series: capacidade-e-gargalos-em-producao
+cover: ../../assets/blog/pools-keep-alive-e-esgotamento-silencioso.jpeg
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma segunda-feira de manhã. Um serviço de pagamentos em Go ou Node.js roda em contêineres num cluster Kubernetes. Os painéis básicos parecem tranquilos: **20% de CPU**, metade da memória livre e nenhuma consulta lenta no banco. Quando o tráfego dobra numa campanha comercial, a taxa de erro dispara. Os registros mostram três sintomas misturados: chamadas internas falhando com `connect: can't assign requested address`, erros de `ETIMEDOUT` para APIs externas e latência de cauda cravando **pausas exatas de 5 segundos** em requisições que normalmente levavam trinta milissegundos. E o balanceador de carga devolve `502 Bad Gateway` ocasionais que nem aparecem nos logs da aplicação.
+
+A tese deste artigo é direta: **quando CPU e memória sobram e o serviço trava em rede ou banco, você esgotou um recurso finito que os gráficos padrão não mostram (portas efêmeras presas em `TIME_WAIT`, entradas da tabela de rastreamento de conexões do kernel ou conexões de banco aprisionadas por estado de sessão), e quase sempre a mudança causadora é um valor padrão silencioso do runtime ou do cluster.**
+
+No [artigo anterior desta série](/blog/concorrencia-sem-teto-e-backpressure/), vimos como concorrência aberta afoga o sistema por excesso de trabalho simultâneo. Aqui descemos um degrau: mesmo com a concorrência da aplicação sob controle, as conexões e consultas de rede que sustentam cada chamada podem vazar, fechar cedo demais ou se perder no kernel antes de chegar ao destino. Em [escalar o relacional](/blog/escalar-o-relacional/) já cobrimos a anatomia interna do Postgres, o tamanho de pool por núcleos e a compatibilidade do `PgBouncer`; aqui olhamos o outro lado da linha: como a aplicação cliente, a rede do contêiner e o proxy de banco se comportam juntos sob carga.
+
+## O limite físico invisível: `TIME_WAIT` e portas efêmeras
+
+Toda conexão TCP de saída aberta por um contêiner é identificada no sistema operacional por uma quádrupla única: IP de origem, porta de origem, IP de destino e porta de destino. Quando o seu serviço chama uma API interna ou um gateway de pagamento, três desses quatro campos são fixos. O único que muda de uma conexão para outra é a **porta de origem**, sorteada pelo kernel dentro da faixa de portas efêmeras.
+
+No Linux padrão, essa faixa vai da porta `32.768` até a `60.999`: **28.232 portas** por IP de origem para falar com o mesmo par de IP e porta de destino. Quando a conexão termina e o lado cliente toma a iniciativa de fechar, o kernel não libera a porta na hora: ela fica no estado `TIME_WAIT` por **60 segundos**, para que pacotes atrasados na rede não contaminem uma conexão nova na mesma quádrupla.
+
+A conta de guardanapo: `28.232` portas divididas por `60` segundos dão cerca de **470 conexões fechadas por segundo** contra o mesmo destino. Se um pod dispara 600 chamadas HTTP por segundo para um serviço interno abrindo e fechando uma conexão por chamada, em menos de um minuto (28.232 ÷ 600 ≈ 47 segundos) todas as portas estão em `TIME_WAIT`. Daí em diante, qualquer nova conexão falha no próprio kernel com endereço indisponível (`EADDRNOTAVAIL`, que o Go mostra como `connect: can't assign requested address`), antes de um único pacote sair pela placa de rede, com a CPU do pod em 20%.
+
+Reutilizar conexões persistentes (*HTTP keep-alive*) não é só economia de handshake TCP e TLS. Em integrações de alta vazão, é a única forma de não bater nesse teto.
+
+## Pools HTTP na prática: onde Go e Node.js mordem em silêncio
+
+Quase todo engenheiro assume que o cliente HTTP padrão de Go e Node.js já reaproveita conexões direito "de fábrica". Os dois ecossistemas têm armadilhas diferentes que levam ao mesmo esgotamento.
+
+### Go: `DefaultMaxIdleConnsPerHost` igual a 2 e corpos não drenados
+
+No transporte padrão do `net/http` do Go cabem até `100` conexões ociosas no total (`MaxIdleConns`), com `90` segundos de ociosidade (`IdleConnTimeout`) e sem teto de conexões ativas por destino (`MaxConnsPerHost` igual a zero, ilimitado). O detalhe que quase ninguém nota na [documentação](https://pkg.go.dev/net/http#Transport) é `DefaultMaxIdleConnsPerHost`: o padrão é **2**.
+
+Imagine um serviço em Go com cinquenta goroutines consultando o mesmo serviço de antifraude. Cinquenta conexões são abertas e atendem as requisições. Na volta, o transporte guarda **duas** conexões ociosas para aquele destino e **fecha as outras quarenta e oito**. Na rajada seguinte, cinquenta milissegundos depois, quarenta e oito goroutines abrem conexões do zero, pagando handshake TCP e TLS inteiro e jogando quarenta e oito sockets em `TIME_WAIT` a cada onda. Sob carga contínua, o serviço reproduz a exaustão de portas mesmo usando um cliente HTTP compartilhado.
+
+Há mais três erros clássicos em volta desse cliente. O primeiro é **fechar o corpo da resposta sem ler até o fim**: a documentação diz que, se `resp.Body` não for lido até o fim e fechado, o transporte pode não conseguir reaproveitar a conexão. Na prática, quem só olha o código de status de um erro e fecha o corpo direto faz o transporte, em geral, desistir daquele socket e fechá-lo, porque não sabe em que ponto do fluxo HTTP ele parou. O segundo é **criar um cliente HTTP novo por requisição**, o que joga fora o pool inteiro a cada chamada. O terceiro é **subir o reuso sem pôr teto no total**: elevar `MaxIdleConnsPerHost` para `50` ou `100` acaba com o desperdício de handshakes, mas deixar `MaxConnsPerHost` zerado permite que um surto abra milhares de conexões simultâneas contra o mesmo vizinho até derrubá-lo.
+
+### Node.js: `http.Agent`, Undici e o socket preso no `fetch`
+
+No Node.js, a história mudou de fase no Node 19, mas o `fetch` nativo trouxe pegadinhas novas.
+
+**O agente clássico (`http.Agent`).** Desde o Node 19, o [agente global](https://nodejs.org/api/http.html) liga `keepAlive` por padrão, com 5 segundos de ociosidade. Quem cria um agente próprio com `new Agent()` ainda recebe `keepAlive` desligado se não pedir. E nos dois casos o limite `maxSockets` padrão é **infinito**: um pico de concorrência pode abrir milhares de conexões paralelas para a mesma origem sem fila de proteção.
+
+**O motor moderno (Undici, que está por trás do `fetch`).** A Undici organiza as conexões em instâncias de `Pool` por origem, gerenciadas por um `Agent`. Pela [documentação do `Pool`](https://undici.nodejs.org/#/docs/api/Pool), sem configuração explícita ele parte de `connections: null`, ou seja, **sem teto**: cria quantas conexões a concorrência pedir. O *pipelining* do HTTP/1.1 (empilhar várias requisições no mesmo socket sem esperar a resposta anterior) fica em `1`, desligado, e deve continuar assim na maioria dos casos: uma resposta lenta trava todas as que estão atrás dela (*head-of-line blocking*, bloqueio pela cabeça da fila) e muitos proxies não lidam bem com isso.
+
+**A armadilha do corpo não lido.** No `fetch`, o socket só volta ao pool depois que o corpo da resposta é lido até o fim ou cancelado. Se uma integração recebe `404`, `429` ou `500`, confere o status e lança uma exceção sem tocar no corpo, **aquele socket fica preso fora do pool** até o coletor de lixo resolver soltá-lo, o que no servidor demora. O [README da Undici](https://github.com/nodejs/undici#garbage-collection) é explícito: é importante sempre consumir ou cancelar o corpo, porque deixar isso para o coletor de lixo leva a uso excessivo de conexões, menos reuso e até travamentos quando elas acabam. O sintoma depende do teto. Com o padrão sem teto, a aplicação abre conexões novas sem parar, gastando descritores de arquivo e portas efêmeras. Com teto por origem, ela trava esperando um socket que nunca volta.
+
+### O descompasso de `keep-alive` que gera `502` fantasma
+
+Mesmo com o pool de saída perfeito, o pool de **entrada**, entre o balanceador da nuvem e o seu servidor, esconde uma corrida clássica. Um Application Load Balancer (ALB) da AWS mantém conexões ociosas com o backend por até **60 segundos** no padrão. Um servidor HTTP do Node.js fecha conexões ociosas aos **5 segundos** (`keepAliveTimeout`).
+
+O ALB acha que a conexão vale por um minuto; o Node a fecha aos 5 segundos. Quando o ALB envia uma requisição quase no mesmo instante em que o Node fecha a conexão (perto dos 5 segundos de ociosidade), o pacote cruza com o fechamento, o kernel do servidor responde com um reinício TCP (`ECONNRESET`), a requisição nunca chega à aplicação (zero linhas de log) e o cliente recebe um **`502 Bad Gateway`**. A correção é manter o tempo de ociosidade do servidor **maior** que o do balanceador à frente dele (por exemplo, `65` segundos para um ALB de `60`) e, por recomendação comum da comunidade, o `headersTimeout` acima do `keepAliveTimeout`.
+
+Uma atualização recente ajuda, mas não resolve: desde as versões 22.19 e 24.6, o Node soma ao `keepAliveTimeout` uma folga de 1 segundo (`keepAliveTimeoutBuffer`) justamente para reduzir esses `ECONNRESET`. O socket passa a fechar perto dos 6 segundos, o que continua muito abaixo dos 60 do ALB.
+
+## DNS no Kubernetes: `ndots:5` e a pausa exata de 5 segundos
+
+O segundo suspeito do cenário inicial, as pausas cravadas em **5 segundos** com o serviço interno e o CoreDNS do cluster quase ociosos, costuma morar na resolução de nomes.
+
+Quando um pod sobe com a política padrão (`ClusterFirst`), o kubelet grava no arquivo de resolução do contêiner o endereço do DNS do cluster, uma lista de domínios de busca (`search`) com três sufixos internos e a opção **`ndots:5`**, como mostra a [documentação do Kubernetes](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/). Essa opção diz ao resolvedor que qualquer nome com **menos de cinco pontos** deve ser tentado primeiro como nome interno, com cada sufixo de busca, e só depois como nome absoluto.
+
+Veja o que acontece quando a aplicação resolve `api.stripe.com`, que tem **dois pontos**:
+
+1. Como dois é menor que cinco, o resolvedor tenta primeiro o nome com cada sufixo do cluster (namespace, serviços, domínio do cluster, e eventuais sufixos herdados da VPC na nuvem). Todas voltam como inexistentes (`NXDOMAIN`). Só no fim ele pergunta pelo nome real. Com consultas de IPv4 (`A`) e IPv6 (`AAAA`) para cada tentativa, uma resolução externa vira **cerca de oito consultas DNS**, mais se a VPC acrescentar sufixos.
+2. Em imagens com a biblioteca C da GNU (`glibc`, como Debian e Ubuntu), as consultas `A` e `AAAA` de cada tentativa saem **em paralelo pela mesma porta UDP de origem**.
+3. No caminho de rede padrão do Kubernetes, o `kube-proxy` reescreve o destino desses pacotes do IP virtual do serviço de DNS para o IP de um pod do CoreDNS (o DNAT, tradução de endereço de destino) usando a tabela `conntrack`, onde o kernel registra cada fluxo. Os dois pacotes chegam juntos e tentam criar entradas que colidem; em kernels afetados por essa corrida, **um deles é descartado em silêncio** antes de chegar ao CoreDNS.
+4. Como UDP não confirma entrega, o aplicativo espera até o timeout padrão de **5 segundos** do resolvedor e só então tenta de novo.
+
+Essa corrida foi documentada em 2017 e 2018, na [issue #56903 do Kubernetes](https://github.com/kubernetes/kubernetes/issues/56903) e num relato da Weaveworks que hoje está fora do ar. Segundo a discussão pública na issue, a causa no `conntrack` foi corrigida no kernel 4.19 e, por completo, no 5.0. Então, num nó atual, desconfie antes de outras origens para a mesma pausa de 5 segundos: tabela `conntrack` cheia, pacotes UDP descartados por limite no nó ou o CoreDNS saturado pela própria amplificação do `ndots:5`. Confira a versão do kernel do nó antes de culpar a corrida.
+
+Alpine Linux, que usa a biblioteca C `musl`, não escapa. A `musl` também manda `A` e `AAAA` em paralelo pelo mesmo socket e não oferece o `single-request-reopen` da `glibc` (a opção que separa as duas consultas em sockets diferentes). Comentários na mesma issue relatam que o Alpine 3.18, com `musl` 1.2.4, aliviou o problema. Mas a amplificação do `ndots:5` continua, e cada consulta UDP ocupa uma entrada na tabela `conntrack` do nó por cerca de **30 segundos**, porque UDP não tem fechamento explícito.
+
+O runtime muda o tamanho do estrago. No Node.js, `dns.lookup` (usado por padrão por `http` e `fetch`) roda no pool de threads da libuv, que tem **4 threads** por padrão, como alerta a [documentação de `dns`](https://nodejs.org/api/dns.html). Quatro resoluções presas por 5 segundos param o pool inteiro, e com ele as operações de disco e de criptografia que dividem as mesmas threads. Em Go, o [resolvedor puro](https://pkg.go.dev/net) é o padrão no Linux e prende só a goroutine; quando opções locais ativam o caminho via `cgo` (o resolvedor da biblioteca C), a consulta travada prende uma thread do sistema operacional.
+
+A correção madura tem dois níveis. No pod, reduzir `ndots` (para `1` ou `2` em serviços que chamam muitas APIs externas) ou escrever nomes externos com ponto final (`api.stripe.com.`), e, em imagens `glibc`, ligar `single-request-reopen`. No cluster, adotar o [NodeLocal DNSCache](https://kubernetes.io/docs/tasks/administer-cluster/nodelocaldns/): um cache DNS em cada nó (no manifesto padrão, no endereço local `169.254.20.10`) que atende os pods do próprio nó sem passar pelo DNAT e pelo `conntrack`, e pode encaminhar as falhas de cache ao CoreDNS por **TCP**, cujas entradas saem da tabela `conntrack` assim que a conexão fecha.
+
+## Pools de banco: `PgBouncer`, `RDS Proxy`, *pinning* e hiperescala
+
+O terceiro esgotamento silencioso mora entre a frota de contêineres e o banco relacional. Como vimos em [escalar o relacional](/blog/escalar-o-relacional/), cada conexão no Postgres é um processo do sistema operacional; no RDS, o teto padrão de conexões escala com a memória da máquina, mas o ponto de saturação saudável fica em poucos múltiplos dos núcleos.
+
+Do lado do **serviço chamador**, dois mal-entendidos derrubam sistemas mesmo depois de colocar um pooler na arquitetura.
+
+**Achar que o pooler externo dispensa o pool na aplicação.** Sem pool local, cada requisição abre e fecha uma conexão TCP até o `PgBouncer` ou o `RDS Proxy`, repetindo autenticação e TLS e trazendo de volta o risco de `TIME_WAIT` entre aplicação e proxy. O pool da aplicação continua necessário; só precisa ser **pequeno** (do tamanho da concorrência real daquela réplica) e caber na conta global das réplicas máximas do autoscaling contra a capacidade do pooler e do banco.
+
+**Anular a multiplexação com estado de sessão.** No modo transação (*transaction pooling*), uma conexão física do banco só pertence ao cliente durante a transação e volta ao pool no `COMMIT`. No **PgBouncer**, recursos atrelados à sessão (`SET` fora de transação, travas consultivas de sessão, `LISTEN`, tabelas temporárias entre transações) quebram ou vazam estado para o próximo cliente. Os *prepared statements* de protocolo passaram a ser suportados na versão 1.21 (outubro de 2023), desligados por padrão, e ficaram ligados por padrão com `max_prepared_statements = 200` a partir da 1.24 (janeiro de 2025), segundo o [changelog](https://www.pgbouncer.org/changelog.html), ao custo de mais memória e CPU no proxy. O **Amazon RDS Proxy** escolheu outra troca: em vez de quebrar o recurso de sessão, ao detectar uma mudança de estado de sessão ele **prende** (*pinning*) aquele cliente a uma conexão real do banco até ele desconectar.
+
+O perigo do *pinning* é ser invisível. A [lista de gatilhos para PostgreSQL](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html) é maior do que a maioria dos times imagina: qualquer `SET` fora de `SET LOCAL` dentro de transação (incluindo `search_path` e `statement_timeout`), `PREPARE` e `EXECUTE` explícitos, tabelas, sequências ou views temporárias, cursores, `LISTEN`, `nextval` e `setval`, travas consultivas de sessão (`pg_advisory_lock`, mas não as de transação), carregar um módulo como `auto_explain`, qualquer comando com mais de **16 KB** de texto e, o mais traiçoeiro, uma biblioteca de pool configurada para mandar `DISCARD ALL` ao devolver a conexão. Qualquer um deles transforma o proxy numa passagem `1:1`. Você paga pelo RDS Proxy, acha que está multiplexando quinhentos pods em vinte conexões, e o banco continua batendo no teto porque a métrica `DatabaseConnectionsCurrentlySessionPinned` está lá em cima.
+
+Em hiperescala, até o modelo tradicional de pooler mostra as costuras. Em **1º de dezembro de 2026**, a Datadog [abriu o código do PG Proxy](https://www.datadoghq.com/blog/open-source-pg-proxy/), um proxy PostgreSQL escrito em Go que usa vários núcleos de CPU. Antes, as aplicações chegavam ao Postgres por combinações de `PgBouncer` (pool, limitado a uma thread), `HAProxy` (balanceamento e deslocamento de tráfego) e `Envoy` (descoberta de serviço e verificação de saúde). O PG Proxy consolida o pool e o roteamento numa camada comum, trazendo para dentro dele a distribuição de leituras entre réplicas e o deslocamento de tráfego. Segundo o relato, a camada encaminha cerca de **4 trilhões de mensagens por mês**, com mais de **600 mil conexões de clientes abertas** e mais de **200 milhões de autenticações por dia**, com *transaction pooling* e suporte a *named prepared statements*. Para quase todas as empresas isso é referência de limite, não receita para copiar amanhã. Mas mostra que o pooler vira componente crítico assim que dezenas de serviços dividem o mesmo parque de bancos.
+
+<StepDiagram
+  caption="Os três esgotamentos silenciosos com CPU em 20%, e como o orçamento completo elimina portas presas, pausas DNS de 5 s e sessões aprisionadas."
+  steps={[
+    {
+      title: '1. Pool HTTP fechado cedo demais esgota portas efêmeras',
+      text: 'No Go (DefaultMaxIdleConnsPerHost = 2) ou com corpos não drenados, conexões são fechadas após cada resposta. Com 60 segundos de TIME_WAIT, as 28.232 portas efêmeras do Linux aguentam só ~470 conexões fechadas por segundo.',
+    },
+    {
+      title: '2. ndots:5 multiplica consultas e uma se perde por 5 s',
+      text: 'Cada nome externo vira cerca de oito consultas UDP. Em kernel antigo, A e AAAA simultâneos na mesma porta colidem no conntrack; em kernel novo, a perda costuma vir de tabela cheia ou CoreDNS saturado. O resolvedor espera 5 segundos.',
+    },
+    {
+      title: '3. Pinning ou autoscaling estoura o banco com CPU sobrando',
+      text: 'Bibliotecas mandando DISCARD ALL ou SET de sessão prendem conexões no RDS Proxy (pinning), anulando a multiplexação; ao mesmo tempo, dezenas de réplicas multiplicam pools locais até ETIMEDOUT no banco.',
+    },
+    {
+      title: '4. Rede e pools calibrados de ponta a ponta',
+      text: 'Cliente HTTP com reuso por destino e corpo drenado, keepAliveTimeout acima do balanceador, NodeLocal DNSCache (com ndots reduzido) e pooler transacional sem estado de sessão.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 280"
+    role="img"
+    aria-label="Diagrama em quatro passos mostrando um pod com 20 por cento de CPU enfrentando três gargalos invisíveis: portas efêmeras em TIME_WAIT por pool HTTP mal calibrado, pausa DNS de 5 segundos por ndots 5 e perda de pacote UDP, e conexões presas por pinning no banco; no passo 4, o fluxo estabiliza com pool reutilizado, NodeLocal DNSCache e pooler transacional"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-pk"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="14" y="96" width="124" height="84" rx="6" />
+    <text class="dg-text" x="76" y="126" text-anchor="middle">Pod da API</text>
+    <text class="dg-text dg-text--mono" x="76" y="148" text-anchor="middle">CPU 20% · RAM 45%</text>
+    <text class="dg-text dg-text--soft" x="76" y="168" text-anchor="middle">sob carga</text>
+
+    <g data-to="1">
+      <path class="dg-line dg-line--thick" d="M138 138 L206 138" marker-end="url(#dg-arrow-pk)" />
+      <rect class="dg-box" x="210" y="78" width="210" height="120" rx="6" />
+      <text class="dg-text" x="315" y="106" text-anchor="middle">Pool HTTP sem reuso</text>
+      <text class="dg-text dg-text--mono" x="315" y="128" text-anchor="middle">idle=2 ou body aberto</text>
+      <text class="dg-text dg-text--soft" x="315" y="150" text-anchor="middle">fecha socket a cada resposta</text>
+      <text class="dg-text dg-text--mono" x="315" y="176" text-anchor="middle">28.232 portas em TIME_WAIT</text>
+
+      <path class="dg-line dg-line--dashed" d="M420 138 L490 138" marker-end="url(#dg-arrow-pk)" />
+      <rect class="dg-box dg-box--solid" x="494" y="92" width="172" height="92" rx="6" />
+      <text class="dg-text dg-text--on" x="580" y="122" text-anchor="middle">EADDRNOTAVAIL</text>
+      <text class="dg-text dg-text--on" x="580" y="146" text-anchor="middle">falha antes de sair</text>
+      <text class="dg-text dg-text--on" x="580" y="168" text-anchor="middle">&gt; 470 conexões/s</text>
+    </g>
+
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--thick" d="M138 138 L206 138" marker-end="url(#dg-arrow-pk)" />
+      <rect class="dg-box" x="210" y="78" width="210" height="120" rx="6" />
+      <text class="dg-text" x="315" y="106" text-anchor="middle">DNS no Kubernetes</text>
+      <text class="dg-text dg-text--mono" x="315" y="128" text-anchor="middle">ndots:5 vira ~8 consultas</text>
+      <text class="dg-text dg-text--soft" x="315" y="150" text-anchor="middle">A + AAAA na mesma porta UDP</text>
+      <text class="dg-text dg-text--mono" x="315" y="176" text-anchor="middle">perda no conntrack</text>
+
+      <path class="dg-line dg-line--dashed" d="M420 138 L490 138" marker-end="url(#dg-arrow-pk)" />
+      <rect class="dg-box dg-box--solid" x="494" y="92" width="172" height="92" rx="6" />
+      <text class="dg-text dg-text--on" x="580" y="122" text-anchor="middle">Pacote UDP perdido</text>
+      <text class="dg-text dg-text--on" x="580" y="146" text-anchor="middle">pausa exata de 5 s</text>
+      <text class="dg-text dg-text--on" x="580" y="168" text-anchor="middle">CoreDNS nem recebeu</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--thick" d="M138 138 L206 138" marker-end="url(#dg-arrow-pk)" />
+      <rect class="dg-box" x="210" y="78" width="210" height="120" rx="6" />
+      <text class="dg-text" x="315" y="106" text-anchor="middle">Proxy / Pool de banco</text>
+      <text class="dg-text dg-text--mono" x="315" y="128" text-anchor="middle">SET ou DISCARD ALL</text>
+      <text class="dg-text dg-text--soft" x="315" y="150" text-anchor="middle">prende sessão real (pinning)</text>
+      <text class="dg-text dg-text--mono" x="315" y="176" text-anchor="middle">ou N réplicas × pool cheio</text>
+
+      <path class="dg-line dg-line--dashed" d="M420 138 L490 138" marker-end="url(#dg-arrow-pk)" />
+      <rect class="dg-box dg-box--solid" x="494" y="92" width="172" height="92" rx="6" />
+      <text class="dg-text dg-text--on" x="580" y="122" text-anchor="middle">ETIMEDOUT no pool</text>
+      <text class="dg-text dg-text--on" x="580" y="146" text-anchor="middle">sem multiplexação</text>
+      <text class="dg-text dg-text--on" x="580" y="168" text-anchor="middle">banco bloqueia vagas</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line" d="M138 98 L206 54" marker-end="url(#dg-arrow-pk)" />
+      <rect class="dg-box" x="210" y="22" width="250" height="64" rx="6" />
+      <text class="dg-text" x="335" y="48" text-anchor="middle">Pool HTTP calibrado + drenado</text>
+      <text class="dg-text dg-text--mono" x="335" y="70" text-anchor="middle">keepAliveTimeout &gt; ALB (65s)</text>
+
+      <path class="dg-line" d="M138 138 L206 138" marker-end="url(#dg-arrow-pk)" />
+      <rect class="dg-box" x="210" y="106" width="250" height="64" rx="6" />
+      <text class="dg-text" x="335" y="132" text-anchor="middle">NodeLocal DNSCache + ndots:2</text>
+      <text class="dg-text dg-text--mono" x="335" y="154" text-anchor="middle">cache no nó, sem DNAT</text>
+
+      <path class="dg-line" d="M138 178 L206 222" marker-end="url(#dg-arrow-pk)" />
+      <rect class="dg-box" x="210" y="190" width="250" height="64" rx="6" />
+      <text class="dg-text" x="335" y="216" text-anchor="middle">Pool enxuto + pooler transacional</text>
+      <text class="dg-text dg-text--mono" x="335" y="238" text-anchor="middle">SET LOCAL · zero pinning</text>
+
+      <path class="dg-line" d="M460 54 L514 114" marker-end="url(#dg-arrow-pk)" />
+      <path class="dg-line" d="M460 138 L510 138" marker-end="url(#dg-arrow-pk)" />
+      <path class="dg-line" d="M460 222 L514 162" marker-end="url(#dg-arrow-pk)" />
+
+      <rect class="dg-box dg-box--solid" x="514" y="96" width="152" height="84" rx="6" />
+      <text class="dg-text dg-text--on" x="590" y="126" text-anchor="middle">Fluxo estável</text>
+      <text class="dg-text dg-text--on" x="590" y="148" text-anchor="middle">latência previsível</text>
+      <text class="dg-text dg-text--on" x="590" y="168" text-anchor="middle">zero portas presas</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## Como falha em produção
+
+Mesmo depois de ativar pools e revisar o tamanho do banco, cinco falhas continuam aparecendo.
+
+### 1. O corpo de resposta não drenado que vaza o próprio pool
+
+Erro clássico em Go e no `fetch` do Node.js: o código vê que o status não foi `200` (um `404` ou `422` esperado numa consulta opcional) e retorna na hora, sem ler nem cancelar o corpo. Em poucos minutos de tráfego com taxa normal de respostas negativas, as conexões ficam presas (Node) ou são fechadas e reabertas (Go), e a latência das chamadas boas sobe por falta de socket ou por handshake repetido.
+
+### 2. O `502` fantasma do descompasso de `keep-alive`
+
+Você sobe o serviço Node.js atrás de um ALB ou Nginx e começa a ver `502 Bad Gateway` esparsos com zero exceção registrada na aplicação. Como o servidor fecha conexões ociosas aos 5 segundos e o balanceador só aos 60, o tráfego espaçado, com intervalos perto de 5 segundos entre requisições na mesma conexão, cai na janela da corrida. Aumentar réplicas não reduz o erro; espalha a mesma roleta por mais conexões.
+
+### 3. A pausa de 5 segundos disfarçada de "API externa instável"
+
+Imagine os traces mostrando a chamada ao provedor de pagamento levando 5.040 milissegundos, enquanto o provedor garante que respondeu em 40 e o painel do CoreDNS mostra latência de microssegundos. Se o pacote UDP foi perdido no `conntrack` (por corrida, em kernel antigo, ou por tabela cheia, em kernel novo), **nem o CoreDNS nem o provedor enxergaram a tentativa perdida**. Só os contadores do `conntrack` no nó (falhas de inserção, descartes por tabela cheia) revelam a causa. Num serviço Node.js, o estrago é maior: com quatro resoluções presas, o pool de threads da libuv para e leva junto leitura de arquivo e criptografia, e a pausa aparece em rotas que nem fazem chamada externa.
+
+### 4. Conexão persistente eterna que ignora failover
+
+Keep-alive longo demais cria o problema inverso quando o destino muda de IP, por exemplo numa promoção de réplica a primário ou numa troca de instância atrás de um serviço gerenciado. Um pool que segura conexões indefinidamente, sem tempo máximo de vida (*max connection lifetime*) nem descarte em erro, continua mandando tráfego para o endereço antigo, ou para uma instância agora somente leitura, até o socket ser forçado a fechar. Reutilizar conexão não dispensa uma idade máxima (poucos minutos em pools de banco, dezenas de segundos em pools HTTP) além do tempo de ociosidade.
+
+### 5. RDS Proxy com *pinning* alto escondido por `DISCARD ALL`
+
+Imagine um time que ativa o RDS Proxy para aguentar um surto de pods sem mexer no aplicativo. A biblioteca de pool local está configurada para mandar `DISCARD ALL` toda vez que a aplicação devolve uma conexão, ou o driver faz `SET` ao abrir a sessão. O proxy prende essas sessões, o CloudWatch mostra `DatabaseConnectionsCurrentlySessionPinned` subindo, e o banco volta a receber o mesmo número de sessões que tinha antes, agora com uma camada extra de rede e uma linha nova na fatura.
+
+## Do tamanho do seu problema
+
+Quanto custa resolver os três gargalos, com preços sob demanda em `us-east-1` conferidos em **dezembro de 2026** nas tabelas da AWS de [Fargate](https://aws.amazon.com/fargate/pricing/), [RDS para PostgreSQL](https://aws.amazon.com/rds/postgresql/pricing/) e [RDS Proxy](https://aws.amazon.com/rds/proxy/pricing/)? Trate como ordem de grandeza.
+
+| Porte | O que colocar em produção | Custo mensal (dez/2026) | Sinal de que chegou a hora de subir de degrau |
+|---|---|---|---|
+| **Time enxuto** (2 a 6 tasks Fargate em processador ARM Graviton, 1 vCPU e 2 GB cada, + 1 RDS Postgres `db.t4g.medium` Multi-AZ) | Ajustar `MaxIdleConnsPerHost` e `MaxConnsPerHost` (Go) ou o pool da Undici e o `http.Agent` (Node.js); drenar corpos de resposta; subir `keepAliveTimeout` acima do balanceador; baixar `ndots` para `1` ou `2` se usar Kubernetes. | **US$ 0 a mais** sobre a conta base (~US$ 29/mês por task Fargate + ~US$ 94/mês do RDS `t4g.medium` Multi-AZ). | Réplicas máximas do autoscaling vezes o pool por pod encostando no limite saudável do banco. |
+| **Escala intermediária** (10 a 50 pods no Kubernetes, vários serviços contra RDS `db.r7g.large` Multi-AZ, ~US$ 349/mês) | Tudo acima + **NodeLocal DNSCache** no cluster + **PgBouncer** no cluster ou **RDS Proxy** em modo transacional (com alarme de *pinning* desde o dia 1) + tempo máximo de vida nas conexões do pool. | **US$ 0 a ~44/mês** adicionais (RDS Proxy fica em ~US$ 22/mês num banco de 2 vCPUs e ~US$ 44/mês em 4 vCPUs; barato perto de subir para `r7g.xlarge`, ~US$ 698/mês, por falta de pool). | Dezenas de clusters de banco, centenas de serviços e uma cascata de proxies (`PgBouncer` + `HAProxy` + `Envoy`) virando gargalo de thread única ou dor operacional. |
+| **Hiperescala / plataforma** (centenas de bancos e centenas de milhares de conexões de clientes) | Proxy multi-core unificado na camada de plataforma (como o **PG Proxy** aberto pela Datadog), juntando pool e roteamento que antes se espalhavam por pooler e balanceador. | Custo de **engenharia de plataforma dedicada** para operar, autenticar e rotear. | Só se paga quando o limite de thread única do PgBouncer ou a coordenação de vários proxies vira o gargalo recorrente da organização. |
+
+## Quando usar e quando evitar
+
+**Use sempre** pool HTTP persistente com teto explícito por destino e tempo máximo de vida da conexão, drenando ou cancelando o corpo da resposta mesmo em `4xx` e `5xx`. Ponha o `keepAliveTimeout` do servidor acima do tempo de ociosidade do balanceador. Em cluster Kubernetes que chama APIs externas com frequência, use NodeLocal DNSCache e `ndots` reduzido. E adote um pooler transacional (`PgBouncer` ou `RDS Proxy`) quando o total de pods vezes o pool mínimo de cada réplica passar das poucas dezenas de conexões úteis do banco, mantendo uma conexão direta separada para migrações e para processos que usam travas de sessão ou `LISTEN`.
+
+**Não desligue o `keepAlive` "para acabar com os 502".** Você troca um erro fácil de corrigir por estouro de portas em `TIME_WAIT` e dezenas de milissegundos extras de handshake TLS por chamada.
+
+**Não use a faixa de portas ou flags de kernel como remédio principal.** Ampliar `ip_local_port_range` para cerca de 64 mil portas (de 1024 a 65535) sobe o teto de ~470 para ~1.075 conexões fechadas por segundo: resolve o pico de 600 por segundo do exemplo e cai de novo no primeiro pico que dobrar o tráfego, se o pool continuar fechando sockets a cada requisição. Ligar `tcp_tw_reuse` (que deixa conexões de saída reaproveitarem portas em `TIME_WAIT` quando os carimbos de tempo do TCP garantem segurança) alivia o sintoma e esconde o pool quebrado; o antigo `tcp_tw_recycle` nem existe mais (removido no kernel 4.12 por quebrar clientes atrás de NAT).
+
+**Não ligue *pipelining* acima de `1` na Undici** para falar com serviços arbitrários na internet ou através de balanceadores que você não controla.
+
+**Não ligue o RDS Proxy sem um alarme em `DatabaseConnectionsCurrentlySessionPinned`:** sem medir *pinning*, você corre o risco de pagar pelo proxy e receber multiplexação nenhuma.
+
+## Como decidir (visão staff)
+
+Quando um serviço travar com CPU baixa, ou na revisão antes de ir para produção, passe por estas cinco verificações:
+
+1. **Onde olhar primeiro, antes de mexer no código.** Separe sockets e resolução de nomes antes de reiniciar pods. Quantos sockets estão em `TIME_WAIT` (fechados por você, esperando o prazo) ou em `CLOSE_WAIT` (o outro lado fechou e a sua aplicação ainda não, sinal clássico de corpo ou conexão esquecidos)? Há falhas de inserção ou tabela cheia no `conntrack` do nó, ou pausas múltiplas de 5 segundos nos traces? O banco está com centenas de sessões ociosas ou com *pinning* alto no proxy?
+2. **Qual é a alavanca barata feita cedo?** Um padrão único de plataforma para clientes HTTP (reutilizar o cliente, drenar o corpo em erros, fixar teto por destino, `keepAliveTimeout` acima do balanceador) e NodeLocal DNSCache com `ndots` baixo na base do cluster. São mudanças de configuração que custam zero e eliminam uma classe inteira de incidentes antes do primeiro pico.
+3. **A conta fecha de ponta a ponta até o banco?** Multiplique `réplicas máximas × pool por réplica`. Se estoura as vagas saudáveis do banco, entre com pooler em modo transacional e confira em homologação se o driver ou a biblioteca de pool dispara comandos que prendem sessões.
+4. **O que acontece quando o IP de destino muda?** Todos os pools, HTTP e de banco, precisam de tempo máximo de vida e descarte automático em erro, para que nenhuma instância fique presa a um endereço antigo depois de um failover.
+5. **Como provar antes de apostar o tráfego inteiro?** Aplique o ajuste de `ndots` ou de pool num canário (uma fração pequena dos pods) e meça a queda de consultas por requisição no CoreDNS, a queda de `TIME_WAIT` e o sumiço da cauda de 5 segundos no p99; valide o pooler sob carga com as conexões presas perto de zero antes de virar a frota toda.
+
+Na minha leitura, a primeira coisa que eu padronizaria é o cliente HTTP da plataforma: uma biblioteca interna ou um módulo de configuração com teto por destino, corpo sempre consumido e tempos coordenados com o balanceador. Os outros dois gargalos dependem de cluster e de banco; esse depende só de cada time repetir o mesmo cuidado em cada serviço, e é exatamente o tipo de cuidado que se perde quando fica a cargo de cada um.
+
+## Para aprofundar
+
+- Datadog Engineering, [Open sourcing PG Proxy: How we proxy 4 trillion queries a month](https://www.datadoghq.com/blog/open-source-pg-proxy/) (dezembro de 2026): proxy PostgreSQL multi-core em Go que consolida pool e roteamento numa camada só, em escala extrema.
+- Amazon Web Services, [Avoiding pinning an RDS Proxy](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html) (documentação viva): a lista completa, por motor de banco, do que prende sessões, e como medir.
+- Kubernetes, [DNS for Services and Pods](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/) e [Using NodeLocal DNSCache in Kubernetes Clusters](https://kubernetes.io/docs/tasks/administer-cluster/nodelocaldns/) (documentação viva): `ndots:5`, domínios de busca e o cache por nó que evita o `conntrack`.
+- Kubernetes, issue [DNS intermittent delays of 5s (#56903)](https://github.com/kubernetes/kubernetes/issues/56903) (aberta em 2017, com comentários até 2026): o registro histórico da corrida entre `A` e `AAAA` no `conntrack`, as correções de kernel e o histórico da `musl`.
+- Node.js e Undici: [`http`](https://nodejs.org/api/http.html) (agente global, `keepAliveTimeout` e `keepAliveTimeoutBuffer`), [`Pool` da Undici](https://undici.nodejs.org/#/docs/api/Pool) e a seção de coleta de lixo do [README da Undici](https://github.com/nodejs/undici#garbage-collection) (documentação viva).
+- Go, [`net/http.Transport`](https://pkg.go.dev/net/http#Transport) e [`net`, resolução de nomes](https://pkg.go.dev/net) (documentação viva): padrões de pool por destino, leitura e fechamento de `resp.Body` e a diferença entre o resolvedor puro e o `cgo`.
+- PgBouncer, [changelog](https://www.pgbouncer.org/changelog.html) (documentação viva): quando os *prepared statements* chegaram ao modo transação (1.21) e quando passaram a vir ligados (1.24).

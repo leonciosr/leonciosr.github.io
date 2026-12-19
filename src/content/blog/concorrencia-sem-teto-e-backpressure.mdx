@@ -1,0 +1,251 @@
+---
+title: 'Concorrência sem teto e backpressure na aplicação'
+description: 'Por que disparar trabalho paralelo sem limite afoga o próprio banco, por que um semáforo com fila infinita só atrasa a queda, e como desenhar limite em voo, contrapressão e descarte rápido (load shedding) na arquitetura da aplicação.'
+date: 2026-12-14
+tags: ['Performance', 'Sistemas Distribuídos', 'Arquitetura']
+cover: ../../assets/blog/concorrencia-sem-teto-e-backpressure.jpeg
+series: capacidade-e-gargalos-em-producao
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import ConcurrencyPoolSim from '../../components/sim/ConcurrencyPoolSim.astro';
+
+Imagine uma rota de fechamento de folha ou de conciliação financeira num serviço em Node.js ou Go. Nos testes e nos primeiros meses, cada requisição traz vinte itens. Quem projetou a chamada quis ganhar velocidade: em vez de consultar o banco e um serviço interno item por item em sequência, disparou todos os itens em paralelo de uma só vez (como um agrupamento aberto de promessas no Node.js ou uma *goroutine*, a unidade leve de concorrência do Go, por item recebido). Em homologação a rota voava. Numa segunda-feira de fechamento mensal, três clientes grandes enviam lotes de dois mil itens ao mesmo tempo. Em menos de dez segundos a latência de todas as outras rotas da API sobe para trinta segundos, os clientes começam a receber erro de tempo esgotado (*timeout*), tentam de novo, e o banco de dados trava com centenas de consultas ativas. E nada na aplicação tinha vazamento de memória nem algoritmo ineficiente.
+
+A ideia que sustenta este artigo tem duas partes. **Primeira: toda concorrência cujo grau é ditado pelo tamanho da entrada ou pela taxa de chegada externa, e não pela capacidade de quem processa, é uma queda agendada.** **Segunda: limitar quantas tarefas rodam ao mesmo tempo sem limitar quantas esperam na fila só troca a morte rápida pela morte lenta.** Num trabalho em lote finito você resolve freando quem lê a fonte: é a contrapressão, ou *backpressure*. Num servidor aberto à rede, onde você não controla o ritmo de quem chama, frear não basta. É preciso limitar o trabalho em voo, manter uma fila rasa que caiba no prazo do cliente e recusar o excesso na porta (*load shedding*, o descarte intencional de carga excedente) antes que o banco gaste toda a energia dele terminando consultas cujo cliente já desistiu.
+
+## Vazão oferecida não é vazão útil: o colapso do goodput
+
+Quando falamos de capacidade no dia a dia, costumamos misturar três números diferentes sob o nome de "vazão" (*throughput*): quantas requisições chegam por segundo, quantas o servidor termina por segundo e quantas ele **termina sem erro antes de o cliente desistir**. David Yanacek, engenheiro principal da AWS, chama esse terceiro número na [Amazon Builders' Library](https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/) de *goodput*: a vazão útil, a única que entrega valor a quem chamou.
+
+Num sistema bem comportado você esperaria que, se o banco aguenta 200 consultas úteis por segundo e chegam 600, ele entregasse as 200 que cabem e rejeitasse 400. Sem controle explícito na aplicação, acontece o oposto: **quando chegam 600, o *goodput* despenca para perto de zero**.
+
+Dois mecanismos físicos empurram a curva para baixo ao mesmo tempo.
+
+O primeiro é **contenção**. Um banco relacional com 4 vCPUs executa quatro coisas de verdade ao mesmo tempo em CPU, mais algumas dezenas enquanto espera disco ou rede. Quando oito réplicas da aplicação despejam 300 consultas simultâneas sobre ele, o sistema operacional e o motor do banco passam a gastar fatias crescentes de tempo trocando contexto entre processos, disputando travas internas (*latches* e *locks* de linhas ou páginas de índice) e invalidando caches de processador. Como discutimos em [escalar o relacional](/blog/escalar-o-relacional/), mais conexões ativas acima de poucos múltiplos dos núcleos não produzem mais respostas por segundo; produzem respostas mais lentas para todo mundo.
+
+O segundo mecanismo é **trabalho morto** (*wasted work*). Suponha que o navegador, o gateway ou o serviço vizinho tenha um timeout de 5 segundos. Quando a fila e a contenção empurram o tempo de resposta mediano para 5,5 segundos, mais da metade das respostas que o seu serviço finalmente monta e devolve encontra a conexão HTTP já fechada do outro lado. Pior: sem propagação rigorosa de cancelamento até o banco, a consulta SQL continua rodando até o fim, consumindo CPU e disco para calcular um resultado que vai para o lixo, enquanto o cliente impaciente dispara uma retentativa que entra na mesma pilha. No relato de engenharia sobre o [Cinnamon, o descartador de carga da Uber](https://www.uber.com/blog/cinnamon-using-century-old-tech-to-build-a-mean-load-shedder/) (novembro de 2023), um serviço com capacidade de cerca de 1.300 requisições por segundo morre (nenhuma requisição passa) quando a carga oferecida passa de 3.000 por segundo sem proteção; com o Cinnamon, o mesmo serviço manteve o *goodput* perto da capacidade em cargas de 2.000 e 4.000 requisições por segundo, segundo os gráficos do relato.
+
+<StepDiagram
+  caption="Por que concorrência aberta derruba a vazão útil a zero, e onde o corte na porta salva o banco."
+  steps={[
+    {
+      title: '1. Surto sem teto na aplicação',
+      text: 'Chegam 600 req/s (ou três lotes grandes disparados em paralelo). Cada instância abre dezenas de chamadas simultâneas e empurra tudo direto contra um banco que só opera bem até ~40 consultas ativas.',
+    },
+    {
+      title: '2. Contenção alonga todas as consultas',
+      text: 'Disputando CPU, disco e travas internas, consultas que levavam 200 ms passam a levar 6 segundos. A capacidade total entregue pelo banco por segundo encolhe em vez de crescer.',
+    },
+    {
+      title: '3. O cliente desiste, mas a consulta zumbi continua',
+      text: 'Aos 5 segundos o chamador corta por timeout e tenta de novo. O banco continua gastando recurso para terminar a consulta velha (trabalho morto), realimentando o colapso.',
+    },
+    {
+      title: '4. Com semáforo, fila rasa e descarte rápido (503)',
+      text: 'A aplicação trava as consultas ativas no teto saudável do banco (40 ativas de 200 ms dão 200 por segundo, pela Lei de Little), aceita só uma fila curta com prazo conferido e recusa o excedente em menos de 1 ms. O banco entrega toda a vazão útil que tem.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 260"
+    role="img"
+    aria-label="Diagrama comparando requisições chegando a pods que batem num banco: nos passos 1 a 3 sem limite, consultas zumbis esgotam o banco após o timeout do cliente; no passo 4, um semáforo com fila curta rejeita o excesso com 503 rápido e entrega só consultas válidas ao banco"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-cp"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="88" width="118" height="64" rx="6" />
+    <text class="dg-text" x="75" y="116" text-anchor="middle">Clientes</text>
+    <text class="dg-text dg-text--mono" x="75" y="136" text-anchor="middle">600 req/s</text>
+
+    <g data-to="3">
+      <path class="dg-line dg-line--thick" d="M134 120 L214 120" marker-end="url(#dg-arrow-cp)" />
+      <rect class="dg-box" x="218" y="72" width="186" height="96" rx="6" />
+      <text class="dg-text" x="311" y="100" text-anchor="middle">Aplicação (sem teto)</text>
+      <text class="dg-text dg-text--mono" x="311" y="122" text-anchor="middle">paralelismo aberto</text>
+      <text class="dg-text dg-text--soft" x="311" y="146" text-anchor="middle">300 em voo ao mesmo tempo</text>
+
+      <path class="dg-line dg-line--thick" d="M404 102 L486 102" marker-end="url(#dg-arrow-cp)" />
+      <path class="dg-line dg-line--thick" d="M404 120 L486 120" marker-end="url(#dg-arrow-cp)" />
+      <path class="dg-line dg-line--thick" d="M404 138 L486 138" marker-end="url(#dg-arrow-cp)" />
+    </g>
+
+    <g data-to="1">
+      <rect class="dg-box" x="490" y="72" width="174" height="96" rx="6" />
+      <text class="dg-text" x="577" y="102" text-anchor="middle">Banco (4 vCPUs)</text>
+      <text class="dg-text dg-text--soft" x="577" y="126" text-anchor="middle">teto saudável: ~40</text>
+      <text class="dg-text dg-text--mono" x="577" y="148" text-anchor="middle">recebendo 300</text>
+    </g>
+
+    <g data-from="2" data-to="3">
+      <rect class="dg-box dg-box--solid" x="490" y="72" width="174" height="96" rx="6" />
+      <text class="dg-text dg-text--on" x="577" y="100" text-anchor="middle">Banco em contenção</text>
+      <text class="dg-text dg-text--on" x="577" y="124" text-anchor="middle">200 ms viram 6 s</text>
+      <text class="dg-text dg-text--on" x="577" y="148" text-anchor="middle">locks + contexto</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--dashed" d="M218 190 L75 190 L75 154" marker-end="url(#dg-arrow-cp)" />
+      <text class="dg-text dg-text--mono" x="180" y="210">timeout 5s + retry!</text>
+      <text class="dg-text dg-text--soft" x="660" y="210" text-anchor="end">zumbis seguem gastando CPU</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line" d="M134 120 L204 120" marker-end="url(#dg-arrow-cp)" />
+      <rect class="dg-box dg-box--solid" x="208" y="64" width="206" height="112" rx="6" />
+      <text class="dg-text dg-text--on" x="311" y="92" text-anchor="middle">Porta de admissão</text>
+      <text class="dg-text dg-text--on" x="311" y="116" text-anchor="middle">Semáforo = 40 em voo</text>
+      <text class="dg-text dg-text--on" x="311" y="138" text-anchor="middle">Fila rasa + checa prazo</text>
+      <text class="dg-text dg-text--on" x="311" y="160" text-anchor="middle">Excesso → 503 em &lt; 1 ms</text>
+
+      <path class="dg-line dg-line--dashed" d="M260 176 L260 218 L120 218" marker-end="url(#dg-arrow-cp)" />
+      <text class="dg-text dg-text--mono" x="272" y="218">400 req/s rejeitadas rápido (0 banco gasto)</text>
+
+      <path class="dg-line" d="M414 120 L486 120" marker-end="url(#dg-arrow-cp)" />
+      <rect class="dg-box" x="490" y="72" width="174" height="96" rx="6" />
+      <text class="dg-text" x="577" y="102" text-anchor="middle">Banco saudável</text>
+      <text class="dg-text dg-text--mono" x="577" y="126" text-anchor="middle">40 ativas · ~200 ms</text>
+      <text class="dg-text dg-text--soft" x="577" y="148" text-anchor="middle">goodput = 200 req/s</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## Veja o colapso acontecer: sem teto, fila infinita e backpressure
+
+Antes de destrinchar o desenho das soluções, experimente os três comportamentos no simulador abaixo. A configuração inicial é cruel de propósito: chegam **6 requisições por passo** contra um banco que sustenta **2 conclusões por passo** (4 vagas, cada consulta leva 2 passos), e o cliente desiste depois de **5 passos**. Clique em avançar uns quarenta passos em cada modo.
+
+1. Em **Sem teto**, as consultas em voo disparam (passam de 200 em quarenta passos), a contenção derruba o orçamento do banco para 1 unidade de trabalho por passo e quase nada termina no prazo: 4 entregas em 40 passos. Repare que o contador de **Trabalho desperdiçado** sobe devagar. Não é alívio: as consultas vencidas (borda dupla com `! vencido`) ainda nem terminaram, e cada uma delas vai gastar banco para nada quando terminar.
+2. Mude para **Semáforo + fila sem limite**: o banco para de sofrer contenção (sempre 4 ativas), mas a fila na memória cresce a cada passo. As entregas no prazo param em 12 já no quinto passo; dali em diante, todo pedido que finalmente chega ao banco já esperou demais, e o *goodput* morre do mesmo jeito, só que com o banco "saudável" no painel.
+3. Mude para **Semáforo + fila curta + descarte rápido**: o excesso é cortado na porta (`Rejeitados rápido`) e a fila para de crescer. Mas olhe o **Trabalho desperdiçado**: ele continua subindo (34 em 40 passos, contra 46 entregas no prazo). A fila padrão tem 6 vagas; com o banco liberando 2 por passo, quem entra no fim dela espera 3 passos e ainda precisa de 2 no banco. Soma 5, exatamente o prazo, sem nenhuma folga, e parte dos pedidos vence dentro do banco. Agora baixe o **Teto da fila curta** para 4 (ou 2): o desperdício cai a zero e as entregas sobem para 80 em 40 passos, os 2 por passo que o banco consegue dar.
+
+O terceiro experimento traz a lição que mais importa aqui: **a fila não precisa só ser pequena, ela precisa caber no prazo.** A conta é a da Lei de Little: espera na fila ≈ tamanho da fila ÷ vazão de saída. Se essa espera mais o tempo de serviço encosta no timeout de quem chama, a fila "rasa" vira uma fábrica de trabalho morto com outro nome. Dimensione o teto da fila pelo prazo, com folga, e não pelo quanto de memória sobra.
+
+<ConcurrencyPoolSim />
+
+## Dois problemas parecidos que exigem remédios diferentes
+
+A armadilha mais comum ao corrigir um disparo paralelo sem teto é aplicar o remédio de **trabalho em lote** num **servidor aberto**, achando que são a mesma coisa. Não são:
+
+| Cenário | Quem controla a chegada? | O que fazer quando os slots enchem? | Nome do mecanismo |
+|---|---|---|---|
+| **Lote finito ou fluxo interno** (processar arquivo de 2 GB, migrar 50 mil registros, consumir fila puxada por você) | **Você mesmo** (o seu processo decide quando puxar o próximo item) | **Pausar a leitura da fonte** até abrir vaga no destino | **Contrapressão (*backpressure*)** |
+| **Servidor aberto à rede** (API HTTP/gRPC recebendo tráfego de usuários, webhooks ou clientes externos) | **O mundo lá fora** (os pacotes continuam chegando quer você queira, quer não) | **Fila rasa com prazo + recusar na porta (HTTP 429 ou 503)** | **Controle de admissão e descarte de carga (*load shedding*)** |
+
+No lote finito, segurar quem produz funciona porque a fonte obedece ao seu ritmo. No servidor HTTP, "segurar quem produz" sem limite de fila significa empilhar promessas pendentes, contextos de requisição e cargas JSON na memória RAM do processo até o contêiner ser encerrado por falta de memória (*OOMKilled*) ou até toda a fila vencer o prazo do cliente.
+
+### 1. Quando você controla a fonte: contrapressão de ponta a ponta
+
+Em rotinas que leem arquivos grandes, varrem cursores de banco ou transferem fluxos contínuos de dados (*streams*), o erro clássico de projeto é desacoplar a leitura do ritmo da escrita: o processo lê da origem na velocidade máxima do disco ou da rede local e dispara gravações assíncronas sem esperar confirmação de que o destino esvaziou o buffer interno.
+
+Quando o destino é mais lento que a origem (por exemplo, ler dados locais rapidamente para comprimir ou gravar numa API remota), todo runtime moderno tem um sinal explícito de marca d'água (*high-water mark*) indicando que o buffer encheu e que a leitura precisa pausar até o destino drenar. Na medição do guia [Backpressuring in Streams](https://nodejs.org/en/learn/modules/backpressuring-in-streams) do Node.js, comprimir um arquivo de cerca de 9 GB respeitando esse sinal manteve a memória residente máxima em **87,81 MB**. Com um binário do Node modificado para ignorar o sinal, o mesmo processamento saltou para **1,52 GB** (cerca de 17 vezes mais), e cada varredura do coletor de lixo passou de 4 a 8 ms para 21 a 35 ms.
+
+A boa prática para lotes finitos é **amarrar o avanço do leitor à liberação de uma vaga no executor**. Em fluxos contínuos no Node.js, isso significa usar `pipeline` ou iteradores assíncronos acoplados a um conjunto fixo de tarefas em voo, em vez de eventos soltos de leitura: a origem pausa sozinha e os recursos fecham limpos se uma etapa falhar no meio. Em Go, o `errgroup` com teto configurado (`SetLimit`) faz a própria tentativa de agendar o próximo item bloquear o laço leitor enquanto todas as vagas estão ocupadas, e o contexto cancela o resto no primeiro erro. Nos dois casos, a memória passa a depender apenas do **grau de concorrência escolhido**, tanto faz se o arquivo tem dez megabytes ou vinte gigabytes.
+
+### 2. A armadilha do limitador com fila infinita num servidor HTTP
+
+Agora veja o que muda num servidor HTTP aberto. Imagine um time que sofre o incidente do paralelismo solto, adota uma biblioteca popular de limite de concorrência (como o [`p-limit`](https://github.com/sindresorhus/p-limit) no ecossistema Node.js, ou um semáforo simples sem prazo em Go), define um teto de 20 consultas simultâneas por instância e dá o problema por encerrado.
+
+O ponto cego está no que acontece com a **21ª requisição**. O `p-limit` limita quantas funções rodam, não quantas esperam: a documentação não fala em teto de fila, e expõe o contador de pendentes (`pendingCount`) e um botão para esvaziar a fila (`clearQueue()`) justamente porque ela pode crescer. Tudo o que excede o limite ativo entra numa **fila em memória sem teto**. Se uma oscilação deixa o banco lento por 20 segundos num serviço que recebe 500 chamadas por segundo, essa fila invisível acumula dez mil requisições penduradas, retendo todos os objetos da requisição e executando cada consulta muito depois de o gateway ou o navegador ter desistido.
+
+Para proteger de verdade um servidor aberto à rede, um **portão de admissão** precisa combinar quatro decisões de projeto inseparáveis:
+
+1. **Teto de execução simultânea:** quantas operações podem tocar o recurso caro ao mesmo tempo naquela instância, dimensionado pela capacidade física real da dependência.
+2. **Fila de espera rasa, limitada e que caiba no prazo:** uma folga curta para absorver micro-rajadas. Encheu? A requisição seguinte é recusada **na porta, em menos de um milissegundo**, com `503 Service Unavailable` (sobrecarga do serviço) ou `429 Too Many Requests` (cota daquele cliente excedida), sem alocar mais fila nem tocar no banco. O tamanho sai da conta do simulador: espera máxima na fila mais tempo de serviço bem abaixo do timeout de quem chama.
+3. **Prazo de validade na própria fila:** toda espera precisa estar amarrada ao orçamento de tempo restante da requisição. Se o cliente fechou a conexão ou o prazo venceu enquanto o pedido aguardava vaga, ele é descartado ao sair da fila, **antes** de ocupar uma conexão preciosa do banco.
+4. **Propagação de cancelamento até a dependência:** se o prazo estourar no meio da consulta, o sinal de aborto precisa viajar até o driver de rede ou de banco (somado a um limite defensivo como o `statement_timeout` no próprio Postgres) para encerrar o trabalho órfão o mais cedo possível.
+
+## Rate limiting não é load shedding: as camadas da Stripe
+
+Vale separar dois conceitos que costumam ser misturados na mesma reunião:
+
+- **Limite de taxa (*rate limiting*, `429 Too Many Requests`):** protege a plataforma de **um cliente específico** que passou da cota contratada ou abriu um script descontrolado, mesmo quando o servidor está sobrando com 15% de carga. Os algoritmos disso estão em [rate limiting de verdade no Redis](/blog/redis-rate-limiting/).
+- **Descarte de carga (*load shedding*, `503 Service Unavailable`):** protege **o próprio sistema de morrer** quando a soma de clientes perfeitamente legítimos (ou uma degradação interna do banco) ultrapassa a capacidade física real naquele instante.
+
+Um texto de 2017 continua sendo a melhor ilustração dessa separação. Paul Tarjan descreveu no blog de engenharia da [Stripe](https://stripe.com/blog/rate-limiters) quatro camadas e por que a **prioridade de negócio** entra na conta. Além do limite de requisições por segundo por conta, há um **limitador de concorrência por cliente**, que barra quando o mesmo cliente acumula, digamos, 20 chamadas pesadas em andamento ao mesmo tempo (é ele que pega em cheio o cliente que dispara paralelismo aberto do lado dele). Depois vêm dois descartadores de carga. O **da frota** reserva uma fatia da capacidade para os métodos críticos (o texto usa 20% como exemplo) e devolve `503` às requisições não críticas que passam dos 80% delas. O **por utilização de worker**, local a cada máquina, ordena o corte em quatro categorias (métodos críticos, POST, GET e tráfego de modo de teste) e começa pelo modo de teste, subindo a régua aos poucos para não oscilar. Confirmar uma cobrança vale muito mais para o lojista do que listar faturas antigas, e o desenho diz isso em configuração.
+
+Um cuidado operacional da Amazon Builders' Library evita desastre: **nunca ponha a rota de verificação de saúde (*health check*) do balanceador no mesmo portão das rotas de negócio**. Yanacek lembra que o ping do balanceador é a requisição mais importante que o servidor recebe. Se o seu *load shedder* devolver `503` para ela justamente porque o pod está trabalhando no teto saudável, o balanceador ou o Kubernetes vai achar que o pod morreu, tirá-lo do ar e jogar a carga dele sobre os sobreviventes, que passam a recusar o próprio health check pelo mesmo motivo.
+
+## Como falha em produção
+
+Mesmo times que já instalaram semáforos e limites esbarram em cinco modos de falha sutis.
+
+### 1. O deadlock do semáforo reentrante
+
+Este é o defeito que trava o serviço em silêncio com zero por cento de CPU. Imagine um time que cria um semáforo compartilhado com 10 vagas para proteger o banco. Uma operação de fechamento de pedido adquire uma vaga e, no meio do fluxo, chama uma rotina auxiliar de consulta de saldo que **também** tenta adquirir uma vaga no mesmo semáforo. Com 5 requisições simultâneas, tudo funciona por sorte porque sobram vagas. No primeiro pico em que 10 pedidos entram ao mesmo tempo, os 10 ocupam todas as vagas e ficam parados para sempre esperando uma 11ª vaga para a subconsulta. O README do `p-limit` avisa exatamente disso. **Regra de desenho:** um portão de concorrência mora numa única fronteira (ou na admissão da rota, ou no adaptador da dependência externa), nunca aninhado em duas camadas da mesma chamada.
+
+### 2. A conta que fecha no pod e explode na frota
+
+Imagine que você calibra um limite de 5 consultas concorrentes por pod no seu serviço Node.js. Em homologação, 2 pods somam 10 consultas num Postgres `db.t4g.medium` (2 vCPUs), tudo liso. Aí configuram o autoscaler para ir até 30 pods na Black Friday. Trinta pods vezes 5 vagas despejam **150 consultas ativas** no mesmo banco de 2 vCPUs. Isso nem chega ao `max_connections` do RDS, então nenhum alarme de conexão toca: o banco simplesmente entra em contenção e tudo fica lento. Limite por processo só protege o banco se `máximo de pods × limite por pod` couber com folga nas conexões úteis do banco (ou passar por um multiplexador de transações como o PgBouncer, tratado em [escalar o relacional](/blog/escalar-o-relacional/)).
+
+### 3. O load shedding que engana o autoscaler e as métricas de latência
+
+Dois efeitos colaterais que David Yanacek descreve na Builders' Library:
+
+**Latência média falsa.** Devolver `503` leva frações de milissegundo. Se o seu painel mistura latência de `200 OK` com latência de `503` no mesmo histograma, quanto mais você rejeita, **mais rápido o serviço parece estar**. Meça latência separando sucesso de erro.
+
+**Autoscaler cego.** Se o autoscaler escala por CPU em 70% e o *load shedder* corta trabalho quando a CPU bate 60%, a CPU nunca chega a 70% e o cluster **nunca sobe pods novos** enquanto metade dos clientes recebe `503`. O autoscaling precisa olhar para a demanda ou para a ocupação das vagas e da fila (assunto do artigo sobre autoscaling desta série), e o descarte só deve entrar acima do ponto que já disparou a escala.
+
+### 4. Rejeitar rápido sem `Retry-After` e criar tempestade de retry
+
+Devolver `503` em meio milissegundo para um cliente interno configurado com "tentar 3 vezes imediatamente" faz o cliente bater na sua porta **quatro vezes em dois milissegundos** em vez de ficar preso cinco segundos. O corte rápido precisa vir com duas peças: cabeçalho `Retry-After` (alguns segundos, somados a uma variação aleatória do lado do cliente, o *jitter*, para que todos não voltem no mesmo instante) e orçamento de retentativas nos clientes internos, como o artigo de [falhas, retry, DLQ e backpressure](/blog/falhas-retry-dlq-e-backpressure/) mostra para mensageria.
+
+### 5. Falha metaestável depois que o pico já passou
+
+Bronson e colegas batizaram em 2021 de *falha metaestável* (*metastable failure*) o estado em que o gatilho já foi embora, a carga voltou ao normal, mas o sistema continua caído. Acontece quando a fila acumulada, os caches frios após reinícios ou os clientes presos em ciclos de timeout e retry mantêm o banco saturado com trabalho velho: o próprio efeito da sobrecarga passa a sustentá-la. Sem *load shedding* ou um botão de emergência (*kill switch*) para drenar a fila velha e cortar retentativas por alguns segundos, a única saída no incidente acaba sendo cortar o tráfego na borda para o banco respirar.
+
+## Do tamanho do seu problema
+
+Quanto custa resolver isso, com preços sob demanda em `us-east-1` conferidos em **dezembro de 2026** nas tabelas da AWS de [Fargate](https://aws.amazon.com/fargate/pricing/), [RDS para PostgreSQL](https://aws.amazon.com/rds/postgresql/pricing/) e [RDS Proxy](https://aws.amazon.com/rds/proxy/pricing/)? Trate como ordem de grandeza: os valores mudam e variam por região.
+
+| Porte | O que colocar em produção | Custo mensal (dez/2026) | Sinal de que chegou a hora de subir de degrau |
+|---|---|---|---|
+| **Time enxuto, monolito ou poucos serviços** (2 a 6 tasks Fargate em processador ARM Graviton, 1 vCPU e 2 GB cada, + 1 RDS Postgres `db.t4g.medium` Multi-AZ) | Semáforo com fila rasa e prazo na própria aplicação (zero dependência paga) + `statement_timeout` de 3 a 5 s no Postgres + contrapressão nativa em todo processamento de arquivo ou lote. | **US$ 0 a mais** sobre a conta base (~US$ 58 a 173/mês de Fargate + ~US$ 94/mês do RDS `t4g.medium` Multi-AZ). | Vários serviços ou dezenas de pods disputando o mesmo banco, e já não dá para dividir o limite de conexões entre pods à mão. |
+| **Escala intermediária** (10 a 50 pods, vários serviços e jobs contra Postgres `db.r7g.large` Multi-AZ, ~US$ 349/mês) | Tudo acima + **PgBouncer** próprio (custo residual no cluster) ou **RDS Proxy** (~US$ 22/mês num banco de 2 vCPUs; ~US$ 44/mês em 4 vCPUs) + descarte por prioridade (rotas críticas contra relatórios e listagens), lançado primeiro em *dark launch* (só registrando o que teria rejeitado). | **US$ 0 a ~44/mês** adicionais. Compare com dobrar o RDS para `r7g.xlarge` (~US$ 698/mês) só para aguentar fila de conexões mal controlada. | Dezenas ou centenas de serviços em que o teto ideal muda toda semana conforme deploys, vizinhos e tamanho de instância. |
+| **Plataforma de grande porte** (centenas de serviços heterogêneos) | Limitadores **adaptativos** de concorrência no middleware ou na malha de serviços, que ajustam o teto em tempo real comparando a latência mínima observada com a atual: a biblioteca [`Netflix/concurrency-limits`](https://github.com/Netflix/concurrency-limits) faz isso com algoritmos inspirados no controle de congestionamento do TCP (o Vegas, que reduz a janela quando o atraso cresce, e um de gradiente, que olha a inclinação da latência); o Cinnamon da Uber usa um controlador PID (o regulador clássico de engenharia de controle que corrige pelo erro atual, acumulado e pela tendência). | Custo de **engenharia de plataforma dedicada** para manter, observar oscilações e depurar falsos positivos. | Só se paga quando o custo humano de calibrar limites fixos por serviço supera o de operar um controlador dinâmico. |
+
+Repare na matemática do segundo degrau: quando o banco engasga por concorrência descontrolada da aplicação, a reação impulsiva na sala de crise é subir o RDS de `r7g.large` para `r7g.xlarge` (+US$ 349/mês, mais de US$ 4.100/ano). Se a aplicação continuar disparando lotes paralelos sem limite, o próximo lote maior derruba o `xlarge` do mesmo jeito. Um controle de admissão na entrada custa zero dólares e trata a causa física.
+
+## Quando usar e quando evitar
+
+**Use sempre** contrapressão real (pausando a leitura da origem até o destino esvaziar) em qualquer processamento de arquivo, exportação, importação, reprocessamento ou varredura de banco em que a quantidade de itens não seja pequena e fixa. E ponha um **portão com semáforo, fila rasa e prazo** na frente de dependências caras ou com paralelismo físico estreito: banco transacional, geração de relatórios pesados, provedores externos lentos e inferência de modelos.
+
+**Evite** paralelismo aberto sobre listas dinâmicas, cujo tamanho vem do usuário, de uma consulta aberta ao banco ou de uma integração externa. Paralelismo irrestrito só é seguro quando o número de chamadas simultâneas é pequeno e fixo pelo próprio desenho da operação (duas ou três consultas independentes conhecidas).
+
+**Não coloque limitadores adaptativos num sistema pequeno.** Se uma consulta lenta legítima (um relatório pesado misturado na mesma rota) subir a latência de base, algoritmos guiados só por variação de atraso podem confundir isso com fila e estrangular o serviço sem necessidade. Comece com teto fixo validado em teste de carga e exposto em métricas claras (ativas, na fila, rejeitadas).
+
+**Não rejeite requisições que já fizeram metade do efeito colateral sem idempotência:** o portão de admissão mora **antes** de abrir transação ou iniciar mutações.
+
+## Como decidir (visão staff)
+
+Quando revisar um documento de arquitetura, um pós-incidente ou um serviço crítico, faça estas cinco perguntas na ordem:
+
+1. **Onde o tamanho da entrada vira grau de concorrência?** Procure qualquer fluxo em que uma lista variável enviada pelo cliente ou lida do banco dispare tarefas simultâneas na mesma proporção. Todo processamento sobre volume dinâmico precisa de um teto explícito de trabalho em voo.
+2. **Qual é a conta global contra o recurso compartilhado?** Multiplique `réplicas máximas do autoscaler × concorrência máxima por réplica`. Se o número passa das conexões ativas saudáveis do banco (em regra, poucas dezenas num primário de 2 a 8 vCPUs), falta um pooler transacional no meio ou o teto por instância está alto demais.
+3. **Quando o limite bate, o sistema freia a fonte ou empilha memória?** Se for rotina em lote, freie a leitura da origem. Se for API síncrona aberta, exija fila rasa e verificação de prazo antes de despachar ao banco, e faça a conta do simulador: tamanho da fila dividido pela vazão, mais o tempo de serviço, tem de ficar bem abaixo do timeout do cliente.
+4. **Se tudo saturar, o que morre primeiro e o que sobrevive?** Separe pelo menos duas classes (caminho crítico do negócio e health check do balanceador, de um lado; leituras secundárias, relatórios e retentativas, do outro) e valide o portão primeiro em *dark launch* por alguns dias antes de ligar o bloqueio, sempre com uma chave (*feature flag*) para desligar em segundos se a calibração estiver errada.
+5. **O prazo viaja junto com a chamada?** Garanta timeout defensivo nas consultas e propagação de cancelamento entre camadas. A melhor otimização de capacidade que existe é não gastar processamento numa resposta que ninguém mais está esperando.
+
+Na minha leitura, a ordem de investimento é clara: eu começaria pelo teto fixo, pela fila que cabe no prazo e pelo `503` rápido com `Retry-After`, e só deixaria um limitador adaptativo entrar no dia em que recalibrar tetos à mão virasse trabalho semanal de alguém. Desconfio de discussão sobre controlador adaptativo em time que ainda não mediu quantas consultas o próprio banco aguenta.
+
+## Para aprofundar
+
+- Uber Engineering, [Cinnamon: Using Century Old Tech to Build a Mean Load Shedder](https://www.uber.com/blog/cinnamon-using-century-old-tech-to-build-a-mean-load-shedder/) (novembro de 2023): segunda geração do descartador da Uber, com auto-ajuste inspirado no TCP Vegas e controlador PID para manter o *goodput* perto da capacidade sob sobrecarga.
+- Node.js, [Backpressuring in Streams](https://nodejs.org/en/learn/modules/backpressuring-in-streams) (documentação viva): `highWaterMark`, `.write()`, `drain` e `pipeline`, com o impacto medido em memória e no coletor de lixo.
+- Go, [`golang.org/x/sync/errgroup`](https://pkg.go.dev/golang.org/x/sync/errgroup) e [`golang.org/x/sync/semaphore`](https://pkg.go.dev/golang.org/x/sync/semaphore) (documentação viva): primitivas enxutas para lotes limitados e semáforos que respeitam `context.Context`.
+- Nathan Bronson e colegas, [Metastable Failures in Distributed Systems](https://sigops.org/s/conferences/hotos/2021/papers/hotos21-s11-bronson.pdf) (HotOS 2021): o artigo que deu nome à falha que persiste depois que o gatilho passa e mostrou por que cortar carga quebra o ciclo.
+- David Yanacek, [Using load shedding to avoid overload](https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/) (Amazon Builders' Library, 2019): marco sobre *goodput*, trabalho morto, filas com prazo e as armadilhas com health check e autoscaling; a mecânica não envelheceu.
+- Paul Tarjan, [Scaling your API with rate limiters](https://stripe.com/blog/rate-limiters) (Stripe, 2017): marco histórico das quatro camadas (taxa, concorrência por cliente, descarte da frota e descarte por worker), com *dark launch* e chave de desligamento.

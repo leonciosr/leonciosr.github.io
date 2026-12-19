@@ -1,0 +1,294 @@
+---
+title: 'Latência de cauda, fan-out e a Lei de Little na prática'
+description: 'Por que doze chamadas em paralelo transformam o p99 de uma dependência na mediana da sua página, como a Lei de Little converte lentidão em conexões presas antes de qualquer erro, e o que um pedido de cobertura (hedging) precisa ter para não dobrar a carga no pior momento.'
+date: 2026-12-19
+tags: ['Performance', 'Sistemas Distribuídos', 'Arquitetura']
+series: capacidade-e-gargalos-em-producao
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import TailFanoutSim from '../../components/sim/TailFanoutSim.astro';
+
+Imagine um exemplo hipotético, mas com cara de terça-feira comum. Um marketplace tem uma tela de carrinho montada por um serviço agregador, um BFF (*backend for frontend*, o serviço que junta dados de vários outros para uma tela específica). Para cada item do carrinho, o agregador chama o serviço de preços, que aplica promoções, frete e cupom. Um carrinho típico tem doze itens, e as doze chamadas saem em paralelo, porque em sequência a tela demoraria demais. O serviço de preços é saudável pelos critérios de qualquer painel: mediana de 25 ms, p99 de 320 ms, quase nenhum erro. O time de preços cumpre o acordo de nível de serviço que assinou.
+
+Mesmo assim, o time do carrinho recebe reclamação toda semana de que a tela "às vezes demora". E numa quinta-feira em que o banco do serviço de preços fica mais lento por meia hora, sem um único usuário a mais do que o normal, o agregador começa a recusar conexões, a memória dos pods sobe e a tela de carrinho cai. O painel de latência do agregador, nos primeiros minutos, continuava tranquilo.
+
+As duas coisas têm a mesma raiz, e é ela que este artigo defende: **num fan-out (quando uma requisição se abre em várias chamadas que precisam voltar), a cauda de latência deixa de ser um problema de experiência e vira um problema de capacidade.** A cauda da dependência vira o caso comum da sua tela, e pela Lei de Little cada milissegundo a mais na dependência vira conexão, memória e requisição presas no chamador, antes de qualquer erro aparecer. A ordem das soluções decorre disso: primeiro reduzir quantas chamadas são obrigatórias, depois fazer o prazo viajar com a requisição, e só então ligar pedidos de cobertura (*hedged requests*), sempre com orçamento de carga extra.
+
+O básico (por que a média mente, percentis, a conta 1 − 0,99ᴺ, o artigo *The Tail at Scale* e a curva de utilização) está em [Latência e vazão](/blog/latencia-e-vazao/), e a Lei de Little como conta de guardanapo está em [Estimativa de guardanapo](/blog/estimativa-de-guardanapo/). Aqui a gente parte de lá e desce para dentro do agregador. Nos artigos anteriores desta série vimos o que acontece quando a aplicação dispara [concorrência sem teto](/blog/concorrencia-sem-teto-e-backpressure/) e quando os [pools de conexão se esgotam em silêncio](/blog/pools-keep-alive-e-esgotamento-silencioso/). Este artigo junta as duas pontas: mostra por que um fan-out bem-comportado esgota o pool mesmo com concorrência limitada.
+
+## A cauda da folha vira a mediana da página
+
+A conta que todo mundo conhece é a da chance de pelo menos uma chamada cair na cauda. Com doze chamadas independentes e 1% de chance de cada uma passar do p99, a chance de a página esperar pelo menos uma lenta é 1 − 0,99¹² ≈ 11,4%. Mais de uma em cada dez telas de carrinho espera 320 ms ou mais só por causa de preços, num serviço que "tem p99 de 320 ms".
+
+Essa conta ainda é otimista, porque olha só para o p99. Faça a mesma coisa com o p95 do serviço de preços: 1 − 0,95¹² ≈ 46%. **Quase metade das telas espera pelo menos uma chamada que está entre as 5% mais lentas da dependência.** E dá para virar a pergunta do avesso, o que é mais útil para quem desenha: se a página só termina quando a mais lenta das doze volta, a mediana da página corresponde a que percentil da dependência? A resposta é o percentil 0,5^(1/12), que dá cerca de **p94**. A mediana do seu usuário é o p94 do serviço que você chama. O p99 da página corresponde ao percentil 0,99^(1/12) da dependência: **p99,92**. Em milissegundos: se a latência de preços tiver a forma log-normal que é comum em serviços (mediana de 25 ms e p99 de 320 ms, como no exemplo), a página tem mediana perto de 140 ms e p99 perto de 780 ms. Preços mede 25 e 320; o carrinho sente 140 e 780.
+
+| Chamadas em paralelo | Páginas que esperam pelo menos um p99 da dependência | Páginas que esperam pelo menos um p95 | A mediana da página equivale ao | O p99 da página exige da dependência |
+|---|---|---|---|---|
+| 1 | 1% | 5% | p50 | p99 |
+| 4 | 3,9% | 18,5% | p84 | p99,75 |
+| 12 | 11,4% | 46,0% | p94 | p99,92 |
+| 40 | 33,1% | 87,1% | p98 | p99,975 |
+
+A última coluna é a que muda conversas entre times. Se o carrinho tem como requisito p99 de 400 ms e chama preços doze vezes em paralelo, o número que importa no contrato com o time de preços não é o p99 de preços; é o p99,9 (na prática, o p99,92). Um acordo de nível de serviço escrito em p99 para uma dependência que é chamada em leque é um acordo que pode ser cumprido à risca enquanto o seu produto fica lento. Na minha leitura, essa é a pergunta mais barata que um sênior pode fazer numa revisão de desenho: "quantas vezes por página essa dependência é chamada, e em que percentil ela foi medida?".
+
+A mesma conta pega o timeout. A regra da Amazon Builders' Library citada em [Latência e vazão](/blog/latencia-e-vazao/) é escolher o timeout de cada chamada no p99,9 da dependência, aceitando 0,1% de timeouts falsos. Num fan-out de doze, isso vira 1 − 0,999¹² ≈ 1,2% de páginas com pelo menos uma chamada cortada por timeout. A regra continua boa; o que muda é que você precisa decidir, por desenho, o que a página faz quando um dos doze preços não chega. Voltaremos a isso.
+
+### A premissa escondida: independência
+
+Todas essas contas supõem que a lentidão de uma chamada não tem nada a ver com a das outras. É a premissa do artigo de Dean e Barroso, de 2013, que continua sendo o marco do assunto: a variação vem de interferência local (pausa de coleta de lixo numa réplica, vizinho barulhento na mesma máquina, uma fila momentânea), e por isso outra réplica provavelmente está bem.
+
+Em produção, a lentidão costuma ser parcialmente **correlacionada**, e isso muda a conta nos dois sentidos. Se a causa é uma pausa de coleta de lixo no próprio agregador, as doze chamadas atrasam juntas: a amplificação por página é menor que a fórmula, mas nenhuma técnica do lado do servidor ajuda, porque o atraso está em quem chama. Se a causa é o banco do serviço de preços, ou uma chave muito acessada (o item em promoção que aparece em metade dos carrinhos), todas as réplicas de preços estão lentas pelo mesmo motivo. Aí a fórmula subestima o estrago e a cobertura piora a situação, como veremos. **Antes de escolher a técnica, descubra se a sua cauda é independente ou correlacionada**: um rastreamento distribuído (o registro do caminho de cada requisição pelos serviços) que mostre a chamada lenta e a réplica que a atendeu responde isso em uma tarde.
+
+### Profundidade também cobra
+
+O leque é a largura; a cadeia é a profundidade. Quando o agregador chama preços, que chama promoções, que chama o cadastro do cliente, as latências se somam e a cauda de cada salto entra na soma. Marc Brooker mostra, em [Tail Latency Might Matter More Than You Think](https://brooker.co.za/blog/2021/04/19/latency/) (2021), uma simulação em que 1% de chamadas lentas faz a variância da distribuição de ponta a ponta ficar 25 vezes maior. A consequência prática: um agregador que faz três rodadas de fan-out em sequência (primeiro busca o carrinho, depois os preços dos itens, depois o frete de cada vendedor) paga a cauda três vezes. Achatar a árvore, buscando em paralelo tudo o que não depende de resposta anterior, costuma valer mais que otimizar qualquer folha.
+
+## A Lei de Little no agregador: espera vira capacidade presa
+
+Agora a segunda metade do cenário de abertura, a quinta-feira em que a tela caiu sem tráfego extra.
+
+A [Lei de Little](/blog/estimativa-de-guardanapo/) diz que o número médio de itens dentro de um sistema (L) é a taxa de chegada (λ) vezes o tempo médio que cada item passa lá dentro (W). Ela vale para qualquer fronteira que você desenhar, e a fronteira que interessa aqui é o pool de conexões do agregador para o serviço de preços.
+
+Os números do exemplo, por pod: o carrinho recebe 400 páginas por segundo no pico, divididas entre 5 pods, ou 80 páginas por segundo cada. Cada página dispara 12 chamadas, então cada pod manda **960 chamadas por segundo** para preços. A mediana é 25 ms, mas a cauda puxa a média para cima: na mesma distribuição log-normal, a média fica perto de 46 ms. A lei dá L = 960 × 0,046 ≈ **44 chamadas em voo** ao mesmo tempo. O time configurou um pool de 60 conexões por pod. Está a 74% de uso, com folga.
+
+Inverta a conta, que é como ela fica útil: **com 60 conexões e 960 chamadas por segundo, o teto é uma média de 60 ÷ 960 ≈ 62 ms por chamada**, e nesse ponto o pool está 100% ocupado. A fila começa antes, porque as chamadas não chegam espaçadas (as 12 de uma página saem juntas). Numa conta clássica de fila com 60 atendentes e chegadas aleatórias, que ainda é otimista com rajadas, a 50 ms de média (80% de uso) uns 6% das chamadas já esperam por conexão; a 55 ms, uns 25%; a 60 ms, perto de 70%. Passou do teto, a fila dentro do cliente HTTP cresce sem parar. O tamanho do pool não é "quantas conexões cabem"; é o teto da latência média da dependência, e a folga real termina uns 20% abaixo dele.
+
+Na quinta-feira, o banco de preços fica lento e a média das chamadas sobe de 46 ms para 150 ms. Nenhum usuário a mais. A lei agora pede 960 × 0,15 = **144 chamadas em voo**, mais que o dobro do pool. Com 60 conexões a 150 ms cada, o pod só consegue escoar 60 ÷ 0,15 = 400 chamadas por segundo, o equivalente a uns 33 carrinhos por segundo. Chegam 80. A diferença, cerca de 47 carrinhos por segundo, se acumula dentro do agregador: em dez segundos são quase quinhentas requisições paradas por pod, cada uma segurando memória, o contexto da requisição, as respostas parciais das chamadas que já voltaram e as promessas (ou *goroutines*) das que ainda não saíram.
+
+Se o pool fosse ilimitado, o problema só mudaria de endereço. Os 5 pods passariam de umas 220 para umas 720 chamadas simultâneas contra o serviço de preços, e Brooker lembra, em [Telling Stories About Little's Law](https://brooker.co.za/blog/2018/06/20/littles-law.html) (2018), que em sistemas reais as três variáveis não são independentes: o tempo de cada requisição tende a crescer quando a concorrência cresce (por contenção de trava, troca de contexto, disputa de disco). Mais conexões em voo deixam preços ainda mais lento, o que pede ainda mais conexões.
+
+O mesmo texto aponta o segundo laço: com timeouts e retentativas, **a taxa de chegada passa a crescer junto com a latência**. A chamada que estoura o timeout de 300 ms e é repetida conta duas vezes em λ. Brooker resume a dinâmica dizendo que sistemas distribuídos têm "scary cliffs", penhascos assustadores: regiões onde tudo parece estável e, um pouco adiante, uma queda em espiral. O exemplo dele é parecido com o nosso: uma promoção relâmpago aumenta a contenção num banco, 10% das chamadas estouram o timeout e são repetidas, e um defeito no recuo (*backoff*) do cliente leva a taxa de chamadas a dez vezes o normal para aquele horário.
+
+<StepDiagram
+  caption="A mesma carga de 80 carrinhos por segundo por pod, antes e depois de o serviço de preços ficar lento. Pela Lei de Little, a lentidão vira conexões e requisições presas no agregador antes de virar erro."
+  steps={[
+    {
+      title: '1. Normal: pool com folga',
+      text: '80 páginas/s × 12 chamadas = 960 chamadas/s. Com média de 46 ms, a Lei de Little dá 44 chamadas em voo num pool de 60. O teto é média de 62 ms; a fila começa perto de 50 ms.',
+    },
+    {
+      title: '2. Preços fica lento, o tráfego não muda',
+      text: 'A média vai a 150 ms. A lei pede 144 em voo, mais que o dobro do pool. Com 60 conexões, o pod escoa só 400 chamadas/s (uns 33 carrinhos/s) e chegam 80.',
+    },
+    {
+      title: '3. A fila cresce onde o painel não olha',
+      text: 'Uns 47 carrinhos/s se acumulam no agregador, segurando memória. O histograma de latência só registra quem termina, então parece calmo. Os timeouts disparam retentativas e λ sobe.',
+    },
+    {
+      title: '4. Menos chamadas, prazo que viaja',
+      text: 'Uma chamada em lote com os 12 itens faz o pod mandar 80 chamadas/s, não 960. Mesmo a 150 ms, são 12 em voo. O prazo restante viaja e os itens opcionais podem faltar.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 270"
+    role="img"
+    aria-label="Diagrama em quatro passos: um pod agregador recebe 80 páginas por segundo e chama o serviço de preços por um pool de 60 conexões. No passo 1 há 44 chamadas em voo com média de 46 milissegundos. No passo 2 a média sobe para 150 milissegundos e a Lei de Little pede 144 conexões. No passo 3 a fila cresce no agregador e as retentativas aumentam a taxa de chegada. No passo 4 uma chamada em lote reduz as chamadas para 80 por segundo e apenas 12 ficam em voo."
+  >
+    <defs>
+      <marker
+        id="dg-arrow-tl"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="84" width="160" height="92" rx="6" />
+    <text class="dg-text" x="96" y="112" text-anchor="middle">Agregador (1 pod)</text>
+    <text class="dg-text dg-text--mono" x="96" y="136" text-anchor="middle">80 páginas/s</text>
+
+    <g data-to="3">
+      <text class="dg-text dg-text--soft" x="96" y="158" text-anchor="middle">12 chamadas cada</text>
+      <path class="dg-line dg-line--thick" d="M176 130 L246 130" marker-end="url(#dg-arrow-tl)" />
+      <text class="dg-text dg-text--mono" x="211" y="120" text-anchor="middle">960/s</text>
+      <path class="dg-line dg-line--thick" d="M436 130 L496 130" marker-end="url(#dg-arrow-tl)" />
+    </g>
+
+    <g data-to="1">
+      <rect class="dg-box" x="250" y="84" width="186" height="92" rx="6" />
+      <text class="dg-text" x="343" y="112" text-anchor="middle">Pool para preços</text>
+      <text class="dg-text dg-text--mono" x="343" y="136" text-anchor="middle">44 em uso de 60</text>
+      <text class="dg-text dg-text--soft" x="343" y="158" text-anchor="middle">teto: 62 ms</text>
+      <rect class="dg-box" x="500" y="84" width="164" height="92" rx="6" />
+      <text class="dg-text" x="582" y="112" text-anchor="middle">Serviço de preços</text>
+      <text class="dg-text dg-text--mono" x="582" y="136" text-anchor="middle">média 46 ms</text>
+      <text class="dg-text dg-text--soft" x="582" y="158" text-anchor="middle">p99 320 ms</text>
+    </g>
+
+    <g data-from="2" data-to="3">
+      <rect class="dg-box dg-box--solid" x="250" y="84" width="186" height="92" rx="6" />
+      <text class="dg-text dg-text--on" x="343" y="112" text-anchor="middle">Pool esgotado</text>
+      <text class="dg-text dg-text--on" x="343" y="136" text-anchor="middle">pede 144, tem 60</text>
+      <text class="dg-text dg-text--on" x="343" y="158" text-anchor="middle">escoa 400 chamadas/s</text>
+      <rect class="dg-box" x="500" y="84" width="164" height="92" rx="6" />
+      <text class="dg-text" x="582" y="112" text-anchor="middle">Serviço de preços</text>
+      <text class="dg-text dg-text--mono" x="582" y="136" text-anchor="middle">média 150 ms</text>
+      <text class="dg-text dg-text--soft" x="582" y="158" text-anchor="middle">mesmo tráfego</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <rect class="dg-box dg-box--ghost" x="16" y="196" width="300" height="52" rx="6" />
+      <text class="dg-text dg-text--mono" x="166" y="218" text-anchor="middle">fila: +47 carrinhos/s por pod</text>
+      <text class="dg-text dg-text--soft" x="166" y="238" text-anchor="middle">histograma calmo, memória subindo</text>
+      <path class="dg-line dg-line--dashed" d="M582 176 L582 222 L322 222" marker-end="url(#dg-arrow-tl)" />
+      <text class="dg-text dg-text--soft" x="458" y="244" text-anchor="middle">timeout e retentativa: λ sobe</text>
+    </g>
+
+    <g data-from="4">
+      <text class="dg-text dg-text--soft" x="96" y="158" text-anchor="middle">1 chamada em lote</text>
+      <path class="dg-line" d="M176 130 L246 130" marker-end="url(#dg-arrow-tl)" />
+      <text class="dg-text dg-text--mono" x="211" y="120" text-anchor="middle">80/s</text>
+      <rect class="dg-box dg-box--solid" x="250" y="84" width="186" height="92" rx="6" />
+      <text class="dg-text dg-text--on" x="343" y="112" text-anchor="middle">Pool com folga</text>
+      <text class="dg-text dg-text--on" x="343" y="136" text-anchor="middle">12 em voo a 150 ms</text>
+      <text class="dg-text dg-text--on" x="343" y="158" text-anchor="middle">prazo restante viaja</text>
+      <path class="dg-line" d="M436 130 L496 130" marker-end="url(#dg-arrow-tl)" />
+      <rect class="dg-box" x="500" y="84" width="164" height="92" rx="6" />
+      <text class="dg-text" x="582" y="112" text-anchor="middle">Serviço de preços</text>
+      <text class="dg-text dg-text--mono" x="582" y="136" text-anchor="middle">12 itens/chamada</text>
+      <text class="dg-text dg-text--soft" x="582" y="158" text-anchor="middle">opcional pode faltar</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### O histograma só vê quem terminou
+
+Por que o painel de latência do agregador ficou calmo nos primeiros minutos? Porque a maneira comum de medir latência registra o tempo de uma requisição **quando ela termina**. A requisição que está há quatro segundos esperando conexão não existe no histograma até completar ou estourar o timeout. Nos primeiros momentos de um esgotamento, o histograma mostra justamente as requisições que tiveram sorte de conseguir conexão.
+
+A Lei de Little oferece um instrumento melhor, e barato: **um contador de requisições em voo** (incrementa na entrada, decrementa na saída) por rota e por dependência. Ele mede L no instante, inclusive o que está preso. Com λ estável e L subindo, W está subindo, mesmo que nenhum registro de latência tenha chegado ainda; W ≈ L ÷ λ é uma estimativa em tempo real do tempo de permanência. Na prática, eu olharia para três números lado a lado antes de qualquer gráfico de latência: chamadas em voo por dependência, conexões do pool em uso contra o máximo e quantas requisições esperam por uma conexão. É o mesmo raciocínio do método USE (utilização, saturação, erros) aplicado a um recurso de software.
+
+### Anteparas: a dependência lenta não pode levar as outras junto
+
+Repare num detalhe do esgotamento: o carrinho também chama estoque, cupom e recomendações. Quando preços prende as requisições do agregador, elas seguram tudo o que já pegaram das outras dependências e ocupam as mesmas vagas de processamento (o laço de eventos do Node.js, as threads de um servidor Java, a memória do pod em Go). Uma dependência lenta derruba a tela inteira e, se o mesmo pod atende outras rotas, derruba rotas que nem chamam preços.
+
+O nome do remédio é antepara (*bulkhead*, as divisórias que impedem um casco furado de afundar o navio inteiro): um pool e um limite de concorrência **por dependência**, de modo que o esgotamento de preços só consuma as vagas de preços. É a mesma ideia de limite em voo do [primeiro artigo da série](/blog/concorrencia-sem-teto-e-backpressure/), aplicada a cada aresta do leque. Dois ajustes completam a antepara: limite a fila de espera do pool e dê a ela um prazo curto (o tempo máximo para obter uma conexão). Passou do prazo, a chamada falha na hora e o agregador aplica a regra da página para aquele item, em vez de segurar a requisição, a memória e as respostas parciais; é o descarte rápido do primeiro artigo da série aplicado a cada dependência. A antepara não resolve a lentidão de preços; ela impede que a lentidão de preços vire indisponibilidade do resto.
+
+## O prazo que viaja e a página que aceita faltar um pedaço
+
+Se doze chamadas são obrigatórias, a página é refém da mais lenta. A primeira alavanca estrutural, e a mais subestimada, é **mudar quantas chamadas são obrigatórias**.
+
+**Lote no lugar de leque.** No exemplo, a mudança de maior impacto não é técnica de cauda nenhuma: é o serviço de preços aceitar os doze itens numa chamada só. O pod passa de 960 para 80 chamadas por segundo; pela Lei de Little, mesmo que essa chamada em lote leve 150 ms no dia ruim, são 80 × 0,15 = 12 conexões em voo, contra as 144 do leque. A chamada em lote ainda tem cauda (ela própria pode pegar a réplica com azar, e o serviço de preços pode fazer o próprio leque por dentro), mas o agregador espera **uma** cauda em vez do máximo de doze, e o serviço de preços pode resolver os doze itens numa consulta só ao banco. Não é sempre possível: às vezes a dependência é de outro time, de outra empresa, ou as chamadas vão para partições diferentes. Mas quase todo fan-out por item de uma lista nasceu de um endpoint que só aceitava um item, e pedir o endpoint em lote é a conversa mais barata entre dois times.
+
+**Separar obrigatório de opcional.** Preço é obrigatório no carrinho; recomendação, avaliação do vendedor e prazo estimado de entrega muitas vezes não são. Dean e Barroso chamam de *good enough* (bom o suficiente) a decisão de responder sem as folhas atrasadas. Para as chamadas opcionais, o agregador define um prazo curto e, vencido o prazo, monta a tela sem aquele bloco. Isso é decisão de produto, não de infraestrutura: alguém precisa dizer que a tela sem recomendação é aceitável, e o desenho precisa de um estado visual para "não carregou a tempo". É também a resposta para o 1,2% de páginas com timeout da seção anterior: se um item opcional falta, a página sai; se um preço falta, a página precisa de uma regra (mostrar "preço em atualização" e bloquear o fechamento do pedido, por exemplo).
+
+**Prazo que viaja com a requisição.** Em [Using load shedding to avoid overload](https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/) (2019), David Yanacek conta que a Amazon propaga entre os saltos o **tempo restante** até o prazo. O horário absoluto exigiria relógios de acordo entre máquinas, e a duração tem o problema próprio de saber quando começar a contar; o objetivo, nos dois casos, é cada serviço descartar trabalho cujo chamador já desistiu. No fan-out, isso tem duas consequências práticas. A primeira: se a página tem 400 ms de prazo e já gastou 300 esperando o carrinho, as chamadas de preço saem com 100 ms, não com o timeout fixo de 300 ms da biblioteca. A segunda: quando uma chamada **obrigatória** falha de vez, as irmãs que ainda estão em voo devem ser canceladas na hora, porque a página já não vai sair. Em Go, o grupo de tarefas com contexto compartilhado (`errgroup.WithContext`) cancela o contexto das demais no primeiro erro; no Node.js, o mesmo efeito vem de um `AbortSignal` compartilhado pelas chamadas. O detalhe que costuma faltar é o cancelamento atravessar a rede: se o serviço de preços não lê o prazo que recebeu nem observa o cancelamento, ele continua calculando promoções para uma página que já morreu.
+
+## Pedidos de cobertura: o que a configuração não conta
+
+Só depois dessas três travas faz sentido falar de *hedging*. A ideia, explicada em detalhe em [Latência e vazão](/blog/latencia-e-vazao/): se a chamada não voltou dentro de um limite (tipicamente o p95), mande uma cópia para outra réplica e fique com a primeira resposta. Como só os 5% mais lentos ganham cópia, a carga extra fica perto de 5% num dia normal. O que a explicação de livro deixa de fora são quatro detalhes que decidem se a cobertura ajuda ou derruba.
+
+**O limite fixo vira cobertura de tudo no dia ruim.** O "5% de carga extra" vale enquanto a distribuição for a do dia em que você mediu o p95. Na quinta-feira em que preços fica lento, praticamente toda chamada passa do p95 antigo, e o limite fixo manda cópia de quase tudo: **+100% de carga exatamente quando a dependência está sem fôlego**, e sem ganho, porque a réplica que recebe a cópia está lenta pelo mesmo motivo. Brooker diz isso em [Erasure Coding versus Tail Latency](https://brooker.co.za/blog/2023/01/06/erasure/) (2023): num aumento de latência do sistema inteiro, a cobertura com atraso pode dobrar o tráfego, e por isso deve ser limitada por um balde de fichas (*token bucket*: cada cópia gasta uma ficha, as fichas se repõem num ritmo fixo, e sem ficha não há cópia) em torno de 5%. **Cobertura sem orçamento é retentativa disfarçada**, com o mesmo efeito de manada do laço que vimos na seção da Lei de Little.
+
+**O freio pode estar medindo a coisa errada.** A [política de cobertura do gRPC](https://grpc.io/docs/guides/request-hedging/) (`hedgingPolicy`) define número máximo de tentativas simultâneas (acima de 5, o gRPC usa 5), o atraso entre elas e quais códigos de erro não são fatais; quando uma tentativa tem sucesso, as outras são canceladas. O freio é o `retryThrottling`, um balde de fichas por servidor: cada falha com código não fatal (ou com aviso de recuo do servidor) tira uma ficha, cada sucesso devolve uma fração (`tokenRatio`), e novas cópias só saem enquanto as fichas estiverem acima da metade do máximo. Repare no que ele conta: **falhas**. Uma dependência lenta que continua respondendo com sucesso não esvazia o balde, e a cobertura segue mandando cópias. O freio protege contra a dependência que erra, não contra a que se arrasta, que é justamente o cenário de cauda. Outro detalhe da mesma página, que pesa na escolha de tecnologia: na data desta revisão, a cobertura aparece como disponível no gRPC Java e como ainda não suportada em Go e C++.
+
+**A cópia perdedora pode continuar trabalhando.** No [Envoy](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto#config-route-v3-hedgepolicy), o proxy usado em várias malhas de serviço, a cobertura por tempo de tentativa (`hedge_on_per_try_timeout`) emite uma nova tentativa **sem encerrar a original**, deixando várias requisições em voo, e devolve a primeira resposta bem-sucedida. Ela só funciona junto com uma política de retentativa. Como a cópia é emitida como retentativa, o freio natural, na minha leitura (a documentação do orçamento fala só de retentativas), é o orçamento de retentativas do cluster (`retry_budget`), que por padrão limita as retentativas simultâneas a [20% das requisições ativas e pendentes](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/cluster/v3/circuit_breaker.proto), com piso de 3. Vinte por cento é muito mais que os 5% que você imaginou ao escolher o p95. E a original não cancelada significa que, no servidor, o trabalho dobrado acontece de verdade, mesmo que o cliente já tenha descartado a resposta.
+
+**Só operação que pode ser repetida.** Leitura é o caso fácil. Para escrita, a cópia precisa produzir o mesmo efeito da original. A [documentação do DynamoDB](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TroubleshootingLatency.html) recomenda cobertura para requisitos de p99 muito baixos, diz que ela é mais fácil em leituras e, para escritas, sugere ordenar por carimbo de tempo, para que a cópia seja tratada como se tivesse acontecido no instante da primeira tentativa e não sobrescreva uma atualização mais nova. A mesma página dá um conselho que vale para qualquer cliente: timeouts curtos demais causam indisponibilidade induzida pelo próprio cliente, e ela prefere cobertura a timeouts agressivos.
+
+### O que os relatos recentes mostram, e o que não mostram
+
+Os relatos recentes que encontrei convergem em medir o atraso em vez de herdar o p95, e o da InfoQ acrescenta orçamento explícito e atraso adaptativo. Mas vale ler com atenção o que cada um mediu.
+
+Em maio de 2026, Prathamesh Bhope publicou na InfoQ [Stragglers, Not Failures](https://www.infoq.com/articles/adaptive-hedged-requests-p99-latency/), sobre cobertura adaptativa. O atraso deixa de ser fixo: cada servidor de destino ganha um esboço de quantis (*DDSketch*, uma estrutura que estima percentis em memória constante) renovado em janelas de 30 segundos, e a cópia sai no p90 estimado. Um balde de fichas limita as cópias a uma fração do tráfego (10% no exemplo de uso), e quando todas as chamadas ficam lentas o balde se esvazia em cerca de um segundo (no exemplo, 1.000 requisições por segundo e orçamento de 10%, numa queda total) e a cobertura para sozinha. O resultado de 74% de redução no p99 (de 65 ms para 17,3 ms, com 8,9% de carga extra e mediana inalterada) vem de uma **simulação** de 50 mil requisições com 5% de chamadas atrasadas, e o próprio autor diz que a biblioteca ainda não roda em produção. O texto traz um alerta útil para quem chama modelos de linguagem em streaming: calibrar o atraso pelo primeiro byte da resposta (os cabeçalhos chegam quase na hora, a demora real está no primeiro token) dobra a carga do servidor para um ganho de cauda pequeno; calibrando pelo tempo até o primeiro token, o ganho é parecido com uns 17% a 20% de carga extra.
+
+Do lado das empresas, a AWS publicou em agosto de 2025 um estudo de caso com a [Global Payments](https://aws.amazon.com/blogs/database/how-global-payments-inc-improved-their-tail-latency-using-request-hedging-with-amazon-dynamodb/), cuja plataforma de autorização de cartões usa o DynamoDB. Não consegui abrir o corpo do post: o resumo da própria AWS fala em testes de vários atrasos e redução de cerca de 30% na latência de cauda, e um agregador de notícias (fonte secundária) diz que o melhor atraso foi o p80, com uns 8% de requisições duplicadas. Trate esses números como não confirmados. Se valerem, o padrão é: atraso abaixo do p95 compra mais redução de cauda à custa de mais duplicatas, e a escolha saiu de medição, não de tradição.
+
+O que nenhum desses relatos mostra é cobertura salvando um sistema durante uma degradação geral. Ela foi desenhada para o azar de uma réplica, e o orçamento existe justamente para que ela se desligue quando o azar é de todo mundo.
+
+### Uma alternativa estrutural: pedir mais pedaços do que precisa
+
+Para armazenamento e caches, Brooker propõe no mesmo texto de 2023 uma generalização da cobertura: em vez de guardar tudo duas vezes e pedir a mesma coisa para duas réplicas, dividir o dado com codificação de apagamento (*erasure coding*), de modo que qualquer k de M pedaços reconstroem o original. Num esquema de 4 de 5, o cliente pede os cinco e usa os quatro primeiros que chegarem. O custo é 20% a mais de armazenamento e até 20% a mais de banda; o ganho, além da cauda, é que a mediana também cai (cerca de 20% no gráfico dele, contra a leitura de 4 de 4 que espera todos) e uma falha isolada não afeta a disponibilidade. Não é algo que um time de produto implementa numa sprint, mas explica por que sistemas de armazenamento modernos raramente dependem só de cobertura.
+
+## Experimente: o leque, a fila e as duas coberturas
+
+O simulador abaixo junta as três ideias: a cauda da página pelo número de chamadas, a utilização da dependência com a Lei de Little em duas fronteiras (chamadas em voo na dependência e páginas em voo no agregador) e o efeito de três estratégias de cobertura. Ele parte do cenário do artigo: 80 páginas por segundo por pod, 12 chamadas por página, dependência com mediana de 25 ms e p99 de 320 ms e capacidade de 1.500 chamadas por segundo para a fatia que atende este pod (7.500 no total, para os 5 pods). A conta da cauda é a mesma da tabela do começo (a página espera a mais lenta das N chamadas); o que é simplificado é o formato da distribuição de cada chamada, log-normal, e o efeito da fila perto da saturação. Por isso ele mostra cerca de 44 chamadas em voo, com a média de 46 ms do texto.
+
+1. **Comece sem cobertura.** São 960 chamadas por segundo, 64% da fatia da dependência, e 11,4% de chance de uma página esperar pelo menos um p99. O p99 da página aparece perto de 780 ms e a mediana perto de 140 ms, os números da primeira seção. Arraste o número de chamadas paralelas para 1: o p99 da página volta a ser os 320 ms da dependência. Depois leve a 40: a chance de pegar a cauda vai a 33,1%, a utilização passa de 200% e as chamadas em voo explodem. O leque não só piora a cauda; ele multiplica a carga.
+2. **Volte para 12 chamadas e escolha a cobertura no p95 com orçamento.** A carga sobe só 5% e o p99 da página cai de uns 780 ms para uns 290 ms. É o caso para o qual a técnica foi feita: folga sobrando e cauda de azar.
+3. **Troque para a cobertura ingênua, com cópia imediata.** A carga dobra, a dependência passa de 100% de utilização, as chamadas em voo quintuplicam (de uns 44 para uns 217) e o p99 da página fica bem pior que o da cobertura com orçamento (uns 500 ms contra uns 290). Agora suba a capacidade para 4.000 chamadas por segundo: a mesma estratégia cai para 48% de utilização e dá o melhor p99 dos três modos, uns 200 ms. A cobertura ingênua não é errada em si; ela só cobra uma frota com o dobro do tamanho.
+4. **Por fim, volte a capacidade para 1.500, deixe sem cobertura e suba a entrada para 120 páginas por segundo** (96% de utilização). Então ligue a cobertura no p95. Os mesmos 5% que eram inofensivos empurram a dependência para 101%, e o indicador passa a "saturado". Repare que o p99 instantâneo do simulador ainda melhora com a cobertura: o sinal que importa aqui é a saturação e a fila, que, acima de 100%, cresce sem limite enquanto a carga durar. É esse o ponto do orçamento: perto do limite, qualquer carga extra é a que derruba, mesmo quando o percentil do momento parece bom.
+
+<TailFanoutSim />
+
+## Quando usar e quando evitar
+
+**Use sempre:**
+- **A conta do percentil composto** em toda dependência chamada mais de uma vez por requisição: o acordo de nível de serviço e o alerta da dependência devem estar no percentil que a sua página realmente sente (p99,9 ou acima, para leques de dez ou mais).
+- **Pool e limite de concorrência por dependência**, dimensionados pela Lei de Little com a taxa de pico, com fila de espera limitada e prazo curto para obter conexão, e a leitura do pool como "teto de latência média" (a fila aparece uns 20% antes).
+- **Contador de requisições em voo** por rota e por dependência, ao lado do histograma de latência.
+- **Prazo restante propagado** e cancelamento das chamadas irmãs quando uma obrigatória falha.
+
+**Use quando houver sinal:**
+- **Chamada em lote** sempre que o leque nasce de "um item por chamada" e o outro lado pode aceitar uma lista.
+- **Resposta parcial** quando o produto aceita a tela sem um bloco e alguém assume essa decisão por escrito.
+- **Cobertura com orçamento** em leituras ou escritas idempotentes, quando o rastreamento mostra cauda causada por réplicas isoladas e a dependência tem folga de capacidade.
+
+**Evite:**
+- **Cobertura sem orçamento, ou com orçamento que só conta falhas**, em qualquer dependência que possa ficar lenta por inteiro.
+- **Cobertura contra um gargalo compartilhado**: se todas as réplicas leem o mesmo banco ou a mesma chave quente, a cópia só soma carga no ponto que já está saturado.
+- **Aumentar o pool para "resolver" o esgotamento** sem olhar a dependência: mais conexões em voo contra um serviço lento costumam deixá-lo mais lento.
+- **Leque por item em telas cujo tamanho vem do usuário** (carrinho, lista, painel com N cartões) sem teto de itens por página ou sem endpoint em lote.
+
+## Como falha em produção
+
+### 1. O acordo cumprido e o produto lento
+
+O time de preços entrega p99 de 320 ms, conforme combinado, e o carrinho continua lento para uma em cada dez telas. Ninguém errou na própria métrica; errou-se no contrato. O sinal é a reclamação de lentidão "intermitente" que nenhum painel de dependência confirma. A correção é reescrever o objetivo no percentil composto, ou reduzir o leque.
+
+### 2. O esgotamento que o painel de latência mostra por último
+
+A dependência fica lenta, o pool enche, as requisições se acumulam esperando conexão, e o histograma de latência do agregador só reage quando elas começam a terminar por timeout, minutos depois. O primeiro sintoma visível costuma ser memória subindo ou o orquestrador matando pods por falta de memória, o que leva o time a investigar vazamento. O sinal certo é o contador em voo subindo com a taxa de chegada estável.
+
+### 3. A cobertura que vira tempestade
+
+O limite fixo no p95 foi calibrado num dia bom. No dia ruim, quase toda chamada passa dele, a cobertura dobra a carga numa dependência já sem fôlego e a lentidão vira queda. Se o freio é um `retryThrottling` que só conta falhas, ele não dispara enquanto a dependência estiver lenta mas respondendo. A métrica que denuncia é a fração de chamadas que geraram cópia: ela deveria ficar perto do orçamento, e qualquer subida é sinal de degradação geral, não de azar.
+
+### 4. A cópia que ninguém cancelou
+
+A cobertura funciona do ponto de vista do cliente, mas a original continua rodando no servidor (é o comportamento documentado do Envoy) ou o servidor não observa o cancelamento que recebeu. O consumo de CPU e de banco da dependência sobe bem mais que a taxa de cópias sugeriria. O sinal é a diferença entre "requisições que o cliente considera ativas" e "requisições que o servidor está executando".
+
+### 5. Retentativa e cobertura empilhadas
+
+O cliente HTTP tem retentativa, a malha de serviço tem retentativa e cobertura, e o agregador tem a própria retentativa por cima. Cada camada parece razoável sozinha. Num leque de doze, uma lentidão de preços vira três tentativas por chamada vezes doze chamadas por página, e a conta de [retentativa em camadas](/blog/latencia-e-vazao/) se repete com o fan-out multiplicando tudo. A regra é escolher **um** ponto da pilha que repete ou cobre, com orçamento, e desligar os outros.
+
+## Do tamanho do seu problema
+
+Valores sob demanda em `us-east-1`, na tabela de preços do [AWS Fargate](https://aws.amazon.com/fargate/pricing/) conferida em dezembro de 2026: uma task Graviton de 1 vCPU e 2 GB ligada o mês inteiro custa cerca de US$ 28,84. Suponha, como exemplo, que o serviço de preços rode em 6 tasks assim, uns US$ 173 por mês.
+
+| Porte | O que fazer | Custo aproximado (dez/2026) | Sinal de que chegou a hora do próximo degrau |
+|---|---|---|---|
+| **Time enxuto** (um agregador, poucas dependências, poucos pods) | Conta do percentil composto; pool e limite por dependência pela Lei de Little; contador em voo; prazo restante propagado; endpoint em lote no lugar do leque por item; resposta parcial nos blocos opcionais. | **US$ 0 em infraestrutura.** Custa conversa entre times e algumas horas de código. | O rastreamento mostra que a cauda vem de réplicas isoladas (independente) e o leque não pode mais ser reduzido. |
+| **Escala intermediária** (dezenas de serviços, leques que não dá para eliminar) | Cobertura em leituras idempotentes, numa biblioteca de cliente comum ou na malha, com orçamento explícito de 5% a 10% e métrica da fração de cópias; um único ponto de retentativa por caminho. | **+5% a 10% de chamadas na dependência.** Com granularidade de task, na prática é uma task a mais, uns **US$ 29 por mês** no exemplo. A cobertura ingênua dobraria a frota: mais **US$ 173 por mês**, mais o banco atrás dela. | A distribuição muda ao longo do dia e o limite fixo vive descalibrado; o orçamento desliga a cobertura com frequência. |
+| **Plataforma** (centenas de serviços, armazenamento próprio) | Atraso adaptativo por destino (esboço de quantis), orçamento que reage à lentidão e não só a falhas, codificação de apagamento em armazenamento e caches. | **Engenharia de plataforma dedicada** para manter, observar e calibrar. | Só se paga quando calibrar limites serviço a serviço custa mais gente do que manter o mecanismo central. |
+
+Repare onde está a maior parte do valor: no primeiro degrau, que não custa um dólar de infraestrutura. O endpoint em lote, sozinho, reduz as conexões em voo do exemplo em doze vezes. A cobertura é um refinamento para depois que o leque ficou do tamanho mínimo, não um substituto para reduzi-lo.
+
+## Como decidir (visão staff)
+
+**Onde olhar primeiro.** Antes de discutir técnica, desenhe o leque real de uma requisição crítica a partir de um rastreamento de produção: quantas chamadas, quantas em sequência, quais obrigatórias. Para cada dependência chamada N vezes, calcule o percentil que a página sente e compare com o que a dependência mede. Em seguida, olhe os contadores de requisições em voo e de conexões em uso por dependência, não a latência média. Em boa parte dos casos, essas duas olhadas encontram o problema: um leque maior do que alguém imaginava, ou um pool que só tem folga para a latência do dia bom.
+
+**A alavanca simples feita cedo.** Ao revisar o desenho de um serviço agregador, cobre três coisas antes da primeira linha de código: o endpoint da dependência aceita lote? Quais blocos da tela podem faltar, e quem no produto assinou isso? O prazo da requisição viaja até a última chamada? Nenhuma delas exige ferramenta nova, e as três ficam caras depois que o leque por item virou contrato entre times.
+
+**Como provar antes de apostar.** Cobertura entra primeiro em modo de observação: a biblioteca calcula quando teria mandado a cópia e só registra. Alguns dias dessa métrica mostram a fração real de cópias num dia normal e, se houver um incidente nesse período, o quanto ela sobe num dia ruim. Depois, ligue de verdade num canário (uma fração pequena dos pods) com orçamento baixo, compare p99 e carga na dependência com o restante da frota e confira que o orçamento se esgota quando a dependência inteira fica lenta. Se você não consegue provocar essa lentidão em ambiente de teste, ainda não sabe como a sua cobertura se comporta no único dia em que ela pode derrubar algo.
+
+O sênior mede percentis e sabe que paralelismo piora a cauda. O sênior maduro faz a conta do percentil composto, lê o pool pela Lei de Little e mede o que está em voo. O staff muda o contrato entre os times para o percentil que o usuário sente, transforma "um item por chamada" em "uma lista por chamada" antes que vire arquitetura, e só aceita cobertura quando ela vem com orçamento, métrica e o dia ruim ensaiado.
+
+## Para aprofundar
+
+- Prathamesh Bhope, [Stragglers, Not Failures: How Adaptive Hedged Requests Reduce p99 Latency by 74 Percent](https://www.infoq.com/articles/adaptive-hedged-requests-p99-latency/) (InfoQ, maio de 2026): cobertura com atraso adaptativo por destino e orçamento por balde de fichas, com resultados de simulação e o alerta sobre streaming de modelos de linguagem.
+- Marc Brooker, [Erasure Coding versus Tail Latency](https://brooker.co.za/blog/2023/01/06/erasure/) (2023): por que a cobertura é tudo ou nada, por que precisa de orçamento e como pedir k de M pedaços melhora cauda, mediana e disponibilidade.
+- Documentação do gRPC, [Request Hedging](https://grpc.io/docs/guides/request-hedging/) (documentação viva): campos da `hedgingPolicy`, cancelamento das tentativas perdedoras, `retryThrottling` e suporte por linguagem.
+- Documentação do Envoy, [HedgePolicy](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto#config-route-v3-hedgepolicy) e [orçamento de retentativas](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/cluster/v3/circuit_breaker.proto) (documentação viva): a cópia sem cancelar a original e o limite padrão de 20%.
+- Documentação do DynamoDB, [Troubleshooting latency issues](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TroubleshootingLatency.html) (documentação viva): cobertura em leituras e escritas, e por que preferi-la a timeouts curtos demais.
+- Marc Brooker, [Tail Latency Might Matter More Than You Think](https://brooker.co.za/blog/2021/04/19/latency/) (2021) e [Telling Stories About Little's Law](https://brooker.co.za/blog/2018/06/20/littles-law.html) (2018): a cauda em cadeias de chamadas e por que L, λ e W se alimentam uns dos outros em sistemas reais.
+- David Yanacek, [Using load shedding to avoid overload](https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/) (Amazon Builders' Library): prazo restante entre saltos e descarte de trabalho que ninguém espera.
+- Jeffrey Dean e Luiz André Barroso, [The Tail at Scale](https://www.barroso.org/publications/TheTailAtScale.pdf) (CACM, 2013): o marco que deu nome e matemática ao problema; leia depois dos textos acima, sabendo que as técnicas dele pressupõem cauda independente e folga de capacidade.

@@ -1,0 +1,240 @@
+---
+title: 'Antes de mexer no legado: arqueologia e testes de caracterização'
+description: 'Como descobrir o que um módulo crítico sem documentação realmente faz em produção, isolar efeitos colaterais perigosos com uma costura mínima e travar o comportamento atual (defeitos inclusos) num gabarito determinístico antes de refatorar.'
+date: 2026-12-19
+tags: ['Arquitetura', 'Legado', 'Testes']
+cover: ../../assets/blog/arqueologia-e-testes-de-caracterizacao.jpeg
+series: modernizacao-e-migracoes-em-escala
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma rotina central de fechamento mensal de faturas, escrita seis anos atrás por três pessoas que já saíram da empresa. Não há documento que bata com a realidade, a suíte antiga de testes está desativada há anos e cada execução lê quatro tabelas, consulta o relógio local, calcula descontos e impostos e dispara a cobrança num provedor externo. Encarregado de extrair dali o novo motor de faturamento, um engenheiro experiente e bem-intencionado passa dois dias "limpando" o módulo: reorganiza responsabilidades, troca um truncamento estranho na terceira casa decimal por arredondamento padrão e apaga a gravação numa tabela auxiliar que nenhum serviço do repositório lia. Na segunda-feira seguinte, o sistema contábil de dois grandes clientes rejeita a conciliação por diferença de um centavo, e o painel financeiro da diretoria amanhece zerado porque um processo noturno do time de dados lia justamente a tabela "inútil" direto pelo banco.
+
+A tese deste artigo nasce dessa segunda-feira: **em sistema legado crítico, o comportamento que roda hoje em produção já virou o contrato**. Você não começa limpando a estrutura interna, não começa corrigindo o que parece defeito e não começa pedindo a um agente de IA que "modernize e gere testes unitários". Começa por três movimentos, nesta ordem: **arqueologia na borda** (descobrir quem chama, com que dados sujos chama e quem lê os rastros por fora do repositório), **costura mínima** (*seam*, um ponto de desacoplamento onde você neutraliza efeitos irreversíveis sem alterar uma única regra interna) e **teste de caracterização** (gravar o que o sistema *faz hoje*, defeito por defeito, num gabarito determinístico, isto é, que dá a mesma saída para a mesma entrada em toda execução, antes de mover a primeira peça).
+
+Se eu herdasse aquela rotina de faturamento, a primeira coisa que eu travaria não seria o cálculo inteiro: seria a lista de tudo o que ela escreve para fora (tabelas, cobranças, arquivos) e o formato exato dos valores que saem. É ali que mora o centavo que derruba a conciliação de alguém.
+
+## Código feio que sobreviveu tem cicatrizes e consumidores invisíveis
+
+Joel Spolsky escreveu em 2000, num [ensaio sobre por que reescrever do zero costuma ser um erro estratégico](https://www.joelonsoftware.com/2000/04/06/things-you-should-never-do-part-i/), que uma função antiga que "ganhou uns pelinhos" sem ninguém saber por quê não ficou feia por acaso: aqueles pelinhos (a imagem é dele) são correções de defeitos reais, as cicatrizes de que falo aqui. É um texto de 26 anos atrás e continua valendo como marco. Hyrum Wright (engenheiro do Google à época; quem batizou a ideia de "Lei de Hyrum" foi o colega Titus Winters) deu a essa realidade o formato que ficou conhecido como [Lei de Hyrum](https://www.hyrumslaw.com/): com um número suficiente de usuários de uma interface, não importa o que você prometeu no contrato; **todo comportamento observável do seu sistema passará a ser dependência de alguém**.
+
+Isso não acontece só em faturamento. Num caso de 2021, quando a engenharia do [Slack migrou milhões de conexões simultâneas de WebSockets do HAProxy para o Envoy](https://slack.engineering/migrating-millions-of-concurrent-websockets-to-envoy/) (dois proxies de borda de código aberto), a equipe descobriu, ao levantar a configuração antiga, que ela crescera sem nenhum teste automatizado e escondia um erro histórico: serviços que só deveriam responder num domínio virtual estavam expostos em dois. A equipe não pôde simplesmente corrigir a rota na subida do Envoy. Código em produção já dependia do erro, e o Slack precisou **reproduzir de propósito o comportamento errado no proxy novo** para não derrubar clientes durante a transição.
+
+Por isso, antes de abrir o editor de código para mexer num módulo legado, a primeira etapa é **arqueologia fora do código-fonte**, em três lugares onde o repositório mente por omissão.
+
+**1. Quem lê os dados por fora da aplicação.** No catálogo [Patterns of Legacy Displacement](https://martinfowler.com/articles/patterns-legacy-displacement/) (publicado em 2021 e revisado em 2024), Ian Cartwright, Rob Horn e James Lewis relatam a substituição de um middleware que integrava o backend e a loja virtual de uma empresa que vendia produtos únicos de alto valor, na casa de dezenas de milhões de libras por dia. Pouco depois de o caminho novo entrar em produção, os relatórios gerenciais deixaram de fechar: produtos "se perdiam". Escavando, o time descobriu que o banco interno do middleware antigo era copiado para o *data warehouse* (o banco analítico central), onde rotinas em lote, *stored procedures* e *views* alimentavam os indicadores da diretoria. Ninguém tinha mapeado esse leitor.
+
+A lição prática é auditar quem conecta ao banco antes de tocar numa tabela ou fila legada. No PostgreSQL, a visão `pg_stat_activity` mostra quem está conectado agora (usuário, nome da aplicação e endereço de origem); como ela é uma foto do instante, ligue também o registro de conexões (`log_connections`) ou amostre a visão ao longo do tempo. Some a isso os canais de replicação, as rotinas agendadas e os catálogos de BI, e mantenha a escuta por pelo menos um ciclo completo de fechamento mensal: o relatório que roda uma vez por mês só aparece uma vez por mês.
+
+**2. Quais entradas reais e dados históricos sujos chegam na borda.** Num caso de 2016, a equipe do GitHub registrou, ao construir o [Scientist](https://github.blog/developer-skills/application-development/scientist/) (biblioteca que roda o código antigo e o novo lado a lado e compara os resultados) para reescrever o código de permissões de repositórios, times e organizações, que com tempo e volume suficientes os dados também terão defeitos, e os usuários passam a depender de como o sistema reage a eles. Imagine, num exemplo meu e não deles, linhas gravadas sob regras de validação de cinco anos atrás: `null` onde o código novo presume texto, CEP com traço misturado com CEP numérico, fuso horário ambíguo. Um conjunto de testes inventado da cabeça do desenvolvedor só exercita dados limpos. Por isso a matriz de cenários precisa de uma amostra de entradas reais, tirada dos logs ou dos rastros de produção.
+
+Essa amostra traz um cuidado que o material introdutório costuma pular: ela tem dado pessoal, e anonimizar muda o comportamento. Um CEP mascarado como `00000-000` pode cair em outro ramo do código, e o gabarito deixa de representar a produção. Mascare preservando formato, tamanho e classe do valor (um CEP de capital continua parecendo de capital, um campo vazio continua vazio), guarde o mínimo pelo menor tempo possível e confirme com o jurídico, à luz da LGPD, antes de copiar qualquer amostra para fora do ambiente de produção.
+
+**3. O que de fato ainda roda.** Antes de gastar duas semanas cobrindo de testes uma ramificação inteira de 800 linhas, confira na telemetria (contadores por rota, cobertura medida em produção) se alguém chamou aquele caminho nos últimos doze meses. O melhor código legado para não caracterizar é o código morto que o negócio concorda em desligar.
+
+## O paradoxo da costura (*seam*): testar sem refatorar primeiro
+
+Aqui aparece o dilema clássico de quem herda um módulo crítico: *para evoluir com segurança eu preciso de testes automatizados, mas para conseguir testar esse módulo acoplado eu precisaria reestruturá-lo antes*.
+
+Michael Feathers respondeu a esse impasse no livro *Working Effectively with Legacy Code*, de 2004, um marco que continua sendo a referência do tema. O conceito central é a **costura** (*seam*): uma fronteira onde você consegue substituir o efeito externo acionado pelo módulo (por exemplo, trocar a cobrança real num provedor de pagamento por um gravador em memória, ou congelar o relógio numa data específica de ano bissexto) **sem tocar nas regras de negócio ali dentro**.
+
+O princípio para abrir uma costura segura é cirúrgico: isolar apenas as portas externas, mantendo o comportamento padrão de produção inalterado para todos os chamadores atuais. Em vez de quebrar o módulo em várias camadas novas antes de ter qualquer rede de proteção, você introduz uma borda opcional de injeção para as saídas irreversíveis (relógio, rede externa, mensageria). Quem não passar nada continua recebendo o relógio e o provedor reais; só o teste passa os substitutos. A árvore interna de decisões fica intacta.
+
+Há uma decisão de arquitetura que pesa mais que todas as outras ao escolher onde passa essa costura: **nunca isole o lugar onde mora a regra de negócio**. Em muitos sistemas antigos, metade das exceções fiscais ou comerciais vive dentro das próprias consultas ao banco (condicionais em `WHERE`, junções, agrupamentos). Se você substituir o banco por um dublê em memória, vai deixar de testar justamente onde o legado decide. Quando há regra no banco, a caracterização roda contra uma instância real e descartável do mesmo motor de banco, populada com a amostra anonimizada, e só os efeitos irreversíveis no mundo externo (cobranças, envio de mensagens, chamadas a sistemas de terceiros e relógio) vão para a memória.
+
+## Testes de caracterização e *Golden Master* na prática
+
+Com a costura aberta na borda certa, não criamos testes de especificação ("quanto deveria dar pela regra ideal"). Criamos **testes de caracterização** ("quanto dá hoje, somado a quais efeitos externos disparou"). Os dois parecem iguais numa esteira de integração contínua, mas cumprem papéis opostos:
+
+| Dimensão | Teste de especificação (sistema novo) | Teste de caracterização / *Golden Master* (legado) |
+|---|---|---|
+| **Quem é a fonte da verdade (o oráculo)?** | O requisito de produto e os critérios de aceite. | **O sistema que está rodando hoje em produção.** |
+| **O que fazer se o cálculo parece errado?** | O teste falha e você corrige a implementação. | **Você trava o comportamento atual no gabarito**, registra a anomalia para análise com o negócio e conclui a mudança estrutural sem misturar as duas coisas. |
+| **Granularidade ideal** | Regras coesas e contratos explícitos. | **Caixa-preta larga na borda do subsistema** (entrada completa → resposta + efeitos externos capturados), deixando a estrutura interna livre para ser remodelada. |
+| **Tempo de vida** | Permanece enquanto a regra de negócio existir. | **Andaime temporário de transição:** protege a decomposição e vai dando lugar a testes de domínio claros conforme as regras são extraídas. |
+
+Quando o módulo lida com dezenas de combinações de entrada (modalidades de contrato, ano bissexto, feriados, descontos acumulados, campos nulos vindos de cadastros antigos), conferir caso a caso à mão deixa escapar efeitos colaterais. Entra o padrão *Golden Master* (gabarito mestre, também chamado de *approval testing*, "teste por aprovação"): você submete uma matriz curada de cenários reais e de fronteira ao módulo legado intocado e grava num arquivo versionado um retrato completo e determinístico do que aconteceu em cada cenário. Esse retrato tem três partes: o resultado devolvido (ou o erro exato); a lista ordenada dos efeitos externos interceptados na costura (quais cobranças teriam saído, quais tabelas auxiliares teriam sido alimentadas); e qualquer mutação silenciosa sobre os dados de entrada ou sobre estado compartilhado, um acoplamento invisível muito comum em sistemas antigos, do qual rotinas seguintes dependem sem ninguém saber.
+
+Você não precisa inventar a mecânica: a família de bibliotecas [ApprovalTests](https://approvaltests.com/) existe para Java, C#, Python, JavaScript, Go, Ruby e outras linguagens, e os executores de teste modernos trazem comparação com arquivo gravado (*snapshot*). A ferramenta é o detalhe menor. O que decide se o gabarito presta é a higiene da captura: carimbos de data e hora do relógio real, identificadores aleatórios e consultas sem ordenação explícita precisam ser fixados ou normalizados. Se o gabarito mudar a cada execução sem que ninguém tenha tocado na regra, ele perde a utilidade em poucos dias.
+
+<StepDiagram
+  caption="Os quatro passos para destravar legado opaco sem misturar refatoração estrutural com mudança acidental de comportamento."
+  steps={[
+    {
+      title: '1. O bloco opaco em produção',
+      text: 'A função mistura regra de negócio com relógio, banco e chamadas HTTP externas. Ninguém sabe todas as exceções fiscais escondidas ali dentro, e mexer às cegas arrisca cobrança errada.',
+    },
+    {
+      title: '2. Arqueologia na borda e costura mínima',
+      text: 'Telemetria e auditoria de conexões revelam as entradas reais (com sujeira histórica) e os leitores invisíveis no banco. Uma costura mínima na borda isola relógio e rede sem alterar nenhuma regra.',
+    },
+    {
+      title: '3. Gravação do Golden Master',
+      text: 'A matriz de entradas reais e casos de borda passa pelo código legado intocado e grava no Git um arquivo determinístico com retornos, erros, mutações e efeitos colaterais, inclusive os comportamentos estranhos de que alguém depende.',
+    },
+    {
+      title: '4. Refatoração livre por dentro, contrato travado por fora',
+      text: 'Agora o miolo de 480 linhas pode ser fatiado em funções puras e módulos claros. Se um único centavo ou efeito externo divergir em qualquer cenário, a diferença no gabarito aponta na hora.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 250"
+    role="img"
+    aria-label="Diagrama em quatro etapas: primeiro um bloco legado acoplado direto ao relógio, à cobrança externa e a um data warehouse que lê o banco; segundo a abertura de uma costura na borda com um gravador em memória; terceiro a gravação de um arquivo Golden Master determinístico; quarto módulos internos limpos validados contra o mesmo Golden Master"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-leg"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="76" width="136" height="84" rx="6" />
+    <text class="dg-text" x="84" y="106" text-anchor="middle">Entradas reais</text>
+    <text class="dg-text dg-text--soft" x="84" y="128" text-anchor="middle">+ bordas e nulos</text>
+    <text class="dg-text dg-text--mono" x="84" y="148" text-anchor="middle">amostras curadas</text>
+
+    <path class="dg-line" d="M152 118 L206 118" marker-end="url(#dg-arrow-leg)" />
+
+    <g data-to="3">
+      <rect class="dg-box dg-box--solid" x="210" y="56" width="212" height="124" rx="6" />
+      <text class="dg-text dg-text--on" x="316" y="88" text-anchor="middle">Legado intocado</text>
+      <text class="dg-text dg-text--on" x="316" y="112" text-anchor="middle">480 linhas opacas</text>
+      <text class="dg-text dg-text--on" x="316" y="136" text-anchor="middle">ifs + bugs de Hyrum</text>
+      <text class="dg-text dg-text--on" x="316" y="158" text-anchor="middle">0 condições alteradas</text>
+    </g>
+
+    <g data-from="4">
+      <rect class="dg-box" x="210" y="56" width="212" height="124" rx="6" />
+      <text class="dg-text" x="316" y="80" text-anchor="middle">Miolo refatorado</text>
+      <rect class="dg-box" x="226" y="94" width="84" height="32" rx="4" />
+      <text class="dg-text dg-text--mono" x="268" y="114" text-anchor="middle">descontos</text>
+      <rect class="dg-box" x="322" y="94" width="84" height="32" rx="4" />
+      <text class="dg-text dg-text--mono" x="364" y="114" text-anchor="middle">impostos</text>
+      <rect class="dg-box" x="226" y="136" width="180" height="30" rx="4" />
+      <text class="dg-text dg-text--soft" x="316" y="156" text-anchor="middle">funções puras + tipos</text>
+    </g>
+
+    <g data-to="1">
+      <path class="dg-line dg-line--thick" d="M422 86 L496 86" marker-end="url(#dg-arrow-leg)" />
+      <path class="dg-line dg-line--thick" d="M422 118 L496 118" marker-end="url(#dg-arrow-leg)" />
+      <path class="dg-line dg-line--thick" d="M422 150 L496 150" marker-end="url(#dg-arrow-leg)" />
+      <rect class="dg-box" x="500" y="56" width="164" height="124" rx="6" />
+      <text class="dg-text" x="582" y="88" text-anchor="middle">Mundo real (!)</text>
+      <text class="dg-text dg-text--mono" x="582" y="114" text-anchor="middle">relógio vivo</text>
+      <text class="dg-text dg-text--mono" x="582" y="136" text-anchor="middle">cobrança externa</text>
+      <text class="dg-text dg-text--soft" x="582" y="158" text-anchor="middle">DW invisível no BD</text>
+    </g>
+
+    <g data-from="2">
+      <rect class="dg-box dg-box--ghost" x="444" y="48" width="28" height="140" rx="4" />
+      <text class="dg-text dg-text--mono" x="458" y="38" text-anchor="middle">seam</text>
+      <path class="dg-line" d="M422 118 L442 118" />
+    </g>
+
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--dashed" d="M472 118 L500 118" marker-end="url(#dg-arrow-leg)" />
+      <rect class="dg-box" x="504" y="68" width="160" height="100" rx="6" />
+      <text class="dg-text" x="584" y="100" text-anchor="middle">Gravador em memória</text>
+      <text class="dg-text dg-text--soft" x="584" y="124" text-anchor="middle">relógio fixo</text>
+      <text class="dg-text dg-text--soft" x="584" y="146" text-anchor="middle">0 cobranças reais</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M472 118 L500 118" marker-end="url(#dg-arrow-leg)" />
+      <rect class="dg-box dg-box--solid" x="504" y="56" width="160" height="124" rx="6" />
+      <text class="dg-text dg-text--on" x="584" y="88" text-anchor="middle">Golden Master</text>
+      <text class="dg-text dg-text--on" x="584" y="112" text-anchor="middle">golden.json no Git</text>
+      <text class="dg-text dg-text--on" x="584" y="136" text-anchor="middle">retorno + efeitos</text>
+      <text class="dg-text dg-text--on" x="584" y="158" text-anchor="middle">diff = 0 centavos</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## Onde agentes de IA aceleram, e os dois jeitos de destruírem a rede
+
+Na minha leitura, agentes de código aceleram bem a arqueologia, desde que você saiba onde eles ajudam e onde sabotam sem avisar. A fronteira entre as duas coisas é simples de dizer e difícil de manter: o agente pode sugerir o que testar; quem diz qual é a resposta certa é o sistema legado rodando.
+
+Um bom relato público do lado que funciona é [Legacy Modernization meets GenAI](https://martinfowler.com/articles/legacy-modernization-gen-ai.html), de setembro de 2024, em que Alessio Ferri, Tom Coggrave e Shodhan Sheth, da Thoughtworks, descrevem a ferramenta interna *CodeConcise* aplicada a um mainframe com cerca de 1.500 módulos (o texto fala em cerca de 10 mil linhas, sem deixar claro se por módulo ou no total). Numa prova de conceito, eles projetaram queda de seis para duas semanas na engenharia reversa de um módulo; é uma estimativa de consultoria, não uma medição controlada, e eu leio assim. Duas lições técnicas servem para qualquer linguagem:
+
+- **Recortar antes de perguntar.** Os autores primeiro transformam o código na árvore sintática (a estrutura que o compilador enxerga) e num grafo de chamadas, e mandam ao modelo só o trecho que aquela operação percorre. Segundo eles, isso reduz o ruído no contexto, sobretudo em arquivos pouco coesos. Minha leitura: um arquivo legado bruto inteiro no prompt arrisca o modelo perder desvios que atravessam funções de outros arquivos.
+- **Código morto não é trabalho para IA.** Os autores consideram madura a análise estática para métodos sem uso, e a telemetria de produção (as ferramentas de monitoramento de desempenho de aplicações) para saber se um endpoint ou uma rotina em lote ainda roda; veem pouco ganho em usar IA para isso.
+
+Na hora de gerar testes de caracterização com agentes, porém, aparecem dois modos de falha que pegam até gente experiente (eles conversam com o que discutimos em [testes como rede de segurança e como sinal para o agente](/blog/testes-como-rede-de-seguranca/)).
+
+**O agente "conserta" o comportamento esperado por conta própria.** Imagine uma rotina de juros pró-rata. O modelo deduz pelo nome da função e pela literatura financeira que ano bissexto deveria dividir por 366, define esse valor como esperado e, se tiver permissão de edição nos módulos de produção e vir o teste falhar porque o legado devolve outro centavo, altera o sistema legado para bater com a suposição dele. No meio de uma mudança ampla, o resultado é uma divergência contábil silenciosa, exatamente o tipo de quebra que a Lei de Hyrum prevê.
+
+**O espelho de dublês internos.** Um exemplo típico: diante de um módulo difícil de exercitar pelas bordas, o agente substitui seis sub-rotinas internas por simulações (*mocks*) que apenas conferem se uma chamou a outra na ordem atual. O conjunto marca cobertura alta, fica verde hoje e quebra no primeiro minuto em que você reorganiza a estrutura interna, sem jamais ter conferido o resultado real do negócio. Pior: como a consulta ao banco foi simulada, ele deixa passar justamente o erro na regra que mora no `WHERE`.
+
+O protocolo que eu usaria cabe em três regras. Primeira: durante a captura do gabarito, os módulos de produção ficam bloqueados para edição (qualquer toque fora da costura mínima invalida a etapa). Segunda: o agente trabalha sobre a árvore sintática para mapear as bifurcações de regra e sugerir apenas a lista de cenários de entrada (datas limite, zeros, negativos, ausências); quem produz o resultado oficial é a execução real do sistema legado, nunca a inferência do modelo. Terceira: depois de gravado o gabarito, os pares entrada e saída passam por revisão crítica, humana e de um segundo agente com contexto limpo, como em [revisão de PR na era da IA, parte 2](/blog/revisao-de-pr-na-era-da-ia-parte-2/), para destacar comportamentos suspeitos e registrá-los como contratos implícitos a tratar numa decisão própria de produto.
+
+## Como falha em produção
+
+### 1. Reestruturar e "aproveitar para corrigir um defeito antigo" na mesma entrega
+
+Na minha leitura, é a causa mais comum de reversão dolorosa em modernização; não conheço medição pública disso, então trate como hipótese. Se você remodela um subsistema inteiro **e** altera uma regra de arredondamento na mesma entrega, o gabarito perde o seu poder binário ("zero diferença no gabarito = mudança puramente estrutural"). Quando uma divergência aparece em produção três dias depois, ninguém sabe se veio da mudança intencional ou de um efeito colateral da reestruturação, e reverter joga fora todo o trabalho de arquitetura. Separe em duas entregas e dois deploys independentes: a primeira tem diferença zero no gabarito; a segunda muda só a regra validada com o negócio, produzindo uma diferença pequena e auditável.
+
+### 2. Gabarito contaminado por relógio, identificadores aleatórios ou consultas sem ordem fixa
+
+Se o gabarito registrar horários reais de execução, identificadores gerados na hora ou listagens vindas do banco sem ordenação explícita (cuja ordem pode mudar depois de rotinas internas de manutenção do banco), a suíte vai falhar de forma intermitente. Em poucas semanas a equipe se acostuma a regenerar e aprovar o gabarito sem ler o que mudou. A partir desse dia, a rede de segurança é só aparência.
+
+### 3. Gabarito sem dentes
+
+O gabarito passou em tudo, mas nunca foi visto falhando. Teste isso de propósito antes de confiar nele: troque à mão um arredondamento, inverta uma condição de desconto, remova a gravação na tabela auxiliar, e confira se o gabarito acusa cada uma dessas mutações. É a ideia do teste de mutação, feita em escala artesanal: se uma alteração deliberada de regra passa verde, falta cenário naquela bifurcação, e você descobre isso antes da refatoração, não depois.
+
+### 4. Matriz gigante impossível de auditar
+
+Com IA ficou tentador gerar 25 mil combinações de entrada. Se uma evolução legítima de regra no futuro alterar milhares de registros num gabarito monumental, nenhuma revisão humana consegue auditar o impacto real. Eu prefiro de 30 a 80 cenários representativos, organizados por classes de equivalência e de fronteira e guiados pela cobertura real de decisões: se um cenário novo não exercita nenhuma bifurcação nova nem representa um incidente histórico, ele só adiciona ruído.
+
+### 5. Ignorar efeitos colaterais silenciosos entre etapas
+
+Sistemas antigos costumam modificar estruturas compartilhadas em memória ou acumular estado interno entre uma operação e a seguinte. Se a caracterização olhar apenas para o retorno de uma chamada isolada, sem verificar mutações laterais nem executar chamadas consecutivas, a versão modernizada (que não guarda esse estado) pode quebrar rotinas vizinhas que dependiam daquele efeito invisível.
+
+## Do tamanho do seu problema
+
+Quanto tempo e infraestrutura investir antes de mexer no legado depende do raio de estrago do módulo. Nos três degraus abaixo, o custo dominante é gente, não máquina; os preços de infraestrutura são da tabela sob demanda da AWS na região us-east-1, conferida em 19 de dezembro de 2026 ([RDS para PostgreSQL](https://aws.amazon.com/rds/postgresql/pricing/), lida pelo espelho [instances.vantage.sh](https://instances.vantage.sh/aws/rds/db.m7g.large)), e servem como ordem de grandeza.
+
+| Contexto | Abordagem do tamanho certo | Custo aproximado | Sinal de que este degrau não basta |
+|---|---|---|---|
+| **Módulo interno isolado num monolito** (cálculo, parser, geração de arquivo ou regra de domínio com fronteira clara) | Auditoria rápida de chamadores, costura mínima na borda, 30 a 80 cenários determinísticos no gabarito versionado e conferência de cobertura das bifurcações. | US$ 0 de infraestrutura extra (roda na esteira de testes que você já paga); meio dia a 2 dias de uma pessoa. | A regra depende de concorrência viva, de sujeira imprevisível em tabelas gigantes ou de dezenas de consumidores externos não catalogados. |
+| **Serviço ou tabela no coração da empresa** (faturamento, autenticação, motor de preço compartilhado por vários times, como em [monolito primeiro](/blog/monolito-primeiro/)) | Tudo acima, mais auditoria de conexões, réplicas e rotinas de BI no banco por um ciclo de fechamento e amostragem anonimizada de cargas reais para compor os cenários. | Perto de US$ 0 de infraestrutura (armazenamento temporário da amostra); 3 a 5 dias de uma pessoa, espalhados ao longo do mês de escuta. | Mesmo com alta cobertura offline, um desvio em 0,1% de casos raros causaria perda financeira irreversível ou incidente regulatório. |
+| **Substituição de subsistema crítico de alta vazão** (como o proxy de WebSockets do Slack ou o código de permissões do GitHub) | Caracterização offline como primeiro filtro, seguida de execução dupla em sombra: rodar o caminho novo em paralelo, sem o usuário ver o resultado, e comparar com o antigo (tema de [escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/)). | Exemplo de conta: uma réplica de leitura `db.m7g.large` custa cerca de US$ 0,17 por hora (perto de US$ 120 por mês) e duas instâncias de aplicação `m7g.large` cerca de US$ 60 por mês cada; uma janela de 2 a 4 semanas fica entre US$ 120 e US$ 250. Somam-se 1 a 2 pessoas durante a janela, que custam bem mais. | A diversidade do tráfego vivo supera qualquer matriz estática que caiba na esteira de testes. |
+
+## Quando usar e quando evitar
+
+Use testes de caracterização e *Golden Master* quando você precisa refatorar, fatiar ou otimizar código em produção que não tem testes confiáveis e cujo comportamento exato tem impacto financeiro, contratual ou operacional. Use também quando vai pedir ajuda a agentes de IA para reestruturar código legado: o gabarito é o verificador rápido e binário que impede o modelo de inventar "melhorias" não pedidas nas regras.
+
+Evite, e escolha outro caminho, em três situações:
+
+- **A funcionalidade vai ser aposentada ou simplificada pelo produto.** Não gaste três dias imortalizando em gabarito as 40 exceções de um plano comercial de 2018 que tem dois clientes, se uma conversa de trinta minutos com produto e comercial permite migrar esses dois clientes para o plano padrão (a melhor modernização continua sendo [menos código, menos padrão](/blog/menos-codigo-menos-padrao/)).
+- **O código é novo e os requisitos são conhecidos.** *Golden Master* amplo em código novo vira preguiça de especificar o que importa e gera testes frágeis a qualquer evolução normal de formato.
+- **A diferença relevante é de concorrência ou de tempo sob carga, não de entrada e saída.** O gabarito confere lógica determinística; para disputa entre requisições e saturação, a ferramenta certa é teste de carga e comparação em sombra em produção.
+
+## Como decidir (visão staff)
+
+Antes de aprovar (ou começar) a refatoração de qualquer subsistema legado relevante, eu passaria por estas cinco perguntas:
+
+1. **Quem consome os efeitos desse subsistema fora do repositório?** Conferimos conexões reais no banco, réplicas analíticas, filas, chamadas a terceiros e relatórios de fechamento mensal, ou confiamos apenas numa busca dentro do projeto?
+2. **A abertura da costura veio separada da mudança de regra?** A primeira entrega que torna o módulo testável deve ser tão restrita à borda que qualquer revisor confirme em minutos que nenhuma regra de negócio foi tocada.
+3. **Quem escreveu o resultado esperado do teste: o código real ou a suposição de alguém (humano ou IA)?** Na fase de caracterização, o único oráculo válido é o binário que já roda em produção, alimentado com casos extraídos da realidade e casos de contorno das ramificações. E o gabarito já foi visto falhando diante de uma mutação deliberada?
+4. **Os comportamentos estranhos estão rotulados em vez de varridos para baixo do tapete?** Todo comportamento esquisito descoberto na captura ganha comentário explícito e um registro próprio para decisão de produto **depois** da refatoração estrutural, nunca uma correção furtiva no meio dela.
+5. **O gabarito offline basta ou este risco exige validação em sombra no tráfego vivo?** Se errar 0,05% dos casos custa caro demais, o gabarito na esteira é o bilhete de entrada, e o corte final em produção passa pelo [roteamento gradual](/blog/strangler-fig-na-trincheira-e-os-ultimos-10-por-cento/) e pela [comparação em sombra](/blog/escrita-dupla-trafego-espelhado-e-batimento/).
+
+## Para aprofundar
+
+- Logan Martel, [Making the internet faster: Shopify's 90-day Storefront Renderer rewrite in Rust](https://shopify.engineering/rust) (Shopify Engineering, dezembro de 2026): reescrita com mais de 1 bilhão de comparações ao vivo contra o renderizador antigo antes da Black Friday; mostra onde a caracterização offline termina e a comparação em produção começa.
+- Alessio Ferri, Tom Coggrave e Shodhan Sheth, [Legacy Modernization meets GenAI](https://martinfowler.com/articles/legacy-modernization-gen-ai.html) (martinfowler.com, 2024): por que recortar o código pela árvore sintática e pelo grafo de chamadas antes de perguntar ao modelo.
+- Ian Cartwright, Rob Horn e James Lewis, [Patterns of Legacy Displacement](https://martinfowler.com/articles/patterns-legacy-displacement/) (martinfowler.com, 2021, revisado em 2024): catálogo de substituição incremental de legado, com o caso da replicação invisível para o *data warehouse*.
+- Ariane van der Steldt e Radha Kumari, [Migrating Millions of Concurrent Websockets to Envoy](https://slack.engineering/migrating-millions-of-concurrent-websockets-to-envoy/) (Slack Engineering, 2021): caso de reprodução deliberada de um erro antigo para não quebrar quem dependia dele.
+- Marcos: Hyrum Wright, [Hyrum's Law](https://www.hyrumslaw.com/), a formulação de por que todo comportamento observável vira contrato; e Michael Feathers, *Working Effectively with Legacy Code* (Prentice Hall, 2004), o livro que deu nome à costura e ao teste de caracterização.

@@ -1,0 +1,283 @@
+---
+title: 'Quando um agente age pelo usuário: delegação, escopo curto e auditoria'
+description: 'Por que credencial de serviço compartilhada com um agente ressuscita o substituto confundido (confused deputy), e como combinar interseção estrita, Token Exchange (RFC 8693), vida curta, aprovação humana fora do modelo e trilha dupla de auditoria.'
+date: 2026-12-19
+tags: ['Segurança', 'IA', 'Arquitetura']
+series: seguranca-autorizacao-e-privacidade
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma segunda-feira de manhã. Uma empresa coloca no ar um agente interno de atendimento conectado a ferramentas de suporte, faturamento e administração via servidores MCP (*Model Context Protocol*, o protocolo aberto que padroniza a conexão entre modelos de linguagem e ferramentas externas). Para "simplificar a integração inicial", o orquestrador recebe uma chave de serviço administrativa capaz de consultar qualquer conta e emitir créditos. Duas horas depois, o agente lê um chamado aberto por um cliente externo com instruções escondidas no corpo da mensagem. O modelo entende o texto do chamado como parte da tarefa, chama a ferramenta legítima de estorno e credita uma conta de terceiros. Nos registros do faturamento não aparece o cliente nem o texto que desviou o fluxo: aparece só a conta de serviço do agente, com permissão para quase tudo.
+
+Esse tipo de incidente não nasceu com modelos de linguagem. Em 1988, Norm Hardy descreveu a mesma falha estrutural em [*The Confused Deputy*](https://dl.acm.org/doi/10.1145/54289.871709), um marco histórico que continua sendo a melhor explicação do problema. No caso dele, um compilador tinha permissão de escrita no diretório do sistema, onde também ficava o arquivo de cobrança, e aceitava de quem o chamava o nome do arquivo de saída de depuração. Bastou um usuário comum apontar esse nome para o arquivo de cobrança: o compilador o sobrescreveu com a própria autoridade. Hardy chamou isso de **substituto confundido** (*confused deputy*): um programa que age em nome de alguém, mas não consegue distinguir a autoridade que recebeu para si da autoridade de quem fez o pedido. O ponto dele não era "validar melhor o parâmetro"; era que a autoridade ficava solta no ambiente, descolada da origem do pedido. A diferença em 2026 é de escala: um agente baseado em LLM lê instruções de sistema e dados não confiáveis (e-mails, repositórios, páginas web, chamados) na mesma janela de contexto, então qualquer texto que ele lê vira candidato a "quem fez o pedido".
+
+Divulgações de 2025 mostraram isso em produto real. O [CVE-2025-32711](https://nvd.nist.gov/vuln/detail/CVE-2025-32711), apelidado de EchoLeak, mostrou uma instrução escondida num e-mail, sem nenhum clique do usuário, levando o Microsoft 365 Copilot a vazar dados internos da organização. O [CVE-2025-53773](https://nvd.nist.gov/vuln/detail/CVE-2025-53773) mostrou injeção de comando no GitHub Copilot e no Visual Studio, em que, segundo a análise pública do pesquisador que o reportou, conteúdo do repositório levava o assistente a executar ações com as permissões de quem estava na máquina. A [OWASP Top 10 for Agentic Applications](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/) (publicada em dezembro de 2025, edição 2026) cita o EchoLeak como exemplo de sequestro do objetivo do agente (**ASI01, *Agent Goal Hijack***) e dá categorias próprias ao uso indevido de ferramentas legítimas (**ASI02, *Tool Misuse and Exploitation***) e a credenciais herdadas ou repassadas sem escopo (**ASI03, *Identity and Privilege Abuse***).
+
+A tese deste artigo: **quando um agente age pelo usuário, segurança não se resolve com avisos mais educados no *prompt* de sistema. Resolve-se na camada de identidade e autorização, garantindo que o agente carregue só a interseção entre o que o usuário pode, o que o agente pode e o que a tarefa exige, com vida curta, aprovação humana fora do modelo para o que é irreversível e uma trilha de auditoria com dois sujeitos.** Na minha leitura, o prompt orienta o comportamento médio do modelo; quem segura o pior caso é o servidor de autorização.
+
+*(A mecânica da injeção indireta e a "trifeta letal" de dados privados, conteúdo não confiável e saída externa moram na [Série 16](/series/system-design-era-ia/); a decisão RBAC, ABAC e ReBAC por trás das permissões do usuário foi tratada no [artigo anterior sobre autorização distribuída](/blog/autorizacao-distribuida-rbac-abac-e-zanzibar/). Aqui o foco é o protocolo de delegação, redução de escopo e auditoria entre usuário, agente e ferramentas.)*
+
+## Por que conta compartilhada, repasse de token e personificação quebram
+
+Antes de desenhar o fluxo certo, vale comparar os quatro modelos que aparecem na prática quando um time liga um agente às APIs internas, e por que três deles falham na primeira auditoria ou no primeiro incidente:
+
+| Modelo de identidade | O que viaja até a ferramenta | Onde o poder é limitado | Por que falha em produção |
+|---|---|---|---|
+| **1. Conta de serviço compartilhada** ("modo deus") | Chave fixa ou token administrativo do próprio orquestrador. | Num `if` da aplicação ou em instruções do *prompt*. | **Substituto confundido total:** com entrada adversária, o agente opera dados de qualquer usuário, e os logs escondem quem originou o pedido. |
+| **2. Repasse bruto de token** (*token passthrough*) | O mesmo `access_token` recebido do navegador do usuário. | Na confiança de que a ferramenta secundária não vai abusar do token. | **Audiência violada:** um servidor MCP comprometido ou com bug ganha um token válido para chamar outras APIs em nome do usuário. A especificação do MCP proíbe esse padrão. |
+| **3. Personificação** (*impersonation*) | Um token novo com a identidade pura do usuário, sem citar o agente. | Nos papéis do usuário. | **Cegueira forense:** para o destino e para a auditoria, uma exclusão disparada por um laço do agente é igual a um clique humano intencional. |
+| **4. Delegação com redução de escopo** (`sub` + `act`) | Token curto com quem pediu (`sub`), qual agente executa (`act`), para qual API (`aud`) e com qual recorte de escopo. | Na interseção calculada pelo servidor de autorização e validada em cada recurso. | Exige troca de token por salto e APIs de destino que leiam `aud` e `act`. É custo de coordenação em troca de isolamento real. |
+
+O segundo modelo merece atenção porque virou o erro mais comum da primeira geração de integrações com servidores MCP. Quando a aplicação web já tem o token do usuário em mãos, a tentação é encaminhá-lo a cada servidor de ferramentas. Além de carregar permissões amplas demais, esse token não foi emitido para aquela **audiência** (`aud`, o campo que diz para qual serviço o token vale). A [especificação de autorização do MCP](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) trata cada servidor MCP como *resource server* OAuth (o serviço que guarda o recurso e valida o token), exige a descoberta de metadados da [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) e o parâmetro `resource` da [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707) para o cliente dizer a qual servidor o token se destina. O servidor precisa validar que o token foi emitido para ele e não pode aceitar nem repassar nenhum outro. A regra de audiência e de não repasse vale desde a revisão `2025-06-18` e segue na vigente, `2026-07-28`.
+
+## A regra da interseção: usuário ∩ agente ∩ tarefa
+
+Delegar não é emprestar o crachá inteiro do usuário ao agente, nem o do agente ao usuário. A autoridade efetiva de cada chamada precisa ser a **interseção** de três conjuntos independentes, nunca a união:
+
+1. **O que o usuário pode fazer:** papéis, relações e restrições de *tenant* (cliente da plataforma) da pessoa naquele instante, avaliados no motor de autorização do produto, nunca deduzidos pelo modelo. Se Ana não pode aprovar pagamentos acima de certo teto ou não pertence ao projeto B, nenhum agente acionado por ela atravessa essa barreira.
+2. **O que aquela classe de agente pode fazer:** o teto atribuído à identidade do agente. Mesmo que uma diretora com acesso total peça a um agente de triagem de suporte para apagar faturas, o teto barra: um agente de leitura e categorização não tem permissão de escrita ou exclusão na própria identidade.
+3. **O que a tarefa exige:** o mínimo para o pedido que acabou de entrar. Se Ana pediu para resumir as últimas três faturas de um cliente, a credencial daquela execução carrega só leitura de faturas daquele cliente, expira ao fim da tarefa e não tem poder de estorno nem de alteração cadastral.
+
+Aqui mora a pegadinha que quase todo desenho esquece: **quem calcula o terceiro conjunto?** Alguém precisa traduzir "resuma as últimas três faturas deste cliente" em "leitura de faturas do cliente X". Se quem traduz é o próprio modelo, uma injeção traduz diferente: o orquestrador pede ao servidor de autorização um escopo maior, o servidor vê um pedido válido de um ator permitido e concede tudo o que cabe no teto do agente. A interseção vira enfeite. Por isso o escopo da tarefa precisa sair de código determinístico: um catálogo fechado de tarefas, em que cada tarefa conhecida declara de antemão os escopos e recursos que pode tocar, ou parâmetros que o usuário escolheu na interface (o cliente selecionado na tela, o período no filtro), nunca texto livre gerado pelo modelo. O preço é real. Tarefa aberta demais ("faça o que for preciso") não cabe nesse modelo, e o catálogo precisa ser mantido como qualquer outro contrato. Na minha leitura, esse é o custo que separa um agente auditável de uma demonstração bonita; é a mesma conclusão de Hardy em 1988, que terminou defendendo capacidades: amarrar a referência ao objeto à autoridade para usá-lo.
+
+Em arquiteturas com vários agentes (orquestrador → subagente → ferramenta MCP), vale uma regra de **redução monotônica**: a cada salto, o escopo, os recursos alcançáveis e o tempo de vida restante só podem diminuir ou ficar iguais, nunca aumentar. Se um subagente pedir na troca uma permissão ou uma audiência que o token de origem não tinha, o servidor de autorização recusa antes de qualquer chamada à API.
+
+Quando um escopo como "escrever pagamentos" ainda é largo demais para o risco, entra a [RFC 9396](https://www.rfc-editor.org/rfc/rfc9396) (*Rich Authorization Requests*, RAR). Em vez de uma string genérica, o pedido e o token carregam detalhes estruturados (`authorization_details`): tipo de operação, valor máximo, moeda, conta ou identificador exato do recurso. Se o agente sofrer uma injeção e tentar mandar o valor para outra conta ou multiplicá-lo por cem, o servidor de recursos compara a chamada com o que está selado no token e recusa. Note que o RAR tem a mesma dependência do parágrafo anterior: os detalhes só protegem se quem os preencheu foi o código que leu a escolha do usuário, e não o modelo.
+
+## Token Exchange (RFC 8693), audiência e cadeia de atores
+
+A peça padrão para delegar sem inventar protocolo próprio é a [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) (*OAuth 2.0 Token Exchange*), combinada com a RFC 8707 para travar a audiência do destino.
+
+Na personificação, quem pede troca o token do usuário por outro com a mesma identidade, e o intermediário some. Na **delegação da RFC 8693**, o pedido leva duas identidades: a de quem pediu e a de quem vai agir. O `actor_token` é opcional na RFC, mas é o que torna o ator verificável em vez de declarado por quem pede:
+
+- **`subject_token`:** a prova de quem originou a demanda (por exemplo, o token de Ana na aplicação).
+- **`actor_token`:** a prova autenticada da identidade do agente ou serviço intermediário que vai executar.
+
+A RFC define o formato do pedido e dos campos do token, mas não manda reduzir escopo: diz apenas que o escopo emitido pode diferir do pedido e que a política é do servidor de autorização. A política abaixo é sua, configurada no servidor que você opera, e é onde mora a segurança de verdade. Ele deve verificar três condições antes de responder: se os dois tokens são válidos e atuais; se a política autoriza aquele ator a agir por aquele sujeito (o campo `may_act` da RFC, ou regra equivalente no provedor); e qual é a interseção entre o escopo do sujeito, o teto do ator e o escopo da tarefa, este calculado fora do modelo como vimos.
+
+O token resultante separa os papéis:
+
+- `sub` continua apontando para **Ana**, preservando a autoria humana e as restrições do perfil dela.
+- `act` identifica o **agente** que segura o token naquele salto.
+- Em cadeias (Ana → orquestrador → subagente de faturamento → servidor MCP), a RFC permite **aninhar `act`**: o nível mais externo é quem está chamando a API agora, e os internos registram os saltos anteriores. A RFC é explícita: os atores anteriores são só informativos e não devem entrar na decisão de acesso; decide o ator mais externo. Por isso a cadeia serve à auditoria, não à autorização. Se uma API de destino começar a liberar operações "porque o orquestrador está na cadeia", ela reabriu o substituto confundido por outra porta.
+- `aud` prende o token ao servidor de destino (o servidor de faturas, por exemplo), e ele não vale no serviço de recursos humanos nem no repositório de código.
+
+Uma nota de honestidade sobre o estado dos padrões no fim de 2026. O núcleo está publicado e estável: RFC 8693 e RFC 8707 (2020), RFC 9396 e [RFC 9470](https://www.rfc-editor.org/rfc/rfc9470) (2023), RFC 9728 (2025). Na trilha do grupo de trabalho OAuth do IETF, a [RFC 10092](https://www.rfc-editor.org/info/rfc10092) (*OAuth Identity and Authorization Chaining Across Domains*, dezembro de 2026) acabou de padronizar como preservar identidade e autorização entre domínios de confiança diferentes, combinando Token Exchange com a concessão por JWT da RFC 7523 (o servidor do primeiro domínio emite uma asserção assinada e o do segundo a troca por um token de acesso local). A RFC não fala de agentes de IA; na minha leitura, é a mesma mecânica de quando um agente sai da sua empresa e chama um SaaS. Já os perfis específicos para agentes de IA ainda são rascunhos individuais, sem aval do grupo de trabalho: um deles, que propunha o parâmetro `requested_actor` para o consentimento do agente, [já expirou](https://datatracker.ietf.org/doc/draft-oauth-ai-agents-on-behalf-of-user/); outro, o [`draft-li-oauth-delegated-authorization`](https://datatracker.ietf.org/doc/draft-li-oauth-delegated-authorization/) (revisão 04, de novembro de 2026), propõe um limite de profundidade de delegação (`max_delegation_depth`); e protocolos corporativos como o *Cross App Access* (XAA) seguem em definição. Trate esses rascunhos como direção, não como contrato. A arquitetura madura apoia o núcleo nas RFCs publicadas e deixa os refinamentos agênticos para a política do servidor de autorização.
+
+O diagrama abaixo junta as peças num **desenho proposto**. Os passos 1 a 3 seguem as RFCs; os passos 4 e 5 combinam a RFC 9470 (a API exige autenticação mais forte antes de uma operação crítica, o *step-up*, "subir de degrau") com o CIBA (o provedor de identidade pede a aprovação direto no celular da pessoa, sem navegador aberto), e essa combinação é escolha de arquitetura, não fluxo descrito por uma RFC (detalho na seção seguinte). No passo 5 aparece o `acr`, o campo do token que registra o nível de garantia da autenticação.
+
+<StepDiagram
+  caption="Desenho proposto de delegação segura: troca RFC 8693 com redução de escopo, validação no servidor MCP, aprovação fora do modelo (RFC 9470 combinada com CIBA, composição de arquitetura) e auditoria com dois sujeitos."
+  steps={[
+    {
+      title: '1. Pedido original da usuária',
+      text: 'Ana pede ao orquestrador que audite as faturas do mês e estorne uma cobrança duplicada. O orquestrador não tem chave administrativa e não repassa o token de Ana às ferramentas. O código da aplicação traduz o pedido numa tarefa do catálogo (auditar e estornar faturas do cliente selecionado), sem deixar o modelo escolher o escopo.',
+    },
+    {
+      title: '2. Troca de token e redução de escopo (RFC 8693)',
+      text: 'O orquestrador entrega a tarefa ao Agente-Faturamento, que apresenta ao servidor de autorização o subject_token de Ana e o próprio actor_token. Recebe um token de 2 minutos, preso à audiência do servidor MCP de faturas, com sub = Ana, act = Agente-Faturamento (o orquestrador aninhado como ator anterior) e escopo reduzido pela interseção.',
+    },
+    {
+      title: '3. Validação no recurso e auditoria dupla',
+      text: 'O servidor MCP de faturas confere que aud é ele mesmo, que a leitura cabe no escopo do token e grava no log quem pediu (sub) e quem executou (act, com a cadeia).',
+    },
+    {
+      title: '4. Ação de risco alto e step-up fora do modelo',
+      text: 'Quando o agente tenta o estorno, a API responde 401 com o desafio da RFC 9470 pedindo autenticação reforçada recente. O controlador pausa a execução sem guardar credencial e dispara um pedido CIBA com os detalhes estruturados (RAR) para o celular de Ana, fora da janela do LLM.',
+    },
+    {
+      title: '5. Aprovação humana e fechamento da trilha',
+      text: 'Ana confere valor e destino reais na notificação e aprova com passkey ou biometria. Uma nova troca de token, já com nível de garantia elevado (acr), libera o estorno; o uso único desse token é regra do desenho, implementada no servidor. O registro final amarra sub, act e o recibo da aprovação.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 292"
+    role="img"
+    aria-label="Diagrama em cinco passos do desenho proposto de delegação: Ana pede ao orquestrador; troca de token RFC 8693 com sub e act e audiência restrita ao servidor MCP de faturas; validação com auditoria dupla; tentativa de estorno recebe desafio step-up RFC 9470 e o controlador pede aprovação por CIBA fora do modelo; Ana aprova e uma nova troca libera o estorno com trilha completa."
+  >
+    <defs>
+      <marker
+        id="dg-arrow-deleg"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="18" width="180" height="58" rx="6" />
+    <text class="dg-text dg-text--mono" x="106" y="42" text-anchor="middle">1. Ana (sub)</text>
+    <text class="dg-text dg-text--soft" x="106" y="62" text-anchor="middle">pede ao orquestrador</text>
+
+    <g data-from="2">
+      <path class="dg-line" d="M196 47 L238 47" marker-end="url(#dg-arrow-deleg)" />
+      <rect class="dg-box" x="242" y="18" width="188" height="58" rx="6" />
+      <text class="dg-text dg-text--mono" x="336" y="42" text-anchor="middle">2. Token Exchange</text>
+      <text class="dg-text dg-text--soft" x="336" y="62" text-anchor="middle">sub Ana, act agente</text>
+
+      <path class="dg-line" d="M430 47 L472 47" marker-end="url(#dg-arrow-deleg)" />
+      <rect class="dg-box" x="476" y="18" width="188" height="58" rx="6" />
+      <text class="dg-text dg-text--mono" x="570" y="42" text-anchor="middle">Token curto (2 min)</text>
+      <text class="dg-text dg-text--soft" x="570" y="62" text-anchor="middle">aud: MCP-Faturas</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M570 76 L570 110" marker-end="url(#dg-arrow-deleg)" />
+      <rect class="dg-box" x="476" y="114" width="188" height="58" rx="6" />
+      <text class="dg-text dg-text--mono" x="570" y="138" text-anchor="middle">3. MCP valida</text>
+      <text class="dg-text dg-text--soft" x="570" y="158" text-anchor="middle">aud e escopo do token</text>
+
+      <path class="dg-line" d="M476 143 L434 143" marker-end="url(#dg-arrow-deleg)" />
+      <rect class="dg-box" x="242" y="114" width="188" height="58" rx="6" />
+      <text class="dg-text dg-text--mono" x="336" y="138" text-anchor="middle">Auditoria dupla</text>
+      <text class="dg-text dg-text--soft" x="336" y="158" text-anchor="middle">loga sub + act</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--dashed" d="M570 172 L570 190 L150 190 L150 176" marker-end="url(#dg-arrow-deleg)" />
+      <rect class="dg-box dg-box--ghost" x="16" y="114" width="180" height="58" rx="6" />
+      <text class="dg-text dg-text--mono" x="106" y="138" text-anchor="middle">4. Tenta estorno</text>
+      <text class="dg-text dg-text--soft" x="106" y="158" text-anchor="middle">API: 401 step-up</text>
+
+      <path class="dg-line dg-line--dashed" d="M106 172 L106 206" marker-end="url(#dg-arrow-deleg)" />
+      <rect class="dg-box" x="16" y="210" width="180" height="58" rx="6" />
+      <text class="dg-text dg-text--mono" x="106" y="234" text-anchor="middle">CIBA fora do LLM</text>
+      <text class="dg-text dg-text--soft" x="106" y="254" text-anchor="middle">celular + detalhes RAR</text>
+    </g>
+
+    <g data-from="5">
+      <path class="dg-line dg-line--thick" d="M196 239 L238 239" marker-end="url(#dg-arrow-deleg)" />
+      <rect class="dg-box" x="242" y="210" width="188" height="58" rx="6" />
+      <text class="dg-text dg-text--mono" x="336" y="234" text-anchor="middle">5. Ana aprova</text>
+      <text class="dg-text dg-text--soft" x="336" y="254" text-anchor="middle">nova troca, acr alto</text>
+
+      <path class="dg-line dg-line--thick" d="M430 239 L472 239" marker-end="url(#dg-arrow-deleg)" />
+      <rect class="dg-box dg-box--solid" x="476" y="210" width="188" height="58" rx="6" />
+      <text class="dg-text dg-text--on dg-text--mono" x="570" y="234" text-anchor="middle">Estorno + trilha</text>
+      <text class="dg-text dg-text--on" x="570" y="254" text-anchor="middle">sub + act + recibo</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## Vida curta por tarefa e confirmação humana fora do modelo
+
+Mesmo com `sub`, `act` e audiência certos, dois erros operacionais ainda derrubam sistemas: **reaproveitar tokens de vida longa** e **pedir confirmação humana dentro da conversa com o modelo**.
+
+### Credencial amarrada à duração da tarefa
+
+A sessão web de um usuário pode durar horas ou dias com renovação automática, como vimos no [artigo de abertura sobre sessão e revogação](/blog/sessao-token-e-revogacao-de-acesso/). A credencial delegada a um agente não deve herdar esse horizonte. Se uma conciliação precisa de dois minutos para consultar três APIs, o token da troca nasce com validade de poucos minutos e **sem *refresh token*** (o token de renovação), para que o agente não estenda a própria autoridade depois que a tarefa acabou ou que o usuário perdeu acesso.
+
+Em lotes e tarefas de fundo, isso significa trocar uma credencial longa por um **token por etapa**: a cada passo relevante, o controlador pede um token curto para aquela ferramenta. Se o agente entrar em laço ou vazar um cabeçalho num rastro de telemetria, a janela de dano fecha em minutos e não abre as outras ferramentas.
+
+E a aprovação humana? O token da tarefa vence enquanto Ana pensa. O desenho correto é o agente pausar **sem credencial** e uma nova troca de token acontecer depois do veredito, com o recibo da aprovação registrado no `acr` (o nível de garantia da autenticação) e na auditoria. A tentação contrária, alongar a validade do token (o TTL, *time to live*) "para caber a aprovação", devolve ao agente exatamente a janela longa que você queria fechar.
+
+Esse desenho tem preço de latência. Cada troca é um salto a mais até o servidor de autorização, por ferramenta e por etapa. Num servidor de autorização na mesma região, espere algo na ordem de dezenas de milissegundos por troca (estimativa minha; meça no seu, porque assinatura, consulta de política e rede variam muito). Para um agente cuja chamada ao modelo leva segundos, isso costuma sumir no ruído; para uma cadeia de dez ferramentas em série, deixa de sumir. Cache ajuda, mas só com chave que inclua sujeito, ator, audiência e escopo exatos, e validade menor que a do token.
+
+### Por que "perguntar no chat" é teatro, e como funciona o *step-up* real
+
+Muitos times desenham uma trava que parece sensata: antes de apagar um ambiente, transferir dinheiro ou exportar uma base de clientes, o agente pergunta no chat *"Tem certeza que deseja continuar?"* e só executa se o usuário disser *"sim"*. Na minha leitura, o erro mais caro desta área é tratar essa confirmação como controle de segurança; ela é só experiência de uso. Falha por dois motivos, um de arquitetura e outro que a OWASP documenta:
+
+- Sob injeção indireta, a própria lógica da conversa pode tomar um trecho de documento como "confirmação suficiente", ou mostrar uma pergunta inocente na tela enquanto os argumentos reais da ferramenta são outros. A OWASP trata o sequestro de objetivo em **ASI01** e o uso indevido da ferramenta em **ASI02**.
+- A categoria **ASI09** (*Human-Agent Trust Exploitation*) descreve o outro lado: a confiança que o usuário deposita no agente pode ser explorada, inclusive com explicações convincentes que levam a confirmar uma ação cujo efeito real não bate com o resumo na tela.
+
+A confirmação de ações irreversíveis, destrutivas ou de alto valor precisa acontecer **fora da janela do modelo**, num canal controlado pelo código da aplicação e pelo servidor de autorização:
+
+1. **Desafio explícito na API (RFC 9470):** a própria API de destino, e não o *prompt*, decide quais operações exigem garantia elevada. Quando o agente tenta uma mutação crítica com token comum, a API devolve `401` com o erro `insufficient_user_authentication`, dizendo qual nível de autenticação (`acr_values`) e qual idade máxima da autenticação (`max_age`, por exemplo 60 segundos) exige.
+2. **Aprovação fora da banda (OpenID Connect CIBA + RAR):** sem navegador aberto, o controlador pausa o fluxo e dispara um pedido [CIBA](https://openid.net/specs/openid-client-initiated-backchannel-authentication-core-1_0.html) (*Client-Initiated Backchannel Authentication*, em que o provedor de identidade pede a aprovação direto no dispositivo da pessoa), anexando os parâmetros reais da chamada via RAR. O autenticador mostra os campos exatos (valor, destinatário, recurso que será apagado) e exige biometria ou *passkey*. O modelo não toca nessa tela e recebe só o resultado.
+3. **Modal determinístico no fluxo síncrono:** com o usuário diante da interface, a aplicação intercepta a chamada da ferramenta antes da execução, monta um cartão de confirmação a partir dos argumentos estruturados (nunca de texto livre do modelo) e exige reautenticação daquela ação antes de pedir o token de execução.
+
+Uma ressalva importante: **a combinação dos itens 1 e 2 é um desenho, não um fluxo pronto da RFC 9470.** A RFC prevê que o cliente leve o usuário de volta ao servidor de autorização (normalmente pelo navegador) com os `acr_values` e o `max_age` pedidos. Trocar esse passo por CIBA é uma escolha para agentes que rodam sem navegador aberto, e o "uso único" do token pós-aprovação é regra sua, a implementar no servidor. Não espere encontrar isso pronto num provedor só por ele dizer que suporta as duas especificações.
+
+E não ignore a **fadiga de aprovação**. Se o agente pede *step-up* a cada passo, o humano aprende a tocar "aprovar" sem ler, e a barreira volta a ser o mesmo teatro do chat, agora com biometria. Defina o limiar por tipo de ação (ler não pede, estornar acima de certo valor pede), agrupe pedidos da mesma tarefa numa aprovação só com a lista completa de efeitos, e acompanhe a taxa de aprovação: se ela está perto de 100% e o tempo até aprovar é de dois segundos, ninguém está lendo.
+
+## Auditoria com dois sujeitos: quem pediu e quem executou
+
+Quando um incidente ou um pedido de titular sob a Lei Geral de Proteção de Dados (LGPD) chega, a pergunta nunca é só "a chamada tinha um token válido?". A resposta a incidentes precisa responder, em minutos, cinco perguntas sobre qualquer mutação ou leitura sensível:
+
+1. Qual pessoa originou o fluxo (`sub`)?
+2. Qual agente, ou cadeia de agentes, executou a chamada (`act`)?
+3. Em qual tarefa nasceu a delegação, e com qual escopo reduzido?
+4. Qual audiência e qual recurso exato foram tocados?
+5. Se a ação era crítica, qual aprovação humana (`acr` e identificador do *step-up*) autorizou aquele instante?
+
+Sem essa **trilha dupla**, acontecem dois desastres opostos. Com conta de serviço compartilhada, tudo aparece em nome do "Agente de Suporte"; imagine um time com 400 atendentes: não há como saber quem disparou o vazamento, nem se um usuário externo explorou uma sessão. Com personificação pura (`sub` = usuária, sem `act`), tudo parece clique manual da usuária; por exemplo, se um agente em laço altera 3.000 registros de madrugada, jurídico e engenharia ficam sem evidência assinada para distinguir fraude humana de falha autônoma.
+
+Por isso todo servidor de recursos que recebe token delegado registra no log estruturado o sujeito humano, a cadeia completa de `act`, o identificador da tarefa (o mesmo que correlaciona o rastro distribuído) e a presença ou ausência de aprovação elevada.
+
+## Quando usar e quando evitar
+
+**Use delegação explícita (RFC 8693 com `sub` e `act`, audiência travada e vida curta) quando** o agente fala com vários servidores MCP, microsserviços ou APIs de terceiros que não compartilham o processo nem a sessão da interface; quando a organização precisa separar em auditoria o que o usuário pediu do que o agente executou sozinho (finanças, saúde, dados pessoais, infraestrutura); e quando há cadeias com orquestrador despachando subtarefas para agentes de riscos diferentes.
+
+**Use *step-up* fora do modelo (RFC 9470 com CIBA ou modal determinístico) quando** a ferramenta faz mutação irreversível, move dinheiro, muda permissão ou exporta em massa, principalmente se o agente lê conteúdo externo não confiável antes de decidir.
+
+**Evite** três coisas. Primeiro, subir Token Exchange e CIBA para um chat interno que consulta três tabelas no mesmo monólito: antes de criar três saltos OAuth, garanta que o servidor nunca confia em identidade vinda do modelo, injeta `user_id` da sessão na camada de ferramentas e pede confirmação na interface para escritas. Segundo, personificação em agentes autônomos: parece mais rápido do que ensinar as APIs a ler `act`, mas você perde a visibilidade justamente onde automação erra mais caro. Terceiro, filtro de *prompt* como barreira: instrução em linguagem natural orienta o comportamento médio, nunca substitui validação de escopo, audiência e aprovação fora da janela de contexto.
+
+## Como falha em produção
+
+### 1. Credencial compartilhada com filtro "no prompt"
+
+O time liga o agente a um usuário de banco ou API com acesso irrestrito e escreve no *prompt* de sistema *"nunca consulte pedidos de outro cliente além do usuário logado"*. Um anexo ou comentário de chamado injeta uma instrução concorrente e o agente passa o identificador de outra empresa na ferramenta de busca. Como a credencial por trás enxerga tudo, o controle falha em silêncio na primeira tentativa.
+
+### 2. Repasse de token entre servidores MCP
+
+O cliente manda o token do usuário ao orquestrador, que o repassa intacto aos servidores MCP de calendário, CRM e repositório, sem restringir audiência. Se o servidor de calendário for comprometido ou gravar cabeçalhos num log de depuração, o atacante ganha acesso ao CRM e ao repositório do usuário durante toda a vida daquele token.
+
+### 3. Cache de credencial ou contexto compartilhado entre usuários
+
+Para economizar a latência da troca, o servidor do agente guarda o token trocado num cache indexado só pela tarefa ou pelo canal (um canal de Slack, uma sala compartilhada). O próximo usuário no mesmo fio herda a credencial do anterior: exatamente a herança indevida de credencial que a categoria **ASI03** da OWASP descreve. Cache de token delegado, quando existe, usa como chave sujeito, ator, audiência e escopo exatos, e expira antes do token.
+
+### 4. Escopo da tarefa escolhido pelo modelo
+
+O time implementa a troca de token direitinho, mas o orquestrador monta o pedido de escopo a partir do próprio raciocínio do modelo. Um chamado com texto adversário faz o modelo concluir que "para resolver, preciso de escrita em faturas de todos os clientes"; o servidor de autorização vê um ator permitido pedindo algo dentro do teto e concede. Toda a maquinaria de `sub`, `act` e `aud` funcionou, e o estrago aconteceu assim mesmo.
+
+### 5. Confirmação gerada e validada dentro da janela do LLM
+
+O desenvolvedor cria uma ferramenta de "pedir confirmação" e confia que o modelo vai parar e esperar um "sim" real. Num fluxo de várias etapas, um texto adversário lido numa fonte externa convence o modelo de que o usuário "já tinha aprovado no documento", e o agente dispara a exclusão sem mostrar nada na tela.
+
+### 6. Delegação em vários saltos sem redução nem limite de profundidade
+
+O Agente A delega ao B, que chama o C. Para evitar erros de permissão em cascata, o time configura o servidor de autorização para emitir tokens amplos na troca, ou deixa o B pedir um escopo que Ana nunca autorizou. A cadeia perde o menor privilégio e cria escalada lateral silenciosa entre agentes.
+
+## Do tamanho do seu problema
+
+Preços e planos abaixo conferidos nas páginas oficiais em dezembro de 2026. A ideia: não suba infraestrutura de identidade antes de precisar, mas não deixe a credencial do agente ser a do serviço.
+
+| Porte e topologia | Escolha pragmática | Custo e esforço (dez/2026) | Sinal para subir de degrau |
+|---|---|---|---|
+| **Um backend monolítico com assistente interno** (ferramentas rodam dentro do próprio servidor) | **Sessão do usuário e injeção no servidor:** o agente propõe argumentos, o servidor descarta qualquer campo de identidade vindo do modelo, injeta `user_id` e `tenant_id` da sessão, escolhe a tarefa num catálogo fechado e exige confirmação na interface para escritas. | Nenhum provedor novo, nenhum salto de rede extra. Esforço: dias, concentrado em tirar identidade dos argumentos das ferramentas. | Ferramentas em processos separados, servidores MCP independentes ou microsserviços com audiências distintas. |
+| **Vários microsserviços internos ou gateway MCP corporativo** | **Token Exchange (RFC 8693) com audiência travada** no provedor que o time já opera. Exemplo: [Keycloak](https://www.keycloak.org/securing-apps/token-exchange), mas confira antes: em dezembro de 2026 a troca de token padrão (V2) é estável, enquanto a delegação com `actor_token` e `act` ainda é recurso em *preview*, desligado por padrão, e o parâmetro `resource` da RFC 8707 ainda não é aceito. Para destinos dentro da AWS, `AssumeRole` do STS com *session tags* resolve a identidade da carga, mas não carrega `sub` e `act` até um servidor MCP externo. | **Keycloak:** sem licença, com custo de gente: ligar o recurso em *preview*, configurar o canal de autenticação do CIBA para chegar ao celular (confira o que vem pronto na sua versão) e acompanhar versões. **AWS STS:** [sem cobrança adicional](https://docs.aws.amazon.com/IAM/latest/UserGuide/introduction.html), paga-se pelos serviços acessados. Esforço de engenharia: na ordem de algumas semanas para o primeiro serviço (servidor de autorização, política de `may_act`, APIs de destino validando `aud` e registrando `act`), mais operação contínua; estimativa minha, sem fonte pública. | Aprovação assíncrona no celular (CIBA), detalhes financeiros estruturados (RAR) ou agentes chamando SaaS de terceiros. |
+| **Plataforma multiagente crítica ou ligada a SaaS externos** (ações financeiras, infraestrutura, dados regulados) | **Delegação completa:** RFC 8693 com cadeia `act`, RFC 8707, RAR e *step-up* da RFC 9470 ligado a CIBA, de preferência num provedor gerenciado. | No Auth0, o [Custom Token Exchange](https://auth0.com/docs/authenticate/custom-token-exchange) exige ao menos um plano Professional (na [tabela de preços](https://auth0.com/pricing) de dezembro de 2026, a partir de US$ 240 por mês no B2C e US$ 800 por mês no B2B, para 500 usuários ativos por mês). O [CIBA](https://auth0.com/docs/get-started/authentication-and-authorization-flow/client-initiated-backchannel-authentication-flow) exige o Enterprise (sob consulta) ou um complemento pago; a documentação põe a notificação por push no celular no Enterprise e o e-mail como complemento, enquanto a página de preços diz que o complemento para agentes de IA (mais 50% sobre o plano base) inclui todas as formas de CIBA. Confirme com o fornecedor qual canal o seu plano cobre. A alternativa sem licença por usuário ativo é operar Keycloak ou um serviço próprio de troca e CIBA, e aí o custo é um time de identidade. | Governança entre dezenas de SaaS externos, que pede encadeamento entre domínios (RFC 10092) e federação gerenciada no diretório central. |
+
+Para um time enxuto, a primeira linha resolve a maior parte do risco com custo quase zero, e é onde eu começaria. O erro comum é pular dela direto para a terceira porque o fornecedor tem uma demonstração bonita, ou pior, ficar na conta de serviço compartilhada "até ter tempo".
+
+## Como decidir (visão staff)
+
+Na revisão de arquitetura de qualquer produto com agentes que tocam sistemas reais, eu aplicaria quatro travas antes de liberar para produção:
+
+1. **Onde olhar primeiro:** abra o inventário de ferramentas do agente e faça três perguntas de sim ou não. Alguma ferramenta segura credencial compartilhada que ignora quem é o usuário? Algum servidor de ferramentas recebe o token bruto de entrada sem checar `aud`? O escopo de alguma troca é decidido pelo modelo? Um "sim" em qualquer uma é um substituto confundido pronto para produção: bloqueie as ferramentas de escrita até isolar a identidade.
+2. **A alavanca simples feita cedo:** separe desde o primeiro dia as ferramentas em duas classes com limites distintos, **leitura recortada por usuário** e **mutação protegida por interseção e *step-up***. Em qualquer chamada, os identificadores de escopo (`tenant_id`, conta, usuário) vêm do token validado e do catálogo de tarefas, nunca de argumento livre preenchido pelo modelo.
+3. **Como provar antes de apostar:**
+   - **Modo sombra da interseção:** antes de trocar o fluxo legado, faça o gateway de ferramentas calcular a interseção e validar audiência só observando, registrando toda chamada que seria negada, para corrigir escopos legítimos sem quebrar usuários.
+   - **Ensaio de injeção indireta em homologação:** monte casos com e-mails, chamados e documentos contendo pedidos maliciosos (transferir valor, ler projeto vizinho, pedir escopo maior na troca) e prove que a camada determinística barra a execução **partindo da hipótese de que o modelo obedeceu ao ataque**.
+   - **Revogação no meio do voo:** revogue o usuário no provedor de identidade durante uma tarefa de várias etapas e meça em quanto tempo nenhum token delegado restante funciona.
+4. **O que fica para o próximo passo:** delegação segura protege o caminho entre usuário e agente, mas agentes e servidores MCP ainda precisam provar quem são uns aos outros sem espalhar chaves estáticas em variáveis de ambiente. Esse é o tema do próximo artigo, sobre confiança zero entre cargas de trabalho e cadeia de suprimentos.
+
+## Para aprofundar
+
+- Model Context Protocol, [Authorization (revisão vigente 2026-07-28)](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization): servidores MCP como *resource servers* OAuth, descoberta pela RFC 9728, parâmetro `resource` da RFC 8707 e proibição de aceitar ou repassar tokens de outra audiência.
+- OWASP GenAI Security Project, [OWASP Top 10 for Agentic Applications for 2026](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/) (dezembro de 2025): em especial ASI01 (*Agent Goal Hijack*), ASI02 (*Tool Misuse and Exploitation*), ASI03 (*Identity and Privilege Abuse*) e ASI09 (*Human-Agent Trust Exploitation*).
+- IETF, [RFC 10092: OAuth Identity and Authorization Chaining Across Domains](https://www.rfc-editor.org/info/rfc10092) (dezembro de 2026): identidade e autorização preservadas entre domínios de confiança (Token Exchange mais concessão por JWT da RFC 7523); a RFC não trata de agentes, mas a mecânica vale para eles.
+- Keycloak, [Token Exchange](https://www.keycloak.org/securing-apps/token-exchange): a documentação viva deixa claro o que é estável, o que está em *preview* e o que ainda não existe; boa régua para conferir qualquer provedor.
+- IETF, [RFC 8693: OAuth 2.0 Token Exchange](https://www.rfc-editor.org/rfc/rfc8693) e [RFC 8707: Resource Indicators for OAuth 2.0](https://www.rfc-editor.org/rfc/rfc8707) (2020): delegação versus personificação, `act` aninhado, `may_act` e audiência.
+- IETF, [RFC 9396: Rich Authorization Requests](https://www.rfc-editor.org/rfc/rfc9396) e [RFC 9470: Step-Up Authentication Challenge Protocol](https://www.rfc-editor.org/rfc/rfc9470) (2023), e [RFC 9728: Protected Resource Metadata](https://www.rfc-editor.org/rfc/rfc9728) (2025): detalhes finos de transação, desafio de autenticação reforçada e descoberta do servidor de autorização.
+- OpenID Foundation, [Client-Initiated Backchannel Authentication (CIBA)](https://openid.net/specs/openid-client-initiated-backchannel-authentication-core-1_0.html): base da aprovação no dispositivo, fora da banda.
+- IETF, [draft-li-oauth-delegated-authorization](https://datatracker.ietf.org/doc/draft-li-oauth-delegated-authorization/) (rascunho individual, não aprovado pelo IETF): uma direção possível para limite de profundidade e redução de escopo em cadeias de agentes.
+- Norm Hardy, [*The Confused Deputy (or why capabilities might have been invented)*](https://dl.acm.org/doi/10.1145/54289.871709) (ACM SIGOPS Operating Systems Review, 1988): marco histórico que deu nome ao problema e explica por que autoridade solta no ambiente quebra o controle de acesso.
