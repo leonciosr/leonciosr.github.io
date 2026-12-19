@@ -20,9 +20,14 @@ items:
     level: S+
     summary: 'Sair da rede interna confiável, girar credenciais sem queda e conter dependências maliciosas no pipeline.'
     slug: confianca-zero-entre-servicos
-  - title: 'LGPD na arquitetura real: o dado pessoal no evento, no log, no backup e no prompt'
+  - title: 'LGPD na arquitetura real, parte 1: eliminar onde tudo foi feito para não apagar'
     level: Staff
-    summary: 'Como excluir ou isolar dados pessoais onde tudo foi feito para não apagar, do log imutável ao apagamento criptográfico.'
+    summary: 'Mapa por fluxo, minimização, o livro de eliminações contra o backup que ressuscita, apagamento criptográfico e seus limites, pseudonimizado contra anonimizado.'
+    slug: lgpd-na-arquitetura-real-parte-1
+  - title: 'LGPD na arquitetura real, parte 2: o log, a fronteira, o prazo e o prompt'
+    level: Staff
+    summary: 'O registro que a lei manda guardar e o log que vira depósito, residência de dados por chamada, direitos do titular como fluxo, incidente em três dias úteis e as cópias que a IA cria.'
+    slug: lgpd-na-arquitetura-real-parte-2
   - title: 'Modelagem de ameaças em 45 minutos: achar o caminho do estrago antes do código'
     level: Staff
     summary: 'Um roteiro prático para revisar um desenho técnico, achar fronteiras de confiança furadas e decidir qual controle paga o custo.'
