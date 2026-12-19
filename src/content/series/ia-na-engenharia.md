@@ -79,6 +79,7 @@ items:
   - title: 'Política para times: contexto compartilhado como ativo'
     level: Staff
     summary: Padronizar regras e verificação sem matar a autonomia de cada time, medir o efeito da IA sem métrica de vaidade e pôr o custo de tokens na conta.
+    slug: politica-para-times
 ---
 
 A IA produz código rápido. O que ela não sabe sozinha é como o seu time trabalha, o que importa no seu ecossistema e o que não pode quebrar. E não existe um jeito certo de trabalhar com ela que sirva para todo mundo: o que funciona depende do problema, do time e do ambiente. Esta série não vende receita. Trata do que vale em qualquer contexto: entender o problema antes de gerar, especificar regras e critérios de aceite, explorar os cenários de exceção, deixar a máquina conferir o que pode ser conferido, revisar com olhos que não leram o rascunho e manter o código simples. Por baixo de tudo, uma ideia: trabalhar seguro com IA não é confiar que ela acerta, é montar o trabalho para que o erro seja barato de detectar e barato de desfazer. Com evidência de pesquisa e o caso real deste próprio site.
