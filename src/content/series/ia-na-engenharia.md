@@ -67,6 +67,7 @@ items:
   - title: Quando não usar IA
     level: S+
     summary: Velocidade percebida contra medida, a tarefa em que verificar custa mais que fazer, e onde a IA rende mais para entender (legado, incidente) do que para gerar.
+    slug: quando-nao-usar-ia
   - title: 'Com calma e atenção: foco, sessões em paralelo e a pressão por produtividade'
     level: S+
     summary: Gerar mais rápido é bom; trocar de contexto entre várias sessões e conversar com a IA pela metade custa profundidade. Paralelizar a execução, não o julgamento.
