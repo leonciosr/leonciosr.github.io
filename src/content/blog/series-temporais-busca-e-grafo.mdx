@@ -1,0 +1,323 @@
+---
+title: 'Séries temporais, busca e grafo: os bancos de nicho'
+description: 'Quando um TimescaleDB, um InfluxDB, um Elasticsearch ou um Neo4j paga a operação de uma segunda cópia dos seus dados: a pergunta que define cada nicho, o que a licença e o provedor fecham, como cada cópia falha (índice dessincronizado, cardinalidade, travessia sem teto) e a conta de dezembro de 2026.'
+date: 2026-12-19
+tags: ['Bancos de Dados', 'Arquitetura', 'Custo']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético. Uma empresa de software para transportadoras roda tudo num Postgres gerenciado: pedidos, clientes, motoristas, faturas. Cinco mil caminhões mandam a posição a cada dez segundos, e essas posições também caem no Postgres, numa tabela que cresce sem parar. É uma frota dez vezes menor e com metade da frequência da de [Cassandra e ScyllaDB](/blog/cassandra-e-scylladb-escrita-em-massa/), de propósito: lá a escrita era o problema; aqui, como se verá, não é. No mesmo trimestre chegam três pedidos. O comercial quer um painel de telemetria com velocidade média, paradas e consumo por veículo nos últimos 13 meses. O suporte quer uma busca que ache o pedido pelo nome do cliente, pela cidade ou por um pedaço do endereço, com erro de digitação. E o time de risco quer descobrir anéis de fraude: contas que compartilham o mesmo cartão, o mesmo aparelho ou o mesmo endereço de entrega, a dois, três ou quatro passos de distância.
+
+A proposta que chega à reunião é a vitrine de cada nicho: um banco de séries temporais para a telemetria, Elasticsearch para a busca e Neo4j para a fraude. Três sistemas, três motores bem escolhidos, cada um "o certo para o trabalho". E cada um, também, uma segunda cópia dos dados com o seu próprio caminho de sincronia, a sua licença, o seu jeito de falhar e o seu lugar na escala de plantão.
+
+A tese deste artigo:
+
+**Um banco de nicho se paga quando a forma da pergunta, e não o volume, deixa o Postgres caro por ordem de grandeza: agregar por janela de tempo um dado que só cresce e que você guarda por anos; ranquear por relevância quando a busca é o produto; percorrer caminhos de profundidade variável quando isso é a regra, não a exceção. Antes desse sinal, uma extensão, uma réplica ou um ajuste de modelo resolvem. Depois dele, e abaixo da escala de uma Netflix ou de um LinkedIn, o que decide o sucesso quase nunca é o motor escolhido; é a disciplina com a cópia: como ela é sincronizada, reconstruída, limitada e vigiada.**
+
+Os casos públicos de 2023 a 2026 mostram onde essa regra vale e onde ela para. Na busca (Discord, Ironclad, Figma), o motor ficou e o que quebrou foi a cópia. No grafo, o motor pesou: o especializado só se pagou onde a pergunta de vários saltos era o produto, e o LinkedIn construiu o seu; a Netflix, com limites de motor à vista, construiu sobre o armazenamento que já operava; e a Capacities saiu do Dgraph para o Postgres porque o motor consumia CPU de forma imprevisível e o produto já não precisava de grafo.
+
+Este é o décimo quarto artigo da série "Bancos de Dados para Quem Decide". O lado de **ficar** no Postgres (busca em português com `tsvector` e `pg_trgm`, vetores com pgvector e os números de quem mediu) está em [Postgres para quase tudo](/blog/postgres-para-quase-tudo/), e não vou repetir. Aqui o assunto é sair: quando, para onde e a que preço. O mecanismo da sincronia (outbox, CDC, Debezium) está em [Publicar sem perder](/blog/outbox-e-cdc/), e o ClickHouse como destino analítico está em [Transacional ou analítico](/blog/transacional-ou-analitico/). A convenção da série vale aqui: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O preço comum: a segunda cópia
+
+Antes dos nichos, o que eles têm em comum. Quando a telemetria, a busca ou o grafo saem do Postgres, quase sempre o Postgres continua sendo a fonte da verdade, e o sistema novo vira uma **cópia derivada**: um índice, uma projeção, uma forma diferente do mesmo dado. Isso tem quatro custos que nenhuma página de preço mostra.
+
+**A sincronia.** Alguém leva cada mudança do banco para a cópia. Gravar nos dois a partir da aplicação é o erro clássico; o caminho correto é a outbox ou o CDC (captura de mudanças: um processo lê o log do banco e aplica cada alteração na cópia), e os dois têm armadilhas de ordem e de perda que o [artigo de outbox](/blog/outbox-e-cdc/) detalha. A exceção é a telemetria que nunca passa pelo Postgres: o caminhão manda direto para o banco de séries, e aí não há cópia, há um segundo dono de dado.
+
+**A janela.** Entre o commit no banco e a mudança visível na cópia existe um intervalo. No Elasticsearch, além do atraso do seu pipeline, o documento só aparece na busca depois do *refresh*, que a [documentação](https://www.elastic.co/docs/manage-data/data-store/near-real-time-search) faz a cada segundo, e só nos índices que receberam alguma busca nos últimos 30 segundos. É por isso que ela chama a busca de "quase em tempo real". O produto precisa saber conviver com "acabei de editar e a busca ainda mostra o velho".
+
+**A reconstrução.** Toda cópia derivada um dia precisa ser refeita do zero: mudou o mapeamento, mudou o modelo de embeddings, a cópia divergiu. No Elasticsearch, [não dá para mudar o tipo de um campo existente](https://www.elastic.co/docs/manage-data/data-store/mapping/update-mappings-examples): cria-se um índice novo e reindexa-se tudo. O tempo de reconstruir é um número que o time precisa conhecer antes do dia em que precisar dele.
+
+**O plantão.** Cada sistema tem versão para atualizar, quórum para entender, disco que enche e alerta que dispara às três da manhã. O primeiro artigo da série de arquitetura do tamanho certo, [A bazuca e o carro básico](/blog/a-bazuca-e-o-carro-basico/), faz essa conta em gente e dinheiro; aqui o ponto é que ela se multiplica por três quando a proposta traz três nichos de uma vez.
+
+Nenhum desses custos é motivo para não sair. São o preço, e o preço só faz sentido contra um ganho que você consegue medir. Para cada nicho, então, a pergunta é a mesma: o que o Postgres que você já tem cobra para responder a essa pergunta, e por quanto o nicho divide essa conta?
+
+## Séries temporais
+
+### A pergunta que define o nicho
+
+Série temporal é dado com carimbo de tempo que chega em ordem, quase nunca muda depois de escrito e é lido por janela ("as últimas 24 horas", "por hora nos últimos 13 meses"), agregado. A tentação é olhar a ingestão, mas a ingestão raramente é o problema. Faça a conta de guardanapo da transportadora: 5.000 caminhões, uma posição a cada 10 segundos, são **500 linhas por segundo**. Um Postgres com inserção em lote engole isso com folga.
+
+O problema aparece em duas outras contas:
+
+- **O que fica guardado.** 500 linhas por segundo são 43,2 milhões por dia e uns 1,3 bilhão por mês. Com uns 100 bytes por linha, contando cabeçalho e um índice (estimativa minha; meça a sua), dá perto de 130 GB por mês, e uns 1,7 TB para 13 meses de retenção.
+- **O que cada leitura varre.** "Velocidade média por hora de cada veículo nos últimos 30 dias" lê 1,3 bilhão de linhas cruas para devolver 3,6 milhões de pontos (5.000 veículos × 24 horas × 30 dias). Se o painel do comercial abre isso a cada visita, o banco que atende os pedidos passa o dia varrendo telemetria.
+
+As duas alavancas que um banco de séries traz atacam exatamente essas contas: **compressão colunar** (os valores de uma mesma coluna, ordenados por tempo, se parecem muito e comprimem bem) e **agregação contínua** (o resumo por hora é mantido à medida que o dado chega, e o painel lê o resumo, 360 vezes menor nesse exemplo). A retenção vira apagar um pedaço inteiro de tempo, não um `DELETE` linha a linha, o que o Postgres puro também faz com [particionamento por tempo e `DROP` de partição](/blog/escalar-o-relacional/).
+
+Então a pergunta que define o nicho não é "quantas escritas por segundo?". É: **a retenção multiplicada pelo padrão de leitura agregada passou do que o banco transacional deveria carregar?** Se o painel olha só as últimas 48 horas e o resto vai para um arquivo frio, o Postgres particionado resolve. Se o produto lê meses de dado agregado, com muita gente olhando, o nicho começa a pagar.
+
+### TimescaleDB, agora da Tiger Data: a extensão, e a letra miúda
+
+O TimescaleDB é uma extensão do Postgres: a tabela vira uma *hypertable*, particionada por tempo de forma automática, e você continua com SQL, junção com a tabela de veículos e a mesma transação. É o degrau mais natural para quem já está no Postgres. A empresa por trás dele [mudou de nome para Tiger Data em junho de 2025](https://www.tigerdata.com/newsroom/timescale-becomes-tiger-data-defining-a-new-standard-as-the-fastest-postgresql-platform-for-modern-applications), e a versão mais recente em dezembro de 2026 é a [2.32.3](https://github.com/timescale/timescaledb/releases).
+
+A letra miúda está nas [edições](https://www.tigerdata.com/docs/about/latest/timescaledb-editions). Existe uma edição sob Apache 2.0 e uma edição Community sob a licença própria da empresa (a TSL, hoje chamada Tiger Data License). Os recursos que justificam a extensão, a compressão colunar, os agregados contínuos, a política de retenção automática e os jobs agendados, **só existem na edição TSL**. E a TSL proíbe oferecer o TimescaleDB Community como serviço. Para quem usa dentro do próprio produto, isso não é problema. O problema é de onde ele roda: nas tabelas de extensões do [Amazon RDS](https://docs.aws.amazon.com/AmazonRDS/latest/PostgreSQLReleaseNotes/postgresql-extensions.html) para o Postgres 16 ao 19, consultadas em dezembro de 2026, `timescaledb` não aparece.
+
+A consequência prática, para a transportadora no RDS: o TimescaleDB não é "ligar uma extensão no banco que já temos". É escolher entre migrar para o [Tiger Cloud](https://www.tigerdata.com/pricing) (computação a partir de US$ 30 por mês no plano de entrada, sem plano grátis permanente, só teste de 30 dias), operar um Postgres próprio numa máquina virtual, ou abrir mão dos recursos que motivaram a escolha. Esse é, na minha leitura, o erro mais provável aqui: escolher pelo recurso da TSL e descobrir na hora de implantar que o provedor oferece só o que é Apache, ou nada.
+
+Sobre a compressão: a documentação da Tiger [fala em redução típica de 90% a 98%](https://tigerdata.com/docs/build/how-to/basic-compression), e ela mesma avisa que depende da ordenação e de como os dados são agrupados (quanto menos valores distintos na coluna de agrupamento, melhor). É número de fornecedor. Mesmo assim, a promessa cheia mudaria a conta: os 1,7 TB da transportadora viram entre 35 e 170 GB, que cabem no disco de uma instância média, com a parte quente na memória. Se o ganho real for bem menor, digamos de 50% a 90%, são de 170 a 850 GB, ainda longe dos 1,7 TB. Meça com os seus dados.
+
+### InfluxDB 3: outro motor, outros tetos
+
+O InfluxDB foi reescrito. A versão 3, com o Core e o Enterprise [disponíveis desde 15 de abril de 2025](https://www.businesswire.com/news/home/20250415573560/en), é feita sobre Apache Arrow (formato colunar em memória), DataFusion (motor de consulta) e Parquet (formato colunar de arquivo), e a doc está na versão 3.12. O Core tem licença MIT ou Apache 2.0. A empresa afirma que o motor novo [não tem limite de cardinalidade](https://www.influxdata.com/learn/architecture-overview-of-influxdb-3/) (a quantidade de combinações distintas de rótulos, cada uma virando uma série), a dor histórica das versões anteriores; é afirmação de fornecedor, sem medição independente que eu conheça.
+
+O Core, a parte aberta, tem tetos que mudam a decisão. A documentação diz que ele [limita o intervalo de tempo das consultas a aproximadamente 72 horas](https://docs.influxdata.com/influxdb3/core/get-started/query/), e a página de bancos lista [no máximo 5 bancos, 2.000 tabelas e 500 colunas por tabela](https://docs.influxdata.com/influxdb3/core/admin/databases/). Alta disponibilidade e réplicas de leitura são do Enterprise, comercial. Para a transportadora, que quer 13 meses no painel, o Core sozinho não serve; o Enterprise serve, com licença paga e preço sob consulta. E a linguagem Flux, que muita gente aprendeu no InfluxDB 2, está [em manutenção e não é suportada na versão 3](https://docs.influxdata.com/flux/v0/future-of-flux/): quem tem painéis em Flux tem uma migração de consultas pela frente.
+
+### ClickHouse: quando a série temporal é, na verdade, analítica
+
+Quando o dado só cresce, chega o tempo todo e muita gente faz agregações diferentes sobre ele, a série temporal é um caso particular de analítica, e o ClickHouse (servidor colunar aberto, Apache 2.0) entra pelo mesmo motivo que em [Transacional ou analítico](/blog/transacional-ou-analitico/). Ali estão o modelo de cobrança, o custo do update e o preço do ClickHouse Cloud; não repito. Para telemetria de caminhão, que nunca é atualizada depois de gravada, o calcanhar de aquiles do colunar (a atualização) quase não aparece.
+
+### Prometheus e Mimir: métrica de operação é outro bicho
+
+Há uma confusão que vale desfazer: **métrica de operação** (CPU, latência por rota, fila de mensagens) não é **série temporal de produto** (posição do caminhão, leitura de sensor que o cliente paga para ver). As duas são "séries temporais", mas têm donos, retenções e garantias diferentes.
+
+O Prometheus (versão 3.17 em dezembro de 2026) foi feito para a primeira. A [documentação de armazenamento](https://prometheus.io/docs/prometheus/latest/storage/) é franca: o armazenamento local não é distribuído nem replicado, não aguenta, sozinho, a perda do disco ou do nó, e a retenção padrão é de 15 dias. Para guardar mais tempo e com redundância, existe o armazenamento remoto, e o Grafana Mimir é uma das opções abertas mais usadas: licença [AGPL-3.0](https://github.com/grafana/mimir/blob/main/LICENSE), versão 3.2.7, e desde a [versão 3.0, de novembro de 2025](https://grafana.com/blog/2025/11/03/grafana-mimir-3-0-release-all-the-latest-updates/), com o Kafka no caminho de escrita como [componente central da nova arquitetura](https://grafana.com/docs/mimir/latest/get-started/about-grafana-mimir-architecture/about-ingest-storage-architecture/). Ou o serviço gerenciado, como o [Amazon Managed Service for Prometheus](https://aws.amazon.com/prometheus/pricing/) (AMP), cobrado por amostra ingerida.
+
+A regra que sai daí é simples: **não guarde dado de produto no Prometheus** (ele pode perder, e a retenção é curta por desenho) e **não guarde métrica de operação no banco do produto** (ela compete com o cliente no pior momento, que é durante o incidente). A posição do caminhão que o cliente vê no painel é dado de produto, com backup e contrato; a latência da API que mostra o painel é métrica de operação.
+
+### Quando sair
+
+Os sinais, com limiares meus para calibrar:
+
+- consultas de painel sobre a tabela de séries aparecem no topo do `pg_stat_statements` (a extensão que soma o custo de cada consulta) e disputam CPU com as transações, mesmo depois de criar tabelas de resumo por hora alimentadas por um job;
+- a tabela de séries passou de uns 30% a 50% do disco do banco transacional, e o backup e a restauração (que precisam caber no [RPO e no RTO que você promete](/blog/backup-pitr-e-o-rpo-que-voce-promete/)) passaram a ser dominados por ela;
+- o produto precisa de agregações em várias resoluções (minuto, hora, dia) sobre meses de dado, e manter os resumos à mão virou um sistema por si só.
+
+O primeiro destino, para quem está no RDS: tabela particionada por dia, tabelas de resumo e retenção por `DROP`. O segundo: telemetria fora do banco transacional, num Postgres separado com TimescaleDB (Tiger Cloud ou autogerenciado) ou num ClickHouse, conforme o time prefira SQL do Postgres com junções ou um motor analítico.
+
+## Busca
+
+### A pergunta que define o nicho
+
+A busca da transportadora é de **ferramenta interna**: achar o pedido 48213 do cliente "Transportes Sao Joao" quando alguém digita "sao joao". Isso o Postgres faz bem, com a configuração de busca textual sem acento e trigramas para o erro de digitação, como mostra [Postgres para quase tudo](/blog/postgres-para-quase-tudo/), que também traz o teto medido (o ranqueamento custa uma conta por linha que casa, e termo comum em tabela grande fica lento).
+
+A pergunta que define o nicho é outra: **a busca é o produto?** Num marketplace, num catálogo, num sistema de documentos, a relevância (BM25, que pesa palavra rara mais que comum; sinônimos do domínio; facetas como "142 resultados, 38 em São Paulo"; autocompletar sobre vários campos) é o que o usuário sente. Aí um motor de busca deixa de ser luxo e passa a ser a parte central do produto. Se a busca é ferramenta interna, quase nunca é.
+
+### O degrau do meio: BM25 sem sair do Postgres
+
+Entre a busca nativa e um cluster de busca, existem extensões que trazem o BM25 para dentro do Postgres: o `pg_search`, do ParadeDB, com licença [AGPL-3.0](https://github.com/paradedb/paradedb) (a licença que obriga a abrir o código de quem modifica o software e o oferece pela rede), e o `pg_textsearch`, da Tiger Data, com licença PostgreSQL, 1.0 em abril de 2026. O porém, detalhado em [Postgres para quase tudo](/blog/postgres-para-quase-tudo/), é o mesmo do TimescaleDB: o RDS e o Aurora não oferecem nenhuma das duas.
+
+O ParadeDB tem uma saída interessante para isso: rodar [como réplica lógica](https://www.paradedb.com/docs/operate/deploy/logical-replication/getting-started) de um Postgres gerenciado (RDS, Aurora, Cloud SQL e outros), recebendo as mudanças pela replicação lógica nativa e servindo a busca. É uma segunda cópia, com atraso e plantão, mas com SQL dos dois lados e sem pipeline próprio para escrever. Três cuidados. Exige Postgres 17 ou mais novo. A replicação lógica leva as linhas, mas o índice BM25 é construído do lado do ParadeDB: ele não viaja pela replicação, e reconstruí-lo é trabalho da réplica. E a documentação da ParadeDB não é consistente sobre a edição: algumas páginas tratam a réplica lógica como recurso Enterprise, outras como parte da edição aberta; alta disponibilidade e réplicas de leitura do próprio ParadeDB são Enterprise.
+
+Sobre a AGPL, sem interpretar o jurídico: a pergunta que vale levar ao jurídico é se você modifica e se oferece o banco como serviço a terceiros. A mesma pergunta vale para o Elasticsearch e para o Mimir.
+
+### Elasticsearch e OpenSearch em 2026
+
+A história de licença terminou num lugar mais calmo do que começou. Em agosto de 2024 a Elastic [acrescentou a AGPL](https://www.elastic.co/blog/elasticsearch-is-open-source-again) como terceira opção, ao lado da Elastic License e da SSPL, e o Elasticsearch está na linha 9 (a [9.6](https://www.elastic.co/docs/release-notes/elasticsearch) é a mais recente nas notas de versão, consultadas em dezembro de 2026). O OpenSearch, o fork criado pela AWS em 2021, passou em setembro de 2024 para uma [fundação na Linux Foundation](https://linuxfoundation.org/press/linux-foundation-announces-opensearch-software-foundation-to-foster-open-collaboration-in-search-and-analytics), segue Apache 2.0 e está na linha 3 (a AWS anunciou a [3.5 em março de 2026](https://aws.amazon.com/about-aws/whats-new/2026/03/amazon-opensearch-service-version-3-5)). Na prática, a escolha entre os dois hoje é mais sobre onde você hospeda e quais recursos usa do que sobre licença.
+
+O que muda para quem opera, além da janela de *refresh* e da reconstrução, é o **quórum**. A [documentação de quórum](https://www.elastic.co/docs/deploy-manage/distributed-architecture/discovery-cluster-formation/modules-discovery-quorums) explica que uma decisão do cluster exige a maioria dos nós elegíveis a mestre (os *master-eligible*, que podem ser eleitos líder do cluster; não confundir com o nó coordenador, que só roteia consultas); com três ou quatro desses nós, o cluster tolera um fora; com dois ou menos, todos precisam estar de pé. Daí o mínimo prático de três nós para produção, e é por isso que a linha de "busca de produção" na tabela de custos, mais abaixo, tem três instâncias.
+
+### Vetores em dezembro de 2026
+
+A busca vetorial (achar o "parecido" por proximidade entre embeddings, as listas de números que um modelo produz para representar significado) virou, em dois anos, um recurso de quase todo banco, e não mais uma categoria à parte. O estado em dezembro de 2026:
+
+- O **pgvector** chegou à [1.0 em 8 de dezembro de 2026](https://github.com/pgvector/pgvector/blob/master/CHANGELOG.md), com a busca iterativa ligada por padrão (o que resolve o filtro que devolvia menos resultados que o pedido) e I/O assíncrono nos índices. Os números de vazão e o teto de memória estão em [Postgres para quase tudo](/blog/postgres-para-quase-tudo/); lá também está o aviso de que o RDS está atrás na versão.
+- Elasticsearch, OpenSearch, MongoDB e Cassandra têm busca vetorial nativa. Se o motor de busca já existe, o vetor costuma ir para ele, e não para um banco novo; foi o que a Figma fez, como mostra o caso adiante.
+- A direção nova é o **armazenamento de objetos**. O [Amazon S3 Vectors](https://aws.amazon.com/about-aws/whats-new/2025/12/amazon-s3-vectors-generally-available), disponível desde dezembro de 2025, guarda até 2 bilhões de vetores por índice e responde consultas pouco frequentes abaixo de um segundo, com custo que a AWS diz ser até 90% menor. É a troca clássica: latência pior, custo de guardar muito menor. Para um acervo grande consultado de vez em quando, muda a conta; para o "parecidos" na página do produto, não.
+
+O sinal de saída do vetor continua sendo o de [Postgres para quase tudo](/blog/postgres-para-quase-tudo/): memória do índice que não cabe na maior instância que você aceita pagar, ou filtro seletivo que segue devolvendo pouco mesmo com a busca iterativa. "Começamos a usar IA" não é sinal.
+
+### Discord: o que quebrou foi a operação da cópia
+
+O caso de busca mais instrutivo do período é o [relato do Discord de abril de 2025](https://discord.com/blog/how-discord-indexes-trillions-of-messages), sobre a busca de mensagens no Elasticsearch.
+
+O limite veio de vários lados ao mesmo tempo. A fila de indexação, num cluster Redis, passou a descartar mensagens sob carga, o que significa mensagens que nunca apareceriam na busca. Os clusters tinham crescido para mais de 200 nós cada, e o próprio post faz a conta do efeito: com 100 nós e lotes de 50 mensagens espalhadas entre eles, a queda de um único nó faria uns 40% das operações de indexação em lote falharem. Guildas (os servidores do Discord) muito grandes batiam no limite do Lucene, a biblioteca por baixo do Elasticsearch, de uns 2 bilhões de documentos por índice, e aí toda a indexação daquele índice falhava. E atualizar era tão arriscado que aplicar a correção do Log4Shell (a falha grave de 2021 na biblioteca de log Log4j) exigiu tirar a busca do ar.
+
+O que chama atenção é o que eles **não** fizeram: o post não compara motores nem cogita sair do Elasticsearch. O preço que aceitaram foi operacional. Trocaram o Redis por uma fila com entrega garantida e passaram de clusters gigantes para 40 clusters com milhares de índices, rodando em Kubernetes, organizados em células, cada cluster com três nós elegíveis a mestre (um por zona) e nós dedicados à ingestão. As guildas gigantes ganharam uma célula própria, com índices de vários *shards* (pedaços do índice, cada um num nó).
+
+A prova antes da virada foi a reindexação de todas as mensagens para a arquitetura nova. Para as guildas gigantes, o caminho descrito é o clássico: as mensagens novas passam a ser gravadas no índice antigo e no novo, um job reprocessa o histórico para o novo, e as consultas só mudam de índice quando o time confia no resultado. O post não descreve liberação por porcentagem de tráfego. O resultado: mediana de busca de 500 ms para menos de 100 ms, p99 (o tempo que 99 de cada 100 buscas cumprem) de 1 s para menos de 500 ms, o dobro de vazão de indexação, atualizações sem tirar a busca do ar e busca em todas as mensagens diretas, um recurso novo. O post não traz revisão posterior da decisão.
+
+A tradução para um time enxuto, duas ordens de grandeza abaixo: a lição não é "use 40 clusters". É que o motor estava certo e a cópia estava mal operada. Fila durável entre o banco e o índice, clusters pequenos e iguais em vez de um gigante, um plano para o teto por índice antes de chegar nele, e troca de índice com escrita dupla e reprocessamento. Tudo isso vale para um cluster de três nós.
+
+### Figma: a métrica que mentia e o embedding que sumia
+
+A Figma publicou dois relatos em outubro de 2024 que valem pelo que mostram de falha. No [primeiro](https://www.figma.com/blog/the-search-for-speed-in-figma-opensearch/), o painel do OpenSearch dizia que a busca levava 8 ms, enquanto a aplicação via uns 150 ms de média e um p99 perto de 1 segundo. Os 8 ms eram a média por shard (cada pedaço do índice), não o tempo da consulta inteira, que espera o shard mais lento. Reduzir os shards de 450 para 180, enxugar o índice pela metade e depois em mais 90%, levou a latência 60% para baixo e o custo para menos da metade.
+
+No [segundo](https://www.figma.com/blog/the-infrastructure-behind-ai-search-in-figma/), sobre a busca com IA, eles escolheram o OpenSearch para os vetores porque ele já existia na empresa, a decisão que este artigo defende. E encontraram uma falha de sincronia sutil: para economizar espaço, tiraram os embeddings do documento guardado, e uma atualização parcial (renomear um arquivo) passou a regravar o documento sem o embedding. A correção foi buscar o embedding de novo na fonte a cada atualização.
+
+### Quando sair
+
+- a busca é parte central do produto e a relevância medida (cliques no primeiro resultado, buscas sem resultado) para de melhorar com o que o Postgres oferece, e o seu provedor não tem extensão de BM25;
+- a latência dos termos mais comuns passa do orçamento mesmo com réplica dedicada, pelos critérios de [Postgres para quase tudo](/blog/postgres-para-quase-tudo/);
+- facetas e autocompletar sobre milhões de documentos viraram requisito, não desejo.
+
+O primeiro destino: o motor que o seu provedor já oferece gerenciado (OpenSearch na AWS, Elastic Cloud em qualquer nuvem) ou o ParadeDB como réplica lógica, se o time prefere ficar no SQL. O que não muda em nenhum dos dois: a cópia precisa de reconstrução testada e de conferência periódica contra o banco.
+
+## Grafo
+
+### A pergunta que define o nicho
+
+Quase todo "grafo" de produto é raso. "Quem segue quem", "quais pedidos este cliente fez", "quem está na mesma conta" são relações de um ou dois saltos, e um banco relacional responde isso com junções indexadas desde sempre. O banco de grafo começa a fazer diferença quando a pergunta é de **profundidade variável**: "existe um caminho de qualquer tamanho entre esta conta e uma conta já bloqueada?", "quais contas estão a até quatro passos desta, por qualquer combinação de cartão, aparelho e endereço?".
+
+A fraude da transportadora é desse tipo. Mas há um detalhe que decide mais que o motor: **o supernó**. No Brasil, é comum operadoras de celular compartilharem o mesmo IP público entre milhares de clientes (o CGNAT, a tradução de endereços em escala de operadora; confira na sua base quantas contas dividem cada IP antes de usar IP como aresta); um aparelho de uma central de atendimento é usado por dezenas de pessoas; um endereço de centro de distribuição aparece em milhares de pedidos. Se "IP" ou "endereço" é uma aresta do grafo, um único nó liga metade da base a si mesmo, e uma travessia de três saltos que passa por ele devolve milhões de caminhos. Isso acontece em qualquer motor.
+
+Então a pergunta que define o nicho tem duas partes: **a profundidade variável é a pergunta principal do produto, não uma consulta eventual?** E: **você já sabe quais nós são supernós e o que fazer com eles?** Se a segunda resposta é não, trocar de banco não ajuda.
+
+### No Postgres: CTE recursiva, e o que não veio no 19
+
+A CTE recursiva (`WITH RECURSIVE`, uma consulta que se chama de novo a partir das linhas que acabou de produzir) percorre um grafo guardado em tabela de arestas. Desde o Postgres 14, ela tem as cláusulas [`SEARCH` e `CYCLE`](https://www.postgresql.org/docs/current/queries-with.html): a primeira ordena em profundidade ou em largura; a segunda marca e corta ciclos, o que evita o laço infinito que a própria documentação avisa que acontece quando a parte recursiva nunca para de devolver linhas. Com profundidade máxima na consulta e um `statement_timeout` (o tempo máximo por comando) no usuário que roda a fraude, é uma ferramenta segura.
+
+Quanto aguenta? O número público mais concreto é uma [medição individual](https://github.com/joelonsql/graph-query-benchmarks), sem revisão independente e sem data na página (as versões usadas, Postgres 15.2 e Neo4j 5.8, são de 2023), num notebook (Apple M1 Max, 64 GB), sobre uma rede social pública de 1,63 milhão de usuários e 30,6 milhões de amizades. Busca de três saltos a partir de um usuário com 802 amigos: 299 ms no Postgres, 819 ms no Neo4j (528 ms depois de criar um índice). A partir do usuário com 8.763 amigos, um supernó com mais de um milhão de resultados, o Postgres levou 1.782 ms e a consulta do Neo4j falhou. Não tome como "o Postgres é mais rápido que o Neo4j"; tome como evidência de que três saltos sobre dezenas de milhões de arestas cabem num Postgres comum, e de que o supernó é o problema em qualquer motor.
+
+O **Apache AGE** é uma extensão que traz o openCypher (a linguagem de consulta de grafo popularizada pelo Neo4j) para dentro do Postgres. Está [disponível no Azure Database for PostgreSQL](https://techcommunity.microsoft.com/blog/adforpostgresql/general-availability-of-graph-database-support-in-azure-database-for-postgresql/4413894) desde maio de 2025, não está no RDS, e a versão [1.7.0, de janeiro de 2026](https://age.apache.org/release-notes), suporta o Postgres 18. O cuidado aqui é de saúde do projeto, não de tecnologia: as [atas do conselho da Apache](https://www.apache.org/foundation/board/minutes/AGE.html) registram, em novembro de 2024, nenhum commit desde setembro; em fevereiro de 2025, a avaliação de que a tendência era insustentável e a hipótese de mandar o projeto para o *attic* (o arquivo de projetos encerrados); em 2026, atividade estável, mas novos mantenedores chegando devagar. Construir o produto sobre uma extensão cujo conselho da Apache chegou a avaliar o arquivamento há menos de dois anos é uma aposta que precisa estar escrita no documento de decisão.
+
+E a novidade que não veio: o SQL/PGQ, a parte 16 do padrão SQL que traz consultas de grafo para dentro do SQL, chegou a ser incorporado ao código do Postgres 19 durante o desenvolvimento e foi [revertido em setembro de 2026](https://www.postgresql.org/message-id/E1x3f62-00000003sxF-0zQO@gemulon.postgresql.org), depois que o time de release apontou [problemas de desenho](https://www.postgresql.org/message-id/CAAKRu_bEtjWYWhYxSo0o_t3DaZYRQd5PkC0abA0g9Mp4+ovH0w@mail.gmail.com). As [notas do Postgres 19](https://www.postgresql.org/docs/current/release-19.html), lançado em novembro, não trazem o recurso. Matérias de meados de 2026 que o anunciavam como destaque do 19 ficaram velhas; se ele voltar, será numa versão futura.
+
+### Neo4j e Neptune
+
+O **Neo4j** está na versão [2026.11.0](https://neo4j.com/release-notes/database/) (o versionamento passou a ser por ano e mês em 2025). A edição Community é GPLv3; o Enterprise, comercial, é onde estão o [cluster e o backup online](https://neo4j.com/docs/operations-manual/current/introduction/). Em outras palavras: alta disponibilidade no Neo4j aberto não existe, e quem quer operar em casa com réplica paga licença ou usa o serviço gerenciado, o [AuraDB](https://neo4j.com/pricing/), cobrado por GB de memória por hora. A linguagem Cypher inspirou o GQL, o padrão ISO de consulta de grafo publicado em 2024, o que reduz um pouco o medo de ficar preso a uma linguagem proprietária.
+
+O **Amazon Neptune** fala três linguagens de consulta de grafo (Gremlin e openCypher, para grafos de propriedades, e SPARQL, para grafos RDF, o formato da web semântica) e tem, segundo a [documentação](https://docs.aws.amazon.com/neptune/latest/userguide/intro.html), um primário que escreve e até 15 réplicas de leitura. Esse "um primário que escreve" importa para quem pensa em ingestão em tempo real em várias regiões, como o caso da Netflix mostra a seguir.
+
+### Netflix, LinkedIn e Capacities: três respostas diferentes
+
+O post original da Netflix sobre o seu [grafo distribuído em tempo real](https://infoq.com/news/2026/03/netflix-graph-abstraction) não está acessível; o que segue vem da cobertura da InfoQ, de março de 2026, e de um [resumo do ByteByteGo](https://blog.bytebytego.com/p/how-netflix-built-a-real-time-distributed), de janeiro de 2026. A Netflix precisava ligar eventos de muitos domínios (conta, aparelho, título, sessão) num grafo consultável em tempo real, em escala de bilhões de nós. Segundo o resumo, o Neo4j foi avaliado e descartado por memória e distribuição limitada na faixa de centenas de milhões de registros, e o Neptune pelo escritor único, que virava gargalo para ingestão em várias regiões. O que construíram foi uma abstração de grafo **sobre o armazenamento chave-valor que a empresa já operava** (o Cassandra e o EVCache, o cache em memória da Netflix), com cerca de 650 TB. O preço aceito está nas restrições: toda consulta parte de um nó conhecido e a profundidade é limitada. Em troca, um salto responde em milissegundos de um dígito e dois saltos abaixo de 50 ms no p90. A fonte é de março de 2026, e a decisão ainda não tem relato público de revisão.
+
+O **LinkedIn** é o contraexemplo, e ele também construiu o seu. O LIquid, descrito [em 2023](https://www.linkedin.com/blog/engineering/graph-systems/how-liquid-connects-everything-so-our-members-can-do-anything), guarda 270 bilhões de arestas e atende 2 milhões de consultas por segundo; no "pessoas que você talvez conheça", a vazão subiu de 120 para 18.000 consultas por segundo e a latência média caiu de mais de 1 segundo para menos de 50 ms. Quando a pergunta de vários saltos **é** o produto, um motor de grafo dedicado paga, nem que seja preciso construí-lo.
+
+A **Capacities**, um aplicativo de notas, fez o caminho inverso [em janeiro de 2026](https://capacities.io/blog/migration-to-postgres): saiu do Dgraph, um banco de grafo, para o Postgres no RDS. O Dgraph tinha sido escolhido porque o grafo combinava com o modelo mental do usuário; com o modo offline completo, o relato diz que o produto passou a depender muito menos de uma arquitetura de grafo no backend. O limite não foi escala; foi consumo de CPU imprevisível mesmo com pouco dado. As alternativas descartadas foram escalar o Dgraph na horizontal (complexo demais para o tráfego que tinham) ou na vertical (caro). O preço aceito foi reescrever a camada de acesso a dados e limpar dados antigos que o banco novo recusava. A prova foi escrita dupla, leituras comparadas entre os dois bancos e virada módulo a módulo por *feature flag* (chave que liga e desliga um caminho de código sem novo deploy), com volta imediata. O resultado: o banco passou a custar um décimo, e a economia na infraestrutura toda foi de 70% ao ano.
+
+A tradução das três: a Netflix e o LinkedIn estão muito acima da escala de quase todo mundo, e mesmo assim só um deles usa um motor de grafo de verdade, construído em casa. Para um time enxuto, a Capacities é o espelho mais honesto: o próprio relato diz que o grafo já não era necessário para o produto, o que pesava era a CPU imprevisível do Dgraph, e um Postgres gerenciado serviu melhor. Antes de comprar um banco de grafo, pergunte se o produto realmente precisa de grafo.
+
+### Quando sair
+
+- consultas de profundidade variável são o centro de uma funcionalidade (fraude, recomendação, permissões herdadas em árvore profunda) e a CTE recursiva com profundidade limitada e supernós tratados passa do orçamento de latência;
+- o time precisa de algoritmos de grafo (caminho mínimo ponderado, centralidade, comunidades) rodando com frequência, e não uma vez por mês num job;
+- a modelagem em tabelas de arestas virou uma dezena de tabelas de ligação que ninguém mais entende.
+
+O primeiro destino, para a fraude da transportadora: tabela de arestas no Postgres, CTE recursiva com profundidade máxima e `CYCLE`, supernós marcados e excluídos da travessia (o IP de operadora não é evidência de fraude), e um job que roda a busca profunda fora do horário de pico. O segundo, se o sinal aparecer: Neptune ou AuraDB alimentados por CDC, com o grafo como cópia derivada para análise, nunca como fonte da verdade dos pagamentos.
+
+## Como falha em produção
+
+**O índice que deixou de ver uma linha para sempre.** A Ironclad [contou em outubro de 2026](https://ironcladapp.com/resources/articles/four-ways-a-zero-downtime-reindex-can-betray-you) como o indexador da busca, que lia mudanças do Postgres por um número sequencial, pulava linhas: o número é atribuído antes do commit, uma transação lenta confirma depois de outra mais rápida, e o indexador, que já avançou a marca, nunca mais olha para trás. É a mesma armadilha do "maior número já publicado" do [artigo de outbox](/blog/outbox-e-cdc/), agora num índice de busca. A defesa é ler na ordem de commit (o CDC por decodificação lógica faz isso), manter a marca atrás da transação aberta mais antiga ou rodar uma reconciliação que compare banco e índice. Sinal: contagem por cliente no banco contra contagem no índice, todo dia.
+
+**A troca de índice que não é transacional.** Na mesma reconstrução, a Ironclad observou que a troca de alias (o nome que a aplicação consulta, apontando para o índice da vez) é atômica dentro do Elasticsearch, mas não com o resto do sistema: um processo pode cair entre trocar o alias e registrar a troca, e dois processos podem promover gerações diferentes. A solução deles foi guardar "qual geração está ativa" numa linha do Postgres e promover com uma atualização condicional que só passa se a geração lida ainda for a ativa. O diagrama abaixo junta esse desenho com o roteiro do Discord.
+
+<StepDiagram
+  caption="Reconstruir um índice de busca sem parar a busca: escrita dupla, reprocessamento, conferência e promoção registrada no banco. A geração antiga só é apagada depois de um prazo de carência."
+  steps={[
+    { title: 'Hoje', text: 'O indexador lê as mudanças do Postgres em ordem de commit e grava no índice da geração 1. Uma linha no Postgres diz qual geração está ativa, e a busca consulta essa geração.' },
+    { title: 'Construir a geração 2', text: 'O indexador passa a gravar nas duas gerações. Um job de reprocessamento lê o Postgres e preenche a geração 2 com o histórico. A busca continua na geração 1.' },
+    { title: 'Conferir', text: 'Contagem de documentos por cliente na geração 2 contra o Postgres, e as consultas mais comuns rodadas nas duas gerações, lado a lado. Divergência acima da tolerância barra a troca.' },
+    { title: 'Promover', text: 'Uma atualização condicional no Postgres troca a geração ativa de 1 para 2, só se a ativa ainda for 1. A geração 1 fica de reserva durante a carência e depois é apagada (no desenho, ela já saiu).' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 300" role="img" aria-label="À esquerda, o Postgres com a linha que guarda a geração ativa. No meio, o indexador, ligado ao Postgres. À direita, o índice da geração 1 em cima e o da geração 2 embaixo. Nos passos intermediários, o indexador grava nos dois índices e um job de reprocessamento leva o histórico do Postgres para a geração 2; no fim, a geração ativa é a 2 e a geração 1 sai do desenho.">
+    <defs>
+      <marker id="dg-arrow-nicho" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="20" y="100" width="170" height="80" rx="6" />
+    <text class="dg-text" x="105" y="130" text-anchor="middle">Postgres</text>
+    <g data-to="3">
+      <text class="dg-text dg-text--mono" x="105" y="158" text-anchor="middle">ativa = 1</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--mono" x="105" y="158" text-anchor="middle">ativa = 2</text>
+    </g>
+
+    <rect class="dg-box" x="240" y="110" width="140" height="60" rx="6" />
+    <text class="dg-text" x="310" y="137" text-anchor="middle">Indexador</text>
+    <text class="dg-text dg-text--soft" x="310" y="157" text-anchor="middle">ordem de commit</text>
+    <path class="dg-line" d="M190 140 L236 140" marker-end="url(#dg-arrow-nicho)" />
+
+    <g data-to="3">
+      <rect class="dg-box" x="450" y="30" width="170" height="56" rx="6" />
+      <text class="dg-text" x="535" y="63" text-anchor="middle">Índice geração 1</text>
+      <path class="dg-line" d="M380 125 L446 72" marker-end="url(#dg-arrow-nicho)" />
+    </g>
+
+    <g data-from="2">
+      <rect class="dg-box" x="450" y="190" width="170" height="56" rx="6" />
+      <text class="dg-text" x="535" y="223" text-anchor="middle">Índice geração 2</text>
+      <path class="dg-line" d="M380 155 L446 208" marker-end="url(#dg-arrow-nicho)" />
+    </g>
+
+    <g data-from="2" data-to="3">
+      <text class="dg-text dg-text--soft" x="310" y="200" text-anchor="middle">escrita dupla</text>
+      <path class="dg-line dg-line--dashed" d="M105 180 L105 272 L520 272 L520 250" marker-end="url(#dg-arrow-nicho)" />
+      <text class="dg-text dg-text--mono" x="300" y="264" text-anchor="middle">reprocessamento</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <text class="dg-text dg-text--soft" x="105" y="40" text-anchor="middle">conferir: contagem</text>
+      <text class="dg-text dg-text--soft" x="105" y="62" text-anchor="middle">e consultas lado a lado</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+**O dado que chega tarde.** O caminhão que passa uma hora sem sinal numa serra manda as posições guardadas de uma vez quando volta a ter cobertura, e elas caem num trecho de tempo que o banco já considerava fechado. No TimescaleDB, a [documentação do armazenamento colunar](https://www.tigerdata.com/docs/build/columnar-storage/setup-hypercore) avisa que a conversão de um pedaço para o formato colunar disputa locks com qualquer escrita concorrente no mesmo pedaço, e que as duas operações podem esperar uma pela outra e uma delas falhar; para carga retroativa, a recomendação é pausar a política de conversão, carregar e converter depois. E o resumo por hora é recalculado por uma política numa janela de tempo: posição que chega depois de a janela passar fica fora do resumo até alguém recalcular aquele trecho, e o painel mostra uma hora com menos dado do que teve. Sinal: atraso entre o carimbo de tempo da posição e o momento da gravação, por veículo, e falhas nos jobs de conversão.
+
+**A cardinalidade que explode.** No Prometheus, cada combinação de rótulos é uma série nova, e a [documentação](https://prometheus.io/docs/practices/naming/) pede para não usar rótulo com valores sem limite, como identificador de usuário. Na transportadora, basta alguém pôr o número da placa ou o ID do pedido como rótulo de uma métrica de latência para 400 séries virarem milhões, a memória do Prometheus estourar e o monitoramento cair justamente no incidente. A Cloudflare, que em [2023 rodava 916 instâncias de Prometheus](https://blog.cloudflare.com/how-cloudflare-runs-prometheus-at-scale/) com uns 4,9 bilhões de séries, mostrou a sutileza da defesa padrão: o `sample_limit` faz a coleta inteira daquele alvo falhar quando o limite é ultrapassado, ou seja, uma métrica ruim apaga todas as boas do mesmo serviço. Eles mudaram o comportamento para descartar só o excesso e puseram um teto global de séries. O Mimir limita as séries por cliente, e o erro "per-user series limit of 150000 exceeded" é [familiar a quem opera](https://github.com/grafana/mimir/discussions/3130). O lado da fatura (quando a cardinalidade vira conta do fornecedor) está em [Como não falir com a fatura de observabilidade](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/). Sinal: séries ativas por métrica, com alerta de crescimento, não só o total.
+
+**A travessia sem teto.** Uma consulta de caminho de tamanho variável sem limite superior, ou com o limite em dez quando o grafo tem supernós, explora milhões de caminhos. No Neo4j, a defesa é o [limite de memória por transação](https://neo4j.com/docs/operations-manual/current/performance/memory-configuration/) (`db.memory.transaction.max`) e o limite global: a consulta que passa é encerrada sem derrubar o banco; a documentação avisa que, em expansões de caminho variável, a estimativa de memória pode ser maior que o uso real, e uma consulta encerrada à toa pode ser reexecutada com o limite desligado. O limite protege, mas também mata consulta legítima: ajuste-o com medição. No Postgres, é o `statement_timeout` e a cláusula `CYCLE`. Nos dois, a defesa de verdade é de modelo: profundidade máxima explícita em toda consulta e supernós fora da travessia. Sinal: tamanho do resultado intermediário e tempo das consultas de travessia, por nó inicial.
+
+**A licença ou o provedor que fecham a porta tarde.** O recurso que motivou a escolha está na edição que o seu provedor não oferece (TimescaleDB com compressão no RDS), a extensão não existe no seu serviço gerenciado (`pg_search`, AGE), ou a edição aberta não tem a alta disponibilidade que você assumiu (Neo4j Community). Sinal: nenhum, até a semana da implantação. A defesa é conferir a lista de extensões do provedor e a tabela de edições antes do protótipo, não depois.
+
+**O painel que mede o lugar errado.** A média por shard da Figma é o exemplo perfeito: o banco de nicho reporta a sua métrica, a aplicação sente outra. Meça a latência do lado de quem consulta, do mesmo jeito para o Postgres e para o sistema novo, antes de declarar vitória.
+
+## Do tamanho do seu problema
+
+Preços de lista em dólar, sob demanda, us-east-1 quando a página indica região, lidos em dezembro de 2026 nos links das seções acima; o Postgres e o OpenSearch provisionado vêm da tabela de [Postgres para quase tudo](/blog/postgres-para-quase-tudo/), tirada da lista oficial de preços da AWS em 11 de dezembro de 2026. Mês de 730 horas. Ordens de grandeza; em São Paulo a conta sobe. OCU é a unidade de computação do OpenSearch Serverless; gp3 é o tipo de disco SSD padrão da AWS; p90 e p95, como o p99, são o tempo que 90 ou 95 de cada 100 consultas cumprem.
+
+| Peça | Opção | Por mês (aprox.) |
+|---|---|---|
+| Postgres que já existe | RDS `db.r7g.large` Multi-AZ + 100 GB | US$ 372 |
+| Séries temporais, extensão gerenciada | Tiger Cloud, plano de entrada | a partir de US$ 30 de computação, mais armazenamento |
+| Séries temporais, analítico | ClickHouse Cloud Basic, 1 unidade | US$ 159 + US$ 25,30 por TB |
+| Métricas de operação, gerenciado | AMP, 20 mil séries coletadas a cada 30 s (uns 1,73 bilhão de amostras) | US$ 156 de ingestão, mais armazenamento e consultas |
+| Busca, serverless | OpenSearch Serverless, coleção clássica: mínimo de 2 OCUs a US$ 0,24 (valor dos exemplos da página da AWS); as coleções novas não têm mínimo | US$ 350 no piso da coleção clássica |
+| Busca, produção | OpenSearch 3 × `r7g.large.search` + disco | US$ 426 |
+| Grafo, gerenciado | AuraDB Professional, 4 GB a US$ 0,09 por GB-hora | US$ 263 |
+| Grafo, AWS | Neptune `db.r5.large` (geração antiga, a única com preço no exemplo da página) a US$ 0,348/h, uma instância, sem réplica | US$ 254 + US$ 0,10 por GB + US$ 0,20 por milhão de I/O |
+
+As contas: 0,21811 × 730 = 159; 20.000 séries × 2.880 coletas por dia × 30 dias = 1,728 bilhão de amostras, a US$ 0,90 por 10 milhões, dá 156; 2 × 0,24 × 730 = 350; 4 × 0,09 × 730 = 263; 0,348 × 730 = 254. A linha do Neptune é uma instância só: para alta disponibilidade, some uma réplica.
+
+Três leituras dessa tabela.
+
+**A proposta dos três nichos custa uns US$ 700 a 1.000 por mês além do banco**, conforme a escolha de cada linha (por exemplo, Tiger Cloud com armazenamento, OpenSearch de produção e AuraDB). É duas a três vezes a fatura do Postgres que já existe. A linha que a tabela não tem é a mais cara: três caminhos de sincronia, três reconstruções para testar, três sistemas no plantão.
+
+**A opção mais simples que resolve a transportadora:** a telemetria num Postgres **separado** do transacional (uma segunda instância RDS, uns US$ 186 em Single-AZ com 100 GB, pela mesma tabela de preços; Single-AZ não tem troca automática, os backups automáticos continuam valendo, e o RTO que você promete decide se vale pagar o Multi-AZ, US$ 372; os 1,7 TB de 13 meses de dado cru somariam uns US$ 184 de disco gp3 além dos 100 GB incluídos, a US$ 0,115 por GB, bem menos se o dado cru ficar só alguns meses e o resto viver nos resumos), particionada por dia, com tabelas de resumo por hora e retenção por `DROP`; a busca de suporte no Postgres principal, com a configuração sem acento e trigramas; a fraude como tabela de arestas com CTE recursiva limitada, supernós marcados e um job fora do pico. Custo marginal de algumas centenas de dólares e nenhuma cópia derivada nova além da telemetria, que nem é cópia, porque nasce lá.
+
+**A opção de escala, por nicho e só com o sinal:** telemetria para TimescaleDB (Tiger Cloud) ou ClickHouse quando a retenção multiplicada pela leitura agregada passar do que os resumos à mão aguentam; busca para OpenSearch gerenciado quando ela virar parte central do produto; grafo para Neptune ou AuraDB, como cópia de análise, quando a profundidade variável for o centro de uma funcionalidade.
+
+**Os sinais de troca, com número** (limiares meus, para calibrar com os seus):
+
+- **Séries temporais:** a tabela de séries passa de 30% a 50% do disco do banco transacional, ou as consultas de painel somam mais de uns 20% do tempo de CPU no `pg_stat_statements` mesmo com tabelas de resumo.
+- **Busca:** o mesmo limiar de [Postgres para quase tudo](/blog/postgres-para-quase-tudo/) (p95 do top-20 dos termos mais buscados acima de 300 ms por uma semana, com réplica dedicada); ou uma meta de relevância (buscas sem resultado, clique no primeiro resultado) que parou de melhorar por falta de BM25 e facetas.
+- **Grafo:** a travessia de profundidade 3 ou 4, com supernós excluídos, passa de 1 segundo no p95 para os nós iniciais reais, ou o produto pede algoritmos de grafo rodando várias vezes por dia.
+- **E o sinal para voltar:** a cópia derivada que ninguém sabe reconstruir em menos de um dia, ou o sistema de nicho que só uma pessoa do time entende. Isso é dívida, e a Capacities mostra que voltar pode sair mais barato do que parece.
+
+## Como decidir (visão staff)
+
+O sênior sabe que o Elasticsearch ranqueia melhor que o `ts_rank` e que o Neo4j percorre caminhos com mais naturalidade. O staff decide quantas cópias dos dados a empresa vai sustentar pelos próximos cinco anos, e escreve por quê.
+
+**Escreva a pergunta, não o nome do banco.** No documento de decisão, cada nicho entra com a pergunta que o justifica e o número que mostra o custo de respondê-la hoje: por exemplo, "painel de 13 meses agregado por hora, 1,3 bilhão de linhas por mês, consulta atual de 40 segundos"; "busca é ferramenta de suporte, 200 consultas por dia"; "fraude de até 4 saltos, 2 milhões de contas, supernós identificados". Se a linha não tem número, o banco novo está sendo escolhido por moda.
+
+**Separe dado de produto, métrica de operação e cópia derivada.** São três categorias com contratos diferentes. A telemetria do caminhão é dado de produto: precisa de backup e retenção contratada, e pode morar num banco próprio, como fonte. A latência da API é métrica de operação: vai para o Prometheus ou para o fornecedor de observabilidade, com retenção curta e perda tolerada. O índice de busca e o grafo de fraude são cópias derivadas: precisam ser reconstruíveis do zero a partir da fonte, e esse procedimento precisa ser testado.
+
+**Confira licença e provedor antes do protótipo.** Três perguntas, em dez minutos: o recurso que motiva a escolha está em qual edição? Essa edição existe no meu provedor? E o projeto tem mantenedores ativos (as atas do AGE estão a uma busca de distância)? Isso elimina metade das opções antes de qualquer benchmark, e é a metade que causaria a surpresa mais cara.
+
+**Prove do lado de quem consulta.** Benchmark de fornecedor (de compressão, de cardinalidade, de vetor) diz onde olhar, não o que você vai ter. Rode as cinco consultas que mais doem sobre uma cópia do dado real no candidato, meça a latência na aplicação, e depois rode os dois caminhos em paralelo por um período que cubra um ciclo inteiro do negócio (fechamento do mês, sazonalidade), com escrita dupla e leitura comparada, técnica que o Discord (nas guildas gigantes) e a Capacities descrevem. E inclua no teste a reconstrução completa da cópia: o tempo que ela leva é o seu tempo de recuperação.
+
+**Abaixo da escala gigante, prefira estender o que já opera.** A Figma pôs os vetores no OpenSearch que já tinha; a Netflix construiu o grafo e a sua [abstração de séries temporais](https://netflixtechblog.com/introducing-netflix-timeseries-data-abstraction-layer-31552f6326f8) sobre o Cassandra que já operava; o Discord ficou no Elasticsearch e mudou a operação. A exceção é a escala em que o motor vira o limite, como no LinkedIn, e quase ninguém está lá. Um sistema novo entra quando nenhum dos que você já opera responde a pergunta a um custo aceitável, e entra um de cada vez. Se três nichos querem entrar no mesmo trimestre, desconfie: o problema provavelmente é de vizinhança no banco principal, e a resposta é separar cargas, não colecionar motores.
+
+Voltando à transportadora: dos três pedidos, um merece banco separado desde já, e não é um banco de nicho; é um segundo Postgres para a telemetria, que nasce lá e para de disputar o disco e a CPU com os pedidos. A busca do suporte fica onde está. A fraude começa como tabela de arestas, e o primeiro trabalho do time de risco não é escolher entre Neo4j e Neptune: é listar os supernós. Se daqui a um ano o painel precisar de agregados em três resoluções sobre dois anos, o TimescaleDB ou o ClickHouse entram com uma pergunta escrita, um número medido e uma cópia que alguém sabe reconstruir. Na escala da transportadora, o motor não é o risco; a cópia é.
+
+## Para aprofundar
+
+- [How Discord Indexes Trillions of Messages](https://discord.com/blog/how-discord-indexes-trillions-of-messages), Discord, 2025: o caso mais completo de operação de busca do período.
+- [Four Ways a Zero-Downtime Reindex Can Betray You](https://ironcladapp.com/resources/articles/four-ways-a-zero-downtime-reindex-can-betray-you), Ironclad, 2026: reconstrução de índice, ponteiro de geração no Postgres e as falhas de frescor.
+- [The search for speed in Figma OpenSearch](https://www.figma.com/blog/the-search-for-speed-in-figma-opensearch/) e [The infrastructure behind AI search in Figma](https://www.figma.com/blog/the-infrastructure-behind-ai-search-in-figma/), Figma, 2024.
+- [O relato da migração para Postgres](https://capacities.io/blog/migration-to-postgres), Capacities, 2026: saída de um banco de grafo, com escrita dupla e virada por módulo.
+- [How Cloudflare runs Prometheus at scale](https://blog.cloudflare.com/how-cloudflare-runs-prometheus-at-scale/), Cloudflare, 2023: cardinalidade e limites na prática.
+- [TimescaleDB editions](https://www.tigerdata.com/docs/about/latest/timescaledb-editions), Tiger Data: a tabela de recursos por licença, para ler antes de escolher.
+- [InfluxDB 3 Core](https://docs.influxdata.com/influxdb3/core/), InfluxData: limites do Core e o que fica no Enterprise.
+- [Prometheus storage](https://prometheus.io/docs/prometheus/latest/storage/) e [Metric and label naming](https://prometheus.io/docs/practices/naming/), documentação viva.
+- [WITH Queries (Common Table Expressions)](https://www.postgresql.org/docs/current/queries-with.html), documentação do PostgreSQL: `SEARCH` e `CYCLE`.
+- [Neo4j memory configuration](https://neo4j.com/docs/operations-manual/current/performance/memory-configuration/): limites de memória por transação.

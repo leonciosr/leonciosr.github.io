@@ -59,6 +59,7 @@ items:
   - title: 'Séries temporais, busca e grafo: os bancos de nicho'
     level: S+
     summary: Quando um banco especializado paga a operação extra.
+    slug: series-temporais-busca-e-grafo
   - title: 'Backup, PITR e o RPO que você promete'
     level: S+
     summary: Restaurar de verdade, RPO e RTO e o teste que quase ninguém faz.
