@@ -51,6 +51,7 @@ items:
   - title: 'Isolamento por conformidade: o que a norma pede de verdade'
     level: Staff
     summary: 'LGPD, PCI, BACEN e residência de dados: o que exige separação, o que só exige controle e o que é pedido de contrato.'
+    slug: isolamento-por-conformidade
   - title: 'Como o isolamento falha: postmortems entre clientes'
     level: Staff
     summary: 'ChatGPT, GitHub, Steam, ChaosDB, ExtraReplica e RLS mal configurado: o mecanismo de cada vazamento e a defesa que teria segurado.'
