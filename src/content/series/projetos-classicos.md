@@ -39,6 +39,7 @@ items:
   - title: Métricas e alertas
     level: S+
     summary: Séries temporais, cardinalidade e o alerta que acorda alguém por um bom motivo.
+    slug: metricas-e-alertas
   - title: Armazenamento chave-valor distribuído
     level: Staff
     summary: Particionamento, replicação, quórum e o que o Dynamo ensinou.

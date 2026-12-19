@@ -1,0 +1,358 @@
+---
+title: 'Métricas e alertas: o alerta que chega vale mais que o histórico completo'
+description: 'Um sistema de métricas existe para acordar a pessoa certa quando o resto está quebrando. Séries ativas e bytes por amostra, a cardinalidade como limite de capacidade, do Prometheus em par ao Mimir, alerta por SLO com taxa de queima em duas janelas, Alertmanager, o vigia que avisa quando o próprio monitoramento morre e o custo de 1 milhão de séries em quatro opções.'
+date: 2026-12-19
+tags: ['System Design', 'Observabilidade', 'Sistemas Distribuídos', 'Custo']
+series: projetos-classicos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Às 6h UTC do dia 8 de março de 2023, uma atualização de segurança do systemd (o gerenciador de serviços do Linux) foi aplicada automaticamente em dezenas de milhares de máquinas do Datadog. No Ubuntu 22.04, o reinício do `systemd-networkd` apagou as rotas de rede criadas pelo Cilium, o plugin que liga os contêineres à rede, e as máquinas saíram do ar. O [relato do Datadog](https://www.datadoghq.com/blog/2023-03-08-multiregion-infrastructure-connectivity-issue/), publicado em maio, conta que isso aconteceu em cinco regiões ao mesmo tempo (US1, EU1, US3, US4 e US5), espalhadas por três provedores de nuvem, porque um canal antigo de atualizações estava ligado na imagem base do sistema operacional, e a janela padrão desse canal era a mesma em todo lugar: entre 6h e 7h UTC. Regiões desenhadas para serem independentes caíram juntas por um detalhe de configuração que era igual em todas.
+
+Para quem desenha um sistema de métricas, o trecho mais importante não é a causa, é a ordem da recuperação. No começo do incidente, os monitores (os alertas configurados pelos clientes) ficaram indisponíveis e sem disparar. O time escolheu primeiro restaurar a ingestão e o processamento dos dados em tempo real; só depois que o dado ao vivo estava utilizável voltou-se para o histórico, e o incidente só foi dado como encerrado em 10 de março, depois do preenchimento. A frase que resume a escolha está no texto: dados ao vivo utilizáveis e alertas valem muito mais do que o acesso a dados históricos. E entre as lições, a de projetar um modo degradado em que só o dado urgente fica acessível e processado.
+
+Facebook (no [Gorilla](https://www.vldb.org/pvldb/vol8/p1816-teller.pdf), em 2015) e Google (no [Monarch](https://www.vldb.org/pvldb/vol13/p3181-adams.pdf), em 2020) chegaram à mesma prioridade anos antes, como a seção sobre disponibilidade mostra.
+
+Os roteiros clássicos de entrevista para "sistema de métricas" costumam gastar a maior parte do tempo no banco de séries temporais, na compressão e na retenção, e tratam o alerta como mais um componente. São partes importantes, e este texto trata delas. Mas o desenho começa pelo lado errado. A tese:
+
+**Um sistema de métricas é um produto com um cliente principal: o alerta que precisa chegar a uma pessoa às 3h da manhã, justamente quando o resto da infraestrutura está quebrando. Projete de trás para frente, a partir desse alerta: o caminho do dado recente até o telefone do plantonista precisa ser curto, independente do que ele vigia e testado de ponta a ponta, inclusive o silêncio. A cardinalidade (quantas séries distintas existem) é o limite de capacidade e se controla na porta de entrada. Histórico longo, resolução reduzida e painel bonito vêm depois, e podem degradar primeiro.**
+
+O lado de quem usa observabilidade (por que `user_id` não vai em rótulo, amostragem de traces, a fatura) está em [Como não falir com a fatura de observabilidade](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/), e os sinais de filas e consumidores em [Observar sistemas assíncronos](/blog/observar-sistemas-assincronos/). Aqui a pergunta é outra: como projetar a plataforma que recebe tudo isso e transforma em alerta.
+
+## O problema de verdade
+
+Um exemplo hipotético para ter números na mão: uma empresa de varejo on-line com uns 40 serviços em Kubernetes, 500 pods (as unidades que rodam os contêineres) em 50 máquinas, oito times de produto e um plantão por time. Cada pod expõe as métricas da aplicação (requisições, erros, latência em histograma, filas, pool de conexões) e as do runtime; cada máquina expõe as do sistema operacional; o cluster expõe o estado dos objetos do Kubernetes. Somando, umas **1 milhão de séries ativas**, coletadas a cada 30 segundos.
+
+Duas palavras precisam ficar firmes antes da conta. Uma **série** é a combinação de um nome de métrica com um conjunto de rótulos: `http_requests_total{service="checkout", route="/pay", code="500", pod="checkout-7f9c"}` é uma série; trocar o pod ou o código cria outra. Uma **amostra** é um ponto da série: um horário e um valor. A **cardinalidade** é quantas séries existem, e é ela, não o volume de amostras, que decide memória e custo, como a conta vai mostrar.
+
+As perguntas que eu faria antes de qualquer diagrama:
+
+- **Quem é o cliente?** O painel que alguém abre de manhã ou o alerta que acorda o plantonista? Os dois usam os mesmos dados, mas pedem garantias diferentes. O painel tolera atraso e lacuna; o alerta não tolera nenhum dos dois, nem esperar o dado perfeito.
+- **Em quanto tempo o alerta precisa chegar?** "Em até cinco minutos depois de o checkout começar a falhar para muita gente" é um requisito; "em tempo real" não é.
+- **Quanto tempo o dado vive, e em que resolução?** Cada resposta muda o armazenamento.
+- **Quem pode criar séries?** Se qualquer deploy de qualquer time pode multiplicar a cardinalidade, a capacidade do sistema está nas mãos de quem menos pensa nela.
+- **O que acontece quando o monitoramento cai?** Quem fica sabendo, e por qual caminho?
+
+Nas entrevistas técnicas que conduzo, muitos candidatos, mesmo sênior e staff, não se perguntam sozinhos como saberiam que a operação está saudável. Neste caso, a pergunta é o próprio sistema, e a resposta interessante não é "um Prometheus", é a última pergunta da lista: quem vigia o vigia.
+
+## A conta que manda
+
+Com 1 milhão de séries coletadas a cada 30 segundos, chegam umas **33 mil amostras por segundo**. Em um dia, 2,88 bilhões de amostras; num mês de 730 horas (a medida que a AWS usa nas faturas), uns **87,6 bilhões**. Para um banco de séries temporais (TSDB, na sigla em inglês), é um tamanho médio, por causa da compressão.
+
+### Por que uma amostra cabe em um ou dois bytes
+
+Uma amostra crua tem 16 bytes: 8 do horário e 8 do valor em ponto flutuante. O Gorilla mostrou, em 2015, que dá para guardar a média de **1,37 byte por amostra**, uma redução de 12 vezes, com duas ideias que quase todo TSDB moderno herdou, inclusive o Prometheus.
+
+**Horário: a diferença da diferença.** A coleta acontece em intervalo regular, então os horários são 1000, 1030, 1060, 1090. A diferença entre eles (o *delta*) é sempre 30, e a diferença entre as diferenças (o *delta-of-delta*) é zero. Zero se escreve com um bit. Só quando a coleta atrasa (1000, 1030, 1061) aparece um valor diferente de zero, que ocupa alguns bits a mais. O artigo do Gorilla mede que uns 96% dos horários comprimem para um único bit.
+
+**Valor: o que mudou entre um ponto e outro.** O valor novo é combinado com o anterior por XOR (a operação que marca com 1 só os bits que diferem). Se o valor não mudou, o resultado é zero e, de novo, cabe em um bit: foi o caso de uns 51% dos valores no Facebook. Se mudou pouco, os bits diferentes ficam concentrados no meio, e o algoritmo guarda só esse trecho.
+
+A [documentação de armazenamento do Prometheus](https://prometheus.io/docs/prometheus/latest/storage/) fala em média de 1 a 2 bytes por amostra. A média esconde uma variação grande, e a variação ensina mais do que a média. No laboratório, num contêiner descartável com a imagem oficial do Prometheus, com o `promtool` 3.17 (a ferramenta de linha de comando do Prometheus), gerando blocos a partir de mil séries sintéticas de cada tipo, com uma amostra a cada 15 segundos por seis horas:
+
+| Tipo de série (sintética) | Bytes por amostra (só os trechos de dados, sem o índice, que acrescenta uns 0,2) |
+|---|---|
+| Valor constante (um `up` que vale sempre 1) | 0,45 |
+| Contador que sobe de 0 a 40 por coleta, horário exato | 2,0 |
+| O mesmo contador, com o horário variando ±5 ms | 3,8 |
+| Medida inteira com ruído (memória usada, em bytes) | entre 3,7 e 4, conforme o ruído |
+| Número decimal aleatório (o pior caso) | entre 7,5 e 7,6 |
+
+Três lições saem dessa tabela. **A regularidade do horário vale tanto quanto o valor**: o mesmo contador quase dobrou de tamanho com uma variação de poucos milissegundos no instante da coleta, porque o *delta-of-delta* deixou de ser zero (o Prometheus corrige sozinho desvios de até 2 ms no horário da coleta; o teste usa 5 ms para mostrar o que um servidor sobrecarregado faz). **Valor com ruído comprime mal**: uma medida decimal que muda de forma imprevisível a cada coleta, como uma razão calculada pela própria aplicação, chega a 7,5 bytes, cinco vezes a média da documentação. As séries reais são uma mistura, e a média de 1 a 2 bytes é uma boa conta de guardanapo; a sua plataforma mostra o valor real na razão entre as somas de `prometheus_tsdb_compaction_chunk_size_bytes` e `prometheus_tsdb_compaction_chunk_samples`, que o próprio Prometheus expõe.
+
+Com 1,5 byte por amostra, o cenário grava uns **4,3 GB por dia**. Os 15 dias de retenção padrão do Prometheus dão uns 65 GB; 13 meses em resolução total, uns 1,7 TB. Disco não é o problema.
+
+### O limite é a memória, e a memória é por série
+
+O Prometheus mantém o trecho mais recente de cada série, de duas a três horas, no bloco em escrita (o *head block*), junto com o índice que liga cada combinação de rótulos à sua série. O custo de memória é dominado pelo número de séries, não pelo de amostras; a própria documentação diz que reduzir o número de séries tende a ser mais eficaz do que aumentar o intervalo de coleta, por causa da compressão dentro da série.
+
+Quanto custa uma série? Não há número oficial, e a resposta muda com a versão e com o tamanho dos rótulos. Duas referências de quem opera em escala: o `pint`, ferramenta de validação de regras da Cloudflare, [assume uns 4 KiB por série](https://blog.cloudflare.com/monitoring-our-monitoring/) para estimar o impacto de uma regra nova; e o [guia de capacidade do Grafana Mimir](https://grafana.com/docs/mimir/latest/manage/run-production-environment/planning-capacity/) pede 2,5 GB de memória para cada 300 mil séries em memória nos *ingesters* (os componentes que recebem e guardam o dado recente), contando as três réplicas que o Mimir mantém de cada série. Com 4 KiB, o milhão de séries do cenário ocupa uns 4 GiB. A máquina de 32 GiB da versão inicial parece exagero diante disso, e não é: o resto é folga para consulta pesada, para a rotatividade de séries e para o dia em que alguém multiplica as séries por cinco. No Mimir, o mesmo milhão vira 3 milhões de séries em memória e uns 25 GB espalhados pelos ingesters, mais os 50% de folga que o guia recomenda.
+
+A consequência de desenho é a frase que governa o resto do artigo: **o disco cresce com as amostras, a memória e o custo crescem com as séries.** Quem controla a cardinalidade controla a capacidade.
+
+## A versão inicial, com pouco recurso
+
+Para o cenário, eu começaria assim:
+
+1. **Dois Prometheus idênticos**, coletando os mesmos alvos, cada um com o seu disco e 15 dias de retenção. Não é um cluster: são duas cópias independentes, e a alta disponibilidade vem da duplicação. A documentação deixa claro que o armazenamento local [não é clusterizado nem replicado](https://prometheus.io/docs/prometheus/latest/storage/); se um morre, o outro continua. Os dois vão ter lacunas diferentes, em momentos diferentes, e tudo bem: monitoramento prefere duas cópias imperfeitas e disponíveis a uma cópia perfeita que trava.
+2. **As regras de alerta avaliadas nos próprios Prometheus**, ao lado dos dados. É o caminho mais curto entre a amostra e o alerta, e não depende de nenhum armazenamento remoto.
+3. **Três Alertmanagers em cluster.** O [Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/) recebe os alertas, agrupa, deduplica, aplica silêncios e roteia para o time certo. Em cluster, as instâncias replicam entre si os silêncios e o estado das notificações. A documentação insiste num detalhe: cada Prometheus manda os alertas para **todos** os Alertmanagers, sem balanceador no meio; o cluster troca entre as instâncias o registro do que já foi notificado e evita a duplicata. Numa partição de rede, a [documentação de alta disponibilidade](https://prometheus.io/docs/alerting/latest/high_availability/) diz que ele prefere avisar duas vezes a deixar de avisar, de propósito: a mesma escolha de disponibilidade sobre consistência que este artigo defende.
+4. **Grafana** para os painéis, lendo dos dois Prometheus.
+5. **Limites de cardinalidade desde o primeiro dia**, na configuração de coleta: teto de amostras por coleta (`sample_limit`), de rótulos por série (`label_limit`) e de tamanho de rótulo. A próxima seção explica por que isso vem antes de qualquer outra coisa.
+6. **Um vigia fora da plataforma**, que dispara se parar de receber notícias dela. É a peça mais barata e a mais esquecida; tem seção própria adiante.
+
+Fica de fora qualquer armazenamento de longo prazo ou banco distribuído, e o custo é da ordem de US$ 400 por mês de máquina. E a lista começa pelo caminho do alerta e termina no vigia; o painel é o item quatro.
+
+A alternativa igualmente sensata é **não operar nada disso**: um serviço gerenciado compatível com Prometheus (Amazon Managed Service for Prometheus, Grafana Cloud) recebendo os dados por *remote write*, o protocolo em que o Prometheus, ou um agente mais leve, envia cada amostra para um armazenamento remoto. A escolha é de custo e de dependência, e a conta está adiante.
+
+## Cardinalidade: o limite de capacidade se controla na porta
+
+Imagine que o time do checkout, para investigar a reclamação de um cliente grande, acrescenta o rótulo `customer_id` ao histograma de latência. Um histograma clássico do Prometheus com 10 limites de faixa (os *buckets*), mais a faixa final "infinito" que ele sempre acrescenta, ou seja, 11 faixas, vira 13 séries por combinação de rótulos: uma por faixa, mais a soma e a contagem. Numa janela de duas horas, o tempo que as séries passam no bloco em memória, cada pod vê uns 5 mil clientes, em média em 3 combinações de rota e código de status. São 5.000 × 3 × 13 = **195 mil séries por pod**. Com 40 pods de checkout, **7,8 milhões de séries novas**, quase oito vezes a plataforma inteira, por causa de uma linha de código. A 4 KiB por série, são uns 30 GiB a mais de memória. O Prometheus de 32 GiB morre de falta de memória, reinicia, relê o log de escrita (o WAL, *write-ahead log*, onde as amostras recentes sobrevivem a uma queda), agora com milhões de séries, e morre de novo. Enquanto isso, nenhuma regra é avaliada: **a plataforma de alerta caiu por causa de um rótulo**, e o checkout, que pode estar com problema de verdade, está sem vigilância.
+
+Por que rótulo de alta cardinalidade é má ideia do lado de quem instrumenta está no [artigo sobre a fatura](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/). Do lado de quem opera a plataforma, a pergunta é outra: **como impedir que o erro de um time derrube o alerta de todos.** As defesas, da mais perto da aplicação para a mais perto do disco:
+
+**Na revisão do código.** Uma verificação no pipeline de integração que recusa rótulos conhecidamente perigosos (`user_id`, `customer_id`, `email`, URL sem normalização). Barata, mas não pega o rótulo de nome inocente e valores sem limite, como um `reason` com a mensagem de erro inteira.
+
+**Na coleta.** O `sample_limit` recusa a coleta de um alvo que passar do teto de amostras. O comportamento padrão do Prometheus é tudo ou nada: passou do limite, a coleta inteira falha, e o alvo some de todos os painéis e alertas, inclusive dos que não tinham nada a ver com o rótulo novo. A Cloudflare, que em 2023 [operava 916 Prometheus com uns 4,9 bilhões de séries](https://blog.cloudflare.com/how-cloudflare-runs-prometheus-at-scale/) (em média uns 5 milhões por instância, as maiores com uns 30 milhões), achou esse comportamento ruim demais e roda uma versão modificada: passado o limite, o Prometheus continua aceitando amostras das séries que já existem e recusa só as novas. O raciocínio vale para qualquer plataforma: criar série é caro, acrescentar amostra é barato, e degradar aos poucos é melhor do que perder todas as métricas de uma aplicação. Os limites padrão deles são conservadores (200 amostras por coleta, por exemplo), e um time que precisa de mais abre um pedido de mudança, em que a verificação da integração confere se há capacidade sobrando para as séries extras.
+
+**No banco.** Um teto global de séries no bloco em memória, que a mesma modificação da Cloudflare acrescenta: atingido o teto, séries novas são descartadas, as existentes continuam. Num armazenamento central com vários clientes internos, o equivalente é o limite por inquilino (*tenant*, cada time ou ambiente que escreve na plataforma): o Mimir [limita as séries de cada inquilino](https://grafana.com/docs/mimir/latest/configure/configuration-parameters/) e recusa as amostras que passam do limite, sem afetar os outros.
+
+**No formato.** Desde a versão 3.8, os [histogramas nativos](https://prometheus.io/docs/specs/native_histograms/) do Prometheus são estáveis: o histograma inteiro vira uma série só, em vez de uma por faixa, com faixas que se ajustam aos valores observados. No exemplo, os 13 viram 1. A coleta ainda precisa ser ligada explicitamente, e os histogramas clássicos existentes não são convertidos sozinhos, mas para métricas novas de latência a escolha é fácil.
+
+Há ainda a **rotatividade** (*churn*): séries que nascem e morrem rápido, como as de um pod que existe por dez minutos num job agendado. Cada uma ocupa memória até o bloco de duas horas ser fechado; a Cloudflare observa que uma série coletada uma única vez fica na memória de uma a três horas.
+
+O ponto de desenho é que **o limite precisa existir antes do incidente, com o comportamento de falha escolhido**: recusar o alvo inteiro, recusar só as séries novas, ou recusar o inquilino. A pior escolha é a implícita, em que o limite é a memória da máquina e o comportamento de falha é o processo morrendo.
+
+## A evolução: quando uma máquina não basta
+
+O par de Prometheus aguenta mais do que se imagina: a Cloudflare roda instâncias com dezenas de milhões de séries. Os motivos para evoluir costumam ser outros: a visão global entre clusters e regiões, a retenção longa, a consulta lenta sobre meses e a operação de dezenas de Prometheus independentes. O caminho comum tem três passos, cada um com um preço.
+
+**Remote write para um armazenamento central.** Os Prometheus (ou agentes mais leves, que só coletam e enviam) mandam as amostras para um armazenamento central compatível: Mimir, Thanos no modo de recepção, VictoriaMetrics, M3, ou um serviço gerenciado. O protocolo usa um formato binário comprimido sobre HTTP, e a versão 2.0, que veio com o [Prometheus 3.0](https://prometheus.io/blog/2024/11/14/prometheus-3-0/) em novembro de 2024 e ainda é marcada como [experimental na especificação](https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/), passou a carregar metadados, exemplares (amostras de requisição ligadas a um trace) e histogramas nativos. O envio sai de uma fila alimentada pelo WAL: se o destino fica lento, a fila cresce, e se ficar fora por tempo demais, o dado se perde. O sinal para vigiar é o atraso entre a amostra mais recente gravada localmente e a mais recente enviada.
+
+O **Thanos** tem também um modo sem remote write: um processo ao lado de cada Prometheus (o *sidecar*) sobe os blocos de duas horas para um armazenamento de objetos, como o S3, e um componente de consulta junta os dados recentes de cada Prometheus com os antigos do armazenamento. A vantagem é que o dado recente nunca sai do Prometheus; o preço é que as últimas horas de um Prometheus fora do ar somem da consulta global até ele voltar.
+
+**Fatiar por série.** O **Mimir** é o exemplo mais documentado do desenho em escala. Um distribuidor recebe as amostras, calcula o hash da série (nome e rótulos) e, por um anel de hash consistente (a forma de repartir chaves entre máquinas que move pouca coisa quando uma entra ou sai), escolhe três ingesters para guardá-la. Os ingesters mantêm as últimas horas em memória e sobem blocos para o armazenamento de objetos, de onde outros componentes compactam e servem o passado. Em abril de 2022, a Grafana Labs [contou o teste](https://grafana.com/blog/2022/04/08/how-we-scaled-our-new-prometheus-tsdb-grafana-mimir-to-1-billion-active-series/) que fez em 2021 com 1 bilhão de séries ativas num único inquilino: uns 1.500 processos, 7 mil núcleos e 30 TiB de memória, o que dá uns 50 milhões de amostras por segundo, supondo coleta a cada 20 segundos (a conta é do post), e 3 bilhões de séries gravadas por causa das três réplicas, desduplicadas depois na compactação. É um teste de fornecedor sobre o próprio produto, de 2021; serve para a ordem de grandeza e para mostrar o custo da replicação, que triplica a memória.
+
+**Reduzir a resolução do passado.** Para responder "como estava a latência nos últimos seis meses", ninguém precisa de um ponto a cada 30 segundos. A redução de resolução (*downsampling*) guarda resumos por intervalo, e no Thanos o [compactador](https://thanos.io/tip/components/compact.md/) cria uma versão com um ponto a cada 5 minutos para o dado com mais de 40 horas e outra com um ponto por hora para o dado com mais de 10 dias. O detalhe que pega muita gente está na mesma documentação: **reduzir a resolução não economiza espaço**, acrescenta dois blocos para cada bloco original e pode até triplicar o armazenamento, se todas as resoluções forem guardadas pelo mesmo prazo, que é o padrão. O ganho é de consulta: uma consulta de seis meses lê 1 ponto por hora em vez de 120. A economia só vem se a resolução total tiver retenção menor que as outras, e aí a escolha é de produto: depois de 30 dias, alguém vai precisar investigar um pico de dois minutos? Há também o caminho de reduzir na coleta, por política, em vez de reescrever depois, que o Uber descreveu no [M3](https://www.uber.com/blog/m3/) em 2018 (o exemplo do post: dois dias sem redução e 30 dias com um ponto por minuto).
+
+**Quente e frio.** O padrão que sai disso tudo é de camadas: as últimas horas em memória, para alerta e investigação de incidente; alguns dias em disco local ou nos ingesters; o resto em armazenamento de objetos, barato e lento. O Gorilla, em 2015, guardava só as últimas 26 horas em memória porque pelo menos 85% das consultas do sistema anterior eram sobre esse período. O número é de 2015, mas a forma se repete: quase todo o uso é sobre o passado recente.
+
+## Monitoramento prefere perder o ponto a atrasar o alerta
+
+Nas três versões, quente, central e em escala, a mesma decisão aparece, e vale torná-la explícita: **quando a plataforma precisa escolher entre consistência e disponibilidade, ela escolhe disponibilidade, e escolhe o dado recente.**
+
+O Gorilla parte de uma observação de quem opera: saber se um serviço está quebrado agora vale mais do que saber se estava quebrado uma hora atrás. Por isso mantém duas instâncias completas em regiões diferentes e escreve nas duas sem nenhuma tentativa de garantir que fiquem iguais; o log em disco não é um log de escrita antecipada de verdade, junta até 64 KB (um ou dois segundos de dado) antes de gravar, e uma queda pode perder esse pouco. A lição que eles destacam: alta disponibilidade vence eficiência de recursos.
+
+O Monarch, do Google, é ainda mais explícito. O sistema troca consistência por disponibilidade: escrever ou ler num banco fortemente consistente pode travar por muito tempo, e isso aumentaria o tempo para detectar e mitigar incidentes. Para entregar o alerta a tempo, o Monarch **descarta escritas atrasadas e devolve dados parciais** quando precisa, avisando que podem estar incompletos. E guarda os dados em memória, apesar do custo, por um motivo que todo desenho de monitoramento deveria copiar: Bigtable, Colossus, Spanner e os outros sistemas de armazenamento do Google dependem do Monarch para serem monitorados, então o Monarch não pode depender deles no caminho do alerta, sob pena de uma dependência circular perigosa.
+
+A dependência circular não é teórica. Na queda de 73 horas do Roblox, em outubro de 2021, o [relato oficial](https://about.roblox.com/newsroom/2022/01/roblox-return-to-service-10-28-10-31-2021/) diz que havia uma dependência circular entre os sistemas de telemetria e o Consul (o serviço de descoberta e configuração que estava falhando), e que, com o Consul doente, faltavam justamente os dados de telemetria para investigar. A correção anunciada é a regra que continua valendo: remover a dependência.
+
+Na prática, para uma plataforma do tamanho do cenário, isso vira quatro regras de desenho:
+
+- **O caminho do alerta é o mais curto possível**: regra avaliada perto do dado, Alertmanager próximo, sem passar pelo armazenamento de longo prazo.
+- **O monitoramento não depende do que monitora**: não usa o mesmo cluster de Kubernetes, o mesmo DNS, o mesmo banco ou o mesmo provedor de identidade da produção, ou pelo menos o vigia externo não usa.
+- **Dado atrasado não segura dado novo**: se a fila de envio acumulou horas, recuperar o presente vem antes de preencher o passado, como o Datadog fez em 2023.
+- **Lacuna é um estado visível**: o painel e o alerta precisam distinguir "zero erros" de "nenhum dado". A próxima seção mostra por que isso é difícil.
+
+## Avaliar regras e desenhar alertas
+
+### Alertar no sintoma, não na causa
+
+O capítulo de [monitoramento do livro de SRE do Google](https://sre.google/sre-book/monitoring-distributed-systems/) (SRE, engenharia de confiabilidade de sites, é como o Google chama a área que opera produção) dá a regra que mais muda a vida do plantão: gaste muito mais esforço em detectar sintomas do que causas. Sintoma é o que o usuário sente (o checkout está devolvendo erro, a página está lenta); causa é o que pode estar por trás (a CPU do banco está alta, um disco está enchendo). O mesmo capítulo pede que todo acionamento seja acionável, exija raciocínio (se a resposta é um procedimento mecânico, é trabalho para automação, não para uma pessoa) e seja sobre um problema novo. A [página de boas práticas do Prometheus](https://prometheus.io/docs/practices/alerting/) diz o mesmo: poucos alertas, nos sintomas, o mais alto possível na pilha.
+
+As métricas de causa continuam existindo; vão para o painel e para alertas que abrem um chamado em horário comercial, não para o telefone de madrugada.
+
+### Alertar pelo orçamento de erro: a taxa de queima em duas janelas
+
+Um SLO (*service level objective*, a meta de qualidade combinada, como "99,9% das tentativas de pagamento com sucesso em 30 dias") define um orçamento de erro: a fração de falha que a meta tolera, aqui 0,1%, o equivalente a uns 43 minutos de queda total por mês. A **taxa de queima** (*burn rate*) é a velocidade com que o orçamento está sendo gasto: taxa 1 gasta o orçamento exatamente em 30 dias; taxa 10, em 3 dias; queda total, com 100% de erro, é taxa 1.000, e acaba com o mês em 43 minutos.
+
+O capítulo de [alertas por SLO do SRE Workbook](https://sre.google/workbook/alerting-on-slos/) percorre seis formas de transformar isso em alerta, avaliando cada uma por quatro critérios: precisão (quanto do que alerta é significativo), revocação (quanto do significativo alerta), tempo de detecção e tempo de reinício (quanto tempo o alerta continua disparando depois que o problema passou). A forma recomendada é a de **várias taxas e duas janelas**:
+
+| Gravidade | Janela longa | Janela curta | Taxa de queima | Orçamento gasto até disparar |
+|---|---|---|---|---|
+| Acionar a pessoa | 1 hora | 5 minutos | 14,4 | 2% |
+| Acionar a pessoa | 6 horas | 30 minutos | 6 | 5% |
+| Abrir chamado | 3 dias | 6 horas | 1 | 10% |
+
+A janela longa dá a precisão: só dispara se o problema já gastou uma parte relevante do orçamento. A janela curta, com 1/12 da duração da longa, dá o reinício rápido: assim que o erro para, a janela curta zera e o alerta se resolve, em vez de continuar disparando por uma hora por causa do passado. A regra exige as duas ao mesmo tempo.
+
+Em forma de regra do Prometheus, para o checkout, com as razões de erro já calculadas por regras de gravação (*recording rules*, consultas que o Prometheus avalia periodicamente e guarda como séries novas):
+
+```yaml
+- alert: CheckoutErrorBudgetBurn
+  expr: |
+    (
+      job:slo_errors_per_request:ratio_rate1h{job="checkout"} > (14.4 * 0.001)
+      and
+      job:slo_errors_per_request:ratio_rate5m{job="checkout"} > (14.4 * 0.001)
+    )
+    or
+    (
+      job:slo_errors_per_request:ratio_rate6h{job="checkout"} > (6 * 0.001)
+      and
+      job:slo_errors_per_request:ratio_rate30m{job="checkout"} > (6 * 0.001)
+    )
+  labels:
+    severity: page
+```
+
+O 0.001 é o orçamento (1 menos o SLO de 99,9%). A regra cobre as duas linhas de acionamento da tabela; a de chamado segue o mesmo formato, com taxa 1, janelas de 3 dias e 6 horas e outra gravidade.
+
+No laboratório, no mesmo contêiner descartável, com `promtool test rules`, com 100 requisições por segundo e avaliação a cada minuto, a regra se comportou como a tabela promete em três cenários. **Queda total:** disparou em até dois minutos depois de o erro começar. **Degradação lenta**, 0,3% de erro (taxa de queima 3) por 12 horas: nenhum acionamento; a esse ritmo o orçamento acabaria em dez dias, assunto para a regra de chamado, não para acordar alguém. **Picos de 100% de erro por cinco minutos a cada hora:** disparou durante o primeiro pico, resolveu-se uns 30 minutos depois dele, quando a janela curta de 30 minutos ficou limpa, e disparou de novo no pico seguinte. Esse terceiro cenário é o argumento contra o jeito mais comum de escrever alerta, com uma condição que precisa durar um tempo (`for: 10m`, no Prometheus): o Workbook mostra que picos curtos e repetidos gastam boa parte do orçamento sem nunca ficar acima do limite pelo tempo exigido, e que a mesma espera vale para uma queda total e para um problema pequeno.
+
+Dois cuidados que o teste não mostra. O primeiro: se o contador de erros não existe até o primeiro erro acontecer (a série `code="500"` só nasce no primeiro 500), a razão pode sair vazia, e regra vazia não dispara. Inicie os contadores com zero para cada código esperado. O segundo: serviço com pouco tráfego não tem sinal estatístico para janelas curtas; com dez requisições por hora, um erro é 10%. O Workbook sugere tráfego sintético ou juntar serviços parecidos num SLO só; para o fluxo assíncrono, o batimento descrito em [Observar sistemas assíncronos](/blog/observar-sistemas-assincronos/) é a mesma ideia.
+
+### Do alerta ao telefone: agrupar, deduplicar, silenciar, rotear
+
+Um problema de verdade raramente dispara um alerta só. Quando o banco de pagamentos fica lento, checkout, fila de pedidos e carrinho disparam juntos, e 40 pods emitem o mesmo alerta. O Alertmanager existe para transformar essa avalanche em uma notificação útil, e a [configuração](https://prometheus.io/docs/alerting/latest/configuration/) tem quatro alavancas:
+
+- **Agrupar.** O `group_by` define quais rótulos juntam alertas numa notificação só: agrupar por `alertname` e `service` transforma 40 alertas de pod em um. O `group_wait` (padrão de 30 segundos) é a espera antes da primeira notificação de um grupo novo, para os alertas irmãos chegarem; o `group_interval` (padrão de 5 minutos) é a espera antes de avisar que o grupo mudou; o `repeat_interval` (padrão de 4 horas) é de quanto em quanto tempo repetir um alerta que continua disparando. Um detalhe: alerta que se resolve antes de terminar o `group_wait` não gera notificação nenhuma.
+- **Inibir.** Uma regra de inibição cala alertas-alvo enquanto um alerta-fonte está disparando: se o data center inteiro está fora, não adianta acionar cada serviço dele. O campo `equal` exige que os dois tenham os mesmos valores em certos rótulos, para que a queda de uma região não cale alertas de outra.
+- **Silenciar.** Silêncios calam alertas por um prazo, criados por quem está trabalhando no problema ou numa manutenção planejada. Um silêncio esquecido é um alerta desligado sem ninguém saber.
+- **Rotear.** A árvore de rotas manda cada alerta para o time dono, pelo canal certo: acionamento para `severity="page"`, chamado ou canal de chat para o resto.
+
+Com dois Prometheus idênticos, cada alerta chega duas vezes ao Alertmanager, e ele desduplica pelos rótulos. Só funciona se os alertas forem idênticos; se cada Prometheus acrescenta um rótulo que o identifica (`replica="a"` e `replica="b"`, prática comum para outras finalidades), é preciso retirá-lo dos alertas antes do envio, na configuração `alert_relabel_configs`. Senão, tudo chega em dobro.
+
+## O alerta que não chega
+
+Todas as falhas da seção anterior fazem barulho. A falha mais perigosa de um sistema de alertas é silenciosa, porque, do ponto de vista do plantonista, **nenhum alerta e um sistema de alerta morto parecem iguais**.
+
+O caminho de uma amostra até o telefone tem muitos lugares onde ela pode sumir sem erro nenhum:
+
+<StepDiagram
+  caption="O caminho do alerta e o vigia que fica fora dele. Cada passo pode falhar em silêncio; o batimento que sai do Alertmanager para um serviço externo é o que transforma o silêncio em aviso."
+  steps={[
+    { title: 'A coleta', text: 'O Prometheus coleta as métricas do serviço a cada 30 segundos. Se a coleta falhar (alvo fora, limite de amostras estourado, mudança de rótulo), a série deixa de receber pontos e sai das consultas logo em seguida. Nenhum erro aparece numa regra de alerta.' },
+    { title: 'O dado recente e o passado', text: 'A amostra vai para o bloco em memória e para o log de escrita. Uma cópia segue por remote write para o armazenamento de longo prazo. O alerta não depende dessa cópia: se o envio atrasar, o histórico atrasa, o alerta não.' },
+    { title: 'A regra é avaliada', text: 'A cada minuto, o Prometheus avalia a regra de taxa de queima nas janelas de 1 hora e 5 minutos. Se a métrica foi renomeada ou um rótulo mudou, a consulta devolve vazio, e vazio não dispara.' },
+    { title: 'Agrupar, deduplicar e rotear', text: 'O alerta vai para todos os Alertmanagers. O cluster agrupa os 40 alertas de pod em um, descarta a cópia do segundo Prometheus, confere silêncios e inibições e manda para o plantão do time dono.' },
+    { title: 'O batimento', text: 'Um alerta que dispara sempre, o Watchdog, atravessa o mesmo caminho e sai do Alertmanager em intervalos curtos e regulares (o repeat_interval da rota) para um vigia externo, fora da sua infraestrutura. Enquanto o batimento chega, o caminho inteiro está vivo.' },
+    { title: 'Quando o batimento para', text: 'Se o Prometheus morrer, a rede cair ou o Alertmanager travar, o batimento para de chegar. O vigia externo aciona o plantonista por outro canal. O silêncio virou aviso.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 270" role="img" aria-label="Diagrama em duas linhas. Na primeira, da esquerda para a direita: Serviço, Prometheus, Alertmanager e Plantonista, ligados por setas rotuladas coleta, alerta e agrupa e roteia. Do Prometheus, uma seta tracejada desce até Armazenamento longo, rotulada remote write. Do Alertmanager, uma seta desce até Vigia externo, rotulada batimento. Do Vigia externo, uma linha tracejada sobe até o Plantonista, rotulada se o batimento parar.">
+    <defs>
+      <marker id="dg-arrow-metricas" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box dg-box--solid" x="10" y="50" width="110" height="44" rx="6" />
+    <text class="dg-text" x="65" y="77" text-anchor="middle">Serviço</text>
+    <path class="dg-line" d="M120 72 L168 72" marker-end="url(#dg-arrow-metricas)" />
+    <text class="dg-text dg-text--soft" x="144" y="36" text-anchor="middle">coleta</text>
+    <rect class="dg-box dg-box--solid" x="170" y="50" width="130" height="44" rx="6" />
+    <text class="dg-text" x="235" y="77" text-anchor="middle">Prometheus</text>
+    <g data-from="2">
+      <path class="dg-line dg-line--dashed" d="M235 94 L235 178" marker-end="url(#dg-arrow-metricas)" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="243" y="140">remote write</text>
+      <rect class="dg-box" x="145" y="180" width="180" height="44" rx="6" />
+      <text class="dg-text" x="235" y="207" text-anchor="middle">Armazenamento longo</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M300 72 L348 72" marker-end="url(#dg-arrow-metricas)" />
+      <text class="dg-text dg-text--soft" x="324" y="36" text-anchor="middle">alerta</text>
+    </g>
+    <g data-from="4">
+      <rect class="dg-box dg-box--solid" x="350" y="50" width="140" height="44" rx="6" />
+      <text class="dg-text" x="420" y="77" text-anchor="middle">Alertmanager</text>
+      <path class="dg-line" d="M490 72 L523 72" marker-end="url(#dg-arrow-metricas)" />
+      <text class="dg-text dg-text--soft" x="530" y="36" text-anchor="middle">agrupa e roteia</text>
+      <rect class="dg-box dg-box--solid" x="525" y="50" width="110" height="44" rx="6" />
+      <text class="dg-text" x="580" y="77" text-anchor="middle">Plantonista</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line" d="M420 94 L420 178" marker-end="url(#dg-arrow-metricas)" />
+      <text class="dg-text dg-text--soft" x="428" y="140">batimento</text>
+      <rect class="dg-box dg-box--ghost" x="355" y="180" width="130" height="44" rx="6" />
+      <text class="dg-text" x="420" y="207" text-anchor="middle">Vigia externo</text>
+    </g>
+    <g data-from="6">
+      <path class="dg-line dg-line--dashed" d="M485 202 L580 202 L580 96" marker-end="url(#dg-arrow-metricas)" />
+      <text class="dg-text dg-text--soft" x="520" y="252" text-anchor="middle">se o batimento parar</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### Monitorar o monitor
+
+A [documentação do Prometheus](https://prometheus.io/docs/practices/alerting/) pede alertas para garantir que os próprios Prometheus, Alertmanagers e demais peças estejam funcionando, e acrescenta que um teste de caixa-preta (que atravessa o caminho inteiro de fora, como um usuário) é melhor do que alertas sobre cada peça. Duas formas que se completam:
+
+**O interruptor do homem morto** (*dead man's switch*, o mecanismo que dispara quando para de receber sinal, como o pedal do maquinista que freia o trem se ele soltar). Na pilha mais usada de Prometheus para Kubernetes, um alerta chamado Watchdog [dispara o tempo todo](https://runbooks.prometheus-operator.dev/runbooks/general/watchdog/), de propósito, e é roteado para um serviço externo que espera recebê-lo de tempos em tempos; o exemplo da documentação é a integração DeadMansSnitch do PagerDuty. O que importa no desenho é **onde o vigia mora**: fora do cluster, fora da conta de nuvem, fora do provedor de identidade da produção. Um vigia no mesmo Kubernetes que caiu morre junto, e um vigia que aciona pelo mesmo Alertmanager não aciona ninguém.
+
+**Os metamonitores cruzados.** Cada Prometheus coleta o outro, e uma regra simples sobre `up` (a série que vale 1 quando a última coleta funcionou e 0 quando falhou) avisa que o par perdeu uma perna. Não substitui o vigia externo: se a rede inteira cair, os dois metamonitores caem juntos.
+
+### A regra que nunca dispara
+
+A forma mais traiçoeira de silêncio é a regra correta que consulta a métrica errada. Em 2022, a Cloudflare [descreveu](https://blog.cloudflare.com/monitoring-our-monitoring/) o problema que motivou a construção do `pint`: uma consulta com erro de digitação, uma métrica renomeada numa atualização do exportador ou um rótulo que deixou de existir fazem a consulta devolver vazio, e o Prometheus não reporta nenhum erro, porque, do ponto de vista dele, nada está errado. O único sinal é o silêncio. Somam-se dois detalhes do Prometheus: quando a coleta de um alvo falha, o Prometheus marca as séries dele como obsoletas e elas saem das consultas instantâneas logo em seguida (sem esse marcador, como no dado empurrado com horário próprio, o prazo é de 5 minutos sem ponto novo); e um `rate()` sobre uma janela que contém uma única coleta (por exemplo, janela de 1 minuto com coleta a cada minuto) devolve vazio sempre.
+
+A defesa é tratar regra de alerta como código: um verificador no pipeline que confere, contra o Prometheus de produção, se cada série e cada rótulo usado nas regras existe; e o mesmo verificador rodando continuamente e exportando os problemas como métricas, para que regra quebrada vire alerta. É o que o `pint` faz. Para regras críticas, a função `absent()` (que devolve um valor quando a série buscada não existe) permite um alerta explícito de "o dado que este alerta usa sumiu".
+
+### O alerta como produto
+
+Em março de 2024, a Cloudflare, já com [mais de 1.100 Prometheus](https://blog.cloudflare.com/alerts-observability/) em data centers de mais de 310 cidades, contou como passou a guardar todos os estados de todos os alertas (disparado, silenciado, inibido, resolvido) num banco de análise e a revisar painéis sobre eles. O que apareceu é o retrato de qualquer plataforma de alertas sem dono: alertas disparando sem rótulo de roteamento, que não chegavam a time nenhum; alertas de um cluster já desativado; inibições que não funcionavam por causa de um ciclo entre regras; silêncios esquecidos. Nenhum aparece olhando uma regra de cada vez: **o histórico dos alertas é um dado da plataforma**, e revisá-lo periodicamente impede que ela apodreça em silêncio.
+
+## Como falha em produção
+
+**A explosão de cardinalidade derruba o banco de séries.** Um rótulo novo multiplica as séries, o Prometheus fica sem memória, reinicia, relê um log de escrita gigante e cai de novo. Enquanto isso, nenhuma regra é avaliada. Defesa: limites por coleta e por banco com comportamento de falha escolhido (recusar só as séries novas), limite por inquilino no armazenamento central, verificação de rótulos no pipeline e um painel de séries por métrica e por alvo, para achar a mudança causadora em minutos.
+
+**A lacuna lida como "tudo bem".** O serviço parou de expor métricas, a série ficou obsoleta, a razão de erro sumiu, e o alerta de taxa de erro, que compara um número com um limite, não tem número para comparar. Defesa: alerta de ausência (`up == 0` e `absent()`) para as séries que alimentam alertas críticos, contadores iniciados em zero e a regra de que nenhum dado nunca é tratado como bom dado sem uma decisão explícita.
+
+**O alerta que oscila.** A métrica fica em volta do limite, o alerta dispara, resolve, dispara, e cada mudança gera notificação. A oscilação (*flapping*) ensina o plantonista a ignorar o alerta. Defesa: janelas mais longas (a taxa de queima em duas janelas já resolve boa parte), o `keep_firing_for`, que [mantém o alerta disparado](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/) por um tempo depois que a condição deixou de valer, e o agrupamento do Alertmanager, que junta mudanças num intervalo. A métrica que oscila em volta do limite costuma ser uma métrica de causa com limite arbitrário; trocar por sintoma resolve mais do que ajustar o limite.
+
+**A fadiga de alerta.** Muitos alertas, poucos acionáveis, e o time aprende que acionamento é ruído. O livro de SRE do Google dá a conta de capacidade de uma pessoa de plantão: cada incidente consome em média umas [6 horas](https://sre.google/sre-book/being-on-call/) entre tratar, investigar e escrever o relato, então o máximo sustentável é de dois incidentes por turno de 12 horas. Um plantão que passa disso com frequência não está monitorado, está anestesiado. Defesa: cada acionamento precisa ter sintoma, dono, procedimento e uma revisão semanal que decide se ele continua sendo acionamento; a conduta durante o incidente está em [Conduzir incidentes graves](/blog/incidentes-graves-e-postmortems-sem-teatro/).
+
+**O monitoramento que derruba a produção.** Em 11 de dezembro de 2024, ChatGPT, Sora e a API da OpenAI ficaram fora por horas, e o [relato publicado depois](https://status.openai.com/incidents/ctrsv3lwd797) mostra que a mudança causadora foi um serviço novo de telemetria, criado para coletar métricas detalhadas do plano de controle do Kubernetes (os servidores que decidem o que roda no cluster). Cada máquina passou a executar operações caras na API do Kubernetes, com custo que crescia com o tamanho do cluster; os servidores da API caíram na maior parte dos clusters grandes, e a descoberta de serviços por DNS, que dependia deles, parou. Os caches de DNS esconderam o problema por uns 20 minutos, o tempo de a mudança chegar à frota inteira, e a homologação não pegou porque o efeito só aparecia nos clusters maiores. A lição para quem projeta a coleta: **o coletor é carga na produção**, medida no maior cluster e lançada aos poucos, olhando a saúde do que ele toca.
+
+**A causa comum.** O monitoramento depende do que está falhando (o Consul do Roblox) ou divide com as outras regiões uma janela de atualização (o Datadog), e fica cego junto. Defesa: mapear as dependências do caminho do alerta como as de um serviço crítico, lançar mudanças da plataforma por região e manter o vigia externo fora de tudo isso.
+
+**A fila do remote write que nunca alcança o presente.** O armazenamento central ficou fora por uma hora; quando volta, os Prometheus mandam o atraso inteiro, o central fica sobrecarregado, e o dado do presente espera atrás do passado. Defesa: o alerta não depende do armazenamento central, e o envio prioriza o dado novo, aceitando perder parte do atraso. É a escolha do Monarch, com a janela de admissão que recusa escritas velhas demais; no Prometheus, a configuração da fila de envio tem o [`sample_age_limit`](https://prometheus.io/docs/prometheus/latest/configuration/configuration/), que deixa de enviar amostras mais velhas que o limite (o padrão, zero, envia tudo).
+
+Como saber se a plataforma está saudável? O batimento do vigia externo, antes de tudo. Depois: o tempo entre o dado ser coletado e estar disponível para as regras; a duração da avaliação de cada grupo de regras comparada com o intervalo de avaliação (se passa do intervalo, regras estão sendo puladas); as séries ativas por alvo e o ritmo de criação de séries novas; o atraso do remote write; as notificações que falharam ao sair do Alertmanager; e, uma vez por semana, quantos acionamentos houve e quantos foram acionáveis.
+
+## A versão em escala
+
+Quando a empresa crescer uma ordem de grandeza (dezenas de clusters, várias regiões, centenas de milhões de séries), as peças da versão inicial se separam, num desenho próximo do Mimir e do Monarch:
+
+- **Coleta e alerta por região**, autônomos, sem depender de nenhum componente global.
+- **Armazenamento central fatiado por série**, com réplicas e limites por inquilino, para a visão global e o histórico.
+- **Avaliação de regras em dois níveis**: as regras de acionamento perto do dado, na região; as regras que precisam da visão global (um SLO que soma todas as regiões) num avaliador central, aceitando que dependem de mais peças.
+- **Camadas de resolução por política**, escolhidas pelo uso real das consultas.
+- **A plataforma como produto interno**, com cota de séries por time, relatório de custo por time e um processo para pedir mais.
+
+**Ou se compra a plataforma.** A maior parte das empresas que chega a esse tamanho não deveria construir o armazenamento; o diferencial dela não está ali. O que continua sendo seu, mesmo no serviço gerenciado: as regras, os SLOs, o roteamento, os limites de cardinalidade, o vigia externo e a revisão dos alertas.
+
+## Do tamanho do seu problema
+
+Preços consultados em 19 de dezembro de 2026, preço de lista, us-east-1 quando é AWS. Trate como ordem de grandeza.
+
+As contas usam o cenário: **1 milhão de séries ativas, coleta a cada 30 segundos**, umas 33 mil amostras por segundo, uns 87,6 bilhões de amostras por mês, 50 máquinas monitoradas.
+
+**O mais simples, construído:** o par de Prometheus, Alertmanager e Grafana. Duas `r7g.xlarge` (4 vCPU, 32 GiB), a uns US$ 0,21 por hora cada na [tabela sob demanda](https://aws.amazon.com/ec2/pricing/on-demand/), dão uns US$ 310 por mês; dois volumes `gp3` de 150 GB, a [US$ 0,08 por GB-mês](https://aws.amazon.com/ebs/pricing/), uns US$ 24. Alertmanager e Grafana rodam pequenos. Se quiser 13 meses de histórico, o Thanos com o sidecar sobe uns 1,7 TB para o S3 ao longo do ano, a [US$ 0,023 por GB-mês](https://aws.amazon.com/s3/pricing/), uns US$ 40 por mês no fim do período, mais uma máquina pequena para compactação e consulta. Total da ordem de **US$ 400 a 500 por mês** de infraestrutura. O custo fora da fatura é o de quem opera.
+
+**O gerenciado da nuvem:** o Amazon Managed Service for Prometheus cobra por amostra recebida, em faixas: as primeiras 40 milhões por mês são gratuitas, até 2 bilhões custam US$ 0,90 por 10 milhões e as próximas 250 bilhões, US$ 0,35 por 10 milhões, segundo a [lista de preços](https://aws.amazon.com/prometheus/pricing/) publicada em outubro de 2026. Com 87,6 bilhões de amostras, são uns US$ 176 da primeira faixa paga mais uns US$ 3.000 da segunda: **uns US$ 3.170 por mês**. Armazenamento (US$ 0,03 por GB-mês) e consultas (US$ 0,10 por bilhão de amostras lidas, 200 bilhões grátis) ficam em dezenas de dólares. Coletando a cada 60 segundos, a fatura cai para uns **US$ 1.640**, porque aqui se paga por amostra, não por série.
+
+**O gerenciado de um fornecedor de observabilidade:** no [Grafana Cloud](https://grafana.com/pricing/), o plano Pro custa US$ 19 por mês com 10 mil séries incluídas, e o excedente começa em US$ 6,50 por mil séries, com desconto de volume automático. A [regra de cobrança](https://grafana.com/docs/grafana-cloud/cost-management-and-billing/understand-your-invoice/metrics-invoice/) inclui 1 ponto por minuto por série e cobra o maior entre séries ativas e pontos por minuto, então a coleta a cada 30 segundos conta em dobro: 2 milhões de séries cobráveis, uns **US$ 13 mil por mês** no preço de lista antes dos descontos de volume; a 60 segundos, uns **US$ 6.500**. A cobrança usa o percentil 95 do mês (descarta os 5% do tempo de maior uso), o que perdoa umas 36 horas de pico por mês, útil no dia da explosão de cardinalidade.
+
+**A plataforma completa de observabilidade:** no [Datadog](https://www.datadoghq.com/pricing/list/), cada combinação de nome de métrica e valores de tags, incluindo a máquina, é uma [métrica customizada](https://docs.datadoghq.com/metrics/custom_metrics/) quando não vem de uma das integrações próprias dele, e o preço de lista é de US$ 5 por 100 por mês, além de US$ 15 por máquina no plano Pro anual. O milhão de séries do cenário, levado como está, daria uns **US$ 50 mil por mês** de métricas mais uns US$ 750 de máquinas. Ninguém paga isso de lista: contratos são negociados, e o Datadog tem ferramentas para descartar rótulos na ingestão. A conta serve para mostrar que, nesse modelo, **a cardinalidade é literalmente a fatura**, e a disciplina da seção de cardinalidade vira dinheiro.
+
+| Opção | Ordem de grandeza por mês (cenário, dez/2026) | O que se paga | O que continua seu |
+|---|---|---|---|
+| Prometheus em par, construído | US$ 400 a 500 de infraestrutura | Máquinas, disco e S3; pessoas para operar | Tudo |
+| Amazon Managed Prometheus | US$ 3.170 (30 s) ou US$ 1.640 (60 s) | Amostras recebidas | Regras, SLOs, roteamento, vigia, coleta |
+| Grafana Cloud | US$ 13 mil (30 s) ou US$ 6.500 (60 s), antes de descontos | Séries, e pontos por minuto acima de 1 | Regras, SLOs, roteamento, vigia |
+| Datadog | US$ 50 mil de lista; contrato negociado | Combinações de tags por mês | Disciplina de tags, roteamento, vigia |
+
+Para um time pequeno, com umas 50 mil séries coletadas a cada minuto, a ordem muda: o Grafana Cloud Pro sai por uns US$ 280 por mês, o gerenciado da AWS por uns US$ 180, e um Prometheus numa máquina pequena por algumas dezenas de dólares mais o tempo de alguém. Abaixo de 10 mil séries, o plano gratuito do Grafana Cloud resolve. Nesse tamanho, a pergunta é quem acorda quando o Prometheus cai; se ninguém sabe, o gerenciado é mais barato do que parece. A tentação de montar Mimir e Kafka para 50 mil séries é a mesma de qualquer ferramenta grande cedo demais, discutida em [A bazuca e o carro básico](/blog/a-bazuca-e-o-carro-basico/): a ferramenta resolve um problema que você ainda não tem e cobra a operação de um que você passa a ter.
+
+**Os sinais de troca:**
+
+- **Do par para o armazenamento central:** a necessidade de consultas que cruzam clusters ou regiões, ou retenção acima do que o disco local suporta com conforto, ou mais de uns cinco a dez Prometheus para operar.
+- **Do construído para o gerenciado:** a pessoa que entende a plataforma saiu, ou o tempo gasto operando passou do custo da fatura gerenciada.
+- **Do gerenciado por série para o por amostra, ou para o construído:** a fatura cresce mais rápido que a infraestrutura monitorada, e a análise mostra que o problema é o modelo de cobrança, não a cardinalidade.
+- **Sinal para descer:** se as métricas servem só para painéis que ninguém abre e os alertas vêm de checagens de fora, uma ferramenta de verificação sintética e um punhado de métricas de sintoma resolvem.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de plataforma de métricas, eu começaria pela pergunta que o quadro branco pula: **"o que acontece com o alerta quando a infraestrutura que ele vigia cai?"** Se a resposta passa pelo mesmo cluster, o mesmo DNS ou a mesma rede, o desenho tem uma dependência circular. Se passa por um vigia externo com batimento, o resto é otimização.
+
+A segunda é **quem pode criar séries, e o que acontece quando alguém cria demais.** A resposta precisa de um limite com um comportamento de falha escolhido e de um dono para a cota de cada time. "A gente revisa os PRs" não é limite.
+
+A terceira é **o que acorda uma pessoa**. Peça a lista de acionamentos do último mês e pergunte, para cada um: era sintoma, era acionável, era novo? Se a maioria não passa nas três, o problema não é a plataforma, é o que se configurou nela.
+
+A quarta é **o que degrada primeiro.** Num incidente da própria plataforma, o que precisa sobreviver é o dado recente e o alerta; o histórico, os painéis de seis meses e a consulta global podem esperar. Essa ordem precisa estar escrita e ensaiada antes, como o Datadog listou entre as lições de 2023.
+
+A quinta, só então, é **construir ou comprar**, e com a conta na mesa: o custo de lista do gerenciado, o custo de máquina do construído e o custo, sempre esquecido, da pessoa que vai operar.
+
+O que Gorilla, Monarch, Datadog e Cloudflare ensinam juntos é que a parte difícil de um sistema de métricas nunca foi guardar números de forma compacta. Foi garantir que o número certo chegue a quem precisa, na hora em que todo o resto está quebrado, e perceber quando ele parou de chegar.
+
+## Para aprofundar
+
+- [Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/), SRE Workbook, Google. As seis formas de alertar pelo orçamento de erro, com precisão, revocação e tempo de reinício de cada uma.
+- [How Cloudflare runs Prometheus at scale](https://blog.cloudflare.com/how-cloudflare-runs-prometheus-at-scale/), Cloudflare, 2023. Cardinalidade como capacidade, limites por coleta e o comportamento de falha que eles mudaram.
+- [Minimizing on-call burnout through alerts observability](https://blog.cloudflare.com/alerts-observability/), Cloudflare, 2024, e [Monitoring our monitoring](https://blog.cloudflare.com/monitoring-our-monitoring/), Cloudflare, 2022. O histórico dos alertas como dado e a regra que nunca dispara.
+- [2023-03-08 incident: A deep dive into our incident response](https://www.datadoghq.com/blog/2023-03-08-multiregion-infrastructure-connectivity-issue/), Datadog, 2023. Regiões independentes que caem juntas e a prioridade do dado ao vivo.
+- [Planning Grafana Mimir capacity](https://grafana.com/docs/mimir/latest/manage/run-production-environment/planning-capacity/), documentação do Mimir. Memória por série, réplicas e folga, para fazer a conta da sua plataforma.
+- [Storage](https://prometheus.io/docs/prometheus/latest/storage/) e [Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/), documentação do Prometheus. Blocos, retenção, bytes por amostra, agrupamento e alta disponibilidade.
+- [Monarch: Google's Planet-Scale In-Memory Time Series Database](https://www.vldb.org/pvldb/vol13/p3181-adams.pdf), VLDB 2020, e [Gorilla](https://www.vldb.org/pvldb/vol8/p1816-teller.pdf), VLDB 2015. Marcos históricos: disponibilidade acima de consistência, dado recente acima do antigo e o monitoramento que não pode depender do que monitora.
+- [Como não falir com a fatura de observabilidade](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/), [Observar sistemas assíncronos](/blog/observar-sistemas-assincronos/) e [O custo de cada nove](/blog/o-custo-de-cada-nove/), neste blog. A cardinalidade do lado de quem instrumenta, os sinais de filas e o preço da meta de disponibilidade.
