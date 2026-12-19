@@ -23,6 +23,7 @@ items:
   - title: 'Engenharia de plataforma enxuta: caminhos pavimentados que os times escolhem usar'
     level: Staff
     summary: 'Tratar a plataforma interna como produto opcional que poupa trabalho, em vez de fila de chamados ou abstração obrigatória.'
+    slug: engenharia-de-plataforma-enxuta
   - title: 'Governança que roda no pipeline: regras automáticas e FinOps sem comitê'
     level: Staff
     summary: 'Transformar decisões arquiteturais e limites de custo em verificações contínuas no CI, onde a velocidade de entrega não contorna.'
