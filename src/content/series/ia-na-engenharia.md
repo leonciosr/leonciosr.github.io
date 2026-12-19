@@ -11,6 +11,7 @@ items:
   - title: O que fica mais valioso quando gerar é barato
     level: S
     summary: 'Sete habilidades que ganham peso quando a IA escreve o código: especificar, verificar, ler e entender, conhecer o domínio, simplificar, cuidar de permissão e registrar a intenção. Por que cada uma pesa mais, a evidência e como praticar.'
+    slug: o-que-fica-mais-valioso-quando-gerar-e-barato
   - title: 'Antes do prompt, o problema: o impacto que você gera e o que você recebe'
     level: S
     summary: Gerar ficou fácil; entender o que se resolve, quem sente a mudança e de quem ela depende continua sendo o trabalho.

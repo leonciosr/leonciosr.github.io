@@ -5,6 +5,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Artigo-mapa em rascunho com revisão crítica da série Trabalhando com IA: o que fica mais valioso quando gerar é barato (sete habilidades, a evidência de cada uma com o seu limite e como praticar); "Não existe oráculo" passa a dizer que a própria METR considera desatualizados os números de 2025.
 - Plugin Sätteri (`src/lib/external-links.mjs` e testes em `src/lib/external-links.test.ts`, ligado em `astro.config.mjs`) que adiciona `target="_blank"` e `rel="noopener noreferrer"` em links externos de artigos e séries mantendo links internos na mesma aba.
 - Regra de longevidade e atualidade das referências no `docs/plano-editorial-onda-2-2027.md` e em `docs/curadoria/README.md`, priorizando fontes recentes (últimos 3 a 4 anos) e documentações vivas e exigindo contraste explícito quando citações históricas forem mantidas.
 - Trilhas de Estudo (`src/content/trilhas/*.md`, lógica e testes em `src/lib/tracks.ts` e `src/lib/tracks.test.ts`, componente `ui/TrackRoadmap` na vitrine `/design-system/`, cartões `TrackCard`, páginas `/trilhas/` e `/trilhas/<id>/`, seção na home e item condicional no menu): cinco percursos em rascunho encadeando séries por objetivo técnico com progresso agregado calculado no build.
