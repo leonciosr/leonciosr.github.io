@@ -140,3 +140,13 @@ Fontes reabertas na web em 19/12/2026 (leitura por ferramenta de página, com tr
 - **Slack (15/03/2021, atualizado em 21/06/2021; Lido):** "usando o dobro de recursos durante a migração", que levou cerca de 6 meses; degraus 10/25/50/75/100% só nas primeiras regiões, as últimas foram mais rápidas; reverteram várias vezes. A seção 4, item 3, falava em "dobrar o custo de instâncias durante 6 meses", formulação mais forte que a fonte.
 - **Novas fontes usadas no artigo:** [ApprovalTests](https://approvaltests.com/) (Lido: bibliotecas de teste por aprovação para Java, C#, Python, JavaScript, Go, Ruby e outras); [Shopify, reescrita do renderizador em Rust](https://shopify.engineering/rust) (Logan Martel, 08/12/2026; Lido: mais de 1 bilhão de comparações ao vivo com o Ruby antes da Black Friday); preços AWS sob demanda em us-east-1 conferidos em 19/12/2026 pelo espelho [instances.vantage.sh](https://instances.vantage.sh/aws/rds/db.m7g.large) (a página oficial não renderiza a tabela para leitura automática): `db.m7g.large` RDS ≈ US$ 0,168/h (≈ US$ 123/mês) e EC2 `m7g.large` ≈ US$ 0,0816/h (≈ US$ 60/mês). Conta do degrau 3: 123 + 2 × 60 ≈ US$ 243 por mês, ou US$ 120 a 250 numa janela de 2 a 4 semanas.
 - **Sem fonte, mantido como hipótese no artigo:** "reestruturar e corrigir na mesma entrega é a causa mais comum de reversão" (opinião, sem medição pública).
+
+## 10. Correções após a rodada 2 (19/12/2026)
+
+- **Estimativas de esforço** dos degraus 1 e 2 rotuladas como "estimativa minha, não medição".
+- **Custo do degrau 3:** acrescentado "só as instâncias, em zona única; armazenamento, transferência e segunda zona somam" e a nota de que sombra de um caminho que grava pede banco gravável próprio, isolado da produção (réplica de leitura não basta), o que dobra a linha do banco. Preço do espelho vantage não confirmado como PostgreSQL zona única na página oficial da AWS.
+- **CodeConcise:** "grafo de chamadas" trocado por árvores sintáticas guardadas num grafo de conhecimento, termo da fonte (Thoughtworks, 24/9/2024), no corpo e em "Para aprofundar".
+- **Jargão:** *stored procedures* e *views* explicadas; classes de equivalência e valores de fronteira explicados.
+- **"Pegam até gente experiente"** (sem fonte) trocado por "que eu esperaria ver (não conheço medição pública da frequência deles)". Revisão por segundo agente agora avisa para não contar concordância de dois modelos como duas confirmações (erro correlacionado, como no artigo de revisão de PR parte 2).
+- **Diagrama:** rótulo `ifs + bugs de Hyrum` → `ifs de que alguém depende` (~172 px estimados numa caixa de 212; não renderizado).
+- **Não aplicado:** reordenar "Quando usar e evitar" (baixa, opcional).

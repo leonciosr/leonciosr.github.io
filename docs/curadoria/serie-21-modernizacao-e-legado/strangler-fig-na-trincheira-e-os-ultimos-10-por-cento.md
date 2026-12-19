@@ -153,3 +153,21 @@ Fontes reabertas na web em 19/12/2026 (leitura por ferramenta de página, com tr
 - **Fowler, Strangler Fig:** a página mostra só 22/08/2024; não cita 2004. O artigo diz "revisão de 2024".
 - **Números sem fonte, agora hipótese com conta no artigo:** se cada item da cauda custa k vezes uma rota comum e a cauda tem 10% dos itens, a fração do esforço é 0,1k ÷ (0,9 + 0,1k): 36% (k = 5) a 53% (k = 10). A frase "10% do tráfego economiza 20% a 30% do custo fixo" saiu (sem fonte).
 - **Preços (Lido, 19/12/2026, AWS sob demanda us-east-1 via instances.vantage.sh, que espelha a tabela da AWS; a página oficial não renderiza para leitura automática):** EC2 `m7g.large` ≈ US$ 0,0816/h (≈ US$ 60/mês); RDS `db.m7g.large` ≈ US$ 0,168/h (≈ US$ 123/mês). Segunda pilha mínima: 2 × 60 + 123 ≈ US$ 243/mês; 3 a 6 meses ≈ US$ 720 a 1.450.
+
+## Correções após a rodada 2 (19/12/2026)
+
+Conferido de novo na fonte (shopify.engineering/rust, Logan Martel, 8/12/2026; páginas Critical Aggregator e Feature Parity do catálogo):
+
+- **Shopify, motivo da reescrita (pergunta 1 do protocolo):** acrescentado o limite que quebrou: o time "had nearly run out of ways to make the Ruby renderer faster"; quase metade do tempo de CPU no modelo de objetos do Ruby e em disputa por travas; otimização anterior cortou mais de 20% da latência da frota, com ganhos achatando.
+- **Shopify, espelhamento:** removido "antes de qualquer loja migrar" (o post não data o espelhamento). Agora: testes de carga e primeiro ensaio de escala nas semanas 7 e 8, antes das primeiras lojas; espelhamento de cópias de requisições **de leitura** ("copies of read-only requests").
+- **Shopify, 90 dias e cauda:** os 90 dias iam até a Black Friday, não até o desligamento ("Most of the traffic had moved before Black Friday week began"; escopo "will continue to expand"). Texto agora diz que isso reforça a tese (fica "a maior parte", não "tudo"). Mantida a frase "going all-in on Rust was the safest move: a single system to manage rather than multiple modes side by side", parafraseada.
+- **Shopify, agentes e especificações (pergunta 6):** frota de agentes implementando especificações conhecidas e descobrindo novas, abrindo PR ao fazer a especificação passar, coordenados por quadro de mensagens; mais de 34 mil especificações. O post não atribui um número dos ~20 mil PRs aos agentes; o texto diz isso. Lição para time enxuto: ter o gabarito antes de acelerar.
+- **Slack:** a métrica de DAU quebrada passou para a lista de sutilezas da pilha antiga, desligada das reversões.
+- **Agregador crítico:** a página diz que o caminho "more common" é deixar o agregador no lugar e alimentá-lo com Legacy Mimic. O artigo assume a divergência com argumento (agregadores legados ficam "frozen"; cada imitador é mais transição para desmontar na cauda) e condiciona a aposta a ler da fonte original ou de eventos, nunca do banco legado. A desvantagem "preso às estruturas e ao ritmo do legado", sugerida pela revisão, não está na página e não foi usada.
+- **Coerência:** abertura passou a 90% migrado e "últimos 10%"; celebração em "não nos 90%".
+- **Feature Parity:** "a pattern that we don't recommend"; "Overwhelmingly ... a tale of frustration"; no exemplo de comércio eletrônico, "the only option was to move everything all at once". Texto corrigido.
+- **Larson:** celebrar no caminho e guardar o reconhecimento maior para a conclusão; a comemoração no desligamento virou opinião minha.
+- **Custos:** US$ 1.450 → US$ 1.440 (3 a 6 × US$ 240); rótulo "só instâncias, em zona única; armazenamento e transferência somam"; esforço do degrau 1 rotulado como estimativa minha.
+- **Jargão:** disjuntores, plano de controle e linter explicados na primeira ocorrência.
+- **Arquitetura de transição:** "feito para ser removido depois" deixou de ser atribuído ao catálogo (vira leitura minha).
+- **Não aplicado:** reordenar "Quando usar e evitar" para antes de "Como falha" (baixa; a ordem atual lê bem e mexer agora arrisca quebrar as referências internas entre seções). Diagrama não renderizado; `exceções + 2x plantão` estimado em ~145 px numa caixa de 166.
