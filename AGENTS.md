@@ -7,9 +7,9 @@ Site pessoal de Leôncio Rodrigues (https://leonciosr.github.io): blog e séries
 Node ≥ 22.
 
 - `npm run dev`: servidor local (mostra rascunhos).
-- `npm run build`: testes + regras do Design System + `astro check` + build (o `build` chama o `check`). Deve passar antes de qualquer commit.
-- `npm run check`: testes (`npm test`), regras do Design System e tipos.
-- `npm test`: testes unitários da lógica pura em `src/lib/` (Node, sem dependências).
+- `npm run build`: testes + regras do Design System + referências do `AGENTS.md` + `astro check` + build (o `build` chama o `check`). Deve passar antes de qualquer commit.
+- `npm run check`: testes (`npm test`), regras do Design System, referências deste arquivo e tipos.
+- `npm test`: testes unitários da lógica pura em `src/lib/` e dos checks em `scripts/` (Node, sem dependências).
 - `npm run preview`: serve o `dist/`.
 
 ## Estrutura
@@ -25,7 +25,7 @@ Node ≥ 22.
 - **Tokens:** `src/styles/tokens.css` é a única fonte de cor, escala de texto, espaçamento, forma, camadas e movimento. `src/styles/global.css`: base, classes de texto (`.t-display`, `.t-title`, `.t-card-title`, `.t-lead`, `.t-meta`) e texto longo (`.prose`).
 - **Primitivos:** `src/components/ui/` (Button, IconButton, Icon, Tag, TagList, TextLink, Section, PageHeader, CardGrid, Card, Cover, PostMeta, ArticleToc, Progress, SeriesRoadmap, SeriesNav, SocialLinks, StepDiagram, ThemeToggle). Tela nova usa esses componentes; só cria um novo em `ui/` se o padrão se repetir.
 - **Vitrine:** `/design-system/` (noindex, fora do sitemap) mostra tokens e componentes. Componente novo ou alterado entra lá.
-- **Regra automática:** `npm run check` (também no `build`) falha se houver cor literal fora do `tokens.css`, `font-size` fora da escala ou `var(--x)` indefinido.
+- **Regra automática:** `npm run check` (também no `build`) falha se, em `.css`, `.astro`, `.md` ou `.mdx` (blocos `<style>`, atributo `style` e `fill`/`stroke` de SVG; código de exemplo nos artigos não conta), houver cor literal fora do `tokens.css` (hexadecimal, função ou nome; `currentColor`, `transparent` e `none` passam), tamanho de fonte fora da escala (em `font-size` ou no atalho `font`) ou `var(--x)` sem definição no `tokens.css`, no `global.css`, no próprio arquivo ou valor de reserva. Também falha se este arquivo citar caminho, comando `npm` ou primitivo que não existe, ou se `src/components/ui/` tiver primitivo fora da lista acima.
 
 ## Conteúdo
 

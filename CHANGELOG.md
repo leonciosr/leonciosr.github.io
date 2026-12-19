@@ -37,11 +37,13 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - Visual minimalista em preto e branco, sem cor de destaque.
 - Tema claro e escuro, transições entre páginas, índice lateral nos posts e destaque de sintaxe nos dois temas.
 - Deploy pelo GitHub Actions (`.github/workflows/deploy.yml`).
+- `scripts/check-context-refs.mjs` no `npm run check`: falha se o `AGENTS.md` citar caminho, comando `npm` ou primitivo de `src/components/ui/` que não existe, ou se a pasta tiver primitivo fora da lista (com testes).
 - `AGENTS.md` e `CLAUDE.md` com o contexto do projeto para agentes de IA.
 
 ### Changed
 - `AGENTS.md`: o `build` também roda os testes, e o `StepDiagram` entra na lista de primitivos e a linha de `src/components/` troca a lista de nomes (citava o `ProjectCard`, já apagado) por um ponteiro para a pasta e cita os simuladores (desgastes achados ao escrever o artigo Contexto como produto).
 - Texto dos posts justificado, estilo livro, com hifenização em pt-BR (links e código não são hifenizados; a legenda dos diagramas em passos fica à esquerda, porque nomes técnicos longos abririam buracos); no celular fica alinhado à esquerda, porque a coluna estreita abriria buracos entre as palavras.
+- `check-design-tokens` passa a conferir `.md` e `.mdx` além de `.css` e `.astro`, inclusive atributo `style`, `fill`/`stroke` de SVG, cores por nome e o tamanho no atalho `font`; ignora o código de exemplo dos artigos, informa a linha real, não confunde seletor `#id` nem `!important` com erro, limita variáveis de componente ao próprio arquivo (aceita valor de reserva) e falha se não achar arquivo. Lógica em `scripts/lib/design-tokens.mjs`, com testes (pontos cegos achados ao escrever o artigo Da prosa à máquina).
 - Roteiro da série Mensageria: sai o item "Redis como fila", já coberto por "Filas no Redis" na série Redis.
 - Roteiro da série Trabalhando com IA na Engenharia ampliado para 17 itens, sem tom de oráculo: entram "Não existe oráculo", "Antes do prompt, o problema" (impacto gerado e recebido), "O caminho triste" (cenários de exceção), "Revisor com contexto limpo", "Menos código, menos padrão" (padrões de projeto em excesso), "Revisão de PR na era da IA" em duas partes (volume e revisão por risco), "Com calma e atenção" (foco contra sessões em paralelo e pressão por produtividade) e "Um jeito de trabalhar, examinado" (regras reais avaliadas como exemplo, não modelo); "Especificar antes de gerar" passa a tratar requisitos, regras e critérios de aceite. A introdução liga a série a Engenharia Staff+ Hoje e a Arquitetura do Tamanho Certo.
 - `ui/StepDiagram`: título de passo que já termina em pontuação (ex.: pergunta) não ganha ponto extra.
