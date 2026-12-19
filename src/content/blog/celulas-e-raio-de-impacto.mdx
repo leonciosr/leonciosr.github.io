@@ -1,0 +1,345 @@
+---
+title: Células e raio de impacto
+description: 'Células tornam "quantos clientes sentem a falha" um número escolhido, ao lado do RPO e do RTO, se o produto tem uma chave de partição, o roteador é a peça mais burra do sistema e toda mudança chega a uma célula de cada vez. O grão, o roteador com o último mapa bom, o piso de custo de cada célula em São Paulo (preços de dezembro de 2026) e o deploy que anula tudo.'
+date: 2026-12-19
+tags: ['System Design', 'Arquitetura', 'Sistemas Distribuídos', 'Custo']
+series: multi-regiao-e-dr
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético, na mesma varejista online dos artigos anteriores. Numa terça-feira de novembro, às 14h02, o time de marketing publica uma regra de cupom nova no serviço de configuração que todos os servidores do pagamento leem a cada 30 segundos. A regra tem um campo vazio que o formulário aceitou e o código não esperava. Às 14h03, o cálculo do total do pedido começa a lançar exceção em todas as máquinas do pagamento em São Paulo. Às 14h04, nas duas da reserva morna na Virgínia também, porque a configuração é replicada para lá do mesmo jeito que o banco, e é bom que seja: no dia da troca de região, a Virgínia precisa das mesmas regras. Alguém pensa em virar o tráfego, lembra do [ensaio de troca](/blog/failover-de-trafego/) e desiste a tempo: a outra região tem o mesmo defeito. O modo degradado do primeiro artigo, que aceita o pedido sem cupom, existia, mas era um interruptor manual, e nos primeiros minutos ninguém ligou o erro à regra de cupom. O pagamento fica fora por 38 minutos, até que alguém ache a regra e a desfaça à mão.
+
+O [primeiro artigo da série](/blog/rpo-e-rto-por-capacidade/) deu ao pagamento um RTO degradado de 15 minutos (5 no pico). Os 38 minutos estouram o número, e nenhum degrau da [escada](/blog/a-escada-de-estrategias-de-recuperacao/) ajudaria: backup, reserva morna e ativo-ativo protegem contra a perda de um lugar, e aqui nenhum lugar foi perdido. O que falhou foi uma mudança que chegou a todos os lugares no mesmo minuto.
+
+Na reunião seguinte, alguém propõe "células" (cópias completas da pilha, cada uma atendendo uma parte dos clientes), e a pessoa de produto faz a pergunta certa sem saber que é a certa: "se algo assim acontecer de novo, quantos clientes sentem?". A resposta de hoje é "todos", e ela não está escrita em lugar nenhum.
+
+A tese deste artigo:
+
+**O raio de impacto (quantos clientes uma falha alcança) é o terceiro número de uma capacidade, ao lado do RPO e do RTO, e a célula é o jeito de escolhê-lo em vez de descobri-lo. Ela só entrega o número se três coisas forem verdade ao mesmo tempo: a chave de partição deixa quase toda requisição dentro de uma célula só, inclusive o dado que parece global; o roteador é a peça mais burra e mais estável do sistema; e toda mudança (código, configuração, dado de referência, esquema e o próprio mapa de clientes) chega a uma célula de cada vez. A terceira é a mais barata e a que protege contra a falha que mais aparece nos incidentes públicos que esta série analisou; quem duplica a pilha sem ela paga N cópias de um sistema em que a falha continua chegando a todas ao mesmo tempo.**
+
+O shuffle sharding já está no [artigo sobre o vizinho barulhento](/blog/vizinho-barulhento/); aqui a unidade é a pilha inteira, e o ensaio e o catálogo de incidentes têm artigo próprio adiante. Como sempre, o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O problema: a falha que viaja com a mudança
+
+O incidente do cupom é inventado, mas o formato não. Os grandes incidentes públicos dos últimos anos que a série vem usando têm, quase todos, a mesma forma (não todos: a queda do S3 em 2017, a da Roblox em 2021 e a da zona da Slack em 2021 não vieram de deploy).
+
+Em junho de 2021, um bug que estava no código da Fastly desde um deploy de 12 de maio foi disparado por uma configuração válida de um cliente, e [85% da rede passou a devolver erros](https://www.fastly.com/blog/summary-of-june-8-outage); o defeito ficou quase um mês dormindo antes de acordar no mundo todo. Em julho de 2024, uma atualização de conteúdo da CrowdStrike saiu às 4h09 (UTC) e foi [corrigida às 5h27](https://www.crowdstrike.com/blog/falcon-update-for-windows-hosts-technical-details/), tempo suficiente para derrubar uns [8,5 milhões de máquinas Windows](https://blogs.microsoft.com/blog/2024/07/20/helping-our-customers-through-the-crowdstrike-outage/). Em junho de 2025, uma política com campos em branco foi replicada para todas as regiões do Google Cloud em segundos e derrubou o serviço que autoriza as chamadas às APIs, num caminho de código que [não estava protegido por feature flag](https://status.cloud.google.com/incidents/ow5i3PPK96RduMcb1SsW). Em outubro de 2025, uma mudança de configuração do Azure Front Door [passou pelas salvaguardas do deploy](https://azure.status.microsoft/en-us/status/history/?trackingId=YKYN-BWZ) porque o processo só quebrava uns cinco minutos depois. Em novembro de 2025, um arquivo de configuração da Cloudflare dobrou de tamanho por causa de uma mudança de permissão num banco e foi [propagado para a rede inteira](https://blog.cloudflare.com/18-november-2025-outage/).
+
+Nenhum desses casos foi perda de região. Em todos, o que transformou um defeito em incidente global foi a velocidade com que a mudança chegou a todo lugar. E multi-região, a resposta que a série vem estudando, não protege contra isso: a segunda região recebe as mesmas mudanças, de propósito, porque precisa estar igual à primeira no dia da troca.
+
+A defesa tem duas metades. Uma é a mudança chegar a uma parte de cada vez, para que o defeito seja visto antes de chegar a todo mundo. A outra é cada parte ser separada de verdade das outras, para que o defeito que chegou a ela fique nela. A célula é o nome da segunda metade, e o resto do artigo mostra por que ela não funciona sem a primeira.
+
+## O padrão: célula, roteador e plano de controle
+
+A referência atual é o whitepaper da AWS [Reducing the Scope of Impact with Cell-Based Architecture](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/what-is-a-cell-based-architecture.html), de setembro de 2023. A imagem de origem é a antepara de navio: paredes que dividem o casco em compartimentos estanques, para que um furo alague um compartimento e não o navio. Uma célula é uma cópia completa da carga de trabalho, com tudo o que precisa para operar sozinha, que não divide estado com as outras e atende só uma parte das requisições. A carga é dividida por uma chave de partição (o identificador do cliente, de um recurso, qualquer coisa presente na maioria das chamadas), e a chave precisa acompanhar o grão do serviço, isto é, o jeito natural de dividir o trabalho com o mínimo de interação entre as partes.
+
+A conta que o texto dá é a mais simples possível: com dez células atendendo cem requisições, a falha de uma deixa 90% das requisições intactas. E o texto diz contra o que isso protege que outras fronteiras não protegem: o deploy malsucedido e a requisição venenosa (*poison pill*, a que derruba quem a processa), que numa pilha única alcançam todo mundo.
+
+São três peças, nos termos do whitepaper. O **roteador**, que a AWS chama de a camada mais fina possível, com a responsabilidade de mandar cada requisição para a célula certa e só isso. A **célula**, a cópia completa. E o **plano de controle**, que cria e desliga células e move clientes entre elas. O termo "plano de controle" aqui é o mesmo do [artigo sobre o plano de controle que cai junto](/blog/plano-de-controle-que-cai-junto/), só que agora é o seu, não o do provedor, e a regra é a mesma: ele não pode estar no caminho de cada requisição.
+
+A Microsoft descreve a mesma ideia com outro nome no [padrão Deployment Stamps](https://learn.microsoft.com/en-us/azure/architecture/patterns/deployment-stamp) (atualizado em novembro de 2026): cada cópia é um *stamp*, também chamado de unidade de escala ou célula, e serve um conjunto definido de clientes. O [artigo sobre schema, banco ou cluster por tenant](/blog/isolar-dados-parte-2-schema-banco-cluster/) usou o stamp por cliente, o caso extremo de uma célula por cliente; aqui a célula é a unidade de falha e de deploy, com muitos clientes dentro.
+
+### Célula, zona e região não são a mesma fronteira
+
+A confusão mais comum é tratar célula como sinônimo de zona ou de região. As três são fronteiras de falha, mas contra coisas diferentes, e quem desenha uma acha que ganhou as outras.
+
+| Fronteira | Quem a define | Protege bem contra | Não protege contra |
+|---|---|---|---|
+| Zona de disponibilidade | O provedor | Prédio, energia, rede local | Mudança sua que chega às três zonas |
+| Região | O provedor | Perda de uma área geográfica, falha regional do provedor | Mudança sua replicada para a outra região |
+| Célula | Você | Mudança sua feita célula a célula, cliente venenoso, limite de escala da pilha | O que todas as células dividem: a região, o roteador, o que ficou compartilhado |
+
+As fronteiras se combinam. A Slack, depois de uma falha de rede numa zona da Virgínia em junho de 2021, fez de cada zona uma célula: [um serviço só recebe tráfego da própria zona e só chama serviços da própria zona](https://slack.engineering/slacks-migration-to-a-cellular-architecture/), e a meta passou a ser tirar o tráfego de uma zona inteira em cinco minutos e devolvê-lo aos poucos, em passos de até 1%. O relato de agosto de 2023, de Cooper Bethea, diz que levou um ano e meio para migrar os serviços mais críticos e não traz número de ganho; o próprio texto deixa para um post seguinte quais serviços não puderam virar silo. Ele registra que, no banco (o Vitess, que fatia o MySQL em pedaços), a escrita num pedaço falha enquanto o primário dele não está acessível; na minha leitura, é o sinal de que o dado é o que mais resiste a ficar dentro de uma zona. A célula alinhada à zona dá as duas proteções de uma vez: contra o prédio e, se o deploy for zona a zona, contra a mudança.
+
+A Roblox foi pelo caminho do tamanho. Depois da queda de 73 horas de 2021, que começou pequena num componente de um data center e se espalhou, passou a dividir a frota em [células de umas 1.400 máquinas](https://about.roblox.com/newsroom/2023/12/making-robloxs-infrastructure-efficient-resilient), com o deploy de cada serviço distribuído entre células, e em dezembro de 2023 já servia mais de 70% do tráfego interno de pico a partir delas, com umas 30 mil das 145 mil máquinas. Em [junho de 2025](https://about.roblox.com/newsroom/2025/06/roblox-infrastructure-supporting-record-breaking-games), a empresa ainda falava da "transição" para a infraestrutura celular. Vale anotar o tempo: em nenhum dos dois casos públicos a migração foi um projeto de trimestre.
+
+O padrão parente que já apareceu no site, o shuffle sharding, não é a mesma coisa. O [FAQ do whitepaper](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/faq.html) separa os dois: o shuffle sharding dá a cada cliente uma combinação de servidores que pode se sobrepor à de outro, e por isso divide estado; a célula não divide nada. Ele pode ser usado dentro de uma célula, nunca entre elas.
+
+## O grão: a pergunta que decide se cabe célula
+
+Antes do custo e do roteador, há uma pergunta que elimina metade das propostas de células: **existe uma chave que deixa quase toda requisição dentro de uma célula só?** O whitepaper chama isso de grão, e diz que dependências entre células [eliminam depressa os benefícios](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/cell-design.html) da arquitetura; o ideal é nenhuma chamada entre células e nenhum banco ou bucket compartilhado.
+
+Num SaaS como o de notas fiscais da [série sobre multi-tenancy](/blog/vizinho-barulhento/), o grão é óbvio: cada lojista emite as próprias notas, consulta os próprios dados e quase nunca toca nos de outro. A célula por grupo de lojistas é natural. Numa varejista, não é, e vale passar as capacidades do primeiro artigo pela pergunta, porque o resultado não é "sim" nem "não".
+
+| Capacidade | Chave natural | O que é de todos | Leitura |
+|---|---|---|---|
+| Pagar um pedido | Comprador | Estoque de cada produto, regras de cupom, preço | Cabe em célula, com o estoque de fora |
+| Buscar produtos | Nenhuma | O índice inteiro | Não é célula; é cópia de leitura |
+| Acompanhar o pedido | Comprador | Eventos das transportadoras | Cabe em célula, se os eventos são roteados pela mesma chave |
+| Emitir a nota fiscal | Vendedor (o emitente) | A comunicação com a Secretaria da Fazenda | Cabe em célula, com o terceiro compartilhado |
+| Painel do vendedor | Vendedor | Nada relevante | Grão limpo, e RTO de dois dias |
+
+Duas coisas aparecem na tabela, e as duas valem para qualquer produto.
+
+A primeira é que **o "dado global" tem dois tipos, e eles pedem respostas opostas.** O catálogo, o preço e as regras de cupom são de leitura quase sempre: cada célula pode ter a sua cópia, empurrada por quem publica, como no [artigo sobre estabilidade estática](/blog/estabilidade-estatica/). A célula não chama o catálogo de ninguém; ela lê o que já tem. Só que a publicação dessa cópia é uma mudança que chega a todas as células, e o incidente do cupom é exatamente isso. O dado de referência copiado é seguro contra a falha do serviço que o publica e perigoso contra a publicação errada, a menos que também ele seja publicado célula a célula.
+
+O estoque é o outro tipo: escrita disputada entre compradores. Dois compradores em células diferentes querem a última unidade do mesmo tênis, e alguém precisa decidir uma vez só. Se cada célula tiver o seu estoque, a varejista vende a mesma unidade duas vezes, ou divide o estoque entre células e passa a recusar uma venda numa célula enquanto sobra produto em outra. Ou o estoque fica fora das células, como um serviço compartilhado, e a varejista aceita, por escrito, que a falha dele alcança 100% dos compradores. As três saídas são legítimas. O erro é não escolher e desenhar células que chamam o estoque como se ele fosse parte delas.
+
+A segunda é que **o grão pode ser diferente por capacidade**, e o produto não precisa ter uma chave só. O painel do vendedor e a nota fiscal se dividem por vendedor; o pagamento e o acompanhamento, por comprador; a busca não se divide. Na minha leitura, é o caso mais comum fora do SaaS: células para as capacidades que têm grão, cópias de leitura para as que não têm, e um pequeno núcleo compartilhado (estoque, login, o gateway de pagamento) tratado como o que ele é, a parte que continua com raio de 100%. Esse núcleo precisa ser a parte mais chata do sistema: mudança rara, devagar e em etapas, folga de sobra e dono claro.
+
+## O roteador: a peça mais burra do sistema
+
+Tudo o que as células separam, o roteador junta. É o único componente que conhece todas as células, e o whitepaper não suaviza: ele é [um ponto único de falha](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/about-resilience-of-the-cell-router.html), precisa escalar sem limite e precisa seguir as mesmas regras de limite e observabilidade das células. A saída é fazer dele o menor problema possível: a camada de roteamento [deve continuar tão simples e horizontalmente escalável quanto possível](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/cell-routing.html), sem lógica de negócio, para que o comportamento dela seja fácil de entender e de testar em qualquer momento.
+
+Simples, na prática, quer dizer saber uma coisa só: de qual célula é esta chave. A tentação é o roteador virar o lugar natural para tudo que é "transversal": autenticação, limite de requisições, teste A/B, feature flags, regras de migração. Cada uma dessas é código que muda com frequência numa peça que, quando quebra, quebra todas as células juntas. O roteador que começou fino e virou gateway com regras é o caminho mais curto para refazer a pilha única com mais passos.
+
+Simples também quer dizer **estaticamente estável**. O whitepaper descreve um desenho em que o plano de controle escreve o mapa de clientes num arquivo e o roteador o mantém [em memória](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/using-a-compute-layer-like-ec2-ecs-or-eks-and-s3-for-cell-mapping-as-cell-router.html), atualizado por um processo à parte. A consequência é a mesma do artigo sobre estabilidade estática: se o plano de controle cair, o roteador segue com o último mapa e ninguém percebe; o que para é só a entrada de clientes novos e as migrações. E há dois cuidados que a descrição do whitepaper não detalha e que, na minha leitura, decidem se o roteador é estável de verdade.
+
+O primeiro é **o que fazer com uma chave desconhecida.** A resposta tentadora é calcular uma célula pelo hash, como reserva. Com células sem estado, tudo bem. Com estado, é o pior erro possível: o cliente existe, o dado dele mora na célula 3, o mapa velho não sabe disso e o hash o manda para a célula 1, onde ele "não existe". Na melhor hipótese, erro; na pior, a célula 1 cria uma conta nova e o cliente passa a ter duas. Chave desconhecida é erro explícito, e o cliente novo só recebe tráfego depois de o plano de controle registrá-lo no mapa, que é também o que o whitepaper diz sobre a [entrada de clientes](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/a-warning-for-all-mapping-approaches.html). O mesmo raciocínio explica por que o exemplo abaixo usa uma tabela completa, e não o mapeamento que o whitepaper sugere como eficiente, [hash criptográfico com módulo](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/cell-routing.html) pelo número de células: com estado, mudar o número de células muda o resultado do módulo para boa parte dos clientes, e cada um deles precisaria ter o dado movido junto. A tabela, escrita pelo plano de controle, só muda quando alguém decide mover um cliente.
+
+O segundo é **desconfiar do mapa novo.** O mapa é uma configuração como a regra de cupom, só que pior: se ele chegar truncado, vazio ou com todos os clientes apontando para uma célula só, o roteador faz sozinho a falha global que as células deveriam impedir. A resposta da Cloudflare depois de 2025 serve aqui sem adaptação: [usar a última configuração boa quando possível](https://blog.cloudflare.com/code-orange-fail-small-complete/), o que eles chamaram de "fail stale". O roteador valida cada mapa que recebe e, na dúvida, continua com o anterior e dispara um alarme.
+
+O núcleo de um roteador assim cabe numa tela:
+
+```ts
+// The router knows one thing: which cell owns each tenant.
+export type CellMap = {
+  version: number;
+  cells: string[];
+  tenants: Record<string, string>;   // tenant -> cell, written by the control plane
+  overrides: Record<string, string>; // quarantine, tests, heavy tenants
+};
+
+const MAX_MOVED_FRACTION = 0.01; // a publication may move at most 1% of tenants
+
+export class CellRouter {
+  private current: CellMap;
+
+  constructor(lastKnownGood: CellMap) {
+    const problem = check(lastKnownGood, null);
+    if (problem) throw new Error(problem);
+    this.current = lastKnownGood;
+  }
+
+  // Unknown tenant returns null: the caller answers with an error, never guesses a cell.
+  route(tenantId: string): string | null {
+    return own(this.current.overrides, tenantId) ?? own(this.current.tenants, tenantId) ?? null;
+  }
+
+  // Called by a background loop with whatever the control plane published.
+  // On any doubt, keep serving with the last known good map and raise an alarm.
+  offer(next: CellMap): string | null {
+    const problem = check(next, this.current);
+    if (!problem) this.current = next;
+    return problem;
+  }
+}
+
+function check(next: CellMap, prev: CellMap | null): string | null {
+  const known = new Set(next.cells);
+  const owners = [...Object.values(next.tenants), ...Object.values(next.overrides)];
+  if (owners.some((cell) => !known.has(cell))) return 'tenant mapped to unknown cell';
+  if (!prev) return null;
+  if (next.version <= prev.version) return 'stale version';
+  // Compare the effective route (override over map) before and after.
+  const was = { ...prev.tenants, ...prev.overrides };
+  const now = { ...next.tenants, ...next.overrides };
+  const changed = Object.keys(was).filter((t) => own(now, t) !== was[t]).length;
+  if (changed > Math.max(1, Object.keys(was).length * MAX_MOVED_FRACTION)) return 'too many tenants changed';
+  return null;
+}
+
+// Only the map's own keys count: 'constructor' or 'toString' are not tenants.
+function own(m: Record<string, string>, key: string): string | undefined {
+  return Object.hasOwn(m, key) ? m[key] : undefined;
+}
+```
+
+Três decisões estão no código, e são elas que importam, não a linguagem. A **tabela de exceções** (`overrides`) vence o mapa: é por ela que se põe um cliente em quarentena, se manda um cliente de teste para a célula nova ou se isola um cliente pesado, e o whitepaper recomenda tê-la [em qualquer forma de mapeamento](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/a-warning-for-all-mapping-approaches.html). A **chave desconhecida devolve `null`**, e quem chama responde com erro; só contam as chaves do próprio mapa, porque a chave vem de fora (domínio, cabeçalho) e um nome como `constructor` não pode virar rota. E a **validação limita quanto a rota efetiva pode mudar de uma vez**: comparando cliente a cliente, já com as exceções por cima do mapa, nenhuma publicação move ou perde mais de 1% dos clientes. Comparar só o mapa deixaria a porta aberta: uma publicação que pusesse todos os clientes nas exceções passaria. O 1% não é técnico, é a regra do deploy em ondas aplicada ao próprio mapa: uma migração legítima move poucos clientes por vez, e um mapa que move todos é um defeito até prova em contrário.
+
+O que esse código precisa provar, com teste: rota conhecida e chave desconhecida (inclusive `constructor`), exceção que vence o mapa, migração pequena aceita, e mapa que remapeia todos (pelo mapa ou pelas exceções), mapa truncado, célula inexistente e versão velha recusados, mantendo o último mapa bom. Os testes que importam são os de mapa ruim: eles precisam ser vistos falhando quando o limite de 1% é trocado por 100%, senão não provam nada.
+
+O resto do roteador real é o que o código não mostra: o processo que busca o mapa em ritmo fixo, a cópia em disco local para a partida sem o plano de controle, a métrica com a idade do mapa em uso e o alarme quando ela passa de um limite. Nada disso é lógica de negócio.
+
+### Onde a chave aparece
+
+Num SaaS, a chave costuma estar na entrada: o domínio do cliente (`lojaX.exemplo.com`), um cabeçalho, o token. A Microsoft mostra o caso mais barato, em que [cada stamp tem o seu nome de DNS](https://learn.microsoft.com/en-us/azure/architecture/patterns/deployment-stamp) e o cliente se conecta direto ao seu; o roteador vira uma tabela de DNS, e a parte dinâmica só aparece quando há uma entrada única para todos.
+
+Na varejista, a chave do pagamento (o comprador) só existe depois do login, e quem navega sem entrar não tem chave nenhuma. Isso não é um problema se a navegação anônima for leitura de catálogo, que pode ser servida por qualquer célula, ou pela CDN. A partir do login, uma saída comum é a sessão carregar a célula, para que o roteador leia um campo em vez de consultar o mapa a cada requisição. Ela simplifica o caminho quente e cria um caso a tratar: o cliente que mudou de célula ainda tem sessões apontando para a antiga, e a célula antiga precisa saber responder "não é mais aqui" e mandá-lo para a nova, que é o redirecionamento entre células que o whitepaper prevê para o [período de migração](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/cell-migration.html).
+
+## O tamanho da célula e o piso de cada cópia
+
+O whitepaper recomenda [um teto para o tamanho da célula](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/cell-sizing.html) e descreve três forças opostas: grande o bastante para caber a maior carga (o maior cliente não pode ser maior que uma célula), pequena o bastante para ser testada em escala total e ficar longe dos limites de conta do provedor, e grande o bastante para ter economia de escala. O argumento mais forte para o teto, na minha leitura, é o segundo: uma célula de tamanho máximo conhecido é uma coisa que se testa em carga de verdade, uma vez, e cujo comportamento no limite se conhece. A pilha única cresce para tamanhos que ninguém nunca testou, e os limites escondidos (conexões no banco, uma cota do provedor, um mapa interno que não cabe mais na memória) aparecem em produção. Crescer passa a ser criar mais uma célula igual, não descobrir o próximo limite.
+
+O mesmo texto diz que células [não obrigam a dobrar a infraestrutura](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/what-is-a-cell-based-architecture.html): uma aplicação com 30 servidores pode continuar com os mesmos 30, agora agrupados em células. É verdade para frotas grandes, e falso para frotas pequenas, por causa de uma coisa que a série já mostrou: **cada célula tem um piso.** Para ser estaticamente estável entre três zonas, ela precisa de pelo menos uma máquina por zona e de um banco com cópia em outra zona. Quando a célula fica pequena, o piso passa a ser a maior parte da conta.
+
+Na varejista, a conta parte da pilha já estaticamente estável do [artigo sobre estabilidade estática](/blog/estabilidade-estatica/), com nove máquinas e não as seis originais: o pico do pagamento equivale a 5,1 máquinas cheias, e cada célula precisa aguentar a perda de uma zona, então cada zona carrega metade da carga da célula, arredondada para cima em máquinas inteiras. Com a tabela de preços sob demanda da AWS de dezembro de 2026 em São Paulo, `m7g.xlarge` a [US$ 0,2601 por hora](https://aws.amazon.com/ec2/pricing/on-demand/) (uns US$ 190 por mês) e o `db.r7g.large` com cópia em outra zona a [US$ 0,76 por hora](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/sa-east-1/index.csv) (uns US$ 555 por mês):
+
+| Células | Máquinas (folga de zona incluída) | Ocupação no pico | Máquinas + bancos por mês | A mais que a pilha única | Clientes por célula |
+|---|---|---|---|---|---|
+| 1 (a pilha de hoje, estável) | 9 | 57% | ≈ US$ 2.264 | nada | 100% |
+| 2 (uma de 5% e uma de 95%) | 12 | 43% | ≈ US$ 3.388 | ≈ US$ 1.124 (R$ 6,2 mil) | 5% e 95% |
+| 4 iguais | 12 | 43% | ≈ US$ 4.498 | ≈ US$ 2.234 (R$ 12,3 mil) | 25% |
+| 10 iguais | 30 | 17% | ≈ US$ 11.244 | ≈ US$ 8.980 (R$ 49,4 mil) | 10% |
+
+Preços sob demanda, sem impostos, das tabelas da AWS de 18 e 19 de dezembro de 2026; câmbio redondo da série, R$ 5,50. Fora da conta: disco (o total de dados não muda muito, só se divide), o roteador (se rodar em três máquinas iguais às do pagamento, mais uns US$ 570; uma máquina menor basta, e em muitos desenhos ele mora no balanceador que já existe) e o trabalho de operar várias cópias.
+
+A tabela tem três leituras. A primeira: dez células custam perto de cinco vezes a pilha única, com as máquinas a 17% no pico, porque cada célula paga o piso de uma máquina por zona e de um banco duplicado. Daria para usar um banco menor por célula, e a conta cairia, então os valores da coluna "a mais" são tetos; o piso de duas instâncias por célula, não. A ocupação de 43% também é média: a célula de 5% fica a uns 8% no pico. A segunda: entre duas e quatro células, as máquinas são as mesmas doze, e a diferença está quase toda nos bancos. A terceira, a mais útil: **duas células desiguais custam o mesmo que duas iguais**, e uma célula de 5% dos compradores é exatamente o que o deploy em ondas precisa, como a próxima seção mostra. Para a varejista, com este tamanho de frota, o próximo passo depois da mudança por coorte (que chega primeiro a um grupo de clientes escolhido por critério, como funcionários, plano gratuito ou 5% sorteados; assunto da seção seguinte) não é "N células", é "a pilha de hoje mais uma célula piloto".
+
+## O deploy que anula a célula
+
+O whitepaper dedica uma seção ao deploy, e a frase central é simples: com células, o deploy também precisa ser [feito em ondas, célula por célula ou por grupo de células](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/cell-deployment.html), voltando atrás ao primeiro sinal de falha. A Microsoft, mais neutra, lembra que dá para atualizar [todos os stamps em paralelo](https://learn.microsoft.com/en-us/azure/architecture/patterns/deployment-stamp) ou progressivamente. Quem escolhe o paralelo tem células para o cliente venenoso e para o limite de escala, mas não para a mudança ruim, que é a causa dominante dos incidentes do começo do artigo.
+
+O passo a passo abaixo mostra a mesma mudança ruim em quatro desenhos. A célula pequena, por onde toda mudança entra primeiro, é aqui chamada de célula piloto.
+
+<StepDiagram
+  caption="A mesma mudança defeituosa chegando à varejista. Faixa cheia: célula atingida. Linha tracejada: dependência compartilhada. Números do exemplo hipotético: uma célula piloto com 5% dos compradores e três com uns 32% cada."
+  steps={[
+    { title: 'Pilha única', text: 'A regra de cupom chega a todas as máquinas no mesmo minuto. Raio de impacto: 100% dos compradores, e a outra região recebe a mesma regra.' },
+    { title: 'Quatro células, mudança em todas ao mesmo tempo', text: 'As células estão separadas, mas a publicação não. A regra chega às quatro juntas, e o raio volta a ser 100%. Quatro cópias pagas, nenhuma proteção contra a mudança.' },
+    { title: 'Mudança célula a célula, começando pela piloto', text: 'A regra chega primeiro à célula piloto, com 5% dos compradores. O erro aparece, a publicação para e volta atrás. Raio de impacto: 5%, pelo tempo de detectar.' },
+    { title: 'A dependência que fura as células', text: 'O estoque continua compartilhado. Uma mudança nele, ou uma falha dele, alcança as quatro células juntas: o raio dessa parte continua 100%, e ela precisa ser a mais chata do sistema.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 330" role="img" aria-label="No alto, uma caixa chamada roteador ligada por setas a quatro células lado a lado: célula piloto com 5% dos compradores e células 1, 2 e 3 com uns 32% cada. Embaixo, uma caixa cheia chamada estoque, compartilhado, ligada às quatro células por linhas tracejadas, marcando a dependência cuja falha alcança todas as células.">
+    <defs>
+      <marker id="dg-arrow-celulas" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="270" y="16" width="140" height="40" rx="6" />
+    <text class="dg-text" x="340" y="41" text-anchor="middle">roteador</text>
+    <g data-from="1" data-to="1">
+      <line class="dg-line" x1="340" y1="56" x2="340" y2="106" marker-end="url(#dg-arrow-celulas)" />
+      <rect class="dg-box dg-box--solid" x="20" y="110" width="640" height="90" rx="6" />
+      <text class="dg-text dg-text--on" x="340" y="148" text-anchor="middle">pilha única: atingida</text>
+      <text class="dg-text dg-text--on" x="340" y="174" text-anchor="middle">100% dos compradores</text>
+    </g>
+    <g data-from="2">
+      <line class="dg-line" x1="300" y1="56" x2="88" y2="106" marker-end="url(#dg-arrow-celulas)" />
+      <line class="dg-line" x1="325" y1="56" x2="257" y2="106" marker-end="url(#dg-arrow-celulas)" />
+      <line class="dg-line" x1="355" y1="56" x2="423" y2="106" marker-end="url(#dg-arrow-celulas)" />
+      <line class="dg-line" x1="380" y1="56" x2="592" y2="106" marker-end="url(#dg-arrow-celulas)" />
+      <rect class="dg-box" x="20" y="110" width="130" height="90" rx="6" />
+      <text class="dg-text" x="85" y="140" text-anchor="middle">piloto</text>
+      <text class="dg-text dg-text--mono" x="85" y="164" text-anchor="middle">5%</text>
+      <rect class="dg-box" x="190" y="110" width="130" height="90" rx="6" />
+      <text class="dg-text" x="255" y="140" text-anchor="middle">célula 1</text>
+      <text class="dg-text dg-text--mono" x="255" y="164" text-anchor="middle">≈ 32%</text>
+      <rect class="dg-box" x="360" y="110" width="130" height="90" rx="6" />
+      <text class="dg-text" x="425" y="140" text-anchor="middle">célula 2</text>
+      <text class="dg-text dg-text--mono" x="425" y="164" text-anchor="middle">≈ 32%</text>
+      <rect class="dg-box" x="530" y="110" width="130" height="90" rx="6" />
+      <text class="dg-text" x="595" y="140" text-anchor="middle">célula 3</text>
+      <text class="dg-text dg-text--mono" x="595" y="164" text-anchor="middle">≈ 32%</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <rect class="dg-box dg-box--solid" x="30" y="176" width="110" height="22" rx="4" />
+      <text class="dg-text dg-text--on" x="85" y="192" text-anchor="middle">atingida</text>
+      <rect class="dg-box dg-box--solid" x="200" y="176" width="110" height="22" rx="4" />
+      <text class="dg-text dg-text--on" x="255" y="192" text-anchor="middle">atingida</text>
+      <rect class="dg-box dg-box--solid" x="370" y="176" width="110" height="22" rx="4" />
+      <text class="dg-text dg-text--on" x="425" y="192" text-anchor="middle">atingida</text>
+      <rect class="dg-box dg-box--solid" x="540" y="176" width="110" height="22" rx="4" />
+      <text class="dg-text dg-text--on" x="595" y="192" text-anchor="middle">atingida</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <rect class="dg-box dg-box--solid" x="30" y="176" width="110" height="22" rx="4" />
+      <text class="dg-text dg-text--on" x="85" y="192" text-anchor="middle">atingida</text>
+    </g>
+    <g data-from="4">
+      <line class="dg-line dg-line--dashed" x1="85" y1="200" x2="290" y2="262" />
+      <line class="dg-line dg-line--dashed" x1="255" y1="200" x2="320" y2="262" />
+      <line class="dg-line dg-line--dashed" x1="425" y1="200" x2="360" y2="262" />
+      <line class="dg-line dg-line--dashed" x1="595" y1="200" x2="390" y2="262" />
+      <rect class="dg-box dg-box--solid" x="250" y="262" width="180" height="50" rx="6" />
+      <text class="dg-text dg-text--on" x="340" y="284" text-anchor="middle">estoque</text>
+      <text class="dg-text dg-text--on" x="340" y="303" text-anchor="middle">compartilhado</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O segundo passo é o desenho que mais aparece em propostas de células e o que menos protege. As células custaram a coluna "a mais" da tabela anterior, e a mudança ruim continua chegando a todas no mesmo minuto, porque o pipeline (a esteira automatizada que leva o código ao ar) faz um laço sobre a lista de células, ou porque a configuração é lida de um serviço único.
+
+### Toda mudança, não só o código
+
+O deploy de código costuma ser a primeira coisa a ganhar ondas, porque passa pelo pipeline. O incidente do cupom não passou. O [artigo sobre atribuir a mudança em minutos](/blog/atribuir-em-minutos-deploy-feature-flag-e-telemetria/) mostrou o limite do canário (a versão nova servindo uma fatia pequena do tráfego): ele só pega a mudança que passa por ele. Com células, a lista do que precisa chegar célula a célula é maior do que parece:
+
+| Tipo de mudança | Como costuma chegar a todas de uma vez |
+|---|---|
+| Código | Pipeline com laço sobre todas as células, ou "deploy rápido" para corrigir um incidente |
+| Configuração e feature flags | Serviço de configuração único, lido por todas |
+| Dado de referência (catálogo, preço, cupom, tabela fiscal) | Publicação que grava a cópia de todas as células juntas |
+| Esquema do banco | Script de migração que percorre todas as células numa execução |
+| Infraestrutura | Módulo de Terraform aplicado a todas, imagem base, versão do agente de monitoramento |
+| Segredos e certificados | Rotação feita para todos no mesmo dia |
+| Configuração do próprio cliente | Gravada no lugar central que todas as células leem |
+| O mapa do roteador | Publicação única para todas as instâncias do roteador |
+| Script de operação | Ferramenta que age "em todas as células" com um comando |
+
+A linha do cliente é a da Fastly: a configuração que disparou o bug era de um cliente, válida, e chegou à rede inteira. Com células, a configuração de um cliente só deveria existir na célula dele, e o defeito que ela disparasse ficaria nela. A linha do script de operação é a que menos se vê: em fevereiro de 2017, na Virgínia, um comando de manutenção do S3 com um parâmetro digitado errado [removeu mais servidores do que deveria](https://aws.amazon.com/message/41926/), e a correção anunciada foi a ferramenta tirar capacidade mais devagar e recusar remover abaixo de um mínimo. A ferramenta que opera células precisa da mesma trava, e o limite de 1% no mapa do roteador é a versão dela para a migração.
+
+### Por onde começar a onda e quanto esperar
+
+A primeira onda deve ser a menor e a mais tolerante. A Cloudflare, no plano publicado em dezembro de 2025, depois dos incidentes daquele ano, descreve a ordem que já usava para software, [primeiro o tráfego dos funcionários, depois porcentagens crescentes de clientes, começando pelos gratuitos](https://blog.cloudflare.com/fail-small-resilience-plan/), com volta automática quando uma métrica de saúde definida pelo time dono piora, e promete estendê-la à configuração até o fim do primeiro trimestre de 2026. O [post de conclusão](https://blog.cloudflare.com/code-orange-fail-small-complete/), de maio de 2026, diz que isso foi feito: a configuração deixou de ir instantaneamente para a rede inteira. O mesmo post conta que o Workers (o ambiente que roda o código dos clientes na rede da Cloudflare) foi separado em serviços independentes por coorte de tráfego, um deles só para clientes gratuitos, e que uma mudança ruim passaria a afetar uma pequena porcentagem dos clientes gratuitos antes de ser detectada e revertida. É uma célula definida pelo perfil de risco dos clientes, não pelo tamanho, e é o papel da célula piloto da varejista: funcionários, compradores de teste e uma fatia pequena de clientes reais.
+
+O tempo de espera entre ondas é a outra metade, e é aqui que a célula esbarra no limite dela. Uma onda só protege contra o defeito que aparece antes de a próxima começar. O crash do Azure Front Door aparecia uns cinco minutos depois da mudança, o suficiente para passar pelas salvaguardas que olhavam antes disso. O bug da Fastly ficou quase um mês dormindo, e nenhuma espera razoável o pegaria; o que o teria contido é a configuração do cliente morar só na célula dele. A regra que eu usaria: a espera de cada onda é maior que o tempo que os defeitos dos últimos incidentes levaram para aparecer, e a métrica que decide é a do cliente daquela célula (pedidos pagos por minuto), não a da máquina.
+
+E há a conta que o time de produto vai fazer: com quatro células e uma hora de espera por onda, uma mudança leva quatro horas para chegar a todos. Isso é aceitável para quase tudo e inaceitável para a correção de um incidente, e é por isso que todo sistema em ondas tem um caminho de emergência que pula as ondas. Esse caminho é a mudança global com outro nome. Em 2019, o procedimento padrão da Cloudflare para regras do firewall [permitia empurrá-las para o mundo todo](https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/) em segundos, por desenho, para responder depressa a ameaças, e foi por ele que veio a queda daquele ano; a correção foi pôr etapas e deixar o envio global só para ataque em curso. O caminho de emergência precisa existir, ser raro, ter registro de quem o usou e, de preferência, também ter ondas, só que de minutos.
+
+## Mover clientes entre células
+
+Células com estado precisam, quase com certeza, de [migração com o sistema no ar](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/cell-migration.html): para abrir uma célula nova, para tirar um cliente que cresceu demais, para esvaziar uma célula com problema. O whitepaper descreve quatro fases: copiar os dados para o lugar novo como cópia não oficial, tornar a cópia nova a oficial, redirecionar do lugar antigo para o novo e apagar o dado antigo. A mecânica (cópia, sincronização, corte com segundos de parada) é a mesma de qualquer mudança de lugar de dado com o sistema no ar, assunto do [artigo sobre escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/) e do artigo sobre mover um tenant que está no roteiro da série de multi-tenancy.
+
+Duas observações próprias deste contexto. A primeira, das boas práticas do whitepaper: ter [o mecanismo de migração desde o primeiro dia](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/best-practices.html), junto com mais de uma célula desde o primeiro dia. Uma arquitetura de células sem migração testada congela o primeiro mapa: a célula que encheu continua cheia, e o cliente que cresceu continua dividindo a célula com quem ele atrapalha. A segunda: a migração é, ela mesma, uma mudança que pode chegar a muitos clientes de uma vez, e é por isso que o limite de 1% visto no roteador fica na peça que recebe o mapa, e não só na ferramenta que o produz.
+
+E um caso especial: o **cliente venenoso**. Quando um cliente derruba a célula dele por algo que ele faz (a requisição venenosa do começo), movê-lo para outra célula leva o veneno junto. A tabela de exceções existe para isso: o cliente vai para uma célula de quarentena, sozinho, até a causa ser entendida. Sem essa saída, o time tende a fazer a coisa intuitiva e errada, que é "redistribuir" o cliente problemático, e o problema derruba uma célula de cada vez.
+
+## Como falha em produção
+
+**A média que esconde uma célula morta.** Com dez células, uma célula fora inteira aparece no painel global como 90% de sucesso, e com quatro, como 75%. Um alarme ajustado para "a taxa de erro geral passou de 20%" não dispara com uma célula de 10% morta. O whitepaper pede que [toda a observabilidade conheça as células](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/cell-observability.html), e isso quer dizer alarme por célula, com a métrica do cliente de cada uma. É o mesmo cuidado com coortes do [artigo sobre atribuir a mudança](/blog/atribuir-em-minutos-deploy-feature-flag-e-telemetria/), aplicado a uma dimensão nova.
+
+**A célula zero que nunca encolhe.** O whitepaper sugere tratar a pilha atual como a [célula zero](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/best-practices.html) e ir distribuindo o tráfego. O modo de falha é parar no meio: clientes novos vão para as células novas, os antigos ficam na zero, e dois anos depois a célula zero tem 80% do faturamento, o raio de impacto da falha que importa continua perto de 100%, e o time opera as duas arquiteturas.
+
+**A dependência que voltou pela porta dos fundos.** Uma célula precisa de um dado que só a outra tem, alguém faz uma chamada direta "só para isso", e a célula 2 passa a cair quando a 3 cai. Ou um serviço novo nasce compartilhado porque é mais rápido de entregar. Nenhuma dessas aparece no diagrama; aparece numa análise periódica de quem chama quem, que o whitepaper sugere como [análise de modos de falha da célula](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/best-practices.html).
+
+**As células que deixam de ser iguais.** Com o tempo, uma célula ganha um ajuste manual no incidente, outra fica uma versão atrás, uma terceira tem uma regra de rede diferente. A Microsoft lista a [deriva de configuração entre stamps](https://learn.microsoft.com/en-us/azure/architecture/patterns/deployment-stamp) como um problema que cresce com o número deles. A célula que deriva perde as duas propriedades que justificam o desenho: deixa de ser testada pela onda anterior (o que passou na célula piloto não diz nada sobre ela) e deixa de ser intercambiável na migração.
+
+**O roteador que ficou esperto, e o mapa que virou a mudança global.** Já tratados acima, e são os dois jeitos de a peça compartilhada refazer a falha de todos.
+
+**Achar que células são recuperação de desastre.** Todas as células numa região dividem a região, o plano de controle do provedor e, muitas vezes, a conta. A Microsoft diz com todas as letras que [stamps não são redundantes entre regiões por natureza](https://learn.microsoft.com/en-us/azure/architecture/patterns/deployment-stamp). As células reduzem quantos clientes sentem a sua mudança; a perda da região continua sendo assunto da escada.
+
+## Quando usar e quando evitar
+
+A lista do whitepaper para [quando usar](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/when-to-use-a-cell-based-architecture.html) é escrita para o extremo: aplicações em que qualquer parada tem impacto enorme, serviços financeiros críticos, sistemas de escala muito grande, metas de RPO abaixo de 5 segundos e de RTO abaixo de 30, e clientes que exigem célula própria. Na minha leitura, a lista mistura coisas: a célula não melhora o RPO nem o RTO de quem está na célula que caiu; ela reduz quantos estão lá. A pergunta que o mesmo texto propõe é melhor que a lista: **é preferível que 100% dos clientes vejam 5% de falhas, ou que 5% dos clientes vejam 100%?** Para um SaaS em que cada cliente é um contrato, a segunda costuma ser melhor: cinco clientes ligam, os outros noventa e cinco não notam. Para uma varejista em que cada compra é anônima e substituível, a diferença é menor, e o que pesa é o total de pedidos perdidos.
+
+**Vale usar** quando há grão (uma chave que deixa quase tudo numa célula), quando o raio de impacto tem um dono que assina um número abaixo de 100%, e quando a escala já pede dividir a pilha por limite (banco no teto, cota do provedor). Nesses casos, a célula resolve dois problemas com uma peça. **Vale usar em parte** quando só algumas capacidades têm grão, como na varejista. **Evite** quando o sistema é pequeno o bastante para que o piso de cada célula domine a conta, quando não há grão e a célula vai chamar o núcleo compartilhado a cada requisição, e, principalmente, quando o deploy ainda não chega a uma parte de cada vez. A Microsoft lista os mesmos casos para não usar stamps: [solução simples, que escala dentro de uma instância](https://learn.microsoft.com/en-us/azure/architecture/patterns/deployment-stamp), ou em que só alguns componentes precisam de escala, caso em que fatiar o banco resolve sem copiar o resto (o [artigo sobre sharding](/blog/sharding-parte-1-fatiar-o-seu-banco/) trata disso).
+
+## Do tamanho do seu problema
+
+Preços sob demanda da AWS em São Paulo, sem impostos, de dezembro de 2026 (EC2 em 19/12, RDS em 18/12), para o núcleo do pagamento da varejista já estaticamente estável entre zonas (nove máquinas e o banco com cópia em outra zona, uns US$ 2.264 por mês em máquinas e banco).
+
+**O mais simples: mudança por coorte, na pilha de hoje.** Nenhuma pilha nova. O pipeline passa a ter ondas (funcionários e compradores de teste, depois uma fatia pequena de clientes reais, depois o resto), com espera e métrica de pedidos pagos por coorte; a configuração, as flags e o dado de referência passam pelo mesmo caminho, com validação e a última versão boa guardada quando a nova não passa; o caminho de emergência fica registrado. Para o código, a coorte pode ser servida por um grupo de máquinas próprio dentro da frota que já existe. Custo de infraestrutura: zero, ou uma máquina a mais (uns US$ 190 por mês) se o grupo não couber na folga. Entrega: o incidente do cupom alcança a fatia pequena pelo tempo de detectar, em vez de todos por 38 minutos. Não entrega: proteção contra a mudança no esquema do banco, contra o cliente venenoso que derruba o banco, nem contra o limite de escala, porque o banco continua um só.
+
+**O intermediário: a pilha de hoje mais uma célula piloto.** A célula piloto com 5% dos compradores, banco próprio e o mesmo código, onde toda mudança chega primeiro; o roteador com mapa em memória e exceções; o mecanismo de migração testado desde o começo, movendo clientes entre as duas. Custo: até uns US$ 1.124 por mês a mais (três máquinas e um banco do mesmo tamanho; um banco menor baixa a conta), uns R$ 6,2 mil, mais o roteador e as semanas de trabalho. Entrega: a mudança no esquema do banco e o dado corrompido também ficam na fatia pequena, e o time aprende a operar duas células antes de precisar de dez. Não entrega: raio pequeno para os 95% restantes quando o problema escapa da primeira onda.
+
+**O de escala: N células, com o núcleo compartilhado separado e chato.** Quatro células de uns 25% custam até uns US$ 2.234 por mês a mais; dez, até uns US$ 8.980 (R$ 49,4 mil), com as máquinas a 17% no pico. O estoque, o login e o gateway de pagamento ficam fora, com mudanças lentas e em etapas próprias e folga de sobra. Faz sentido quando a frota é grande o bastante para que o piso de cada célula seja uma fração pequena dela, o que não é o caso de uma varejista com nove máquinas no pagamento.
+
+**Os sinais de troca, com número:**
+
+- **Para a mudança por coorte:** um incidente causado por mudança alcançou todos os clientes de uma capacidade por mais que o RTO degradado dela, ou a configuração e o dado de referência são publicados para todos de uma vez. Para a maioria dos times, esse sinal já está aceso.
+- **Para a célula piloto:** uma mudança de esquema ou um dado corrompido já alcançou todos, coisa que a coorte de máquinas não pega; ou o raio de impacto assinado pelo produto ficou abaixo de 100% para falhas de banco.
+- **Para N células:** o banco ou uma cota do provedor está perto do teto e a próxima saída seria um banco maior que ninguém testou; ou clientes com contrato pedem isolamento; ou o piso de uma célula passou a ser menos de uns 10% do custo dela.
+
+## Como decidir (visão staff)
+
+A primeira pergunta que eu faria numa revisão de proposta de células é a mesma da pessoa de produto: **"quando a próxima mudança ruim sair, quantos clientes vão senti-la, e quem assinou esse número?"**. Se a resposta for "uma célula", a pergunta seguinte é como a mudança chega às células, uma linha por tipo da tabela de mudanças. Quase sempre aparece uma linha que chega a todas de uma vez, e na minha leitura ela vale mais do que o projeto de células inteiro.
+
+Depois, eu pediria o grão por capacidade: qual chave, que fração das requisições cruza células, e qual é a lista do que ficou compartilhado. Cada item dessa lista tem raio de 100%, e a proposta precisa dizer como cada um muda (devagar, em etapas, com quem aprova) e quanta folga tem. Uma proposta que diz "nenhuma dependência compartilhada" numa varejista ainda não olhou o estoque.
+
+Terceiro, eu olharia o roteador como olharia o banco: o que ele faz além de procurar a chave, onde está o mapa quando o plano de controle cai, o que acontece com uma chave desconhecida e com um mapa truncado. E pediria o teste da migração rodando antes da segunda célula receber o primeiro cliente real, porque é o mecanismo que todo o resto supõe.
+
+Por último, eu defenderia a ordem: primeiro a mudança por coorte, que é barata e protege contra a falha que mais aparece nos incidentes; depois uma célula piloto, que estende a proteção ao banco e ensina a operar células; e só então N células, quando a escala pede. É a mesma lógica da série desde o primeiro artigo: comprar a proteção na ordem do que mais acontece, não do que mais impressiona.
+
+Voltando à varejista. O raio de impacto entrou na tabela do primeiro artigo como uma coluna nova ao lado do RPO e do RTO, assinada pela diretoria comercial para o pagamento: "uma mudança ruim alcança no máximo 5% dos compradores por no máximo 10 minutos". O time não comprou dez células. Passou a configuração, as regras de cupom e o catálogo pelo mesmo pipeline do código, com uma onda de funcionários e uma fatia de 5% antes do resto, e com a última versão boa guardada; e pôs no orçamento do ano seguinte a célula piloto, por uns R$ 6,2 mil por mês, para quando o esquema do banco também precisar da mesma proteção. Se a regra do cupom vazio sair de novo, ela vai parar em 5% dos compradores por alguns minutos, e em lugar nenhum mais. O que a varejista ainda não decidiu é para onde mandar os outros 95% no dia em que o problema for São Paulo inteira, e essa pergunta, com uma região por nuvem no Brasil, é o assunto do próximo artigo.
+
+## Para aprofundar
+
+- AWS, [Reducing the Scope of Impact with Cell-Based Architecture](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/reducing-scope-of-impact-with-cell-based-architecture.html) (Well-Architected, setembro de 2023): definição, roteador, tamanho, alocação, migração e deploy por célula, com o FAQ sobre shuffle sharding.
+- Microsoft, [Deployment Stamps pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/deployment-stamp) (atualizado em novembro de 2026): o mesmo padrão pelo lado do SaaS, com roteamento por DNS, custo, deriva e quando não usar.
+- Cloudflare, [Code Orange: Fail Small](https://blog.cloudflare.com/fail-small-resilience-plan/) (dezembro de 2025) e [a conclusão do projeto](https://blog.cloudflare.com/code-orange-fail-small-complete/) (2026): configuração tratada como código, última versão boa e coortes de clientes para a mudança.
+- Cooper Bethea, [Slack's Migration to a Cellular Architecture](https://slack.engineering/slacks-migration-to-a-cellular-architecture/) (agosto de 2023): célula por zona, drenagem de uma zona em cinco minutos e devolução em passos de até 1%.
+- Daniel Sturman, Max Ross e Michael Wolf, [Making Roblox's infrastructure efficient and resilient](https://about.roblox.com/newsroom/2023/12/making-robloxs-infrastructure-efficient-resilient) (dezembro de 2023): células de umas 1.400 máquinas depois da queda de 2021.
+- Neste site: [O vizinho barulhento](/blog/vizinho-barulhento/) (shuffle sharding e a conta de combinações), [Estabilidade estática](/blog/estabilidade-estatica/) (o piso de cada célula e o estado guardado), [Atribuir em minutos](/blog/atribuir-em-minutos-deploy-feature-flag-e-telemetria/) (coortes e a mudança que não passa pelo canário) e [Escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/) (mover dado com o sistema no ar).

@@ -43,6 +43,7 @@ items:
   - title: Células e raio de impacto
     level: Staff
     summary: Limitar quantos clientes sentem a falha, o roteador simples e o deploy que anula a célula.
+    slug: celulas-e-raio-de-impacto
   - title: 'Brasil: São Paulo, Virgínia e onde o dado pode morar'
     level: S+
     summary: Uma região por nuvem no país, a segunda região, latência, preço e o dado que cruza a fronteira.
