@@ -27,6 +27,7 @@ items:
   - title: 'Governança que roda no pipeline: regras automáticas e FinOps sem comitê'
     level: Staff
     summary: 'Transformar decisões arquiteturais e limites de custo em verificações contínuas no CI, onde a velocidade de entrega não contorna.'
+    slug: governanca-no-pipeline-e-finops
 ---
 
 Em times que entregam dezenas de mudanças por dia, operar bem e multiplicar a produtividade de várias equipes viraram o mesmo problema. Sem telemetria bem desenhada, a fatura de observabilidade explode enquanto o time continua às cegas na madrugada; sem caminhos pavimentados e verificações automáticas no pipeline, padrões arquiteturais viram documentos esquecidos ou comitês lentos que todo mundo contorna. Esta série parte da prática moderna de operação e plataforma para mostrar como investigar falhas inéditas com eventos ricos, controlar o custo da própria telemetria, ligar cada regressão à mudança exata que a causou, aprender de verdade com incidentes e escalar boas decisões técnicas entre times por automação, não por burocracia.
