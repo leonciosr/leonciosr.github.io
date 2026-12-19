@@ -49,6 +49,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - `AGENTS.md` e `CLAUDE.md` com o contexto do projeto para agentes de IA.
 
 ### Changed
+- Introdução das páginas de série e de trilha volta à largura de leitura do texto corrido (720px), em vez da largura total, para linhas mais confortáveis em tela larga.
 - Referências e seções `## Para aprofundar` revisadas conforme a regra de longevidade em `revisao-de-pr-na-era-da-ia-parte-2.mdx` (removendo o link da ordem da SEC de 2013 e leituras datadas de 2017/2018 em favor de fontes de 2021–2026 e documentação viva do Argo Rollouts) e nos quatro artigos iniciais da Onda 2 (`concorrencia-sem-teto-e-backpressure.mdx`, `arqueologia-e-testes-de-caracterizacao.mdx`, `sessao-token-e-revogacao-de-acesso.mdx`, `opentelemetry-e-eventos-largos.mdx`), enquadrando marcos históricos de forma explícita e priorizando referências atuais no topo.
 - Página da série (`src/pages/series/[id].astro`): exibe a imagem de capa da série (`5:4`, em tons de cinza com cor ao passar o mouse e respeitando `prefers-reduced-motion`) ao lado do cabeçalho quando definida.
 - `AGENTS.md`: o `build` também roda os testes, e o `StepDiagram` entra na lista de primitivos e a linha de `src/components/` troca a lista de nomes (citava o `ProjectCard`, já apagado) por um ponteiro para a pasta e cita os simuladores (desgastes achados ao escrever o artigo Contexto como produto).
