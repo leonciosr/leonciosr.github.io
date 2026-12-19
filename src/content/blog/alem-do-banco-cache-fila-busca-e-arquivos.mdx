@@ -1,0 +1,392 @@
+---
+title: 'Além do banco: cache, fila, busca e arquivos'
+description: 'O banco ganhou duas trancas, mas o dado do cliente também mora no cache, na fila, no índice de busca e nos arquivos, e nos seis vazamentos públicos analisados o defeito foi estado compartilhado, não um filtro esquecido. O artigo mostra a chave com tenant, o tenant no envelope do evento, o filtro imposto na busca, a credencial que carrega o tenant e a camada que impõe tudo isso sem depender de quem escreve o código.'
+date: 2026-12-19
+tags: ['Arquitetura', 'Segurança', 'Multi-tenancy']
+series: multi-tenancy-em-saas
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+O SaaS de notas fiscais que acompanha esta série saiu da [parte 2 sobre isolar dados](/blog/isolar-dados-parte-2-schema-banco-cluster/) com o banco em ordem: o `tenant_id` em cada linha, uma camada de acesso a dados que não sabe consultar sem ele e o RLS (*row-level security*, a segurança em nível de linha do Postgres) como segunda tranca, com um teste que tenta atravessar de um cliente para outro.
+
+Imagine que, duas semanas depois, a rede de farmácias manda um questionário de segurança. O primeiro bloco pergunta sobre o banco, e o time tem resposta. O segundo pergunta sobre o resto: "Além do banco de dados, em que outros componentes os dados da contratante ficam armazenados, ainda que temporariamente, e qual controle impede que outro cliente os acesse?".
+
+O time de seis pessoas faz o inventário numa tarde. Um Redis guarda o resumo do painel e o cadastro de produtos mais consultado. Uma fila leva cada nota para a transmissão à Secretaria da Fazenda e tem, ao lado, uma fila de mensagens mortas com algumas centenas de notas que falharam. Um OpenSearch faz a busca de notas por cliente, produto e número, porque a [parte 1](/blog/isolar-dados-parte-1-rls/) mostrou que a busca textual sob RLS vira varredura no tenant grande. Um bucket no S3 guarda o XML de cada nota e o PDF da DANFE (o documento auxiliar que acompanha a mercadoria). E uma CDN (rede de servidores que guardam respostas perto de quem acessa) fica na frente de tudo, porque cada lojista tem o seu subdomínio.
+
+Para nenhuma das cinco linhas existe hoje uma resposta tão boa quanto a do banco. Esta é a tese do artigo: **fora do banco, cada componente tem a sua versão da "consulta sem `WHERE tenant_id`", e os vazamentos entre clientes com postmortem público examinados aqui não vieram de um `WHERE` esquecido, e sim de estado compartilhado (cache, pool de conexões, proxy, memória) que uma requisição deixa para a próxima. A defesa é a mesma ideia do banco, aplicada três vezes: o tenant faz parte do identificador de todo dado (chave, envelope da mensagem, documento, prefixo), a credencial que chega ao armazenamento carrega o tenant para que a infraestrutura recuse o erro, e uma camada comum impõe as duas coisas sem depender de alguém lembrar.**
+
+Vocabulário, como nos artigos anteriores: **isolamento** aqui é separação entre clientes, não o isolamento de transação do [artigo sobre isolamento e anomalias](/blog/isolamento-e-anomalias/).
+
+## O inventário que responde ao questionário
+
+A primeira coisa útil é a tabela que o time montou naquela tarde, com uma coluna que não estava no questionário: a segunda tranca, ou seja, o que recusa o acesso errado mesmo quando o código erra.
+
+| Onde | O que guarda do tenant | Identificador do tenant | Segunda tranca possível | Como vaza |
+|---|---|---|---|---|
+| Cache da aplicação (Redis) | Resumo do painel, produtos, sessões | Prefixo da chave | Conferir o dono do valor na leitura | Chave sem tenant; conexão ou buffer reaproveitado com resposta de outro |
+| Cache HTTP e CDN | Páginas, respostas de API, arquivos estáticos | Caminho, `Host`, cabeçalhos na chave de cache | Origem que marca resposta autenticada como não armazenável | Resposta autenticada guardada e servida a outro |
+| Fila e eventos | Notas a transmitir, eventos de domínio | Atributo do envelope | Consumidor que recusa mensagem sem tenant | Consumidor que adivinha o tenant; DLQ lida sem contexto |
+| Busca (OpenSearch) | Texto das notas, clientes, produtos | Índice ou campo do documento | Segurança por documento do próprio motor | Consulta sem filtro; leitura por id que ignora o filtro |
+| Objetos (S3) | XML, PDF, importações | Prefixo ou bucket | Credencial cujo escopo é o prefixo do tenant | Caminho montado com o id errado; URL assinada que vaza |
+
+No banco, a segunda tranca era um recurso pronto (o RLS) que só precisava ser ligado e testado. Fora dele, ela quase sempre é algo que você constrói: uma credencial com escopo, uma verificação no cliente, uma política no armazenamento.
+
+## O que os vazamentos reais têm em comum
+
+Uma frase que se repete sobre o assunto diz que os vazamentos reais entre clientes aconteceram no cache e no pool de conexões. Vale olhar a evidência antes de aceitar a frase, porque ela muda onde o time gasta esforço.
+
+O caso mais recente é de outubro de 2026. A Cloudflare publicou a [análise de uma exposição entre clientes no Workers AI](https://blog.cloudflare.com/kv-cache-exposure-remediation/), o serviço que roda modelos de linguagem para muitas contas ao mesmo tempo. O mecanismo é um cache dentro da GPU: o *KV cache*, a memória onde o modelo guarda o estado intermediário do texto já processado, em páginas reaproveitadas de uma requisição para a seguinte. O modelo foi publicado com uma janela de contexto (o máximo de texto que aceita de uma vez, contado em *tokens*, pedaços de palavra) de 1.048.576 tokens, mas o espaço de páginas só cabia 681.280. Uma requisição maior que isso era marcada como rejeitada e, por um defeito no motor de inferência (o SGLang), seguia adiante mesmo assim. O nó que gerava a resposta lia então páginas que ainda guardavam dados de requisições anteriores, porque as páginas não são zeradas entre usos. Resultado: 155 respostas, de 27 de agosto a 9 de setembro, continham dados de pedidos de outros clientes. Quem achou foi um pesquisador externo; os testes da empresa validavam código de status e desempenho, não o conteúdo da resposta.
+
+A correção imediata foi ampliar o espaço de páginas para cerca de 2,04 milhões de tokens (quase o triplo do anterior, o dobro da janela) e rejeitar de verdade o pedido grande. A defesa de classe já tinha sido testada antes do incidente: em meados de agosto, um protótipo que marca o dono de cada página e confere a cada leitura custou menos de 1% de vazão e latência, mas foi desligado por problemas de confiabilidade. Agora a Cloudflare trabalha com o time do SGLang numa versão que valha para todos os modelos.
+
+O segundo caso é de pool de conexões. A equipe do MyActiveSG+, aplicativo de reservas esportivas do governo de Singapura, [descreveu](https://opengovsg.substack.com/p/how-an-abnormal-bug-in-rds-proxy) em maio de 2025 como, em dez minutos de carga alta em agosto de 2024, usuários que compartilhavam a mesma conexão do RDS Proxy (o pooler gerenciado da AWS) receberam respostas destinadas a outras requisições, com reservas, telefone e documento mascarado de outra pessoa. A AWS corrigiu o defeito do proxy em outubro de 2024. Não é um SaaS com tenants, mas o mecanismo é o mesmo que atravessaria tenants. Duas lições valem para qualquer time: a hipótese de o banco devolver o resultado errado apareceu cedo e foi descartada por ser improvável; e a defesa acrescentada foi bloquear o login quando o identificador que voltava do banco não batia com o da identidade autenticada.
+
+O terceiro é um marco histórico. Em fevereiro de 2017, a Cloudflare publicou o [relatório do Cloudbleed](https://blog.cloudflare.com/incident-report-on-memory-leak-caused-by-cloudflare-parser-bug/): um erro de ponteiro num analisador de HTML fazia o processo do proxy, compartilhado entre clientes, ler além do fim de um buffer e devolver pedaços de memória que podiam conter cabeçalhos, cookies e tokens de outros sites, numa em cada 3,3 milhões de requisições. A limpeza esbarrou em outro cache: os buscadores tinham guardado 770 endereços, de 161 domínios, com memória vazada.
+
+Três outros casos conhecidos completam a amostra, e os três têm análise detalhada no artigo sobre postmortems entre clientes, mais adiante na série. O ChatGPT, em março de 2023, mostrou títulos de conversa e dados de pagamento de outros usuários por um [defeito na biblioteca cliente do Redis](https://openai.com/index/march-20-chatgpt-outage/), tema já contado no [artigo sobre o Redis Cluster](/blog/redis-cluster-na-pratica/). O Steam, no Natal de 2015, pode ter servido a outras pessoas páginas de cerca de 34 mil usuários autenticados por uma [configuração de cache](https://store.steampowered.com/news/19852) aplicada durante um ataque de negação de serviço. E o GitHub, em 2021, [deixou o estado de uma requisição ser lido por outra thread](https://github.blog/security/vulnerability-research/how-we-found-and-fixed-a-rare-race-condition-in-our-session-handling/).
+
+O que os seis têm em comum é o ponto do artigo. **Nenhum foi um `WHERE` esquecido numa tabela compartilhada. Todos foram estado compartilhado (uma conexão, uma página de memória, um buffer, uma entrada de cache) que uma requisição deixou e outra, de outro dono, pegou.** A amostra é pequena e enviesada (vira postmortem público o que é grande ou descoberto por terceiros) e cobre só cache, pool, proxy e memória. Não há nela postmortem público de fila, busca ou arquivos; o que este artigo diz sobre esses três vem da documentação dos produtos e do mecanismo. E há uma segunda lição: dois desses times adotaram ou planejaram a mesma defesa (o MyActiveSG+ bloqueia o login quando o dono não bate; a Cloudflare persegue a marcação do dono de cada página), **conferir, na leitura, que o dado devolvido pertence a quem pediu**. Ela não depende de achar o defeito; pega a classe inteira.
+
+## Cache da aplicação: a chave é a fronteira
+
+O [primeiro artigo](/blog/tenant-nao-e-usuario/) da série já deu a regra: `fatura:123` é uma chave que, no dia em que dois tenants tiverem uma fatura 123, devolve a de um para o outro; `t:<tenant>:fatura:123` não. No SaaS de notas, esse dia é o primeiro, porque a numeração de nota fiscal é por emitente. A regra é fácil. O difícil é ela continuar valendo na centésima chave, escrita por alguém que entrou no time no mês passado.
+
+### O atalho do framework que esquece o tenant
+
+As abstrações de cache dos frameworks montam a chave a partir dos argumentos do método, e o tenant quase nunca é um argumento: ele está no contexto da requisição. No Spring, o gerador padrão [usa só os parâmetros](https://docs.spring.io/spring-framework/reference/integration/cache/annotations.html). Um `@Cacheable("produtos")` num método `buscarProduto(String codigo)` guarda o produto "7891000100103" de uma farmácia e o devolve para qualquer lojista que consulte o mesmo código de barras; num cadastro com preço e estoque próprios de cada loja, é um vazamento com cara de funcionalidade.
+
+A correção que todo mundo tenta primeiro é um gerador de chaves global que acrescenta o tenant do contexto, configurado uma vez. Funciona até o dia em que alguém escreve `key = "#codigo"` numa anotação, porque a mesma documentação diz que a configuração no nível da operação sempre prevalece sobre a da classe, e a da operação é a mais específica das três (global, classe, operação). Na minha leitura, a chave explícita, escrita por um bom motivo, passa então por cima do tenant em silêncio (vale confirmar com um teste na sua versão). Isso ensina onde pôr a imposição: **não no gerador de chaves, que é um padrão que se sobrescreve, e sim no próprio objeto de cache**, um decorador que embrulha o cache real e prefixa toda chave com o tenant do contexto. O desenvolvedor pode escolher a chave que quiser dentro do tenant; não consegue sair dele.
+
+### Dois controles, um na chave e outro no valor
+
+O mesmo embrulho é o lugar barato para a defesa que os postmortems escolheram: gravar o tenant também dentro do valor e conferir na leitura. Em TypeScript, com o contexto da requisição num `AsyncLocalStorage`, a ideia cabe em poucas linhas:
+
+```ts
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { Redis } from 'ioredis';
+
+export const tenantContext = new AsyncLocalStorage<{ tenantId: string }>();
+declare function reportCrossTenantRead(expected: string, found: string, key: string): void;
+
+function currentTenant(): string {
+  const ctx = tenantContext.getStore();
+  if (!ctx) throw new Error('cache access without tenant context');
+  return ctx.tenantId;
+}
+
+export function tenantCache(redis: Redis) {
+  return {
+    async get<T>(key: string): Promise<T | undefined> {
+      const tenantId = currentTenant();
+      const raw = await redis.get(`t:${tenantId}:${key}`);
+      if (raw === null) return undefined;
+      let entry: { tenantId?: string; value: T };
+      try {
+        entry = JSON.parse(raw);
+      } catch {
+        reportCrossTenantRead(tenantId, 'unparseable', key); // not written by this wrapper
+        return undefined;
+      }
+      if (entry.tenantId !== tenantId) {
+        reportCrossTenantRead(tenantId, String(entry.tenantId), key); // page someone, then treat as a miss
+        return undefined;
+      }
+      return entry.value;
+    },
+    async set<T>(key: string, value: T, ttlSeconds: number): Promise<void> {
+      const tenantId = currentTenant();
+      await redis.set(`t:${tenantId}:${key}`, JSON.stringify({ tenantId, value }), 'EX', ttlSeconds);
+    },
+  };
+}
+```
+
+Os dois controles pegam erros diferentes. O prefixo protege contra o erro de quem escreve a chave. A conferência do dono protege contra o erro de quem está embaixo: a biblioteca cliente que entrega a resposta de um comando a outro, o proxy que mistura conexões. Se o valor de outro tenant chegar ali, alguma coisa abaixo está quebrada, e esse é o alarme que o MyActiveSG+ não tinha. O custo é o identificador em cada valor e uma comparação por leitura.
+
+E o embrulho falha alto sem contexto, pelo mesmo motivo da política estrita da parte 1: um erro aparece no primeiro dia; uma chave "sem tenant" que cai num espaço global pode passar meses servindo o dado errado.
+
+### O que é global, e como invalidar um tenant inteiro
+
+Nem todo dado em cache é de alguém. A tabela de códigos fiscais e o catálogo de planos são globais, como o primeiro artigo definiu, e merecem um cache global explícito, com outro nome no código (`globalCache`), revisado como exceção. O erro que se quer evitar é o contrário: um cache "global" que guarda, por conveniência, alguma coisa de tenant.
+
+Falta a operação que todo SaaS precisa e quase ninguém desenha: esquecer tudo de um tenant no cache, quando os dados são restaurados (o cadastro da rede de farmácias voltando para sexta às 18h, na parte 2) ou quando o contrato termina. Varrer o Redis com `SCAN` funciona e é lento num cache grande. Uma alternativa barata, desenho próprio e não recomendação de fornecedor, é uma geração por tenant: o prefixo vira `t:<tenant>:g<n>:`, o `n` mora numa chave pequena, e invalidar o tenant é incrementar o `n`; as entradas antigas expiram pelo prazo. Custa uma leitura a mais por requisição e troca "apagar agora" por "tornar inalcançável agora".
+
+Dois cuidados de Redis já têm artigo próprio e valem aqui. Uma lista de controle de acesso por padrão de chave (`~t:farmacia:*`) restringe as chaves, não os comandos sem chave: o `FLUSHALL`, que apaga tudo, continua liberado se a lista não negar o comando (o [artigo sobre postmortems do Redis](/blog/redis-postmortems-que-ensinam/) trata do risco do `FLUSHALL` e de como negar o comando); e usar o tenant como *hash tag* no Redis Cluster põe todo o cliente num slot só, o problema que o [artigo sobre o Redis Cluster](/blog/redis-cluster-na-pratica/) mostra com a regra do tamanho da maior tag: a carga do maior cliente precisa caber num nó só.
+
+## Cache HTTP e CDN: a resposta autenticada que vira pública
+
+O segundo cache é o que fica entre o navegador e a aplicação, e ele erra de um jeito diferente: a chave não é escrita por ninguém do time, é a configuração de um produto.
+
+A especificação de cache do HTTP, a [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111.html) (o documento do IETF, o órgão que padroniza os protocolos da internet), dá duas proteções. A primeira: um cache compartilhado (a CDN, um proxy) não pode reutilizar a resposta a uma requisição com o cabeçalho `Authorization`. A exceção é a resposta que autoriza explicitamente, com `public`, `s-maxage` ou `must-revalidate`. A segunda: a diretiva `private` diz que um cache compartilhado não pode guardar a resposta. As duas regras têm um buraco grande para quem usa sessão por cookie, porque a primeira só fala de `Authorization`. Uma aplicação web que autentica por cookie e devolve `Cache-Control: max-age=60` no painel do lojista está dizendo à CDN que pode guardar aquele painel por um minuto, e para a especificação isso é legítimo.
+
+A CloudFront, a CDN da AWS, acrescenta duas pegadinhas. A primeira está na [referência da política de cache](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_CachePolicyConfig.html): se o TTL mínimo (o prazo mínimo de permanência no cache) for maior que zero, a CloudFront guarda o conteúdo por pelo menos esse prazo **mesmo que a origem mande `no-cache`, `no-store` ou `private`**. E a política gerenciada feita para tirar o máximo do cache, a `CachingOptimized`, escolha natural de quem monta a distribuição com pressa, [tem TTL mínimo de 1 segundo](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/using-managed-cache-policies.html). Aplicada por engano a um caminho de API, ela guarda a resposta autenticada por pelo menos um segundo, mesmo com a origem fazendo tudo certo. A segunda está na [explicação da chave de cache](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/understanding-the-cache-key.html): a documentação lista como chave padrão só o domínio da distribuição e o caminho do objeto; cabeçalhos, cookies e parâmetros ficam de fora. Sem o cookie na chave, a resposta guardada vai para qualquer pessoa que peça o mesmo caminho, e, se a origem não mandar `Cache-Control`, o prazo padrão da `CachingOptimized` é de 24 horas. Na minha leitura, isso também quer dizer que, num SaaS com um subdomínio por lojista apontando para a mesma distribuição, `farmacia.notas.exemplo/api/painel` e `padaria.notas.exemplo/api/painel` são o mesmo objeto, a menos que o `Host` entre na política; o teste dos dois subdomínios, mais abaixo, confirma ou desmente isso na sua configuração. Para o painel, é o caso do Steam.
+
+A regra que eu adotaria tem três partes. **Na origem**, toda resposta autenticada sai com `Cache-Control: private, no-store`, aplicado pelo mesmo middleware que abre o contexto do tenant, e não por cada rota. **Na CDN**, os caminhos autenticados usam uma política sem cache (a gerenciada `CachingDisabled` da CloudFront tem os três prazos em zero). **Para o que é cacheável e varia por tenant** (logotipo, tema), o `Host` entra na chave de propósito, com um teste que pede o mesmo caminho por dois subdomínios e confere que as respostas diferem. A CDN é, por definição, um cache compartilhado entre todos os clientes; o que impede o vazamento é a chave e o "não guarde".
+
+## Fila e eventos: o tenant no envelope
+
+O consumidor de uma fila não tem requisição HTTP, nem token, nem middleware. O primeiro artigo deu a regra: o tenant vem na mensagem e o consumidor abre o contexto antes de tocar em qualquer dado. Três decisões separam o desenho que funciona do que funciona até o primeiro incidente.
+
+### No envelope, não só no corpo
+
+O tenant vai nos metadados da mensagem, não apenas dentro do JSON. O Kafka tem [cabeçalhos por registro](https://cwiki.apache.org/confluence/display/KAFKA/KIP-82+-+Add+Record+Headers) desde a versão 0.11; o SQS aceita [até 10 atributos de mensagem](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-message-metadata.html), que viajam ao lado do corpo. No envelope, a infraestrutura de consumo abre o contexto antes de desserializar o corpo, a observabilidade lê o tenant sem conhecer o esquema de cada evento, e o reprocessamento filtra mensagens por cliente sem abrir cada uma.
+
+Quem escreve o tenant no envelope é o produtor, **a partir do contexto, nunca do corpo**. O publicador embrulhado pega o tenant do mesmo `AsyncLocalStorage` e recusa publicar sem ele. Tirado do corpo, o tenant seria tão confiável quanto o código que montou o corpo, justamente o que se quer deixar de precisar revisar.
+
+Um atalho tentador é ler o tenant do *baggage* do OpenTelemetry (os pares chave-valor que a instrumentação propaga entre serviços, para aparecer no trace). A [documentação do OpenTelemetry](https://opentelemetry.io/docs/concepts/signals/baggage/) é direta: o baggage não tem verificação de integridade, qualquer serviço ou proxy no caminho pode lê-lo, e ele não deve ser usado para decisões de autorização ou segurança. Serve para observar; o tenant que manda no dado vem do envelope que o seu produtor escreveu.
+
+E o tenant no envelope não é a chave de partição. O [artigo sobre ordenação, partições e chave](/blog/ordenacao-particoes-e-chave/) mostra por que o cliente como chave do Kafka costuma ser grosso demais: a rede de farmácias inteira ficaria numa partição só. A chave de partição é a entidade cuja ordem importa (a nota); o tenant é contexto.
+
+### O consumidor restabelece o contexto, com as mesmas regras do banco
+
+O consumidor embrulhado faz, para cada mensagem, o que o middleware faz para cada requisição: lê o tenant do envelope, confere que ele existe no catálogo de tenants e está ativo (um tenant suspenso não deveria ter notas transmitidas), abre o contexto, e só então chama o código de negócio, que encontra a camada de acesso a dados e o `SET LOCAL` da parte 1 exatamente como numa requisição HTTP. Se o corpo também traz o tenant (a nota tem o seu `tenant_id`), o consumidor confere que ele bate com o do envelope, a mesma conferência do dono que o cache faz. Mensagem sem tenant, ou com tenant que não existe, não é processada com um tenant padrão "só para não travar a fila": vai para quarentena, com alarme.
+
+O job que percorre todos os tenants (o fechamento mensal, a reindexação) segue a regra do primeiro artigo: um contexto por vez, nunca uma consulta global com o tenant resolvido depois.
+
+### A DLQ junta o dado de todos os clientes
+
+A fila de mensagens mortas (a DLQ, *dead-letter queue*) recebe o que esgotou as tentativas. O [artigo sobre falhas, retry e DLQ](/blog/falhas-retry-dlq-e-backpressure/) a tratou como quarentena com dono. Num SaaS, ela tem uma propriedade a mais: é um dos poucos lugares do sistema onde dados de clientes diferentes ficam lado a lado para serem lidos por uma pessoa (o console de suporte e os logs são outros). Quem abre a DLQ para entender por que 300 notas falharam vê XML de dezenas de lojistas na mesma tela. Daí três consequências. A **leitura da DLQ é acesso de suporte**, e merece o tratamento que o primeiro artigo deu a ele: ferramenta que mostra a mensagem com o tenant em destaque, motivo registrado, trilha de auditoria; não um console da nuvem aberto para o time inteiro. O **reprocessamento passa pelo consumidor embrulhado**, que restabelece o contexto pelo envelope. E a **saída de um tenant precisa alcançar a DLQ**: a nota de um contrato encerrado não pode ser reprocessada depois e recriar dado no banco. A retenção do SQS vai a 14 dias no máximo; num tópico do Kafka com retenção longa, o limite não existe, e a exclusão de verdade é o tema da [parte 2 de LGPD na arquitetura real](/blog/lgpd-na-arquitetura-real-parte-2/).
+
+## Busca: índice por tenant ou filtro que ninguém esquece
+
+O índice de busca é uma cópia derivada dos dados, com os problemas que o [artigo sobre séries temporais, busca e grafo](/blog/series-temporais-busca-e-grafo/) descreveu. Num SaaS, ele traz uma pergunta a mais: onde fica a fronteira do tenant numa estrutura feita para procurar em tudo.
+
+A AWS SaaS Factory descreveu em 2022 os [três modelos para o OpenSearch](https://aws.amazon.com/blogs/apn/storing-multi-tenant-saas-data-with-amazon-opensearch-service/), num texto de Madhukar Thumma e Ujwal Bukka: um domínio (um cluster) por tenant, um índice por tenant dentro de um domínio compartilhado, e um índice compartilhado com o identificador do tenant em cada documento. O texto também aponta o modelo misto, a ponte do [artigo sobre silo, pool e ponte](/blog/silo-pool-ou-ponte/) aplicada à busca.
+
+### O índice por tenant esbarra na contagem de shards
+
+O índice por tenant parece o equivalente do schema por tenant, e esbarra num limite do mesmo tipo: cada índice tem pelo menos um *shard* (pedaço do índice, cada um uma unidade de trabalho num nó) e uma réplica, e o motor limita os shards. Nas [cotas do OpenSearch Service](https://docs.aws.amazon.com/opensearch-service/latest/developerguide/limits.html), o Elasticsearch 7 e o OpenSearch até a 2.15 têm 1.000 shards por nó por padrão, ajustável pelo `cluster.max_shards_per_node`; da 2.17 em diante, o limite passa a ser de 1.000 a cada 16 GB de heap, até 4.000 por nó, e não pode ser mudado (o heap é a memória do processo Java, a JVM, que roda o motor). O texto da SaaS Factory conclui que o índice por tenant pode não servir para centenas ou milhares de clientes.
+
+Para o SaaS de notas, a conta é direta. Dois mil lojistas e a rede de farmácias, um shard primário e uma réplica cada, dão 4.002 shards. Num nó de 32 GB de memória, com metade para o heap, o teto da versão atual é de 1.000 shards. São cinco nós só para caber a contagem, antes de qualquer pergunta sobre desempenho, e um nó a mais a cada 500 clientes novos. Com o domínio em três zonas de disponibilidade (os datacenters isolados de uma região), como a AWS [recomenda](https://docs.aws.amazon.com/opensearch-service/latest/developerguide/bp.html), a [página de Multi-AZ](https://docs.aws.amazon.com/opensearch-service/latest/developerguide/managedomains-multiaz.html) pede nós de dados em múltiplos de três quando o índice tem duas ou mais réplicas e no Multi-AZ with Standby, a configuração que ela prefere para produção (uma das três zonas fica de reserva, pronta para assumir). E cinco ou seis nós é o piso, não a recomendação. As boas práticas sugerem no máximo 25 shards por GiB de heap, ou 400 num nó de 16 GiB de heap: 4.002 ÷ 400 dá onze nós (doze, em múltiplos de três). Com o Standby, que exige duas réplicas por índice, seriam 6.003 shards, e o limite de 1.000 por nó sozinho já pede sete nós, nove em múltiplos de três. A mesma página indica shards de 10 a 30 GiB para busca; os lojistas pequenos têm, cada um, alguns megabytes de notas.
+
+### O índice compartilhado: filtro, roteamento e as duas pegadinhas
+
+No índice compartilhado, a regra é a do banco: o `tenant_id` é um campo de cada documento, do tipo `keyword`, e toda consulta leva um filtro por ele. O filtro entra na parte `filter` da consulta booleana, que não mexe na relevância, pelo cliente embrulhado. O código de negócio descreve a busca ("notas com 'dipirona' em novembro"); quem acrescenta "do tenant do contexto" é a biblioteca.
+
+O roteamento é o complemento que faz o modelo escalar. Por padrão, o motor escolhe o shard pelo hash do id do documento; com roteamento personalizado, [escolhe pelo valor que você passa](https://www.elastic.co/docs/reference/elasticsearch/mapping-reference/mapping-routing-field), e a busca com esse valor vai só ao shard correspondente, em vez de perguntar a todos. Com o tenant como roteamento, a busca de um lojista pequeno toca um shard, quase como um índice por tenant sem a contagem de shards. A mesma página traz dois cuidados: dá para tornar o roteamento obrigatório no mapeamento (esquecer o valor pode indexar o documento em mais de um shard), e a unicidade do `_id` deixa de ser garantida entre shards. O id é o UUID da nota, nunca o número, que se repete entre emitentes.
+
+A primeira pegadinha é a do tenant grande. Roteamento por tenant põe a rede de farmácias inteira num shard só, o mesmo problema da *hash tag* grossa no Redis. A página oferece o `index.routing_partition_size`, que espalha um valor de roteamento por um grupo de shards, e a SaaS Factory sugere o caminho que eu prefiro: o tenant grande ganha índice próprio, e o catálogo de tenants ganha a coluna "onde mora o índice", ao lado das que a parte 2 já tinha colocado lá.
+
+A segunda pegadinha é mais perigosa porque parece uma solução. Os *aliases* filtrados (um nome alternativo para o índice, com um filtro embutido) são a forma clássica de "fingir" um índice por tenant. A [documentação de aliases](https://www.elastic.co/docs/manage-data/data-store/aliases) da Elastic avisa que os filtros só se aplicam a consultas, **não à leitura de um documento pelo id**: um `GET` pelo alias de um tenant devolve o documento de outro. Alias filtrado é conveniência de roteamento, não fronteira.
+
+### A segunda tranca do motor de busca
+
+O equivalente do RLS existe: a segurança em nível de documento do plugin de segurança do OpenSearch, que restringe um papel a um subconjunto de documentos por uma consulta. A SaaS Factory a recomenda para o índice compartilhado. Ela pede o que o RLS pedia: que a aplicação acesse o motor com uma identidade por tenant, ou com o tenant como atributo da credencial que a regra possa ler, e não com um usuário administrador único; e um teste que confira, com a credencial de produção, que a busca como farmácia não devolve nada da padaria, inclusive por id.
+
+A busca vetorial e a busca que alimenta um modelo de linguagem (o RAG, geração aumentada por recuperação) têm problemas próprios de filtro, e o tenant é o caso típico de filtro muito seletivo: o [artigo sobre Postgres para quase tudo](/blog/postgres-para-quase-tudo/) mostra, na seção sobre a armadilha do filtro, por que o índice vetorial pode devolver quase nada quando o filtro corta quase tudo. A permissão por documento no RAG fica para a série sobre system design na era da IA.
+
+## Arquivos: prefixo, credencial com escopo e a URL que vira chave
+
+O XML de cada nota é o dado mais sensível do SaaS de notas (tem o CPF ou CNPJ do comprador, os produtos e os valores) e, ao mesmo tempo, o que mais circula: vai para o contador, para o comprador por e-mail, para a integração com o ERP do lojista (o sistema de gestão da empresa).
+
+### O tenant primeiro no caminho
+
+O layout que funciona põe o tenant no começo da chave do objeto: `tenants/<tenant_id>/notas/2026/12/<id>.xml`. Começar pelo tenant é o que permite escrever por prefixo a política de acesso, a regra de ciclo de vida, a exclusão de um cliente inteiro e a apuração de custo por cliente.
+
+O prefixo, sozinho, tem o mesmo defeito da chave de cache: alguém monta o caminho. Um bug que use o tenant errado na montagem (o da nota em vez do da requisição, numa tela de contador que atende 30 lojas) grava ou lê no prefixo de outro cliente, e a credencial da aplicação, que tem acesso ao bucket inteiro, deixa.
+
+### A credencial que carrega o tenant
+
+A saída é tirar da aplicação o poder de ler o bucket inteiro. O whitepaper da AWS sobre [estratégias de isolamento](https://docs.aws.amazon.com/pdfs/whitepapers/latest/saas-tenant-isolation-strategies/saas-tenant-isolation-strategies.pdf) (de 2020, marcado pela própria AWS como histórico, e que continua valendo pelo princípio) descreve o padrão. No IAM, o serviço de permissões da AWS, um papel (*role*) é uma identidade cujas permissões alguém pode assumir por um tempo. Em vez de um papel por tenant, que com muitos tenants estoura os limites do serviço, a aplicação obtém, a cada contexto, uma credencial temporária com o escopo daquele tenant. Quem emite essas credenciais é o STS (*Security Token Service*), e a forma atual e mais simples do padrão são as [tags de sessão do STS](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_session-tags.html): ao assumir um papel, quem chama passa pares chave-valor que viram atributos da sessão, e a política do papel pode usá-los como variáveis. É o ABAC (controle de acesso por atributo) aplicado à fronteira do tenant.
+
+<StepDiagram
+  caption="A aplicação não tem acesso aos dados; ela troca o contexto do tenant por uma credencial temporária cujo escopo é o prefixo daquele tenant, e o armazenamento recusa o que estiver fora dele."
+  steps={[
+    { title: 'A requisição chega', text: 'Um usuário da loja A pede o XML de uma nota. O middleware já abriu o contexto: tenant A.' },
+    { title: 'O papel base não lê nada', text: 'A credencial com que a aplicação roda só pode assumir o papel de dados, passando uma tag. Ela não tem nenhuma permissão no bucket.' },
+    { title: 'A credencial ganha o tenant', text: 'A aplicação chama o STS com a tag tenant = A e recebe uma credencial temporária. A política do papel de dados usa essa tag no caminho permitido.' },
+    { title: 'Leitura no prefixo certo', text: 'Com a credencial da sessão A, a leitura em tenants/A/ é permitida pelo próprio S3.' },
+    { title: 'O bug que monta o caminho errado', text: 'Um defeito monta o caminho com o tenant B. A mesma credencial pede tenants/B/ e recebe AccessDenied: quem recusou foi a nuvem, não a disciplina de quem escreveu o código.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 270" role="img" aria-label="À esquerda, uma requisição da loja A chega à aplicação. A aplicação roda com um papel base que só pode assumir o papel de dados. Ela pede ao STS uma credencial com a tag tenant igual a A. À direita, um bucket com dois prefixos, tenants/A e tenants/B. Com a credencial da sessão A, a leitura em tenants/A é permitida e a leitura em tenants/B é negada pelo S3.">
+    <defs>
+      <marker id="dg-arrow-alem-banco" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="10" y="45" width="130" height="50" rx="6" />
+    <text class="dg-text" x="75" y="67" text-anchor="middle">requisição</text>
+    <text class="dg-text dg-text--soft" x="75" y="85" text-anchor="middle">loja A</text>
+    <rect class="dg-box" x="180" y="35" width="150" height="80" rx="6" />
+    <text class="dg-text" x="255" y="60" text-anchor="middle">aplicação</text>
+    <text class="dg-text dg-text--soft" x="255" y="80" text-anchor="middle">papel base:</text>
+    <text class="dg-text dg-text--soft" x="255" y="98" text-anchor="middle">só assume papel</text>
+    <rect class="dg-box dg-box--ghost" x="410" y="20" width="220" height="200" rx="6" />
+    <text class="dg-text dg-text--soft" x="520" y="42" text-anchor="middle">bucket de notas</text>
+    <rect class="dg-box" x="430" y="60" width="180" height="40" rx="4" />
+    <text class="dg-text dg-text--mono" x="520" y="85" text-anchor="middle">tenants/A/…</text>
+    <rect class="dg-box" x="430" y="150" width="180" height="40" rx="4" />
+    <text class="dg-text dg-text--mono" x="520" y="175" text-anchor="middle">tenants/B/…</text>
+    <g data-from="1">
+      <path class="dg-line" d="M140 70 L178 70" marker-end="url(#dg-arrow-alem-banco)" />
+    </g>
+    <g data-from="3">
+      <rect class="dg-box" x="180" y="165" width="150" height="50" rx="6" />
+      <text class="dg-text" x="255" y="186" text-anchor="middle">STS</text>
+      <text class="dg-text dg-text--mono" x="255" y="204" text-anchor="middle">tag tenant = A</text>
+      <path class="dg-line" d="M235 115 L235 163" marker-end="url(#dg-arrow-alem-banco)" />
+      <path class="dg-line dg-line--dashed" d="M275 165 L275 117" marker-end="url(#dg-arrow-alem-banco)" />
+    </g>
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M330 70 L428 78" marker-end="url(#dg-arrow-alem-banco)" />
+      <text class="dg-text dg-text--soft" x="520" y="120" text-anchor="middle">permitido</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line dg-line--dashed" d="M330 100 L428 165" marker-end="url(#dg-arrow-alem-banco)" />
+      <text class="dg-text dg-text--soft" x="520" y="210" text-anchor="middle">AccessDenied</text>
+    </g>
+    <g data-from="1" data-to="1">
+      <text class="dg-text" x="10" y="250">o middleware já abriu o contexto: tenant A</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text" x="10" y="250">a credencial da aplicação não lê nenhum objeto</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text" x="10" y="250">o STS devolve uma credencial temporária com o tenant</text>
+    </g>
+    <g data-from="4" data-to="4">
+      <text class="dg-text" x="10" y="250">o prefixo do tenant A é o único que a sessão alcança</text>
+    </g>
+    <g data-from="5">
+      <text class="dg-text" x="10" y="250">o caminho errado é recusado pelo S3, não pelo código</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+A política de permissões do papel de dados, para o bucket de exemplo, é curta:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "TenantObjects",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Resource": "arn:aws:s3:::notas-xml-exemplo/tenants/${aws:PrincipalTag/tenant}/*"
+    },
+    {
+      "Sid": "ListOnlyTenantPrefix",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::notas-xml-exemplo",
+      "Condition": {
+        "StringLike": { "s3:prefix": "tenants/${aws:PrincipalTag/tenant}/*" }
+      }
+    }
+  ]
+}
+```
+
+Quatro detalhes fazem dessa política um controle, e não um enfeite, e todos estão na [página de variáveis de política](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html) do IAM.
+
+**O `Version` é obrigatório.** Sem `"Version": "2012-10-17"`, a variável é tratada como texto literal e a política não concede nada de útil: seguro, mas um mistério de uma tarde.
+
+**Sem a tag, nada.** Uma variável sem valor no `Resource` não casa com recurso nenhum, e, numa condição com `StringEquals` ou `StringLike`, a comparação não casa e a declaração não vale. É o falhar fechado que se quer. Duas formas o desfazem e merecem regra de revisão: o valor padrão na variável (`${aws:PrincipalTag/tenant, 'algum-valor'}`) e os operadores invertidos (`StringNotEquals`, `StringNotLike`), que casam com o valor nulo e, num `Allow`, abririam a porta justamente para quem chegou sem tenant.
+
+**A política de confiança decide quem põe a tag.** Para passar tags, quem assume o papel precisa da permissão `sts:TagSession` na política de confiança do papel. É ali que se restringe a origem: só o papel base da aplicação pode assumir o papel de dados, só a chave `tenant` pode ser passada (condição em `aws:TagKeys`) e ela é obrigatória (condição em `aws:RequestTag/tenant`). Do lado da aplicação, o valor vira pedaço do caminho, e tag aceita caracteres como `/`; por isso o embrulho confere que o tenant do contexto tem o formato esperado (um UUID) antes de passá-lo.
+
+**O papel base não pode ler o bucket.** Se a credencial com que a aplicação roda também lê o bucket, o caminho com escopo vira opcional. A credencial base tem `sts:AssumeRole` e mais nada nos dados de tenant.
+
+O padrão tem limites que entram no dimensionamento. Pelas [cotas do IAM e do STS](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html), uma conta tem 1.000 papéis por padrão e no máximo 10.000, o que explica por que um papel por tenant não escala e a tag sim. O STS aceita, por padrão, 600 requisições por segundo por conta e por região. Assumir um papel a cada requisição HTTP chegaria perto disso no pico; a resposta é guardar a credencial temporária de cada tenant em memória enquanto ela vale (de 15 minutos a 12 horas, conforme o papel; se a credencial base já vem de um papel, como numa tarefa ECS ou numa instância EC2, o [encadeamento de papéis](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_terms-and-concepts.html) limita a sessão a 1 hora) e renovar pouco antes de expirar. Com dois mil tenants e renovação a cada 45 minutos, são uns 2.000 ÷ 2.700 segundos, menos de uma chamada por segundo por instância; com doze instâncias que atendem todos os tenants, perto de nove. E repare na ironia: esse cache de credenciais também precisa ter o tenant na chave.
+
+A credencial com escopo tem um limite que vale dizer: ela recusa o caminho montado com outro id, mas não protege contra o tenant errado no contexto, porque a tag sai do mesmo contexto. Por isso a resolução do tenant na entrada, tema do primeiro artigo, continua sendo o ponto único a proteger e a testar.
+
+O mesmo desenho existe no DynamoDB, com a condição [`dynamodb:LeadingKeys`](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/specifying-conditions.html) restringindo os itens pela chave de partição, e com uma pegadinha: um `Scan` não traz essa chave e passaria pela condição, então o papel de tenant não deve recebê-lo.
+
+### URL pré-assinada: a credencial que se entrega a um estranho
+
+O XML precisa sair do SaaS: o lojista baixa, o contador baixa, o comprador recebe um link. A forma comum é a URL pré-assinada, que embute uma assinatura com as credenciais de quem a gerou e dá acesso temporário a um objeto sem que quem a usa tenha credencial. A [documentação do S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html) diz o que importa: a URL tem as permissões de quem a assinou, é na prática um token ao portador (vale para quem a possuir), pode ser usada várias vezes até expirar e, gerada com credencial temporária, expira junto com ela.
+
+Daí saem três regras. **Assine com a credencial do tenant**: o bug de montagem do caminho produz uma URL que dá `AccessDenied`, e não o XML de outra empresa. **Não mande URL pré-assinada por e-mail**, que é encaminhado e fica em caixas de entrada por anos; o link do e-mail leva a uma rota da aplicação, que autentica e só então gera uma URL de poucos minutos. **Ponha um teto do lado do bucket**, com a condição `s3:signatureAge` (a documentação traz o exemplo que nega assinaturas com mais de 10 minutos), para que um prazo longo configurado por engano não vire um link de uma semana.
+
+Para auditoria, a mesma página sugere uma sessão do STS por emissão, porque o log do S3 mostra quem assinou, não quem usou; isso volta a gastar a cota de 600 por segundo. Na minha leitura, registrar a emissão na aplicação (usuário, tenant, objeto, prazo) basta para o SaaS de notas.
+
+### Bucket, access point ou prefixo
+
+Para a rede de farmácias, que paga o plano corporativo e pediu chave própria na parte 2, cabe ir além do prefixo. Um bucket por tenant dá à rede uma chave de criptografia, uma política e um ciclo de vida próprios, sem exceção no bucket compartilhado; a conta começa com uma [cota de 10.000 buckets](https://docs.aws.amazon.com/AmazonS3/latest/userguide/BucketRestrictions.html), e os [primeiros 2.000 não são cobrados](https://aws.amazon.com/about-aws/whats-new/2024/11/amazon-s3-up-1-million-buckets-per-aws-account). Um *access point* por tenant (um ponto de acesso com nome e política próprios, ligado a um bucket) serve quando o cliente integra o próprio sistema e se quer dar a ele uma entrada com política só dele, sem mexer na política do bucket que serve a todos; o limite é de [10.000 por conta e por região](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-points-restrictions-limitations.html).
+
+Para os dois mil lojistas, prefixo e credencial com escopo resolvem, e é o que eu faria. Bucket próprio para quem compra chave ou contrato próprio; access point para quem integra direto.
+
+## Isolamento que não depende de alguém lembrar
+
+O whitepaper da AWS resume numa frase, que o primeiro artigo citou, o desenho que junta as seções: a imposição do isolamento não deve ficar a cargo dos desenvolvedores de cada serviço. Nas entrevistas de system design que conduzo, um padrão que vejo é o candidato não olhar o ecossistema em volta do problema (o que o componente influencia e o que o influencia). Multi-tenant é um terreno fácil para esse erro: é natural desenhar o `tenant_id` na tabela e parar ali, como se cache, fila, índice e bucket não guardassem o mesmo dado. O desenho que segura tem quatro camadas, e nenhuma delas é "o time vai lembrar".
+
+**Um contexto, aberto em dois lugares.** O tenant mora num contexto de execução (o `AsyncLocalStorage` do Node, um `ThreadLocal` ou o contexto de requisição do framework na JVM, o `context.Context` do Go), aberto em exatamente dois pontos: o middleware HTTP e o consumidor embrulhado. Nenhum outro código abre contexto.
+
+**Clientes embrulhados, e só eles.** O módulo de plataforma exporta `tenantCache`, `tenantSearch`, `tenantStorage` e `tenantPublisher`, cada um lendo o tenant do contexto e falhando alto sem ele. Os clientes crus não são exportados; a exceção global (`globalCache`) existe com outro nome e passa por revisão.
+
+**Uma regra que a máquina confere.** Uma regra de análise estática (lint) ou um teste de arquitetura que falha se algum arquivo fora do módulo de plataforma importar o cliente cru, se alguma anotação de cache usar `key` explícita fora do decorador, ou se uma política do IAM tiver valor padrão em variável de tenant. É a ideia do [artigo sobre contexto como produto](/blog/contexto-como-produto/): o que é regra vira verificação, porque a revisão humana cansa e o agente de IA que escreve código não lembra de nada que não esteja no repositório.
+
+**Um teste de travessia que percorre o catálogo dos recursos.** Como o teste da parte 1 lia o catálogo do Postgres, este lê a configuração: a lista de caches, filas, índices e prefixos que a aplicação declara. Ele exige que cada um esteja marcado como de tenant ou global e, para os de tenant, roda os cenários da suíte como tenant A, num ambiente com dados do tenant B, e confere: toda chave escrita no Redis começa com `t:A:`, todo objeto escrito está sob `tenants/A/`, toda consulta enviada ao motor de busca carrega o filtro de A (o cliente embrulhado registra o que mandou), e toda mensagem publicada tem `tenant = A` no envelope. Visto falhar uma vez de propósito, ele garante que o centésimo cache nasce com tenant.
+
+E, por cima das quatro, a **verificação do dono na leitura**, a do código acima, que não protege contra o erro de quem escreve e sim contra o de quem está embaixo. É a defesa que dois dos seis times do começo adotaram ou planejaram.
+
+## Quando usar e quando evitar
+
+**Use a chave com tenant e o cache embrulhado sempre**, desde o primeiro cache. Não há tamanho de SaaS em que isso seja cedo demais, e o custo é um prefixo.
+
+**Use a credencial com escopo (STS com tag de sessão) quando** o armazenamento guarda dado sensível de cliente e mais de um caminho de código monta o caminho. Para o SaaS de notas, com XML fiscal, eu ligaria. **Adie** quando os arquivos são anexos não sensíveis lidos por um único serviço, desde que o prefixo e o teste de travessia existam.
+
+**Use o índice compartilhado com roteamento e filtro imposto** para a maioria dos tenants. **Use índice próprio** para o tenant grande ou que compra isolamento, registrado no catálogo. **Evite índice por tenant para todos** quando o número de tenants cresce com as vendas: a contagem de shards cresce junto.
+
+**Use a segurança por documento do motor de busca** como segunda tranca quando mais de um serviço consulta o índice. Ela não substitui o filtro imposto pela biblioteca.
+
+**Evite**, em qualquer tamanho: CDN com TTL mínimo acima de zero em caminhos autenticados; alias filtrado como fronteira; tenant lido do baggage ou do corpo da mensagem; URL pré-assinada em e-mail; papel base da aplicação com acesso direto ao bucket de dados de tenant.
+
+## Como falha em produção
+
+**1. A chave sem tenant, ou o documento lido pelo id.** Um lojista vê preço, estoque ou nota que não é dele, quase sempre relatado pelo próprio cliente. Defesa: o cliente embrulhado, também na leitura por id.
+
+**2. A CDN que guarda o que a origem mandou não guardar.** O painel de uma loja aparece para outra por alguns segundos, de forma intermitente. Defesa: política sem cache nos caminhos autenticados.
+
+**3. O estado compartilhado abaixo do seu código.** Raro, sob carga, e descartado como improvável na primeira hora. Defesa: conferência do dono na leitura, com alarme que acorda alguém.
+
+**4. O consumidor que adivinha, e a DLQ que esquece.** Efeito aplicado no cliente errado, ou dado de um tenant que já saiu recriado por reprocessamento. Defesa: envelope escrito a partir do contexto, quarentena e saída do tenant incluindo a DLQ.
+
+**5. O shard do tamanho do maior cliente.** A busca da rede de farmácias fica lenta e o nó dela, pesado. Defesa: índice próprio para o tenant grande.
+
+**6. A credencial que abre tudo.** O papel base ganhou `s3:*` "para um job rodar". Sintoma: nenhum, até o dia do bug de caminho. Defesa: checagem automática das políticas.
+
+## Do tamanho do seu problema
+
+Preços de lista da AWS em us-east-1, das tabelas de preços publicadas em 10 de dezembro de 2026 (OpenSearch Service) e em 14 de dezembro de 2026 (S3), consultadas em 19 de dezembro de 2026, com 730 horas por mês. Tudo hipotético para o SaaS de notas. O piso é sem nós mestres dedicados (os que só coordenam o cluster); a configuração de produção acrescenta os três mestres `r7g.large.search` que a AWS recomenda, uns US$ 390 por mês em cada lado.
+
+| Desenho | Conta | Por mês |
+|---|---|---|
+| Busca, índice compartilhado com roteamento | 3 × `r7g.large.search` a US$ 0,178/h + 3 × 100 GB de disco SSD gp3 a US$ 0,122/GB | ≈ US$ 426 no piso, a mesma conta do [artigo sobre Postgres para quase tudo](/blog/postgres-para-quase-tudo/); ≈ US$ 816 com mestres |
+| Busca, índice por tenant, piso pela cota (4.002 shards) | 5 ou 6 × `r7g.xlarge.search` a US$ 0,356/h + 100 GB gp3 cada | ≈ US$ 1.360 a 1.630; ≈ US$ 1.750 a 2.020 com mestres |
+| Busca, índice por tenant com Standby (6.003 shards) | 9 × `r7g.xlarge.search` + 9 × 100 GB gp3 + 3 mestres | ≈ US$ 2.840 |
+| Credencial com escopo (STS) | O STS e o IAM [não têm cobrança adicional](https://docs.aws.amazon.com/IAM/latest/UserGuide/introduction.html) | US$ 0; o limite é a cota de 600 chamadas por segundo |
+| Bucket próprio para o tenant corporativo | Os primeiros 2.000 buckets da conta não são cobrados | US$ 0 de bucket; armazenamento igual (US$ 0,023 por GB-mês no S3 Standard, primeiros 50 TB) |
+| Chave de cache com tenant e conferência do dono | Alguns bytes por entrada | Irrelevante na fatura |
+
+**Quase todo o isolamento fora do banco é de graça na fatura.** Prefixo, envelope, filtro, credencial com escopo e verificação do dono não aparecem na conta da nuvem. O custo é de engenharia, pago uma vez, no módulo de plataforma: numa estimativa minha, sem medição, de uma a duas semanas de uma pessoa num sistema do tamanho do SaaS de notas, a maior parte em embrulhar clientes que já existem e em achar os lugares que os usam crus.
+
+**A exceção é o silo na busca, que custa de três a quase quatro vezes mais no piso, de 2,1 a 2,5 vezes com os mestres dos dois lados e umas 3,5 vezes com o Standby, e não compra nada que os clientes pequenos tenham pedido**. E piora a cada cliente novo. Para a rede de farmácias, um índice próprio dentro do mesmo domínio custa quase nada a mais.
+
+**O que acrescentar com a escala:** credencial com escopo para objetos, segurança por documento no motor de busca, índice e bucket próprios para os tenants que compram isso, todos registrados no catálogo, e a verificação do dono com alarme de página. **Os sinais para subir:** o primeiro cliente que pergunta o que impede outro cliente de ler os arquivos dele; o segundo serviço que passa a ler o mesmo bucket ou índice; o primeiro tenant cujo shard passa da faixa recomendada; e o primeiro alarme da verificação do dono, que nunca deveria tocar e, se tocar, diz que existe um defeito abaixo do seu código.
+
+## Como decidir (visão staff)
+
+Se eu estivesse respondendo àquele questionário com o time, começaria pela tabela do começo, preenchida com honestidade e com uma pergunta a mais por linha: **se o código errar aqui, o que recusa?** Onde a resposta for "nada", está o trabalho.
+
+**Onde olhar primeiro num sistema que já existe.** Quatro buscas, que levam uma manhã: no código, todo cliente cru e toda anotação de cache com chave explícita; na CDN, o TTL mínimo dos caminhos autenticados e se o `Host` está na chave; no IAM, quais papéis leem os dados de tenant e se o da aplicação é um deles; na fila, quantas mensagens da DLQ têm o tenant no envelope e quem consegue lê-las.
+
+**Como provar antes de apostar.** O teste de travessia, visto falhar uma vez; um bug de caminho ensaiado no S3 com a credencial com escopo (o `AccessDenied` precisa aparecer no monitoramento); o mesmo caminho pedido por dois subdomínios na CDN; e a busca como farmácia, por id, de um documento da padaria. Se os quatro passam, a resposta ao questionário deixa de ser "nossos desenvolvedores seguem boas práticas" e passa a ser "o sistema recusa, e eis o teste que prova".
+
+A rede de farmácias recebeu a tabela preenchida, com a coluna da segunda tranca e o resultado dos testes. O que ela não recebeu foi garantia sobre capacidade: nada disso impede que um cliente grande, ou um lojista com uma integração mal feita, deixe os outros lentos. Isolar o dado não isola o desempenho. Cotas, filas justas e o desenho que limita o raio de impacto de um cliente barulhento são o próximo passo da série.
+
+## Para aprofundar
+
+- Cloudflare, [Cross-request KV cache exposure in the GLM-5.3 Workers AI model](https://blog.cloudflare.com/kv-cache-exposure-remediation/) (outubro de 2026): um vazamento entre clientes recente com postmortem detalhado, e um bom argumento para validar o conteúdo da resposta, não só o código de status.
+- MyActiveSG+, [How an abnormal bug in RDS Proxy affected MyActiveSG+](https://opengovsg.substack.com/p/how-an-abnormal-bug-in-rds-proxy) (maio de 2025): um pooler gerenciado entregando a resposta de um usuário a outro, e a lição sobre a hipótese improvável.
+- AWS, [Pass session tags in AWS STS](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_session-tags.html) e [IAM policy elements: Variables and tags](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html): a base da credencial com escopo por tenant, com os casos de variável sem valor.
+- AWS, [Download and upload objects with presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html): validade, limitação por idade da assinatura e auditoria de URLs pré-assinadas.
+- Madhukar Thumma e Ujwal Bukka, AWS SaaS Factory, [Storing Multi-Tenant SaaS Data with Amazon OpenSearch Service](https://aws.amazon.com/blogs/apn/storing-multi-tenant-saas-data-with-amazon-opensearch-service/) (setembro de 2022), com as [cotas atuais do OpenSearch Service](https://docs.aws.amazon.com/opensearch-service/latest/developerguide/limits.html) e o guia de [dimensionamento de shards](https://www.elastic.co/docs/deploy-manage/production-guidance/optimize-performance/size-shards) da Elastic.
+- Elastic, [_routing field](https://www.elastic.co/docs/reference/elasticsearch/mapping-reference/mapping-routing-field) e [Aliases](https://www.elastic.co/docs/manage-data/data-store/aliases): roteamento obrigatório, partição de roteamento e o filtro que não vale para a leitura por id.
+- IETF, [RFC 9111, HTTP Caching](https://www.rfc-editor.org/rfc/rfc9111.html), e AWS, [Understand the cache key](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/understanding-the-cache-key.html): o que um cache compartilhado pode guardar, e o que a chave padrão de uma CDN deixa de fora.
+- OpenTelemetry, [Baggage](https://opentelemetry.io/docs/concepts/signals/baggage/): por que o contexto propagado para observar não serve para decidir acesso.

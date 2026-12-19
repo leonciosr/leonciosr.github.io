@@ -22,7 +22,8 @@ items:
     slug: isolar-dados-parte-2-schema-banco-cluster
   - title: 'Além do banco: cache, fila, busca e arquivos'
     level: S+
-    summary: 'Os vazamentos reais aconteceram no cache e no pool de conexões; chave com tenant, credencial com escopo e isolamento que não depende do desenvolvedor lembrar.'
+    summary: 'Os vazamentos públicos analisados vieram de estado compartilhado, como cache e pool de conexões; chave com tenant, credencial com escopo e isolamento que não depende do desenvolvedor lembrar.'
+    slug: alem-do-banco-cache-fila-busca-e-arquivos
   - title: 'O vizinho barulhento: cotas, filas justas e shuffle sharding'
     level: Staff
     summary: 'Um cliente derrubando os outros, limite que acompanha o custo da consulta, fila por cliente e o raio de impacto de cada desenho.'
