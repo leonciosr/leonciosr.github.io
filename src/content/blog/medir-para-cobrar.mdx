@@ -1,0 +1,382 @@
+---
+title: 'Medir para cobrar: uso, cotas do plano e a fatura que não pode errar'
+description: 'O limite que protege a infraestrutura pode errar um pouco, e o número que vira fatura não pode. Evento de uso com a identidade do fato que o cliente reconhece, livro com chave única, período no fuso do cliente, cota que bloqueia sem estourar, preço previsível e a conciliação que pega o erro antes da fatura sair.'
+date: 2026-12-19
+tags: ['Arquitetura', 'Sistemas Distribuídos', 'Multi-tenancy']
+series: multi-tenancy-em-saas
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+O SaaS de notas fiscais que acompanha esta série terminou o [artigo sobre o vizinho barulhento](/blog/vizinho-barulhento/) com uma distinção prometida: o limite que protege os vizinhos pode ser aproximado; a cota que o cliente comprou vira fatura, e a fatura não pode errar.
+
+Imagine que o time decidiu, no meio do ano, trocar a mensalidade fixa por um plano com franquia. O plano Básico custa R$ 79 por mês, inclui 500 notas, e cada nota além disso custa R$ 0,15. O plano corporativo da rede de farmácias tem mensalidade de R$ 6.000, 50 mil notas incluídas e R$ 0,08 por nota excedente. Todos os números deste exemplo são hipotéticos. Para contar as notas, alguém aproveitou o que já existia: o contador de requisições por tenant que o limitador de taxa mantinha no Redis ganhou uma irmã, `uso:<tenant>:<mês>`, incrementada a cada chamada à rota de emitir nota. No dia 1º de janeiro, as faturas de dezembro saíram. No dia 2, o suporte tinha três tipos de reclamação.
+
+A dona de uma padaria no plano Básico recebeu cobrança por 612 notas, 112 acima da franquia, R$ 16,80 de excedente. O relatório do próprio sistema, na tela dela, mostrava 498 notas autorizadas. As 114 de diferença existiam, só que não eram notas: 71 eram novas tentativas do aplicativo do caixa, que estourava o tempo de espera quando a Secretaria da Fazenda demorava e chamava a rota de novo; 43 eram notas rejeitadas por erro de cadastro, corrigidas e reenviadas. O contador contou tentativas. A cliente comprou notas.
+
+Um bar que fecha tarde viu as notas da noite de 31 de dezembro, das 21h à meia-noite, na fatura de janeiro, e não na de dezembro. O mês do contador estava em UTC, o horário de Greenwich, e 21h em Brasília (UTC−3) já é meia-noite de 1º de janeiro em UTC. A loja não perdeu dinheiro, mas o contador dela, que fecha o mês pelo horário local, não conseguiu bater o número.
+
+E a rede de farmácias recebeu uma fatura de R$ 15.200, contra os R$ 6.000 de sempre. Desta vez, conferida nota a nota, a conta estava certa: além das 45 mil notas de venda, a rede emitiu as 120 mil notas de transferência entre lojas do artigo anterior, 115 mil acima da franquia, R$ 9.200 de excedente. O contrato dizia "notas emitidas", e nota de transferência é nota emitida. Ninguém na rede tinha pensado nisso, e ninguém no SaaS tinha avisado.
+
+Três reclamações, três defeitos diferentes. A primeira é de medição: o número veio do lugar errado. A segunda é de período: o número certo caiu no mês errado. A terceira é de produto: o número certo, no mês certo, surpreendeu quem pagou. A tese do artigo cabe numa frase. **O número que protege a infraestrutura e o número que vira fatura não podem nascer do mesmo lugar. O limite mora no caminho da requisição e pode errar um pouco; a medição para cobrar é um livro de registros do fato que o cliente reconhece (a nota autorizada, não a chamada), com identidade derivada desse fato, fechado por período no fuso de quem paga e conferido contra a fonte de verdade antes de cobrar. E uma fatura exata ainda é uma fatura errada se o cliente não conseguia prevê-la.**
+
+Duas observações de vocabulário. **Limite** aqui é o teto de proteção que o artigo anterior tratou (requisições, concorrência, custo por segundo); **cota** é o que o plano inclui (500 notas por mês); **medição** é o registro do uso que vira valor na fatura. E a mecânica de idempotência (a propriedade de uma operação que pode ser repetida sem efeito duplicado: chave natural ou construída, onde guardar a marca, por quanto tempo lembrar) está no [artigo sobre idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/); aqui o assunto é o que muda quando o efeito protegido é a conta do cliente.
+
+## Três números que parecem o mesmo
+
+O [artigo sobre gateway de API](/blog/api-gateway-quando-vale-a-pena/) já tinha separado duas coisas numa frase: na borda, o limite protege a infraestrutura e pode ser aproximado; na aplicação, "500 notas por mês no plano básico" é regra de produto e precisa ser exata, porque vira cobrança. A segunda frase esconde uma terceira coisa. A cota do plano tem dois papéis que costumam andar juntos e não deveriam: decidir se a próxima nota pode ser emitida (o portão) e contar quantas notas entram na fatura (a medição). O portão pode ser tolerante; a contagem, não.
+
+| | Limite de proteção | Cota do plano (o portão) | Medição para cobrar |
+|---|---|---|---|
+| Pergunta que responde | Esta requisição pode passar agora? | Este cliente ainda pode usar este mês? | Quanto este cliente usou neste período? |
+| Quem sente o erro | Os vizinhos (lentidão) ou o próprio cliente (um `429` a mais) | O cliente (bloqueado cedo ou tarde demais) | O caixa do SaaS e a confiança do cliente |
+| Erro tolerável | Alguns por cento, por segundos | Pequeno, se a política do plano prevê excedente | Zero no fechamento; correção explícita depois |
+| Onde mora | Na borda ou na aplicação, num contador rápido | Na aplicação, perto da regra de produto | Num registro durável, ao lado do fato de negócio |
+| Unidade | Requisições, concorrência, custo | A unidade do contrato | A unidade do contrato |
+| Se o armazenamento some | Recomeça do zero, sem dano | Libera ou bloqueia por um tempo | Fatura errada |
+
+A última linha é a que derrubou o desenho da abertura. Um contador de limitador que perde o estado recomeça do zero e ninguém nota: o [artigo sobre o rate limiter distribuído](/blog/rate-limiter-distribuido/) trata essa perda como decisão de configuração por rota. Um contador de cobrança que perde o estado cobra errado, e um caso conhecido disso é o da Twilio em 2013, contado em detalhe no artigo sobre idempotência: os saldos ficavam num Redis, o primário voltou de um reinício sem os dados, e a recarga automática passou a cobrar cartões repetidamente. Duas medidas do [postmortem](https://www.twilio.com/en-us/blog/company/communications/billing-incident-post-mortem-breakdown-analysis-and-root-cause-html) valem para qualquer medição. A primeira: se o saldo não existe ou não pode ser gravado, o sistema não cobra nem suspende ninguém (o texto diz que a recarga *failed dangerously*, falhou de forma perigosa). A segunda: validar a cobrança, em tempo real, contra um banco separado de contabilidade em partidas dobradas. É um caso de 2013, contado aqui como marco, e as duas lições continuam sendo o resumo do assunto: **na dúvida, não cobre; e tenha um segundo registro para conferir o primeiro.**
+
+## O que medir: o fato que o cliente reconhece
+
+Antes do evento, do armazenamento e do fornecedor de cobrança, vem a pergunta que decide se a fatura vai gerar chamado: **qual é a unidade que o cliente consegue conferir sozinho?**
+
+A [página da Microsoft sobre medir consumo](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/measure-consumption) em soluções multi-tenant, atualizada em outubro de 2026, dá três caminhos. O primeiro é uma métrica indicativa (o volume de dados guardado, por exemplo), boa para estimar custo e ruim para cobrar. O segundo é escolher uma **transação-chave** que represente o valor entregue, e o exemplo da página é o número de documentos criados numa solução de gestão de documentos. A vantagem que ela aponta é exatamente a que importa aqui: costuma haver um único ponto na aplicação que registra a transação. O terceiro é contar requisições, e a própria página registra os dois problemas que a abertura sofreu: o aplicativo pode ser *chatty* (muitas chamadas pequenas) ou *chunky* (poucas chamadas grandes), e o usuário final não enxerga a relação entre o que fez e quantas chamadas isso gerou; além disso, contar requisições supõe que todas custam igual.
+
+No SaaS de notas, a transação-chave é óbvia depois que alguém a nomeia: **a nota autorizada pela Secretaria da Fazenda**. Ela tem uma identidade que o cliente também tem (a chave de acesso da nota), aparece no relatório dele, no do contador e no da própria Fazenda. A requisição à rota de emitir não tem nenhuma dessas propriedades. A decisão vem com perguntas de contrato que precisam estar escritas antes da primeira fatura: nota rejeitada conta? (Na minha leitura, não: o cliente não recebeu nada.) Nota cancelada depois de autorizada conta? (Houve trabalho e houve autorização; a decisão é comercial, mas precisa ser a mesma no contrato, na tela e na consulta que fecha o mês.) Nota de transferência entre lojas da mesma empresa conta? É a pergunta que a rede de farmácias fez no dia 2.
+
+A mesma página traz um aviso que vale para qualquer pilha: ela lembra que o Application Insights, a ferramenta de telemetria da Azure, consegue registrar requisições com o tenant, mas não foi feito para guardar toda a telemetria e descarta parte dela por amostragem; para cobrança e medição, a recomendação é um armazenamento feito para isso, com alta exatidão. Trocando o nome do produto, a regra é: **telemetria é amostrada, agregada e descartável por desenho; medição para cobrar não pode ser nenhuma das três.** O painel de requisições por tenant que o artigo do vizinho barulhento pediu serve para operar. Não serve para cobrar.
+
+### Quando a unidade tem mais de um número
+
+Nem toda unidade é uma contagem simples, e as APIs de modelos de linguagem são o exemplo atual mais didático. A Anthropic cobra por tokens (os pedaços de texto que o modelo lê e escreve), e a resposta de cada chamada traz o uso dividido em campos. A [documentação de limites](https://platform.claude.com/docs/en/api/rate-limits) explica uma armadilha que vale para qualquer medição: com cache de prompt, o campo `input_tokens` conta só os tokens depois do último ponto de cache, e o total de entrada é a soma de três campos (`cache_read_input_tokens`, `cache_creation_input_tokens` e `input_tokens`). O exemplo da página é um documento de 200 mil tokens em cache e uma pergunta de 50 tokens: a resposta traz `input_tokens: 50`, e o total lido foi 200.050. Os tokens lidos do cache são cobrados a uma fração do preço normal da entrada.
+
+Agora imagine um SaaS que revende essa capacidade aos seus tenants (um assistente de redação de descrições de produto, digamos) e mede o consumo de cada cliente somando `input_tokens`. Ele repassa uma fração do que paga. O erro oposto, somar tudo e cobrar pelo preço cheio, cobra caro demais quem usa cache. **Quando o fornecedor mede em várias dimensões com preços diferentes, o seu medidor precisa guardar as mesmas dimensões**, ainda que o preço ao seu cliente seja um número só.
+
+### O fato que o cliente não causou
+
+O outro lado da escolha da unidade é o que acontece quando ela inclui algo que o cliente não reconhece como dele. O caso de 2024 do bucket vazio do S3, em que requisições negadas, vindas de uma ferramenta de terceiros com um nome de bucket igual, geraram cobrança ao dono, está contado do lado de quem paga no [artigo sobre subir na nuvem pela primeira vez](/blog/subir-na-nuvem-pela-primeira-vez/). Do lado de quem cobra, o que interessa é o que a AWS mudou. O [anúncio de agosto de 2024](https://aws.amazon.com/about-aws/whats-new/2024/08/amazon-s3-no-charges-several-http-error-codes) diz que o S3 concluiu a mudança para que requisições não autorizadas, que o cliente não iniciou, fiquem sem custo: o dono do bucket não paga requisição nem banda por respostas 403 (acesso negado) vindas de fora da conta ou da organização dele. A unidade de cobrança era "requisição recebida"; passou a excluir a requisição que o cliente não causou e não podia impedir. Na minha leitura, é a melhor regra curta para escolher uma unidade: **cobre pelo que o cliente fez ou recebeu, não pelo que aconteceu perto dele.** As 71 novas tentativas do caixa da padaria não eram notas que ela recebeu; eram falhas de espera de um sistema que não era dela.
+
+## O evento de uso: identidade que nasce do fato
+
+Escolhida a unidade, cada ocorrência vira um registro, o **evento de uso**: quem (o tenant), o quê (o medidor, a unidade), quanto, quando, e um identificador. Os fornecedores de cobrança por uso convergiram para o mesmo formato, e as diferenças entre eles são justamente onde mora o erro.
+
+A Stripe, na [documentação de registro de uso](https://docs.stripe.com/billing/subscriptions/usage-based/recording-usage-api), aceita um `identifier` por evento e gera um se você não mandar. A [referência da API](https://docs.stripe.com/api/billing/meter-event/create) diz que a unicidade do identificador é garantida numa janela móvel de **pelo menos 24 horas**, e explica para quê: proteger contra novas tentativas acidentais em intervalos muito curtos. A Lago, uma plataforma de cobrança de código aberto, deduplica pelo identificador da transação e escreve, na [página de ingestão de uso](https://www.getlago.com/docs/guide/events/ingesting-usage), duas frases que resumem a seção: os identificadores devem ser determinísticos, derivados do dado de origem, e não aleatórios; e, quando os eventos ficam no ClickHouse (um banco analítico orientado a colunas), o horário do evento faz parte da chave de deduplicação, então uma nova tentativa com o mesmo identificador e outro horário é um evento distinto e **é cobrada de novo**. Como a Lago preenche o horário ausente com o momento em que recebeu o evento, nesse armazenamento quem não manda o horário transforma cada nova tentativa numa cobrança. A recomendação da página é mandar o horário sempre e, na nova tentativa, reenviar o conteúdo original sem alteração, horário incluído. O OpenMeter, outro medidor aberto, usa o CloudEvents (uma especificação aberta de formato de evento) e [deduplica por `id` e `source`](https://openmeter.io/docs/metering/events/usage-events).
+
+A AWS Marketplace, que cobra em nome de quem vende software por lá, mostra a variação mais rígida. Na [`MeterUsage`](https://docs.aws.amazon.com/marketplacemetering/latest/APIReference/API_MeterUsage.html), para software que roda na conta do comprador, na maioria das implantações o uso é informado no máximo uma vez por hora por dimensão, o horário é arredondado para baixo até a hora cheia para garantir a idempotência, o valor não pode ser mudado depois de registrado, e uma segunda chamada com outra quantidade para a mesma hora recebe `DuplicateRequestException`. Na [`BatchMeterUsage`](https://docs.aws.amazon.com/marketplacemetering/latest/APIReference/API_BatchMeterUsage.html), a usada por SaaS, requisições idênticas são idempotentes (repetir não cobra de novo), e a página traz um aviso que é um retrato do risco das migrações: mandar registros com o identificador antigo de produto e com o novo identificador de licença para o mesmo cliente na mesma hora **resulta em cobrança duplicada**; quem migra precisa parar de mandar um antes de começar o outro.
+
+Juntando as quatro, as regras do evento de uso são três:
+
+1. **O identificador vem do fato, não da tentativa.** No SaaS de notas, `invoice_authorized:<tenant>:<chave de acesso>`. Duas tentativas de enviar o mesmo evento carregam o mesmo identificador; duas notas diferentes, nunca. Um UUID aleatório gerado na hora de enviar desfaz tudo, porque cada tentativa ganha uma identidade nova.
+2. **O horário vem do fato, não do envio.** É o instante da autorização, registrado no protocolo da Fazenda, e não o `now()` de quem publica. Isso protege da armadilha da Lago e decide o período corretamente quando o evento atrasa.
+3. **O período é calculado no fuso de quem paga.** O mês de cobrança do bar é o mês de Brasília, e isso é um atributo do tenant (`billing_tz`), não do servidor.
+
+Em código, as três regras cabem em poucas linhas, e o teste que importa é o que falha se alguém "simplificar" qualquer uma delas:
+
+```ts
+type AuthorizedInvoice = { tenantId: string; accessKey: string; authorizedAt: string };
+type UsageEvent = {
+  id: string; tenantId: string; meter: 'invoice_authorized';
+  quantity: number; occurredAt: string; period: string; // YYYY-MM, tenant time zone
+};
+
+export function billingPeriod(instant: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit' })
+    .formatToParts(instant);
+  const get = (t: string) => parts.find((p) => p.type === t)!.value;
+  return `${get('year')}-${get('month')}`;
+}
+
+export function usageEventFor(inv: AuthorizedInvoice, timeZone: string): UsageEvent {
+  const occurredAt = new Date(inv.authorizedAt);
+  return {
+    id: `invoice_authorized:${inv.tenantId}:${inv.accessKey}`, // same fact, same id
+    tenantId: inv.tenantId,
+    meter: 'invoice_authorized',
+    quantity: 1,
+    occurredAt: occurredAt.toISOString(), // when it happened, not when we sent it
+    period: billingPeriod(occurredAt, timeZone),
+  };
+}
+```
+
+No laboratório, com `node --test`, três testes cobrem as regras: o mesmo fato gera o mesmo evento mesmo quando produzido mais tarde; uma nota autorizada às 2h30 de 1º de janeiro em UTC cai no período `2026-12` em `America/Sao_Paulo`; notas diferentes geram identificadores diferentes. Três mutações, cada uma uma "simplificação" plausível, foram pegas por pelo menos um teste: usar `new Date()` como horário e gerar o identificador com `crypto.randomUUID()` derrubaram o primeiro (o evento deixa de ser igual a si mesmo), e calcular o mês em UTC derrubou o segundo.
+
+### Onde o evento nasce
+
+A regra 1 só funciona se o evento nasce **no mesmo commit** que muda o estado da nota para autorizada. Se a aplicação grava a nota e depois publica o evento num passo separado, o processo que morre entre os dois deixa uma nota autorizada sem uso registrado: cobrança a menos, silenciosa. Se publica antes de gravar, a nota que falha depois deixa um uso sem nota: cobrança a mais, que só o cliente percebe. É o problema da escrita dupla do [artigo sobre outbox e CDC](/blog/outbox-e-cdc/), e a solução é a mesma: o evento entra numa tabela de saída na mesma transação da nota, e um processo separado o entrega. A outbox entrega pelo menos uma vez, e é por isso que o identificador determinístico não é um detalhe: ele transforma a duplicata, que a outbox garante que vai acontecer de vez em quando, em nada.
+
+## O livro de uso
+
+Com o evento bem formado, falta onde guardá-lo. O desenho da abertura guardava um número por tenant e por mês, e um número não tem como provar nada: ele não diz quais notas somou, não distingue uma soma duplicada de uma legítima e não sobrevive a uma perda de dados. O que a cobrança precisa é de um **livro de uso**: uma tabela só de inclusões, uma linha por evento, com a chave única que torna a nova tentativa inofensiva. O total do mês passa a ser uma consulta sobre o livro, e qualquer total pode ser explicado linha a linha.
+
+No Postgres, o livro e o registro de um evento cabem num bloco curto. A função só grava no livro: devolve uma linha quando o evento é novo e nenhuma quando ele já estava lá, sem ambiguidade. Ela não mexe em contador nenhum, e o motivo aparece na seção sobre a cota:
+
+```sql
+CREATE TABLE usage_event (
+  tenant_id   text        NOT NULL,
+  event_id    text        NOT NULL,
+  meter       text        NOT NULL,
+  period      char(7)     NOT NULL,  -- YYYY-MM in the tenant's billing time zone
+  quantity    numeric     NOT NULL,
+  occurred_at timestamptz NOT NULL,
+  recorded_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, event_id)  -- the occurrence time is NOT part of the key
+);
+
+CREATE FUNCTION record_usage(t text, e text, p char(7), q numeric, ts timestamptz)
+RETURNS SETOF int AS $$
+  INSERT INTO usage_event (tenant_id, event_id, meter, period, quantity, occurred_at)
+  VALUES (t, e, 'invoice_authorized', p, q, ts)
+  ON CONFLICT (tenant_id, event_id) DO NOTHING
+  RETURNING 1;  -- one row: recorded now; no row: already in the ledger
+$$ LANGUAGE sql;
+```
+
+No laboratório, num PostgreSQL 19, o mesmo evento registrado duas vezes, a segunda com um horário cinco minutos depois, deixou uma linha no livro; a primeira chamada devolveu uma linha e a segunda, nenhuma, que é o sinal de "já registrado". Um tenant sem plano cadastrado também teve o evento gravado, com a mesma resposta de evento novo: o livro registra o fato, e a falta de plano é problema da conciliação, não um silêncio da função. Repare no comentário da chave primária: é a diferença para a armadilha da Lago. O horário é atributo do evento, não parte da identidade dele.
+
+Duas decisões acompanham o livro. A primeira: o `DO NOTHING` aceita em silêncio uma duplicata **com conteúdo diferente** (o mesmo identificador com outra quantidade), e isso é bug, não nova tentativa. A AWS trata esse caso como erro (`DuplicateRequestException` na `MeterUsage`, `IdempotencyConflictException` quando o token se repete com outros parâmetros); no livro próprio, quando a inserção não acontece, vale comparar o registro guardado com o recebido e alarmar se divergirem. A segunda: **a janela de deduplicação do seu livro precisa cobrir o período inteiro, e a do fornecedor, não.** A Stripe garante unicidade por pelo menos 24 horas; uma outbox que fica parada um fim de semana e reenvia tudo na segunda-feira está fora dessa janela. Quem deduplica pelo período inteiro é o livro, que guarda as chaves pelo tempo que a fatura existir; o fornecedor de cobrança é a segunda linha.
+
+## Fechar o período
+
+O mês acaba à meia-noite, mas os eventos não chegam todos até a meia-noite. A outbox atrasa, a Fazenda devolve uma autorização com demora, um consumidor fica parado. Todo sistema de cobrança por uso precisa responder a mesma pergunta: **até quando um evento de dezembro entra na fatura de dezembro, e o que acontece com o que chega depois?** As respostas dos fornecedores são diferentes, e a mais perigosa é a que parece generosa.
+
+A Stripe aceita eventos com horário de até 35 dias no passado e até 5 minutos no futuro (a folga é para diferença de relógio). A mesma documentação avisa, logo em seguida, que **aceitar não é cobrar**: a janela de 35 dias decide se o evento é aceito, não se ele entra numa fatura. A página sobre o [período de carência da finalização](https://docs.stripe.com/billing/subscriptions/usage-based/configure-grace-period) dá a regra: toda fatura tem, por padrão, uma hora entre ser criada e ser finalizada, e nessa hora o uso do período anterior ainda pode ser informado; a carência pode ir até 72 horas, e só as faturas de ciclo de assinatura e de troca de fase da assinatura incluem o uso que chega nela. Uso que chega depois da finalização pode ser aceito e aparecer nos resumos do medidor, **sem entrar na fatura finalizada nem na seguinte**. Um evento atrasado três dias, num desenho com carência de uma hora, é receita que o painel mostra e a fatura não cobra.
+
+A AWS Marketplace é mais dura e mais clara. Na `BatchMeterUsage`, registros não são aceitos 24 horas ou mais depois do evento, e no fim do ciclo há uma carência de seis horas: o uso de março pode ser enviado até as 6h UTC de 1º de abril, e depois disso é recusado com `TimestampOutOfBoundsException`. Para quem opera do Brasil, 6h UTC são 3h da manhã em Brasília; o lote de fechamento que roda "às 6h" no horário local já perdeu o prazo.
+
+O desenho que eu adotaria para o SaaS de notas tem três peças. **Um prazo de fechamento explícito**, por exemplo o primeiro dia útil às 10h no horário do tenant, depois da conciliação da próxima seção; até lá, o período está aberto e o livro aceita eventos dele. **Uma regra para o atrasado**: o evento de dezembro que chega depois do fechamento entra no livro com o período verdadeiro (dezembro) e vira uma linha de ajuste na fatura seguinte, com o texto "ajuste de dezembro", nunca uma soma escondida no uso de janeiro. **E correção por lançamento, não por edição**: nota cobrada indevidamente vira um evento de estorno no livro, com identificador próprio. A Stripe permite cancelar um evento já enviado, mas só [dentro de 24 horas do recebimento](https://docs.stripe.com/billing/subscriptions/usage-based/meters/configure#fix-incorrect-usage-data), e cancelar uso que já está numa fatura finalizada não atualiza essa fatura. Num medidor que soma valores, dá para corrigir com uma quantidade negativa; num medidor que conta eventos, quantidade negativa não reduz a contagem. Depois da finalização, quem corrige é o seu livro, com o estorno, e a forma do ajuste na fatura seguinte é decisão sua. O livro só de inclusões continua explicando cada centavo, inclusive os que voltaram.
+
+<StepDiagram
+  caption="Da nota autorizada à fatura conferida. Cada passo tem uma regra que evita um dos defeitos da abertura: o fato certo, a identidade estável, a chave única, o período no fuso de quem paga e a conciliação antes de cobrar."
+  steps={[
+    { title: 'O fato', text: 'A Fazenda autoriza a nota. Na mesma transação que marca a nota como autorizada, a aplicação grava o evento de uso numa tabela de saída (outbox).' },
+    { title: 'O evento', text: 'O identificador vem do fato (tenant e chave de acesso), o horário vem do protocolo de autorização. Uma nova tentativa gera exatamente o mesmo evento.' },
+    { title: 'O livro de uso', text: 'Uma linha por evento, chave única por tenant e identificador. A duplicata da outbox vira nada; o total do mês é uma consulta, explicável linha a linha.' },
+    { title: 'O fechamento', text: 'O período é o mês no fuso do tenant. Até o prazo de fechamento, eventos atrasados entram; depois dele, viram linha de ajuste na fatura seguinte.' },
+    { title: 'A conciliação', text: 'Antes de cobrar, três números precisam bater por tenant e período: notas autorizadas, eventos no livro e quantidade na fatura. Divergência segura a fatura daquele tenant.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 300" role="img" aria-label="Cinco caixas em linha, ligadas por setas da esquerda para a direita: nota autorizada, evento de uso, livro de uso, fechamento do período e fatura. Embaixo de cada caixa, a regra do passo: o fato, id do fato, chave única, no fuso local e conferida. Por cima, uma linha tracejada liga a fatura de volta à nota autorizada, com o rótulo conciliação: fato, livro e fatura batem.">
+    <defs>
+      <marker id="dg-arrow-medir" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <g data-from="1">
+      <rect class="dg-box dg-box--solid" x="10" y="90" width="100" height="56" rx="4" />
+      <text class="dg-text" x="60" y="114" text-anchor="middle">nota</text>
+      <text class="dg-text" x="60" y="134" text-anchor="middle">autorizada</text>
+      <text class="dg-text dg-text--soft" x="60" y="172" text-anchor="middle">o fato</text>
+    </g>
+    <g data-from="2">
+      <path class="dg-line" d="M110 118 L138 118" marker-end="url(#dg-arrow-medir)" />
+      <rect class="dg-box" x="140" y="90" width="100" height="56" rx="4" />
+      <text class="dg-text" x="190" y="114" text-anchor="middle">evento</text>
+      <text class="dg-text" x="190" y="134" text-anchor="middle">de uso</text>
+      <text class="dg-text dg-text--soft" x="190" y="172" text-anchor="middle">id do fato</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line" d="M240 118 L268 118" marker-end="url(#dg-arrow-medir)" />
+      <rect class="dg-box" x="270" y="90" width="100" height="56" rx="4" />
+      <text class="dg-text" x="320" y="114" text-anchor="middle">livro</text>
+      <text class="dg-text" x="320" y="134" text-anchor="middle">de uso</text>
+      <text class="dg-text dg-text--soft" x="320" y="172" text-anchor="middle">chave única</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M370 118 L398 118" marker-end="url(#dg-arrow-medir)" />
+      <rect class="dg-box" x="400" y="90" width="100" height="56" rx="4" />
+      <text class="dg-text" x="450" y="114" text-anchor="middle">fecha o</text>
+      <text class="dg-text" x="450" y="134" text-anchor="middle">período</text>
+      <text class="dg-text dg-text--soft" x="450" y="172" text-anchor="middle">no fuso local</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line" d="M500 118 L528 118" marker-end="url(#dg-arrow-medir)" />
+      <rect class="dg-box dg-box--solid" x="530" y="90" width="100" height="56" rx="4" />
+      <text class="dg-text" x="580" y="124" text-anchor="middle">fatura</text>
+      <text class="dg-text dg-text--soft" x="580" y="172" text-anchor="middle">conferida</text>
+      <path class="dg-line dg-line--dashed" d="M580 90 L580 50 L60 50 L60 88" marker-end="url(#dg-arrow-medir)" />
+      <text class="dg-text dg-text--soft" x="320" y="40" text-anchor="middle">conciliação: fato, livro e fatura batem</text>
+    </g>
+    <g data-from="1" data-to="1">
+      <text class="dg-text" x="10" y="250">a nota autorizada e o evento no mesmo commit</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text" x="10" y="250">nova tentativa, mesmo identificador, mesmo horário</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text" x="10" y="250">a duplicata da outbox não soma nada</text>
+    </g>
+    <g data-from="4" data-to="4">
+      <text class="dg-text" x="10" y="250">a nota das 23h30 de 31/12 fica em dezembro</text>
+    </g>
+    <g data-from="5">
+      <text class="dg-text" x="10" y="250">divergência segura a fatura daquele tenant</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## Cota exata contra limite aproximado
+
+Agora o portão. O plano Básico inclui 500 notas; o que acontece na 501ª é uma decisão de produto, e o desenho técnico depende dela. Há três respostas possíveis, e cada uma pede uma exatidão diferente.
+
+**Bloqueio duro.** Passou da cota, não passa mais, até o mês virar ou o cliente mudar de plano. É o que fazem os fornecedores de modelos de linguagem com o limite mensal de gasto. Na Anthropic, cada faixa de uso tem um teto mensal (US$ 500, US$ 1.000 e US$ 200.000 nas faixas Start, Build e Scale, na [tabela de dezembro de 2026](https://platform.claude.com/docs/en/api/rate-limits)); ao atingi-lo, o uso da API fica pausado até 0h UTC do primeiro dia do mês seguinte, a não ser que a organização suba de faixa. A Netlify adotou o mesmo princípio para o plano gratuito, com créditos e limite duro: quando os créditos acabam, os projetos ficam pausados e o visitante vê uma página de site indisponível, segundo a [documentação de créditos](https://docs.netlify.com/manage/billing/billing-for-credit-based-plans/how-credits-work/).
+
+**Limite suave com excedente.** Passou da cota, continua passando, e o excesso é cobrado pelo preço do contrato. É o plano Básico do exemplo. O portão aqui nem existe para bloquear; existe para avisar.
+
+**Compromisso com excedente.** O cliente grande compra um volume (as 50 mil notas da rede) e paga o excesso a um preço combinado, às vezes com um teto acordado acima do qual alguém conversa antes de cobrar.
+
+Para uma nota fiscal emitida no balcão, na minha opinião, o bloqueio duro é a pior escolha para o plano pago: a cliente do Básico que bate as 500 notas no dia 28 não pode parar de vender, e o portão que recusa a nota 501 transforma uma regra comercial numa loja parada. O bloqueio duro faz sentido no plano gratuito, em que o risco é de abuso, e como teto de segurança opcional que o próprio cliente liga ("não quero pagar mais de R$ 50 de excedente por mês"). Esse teto escolhido pelo cliente existe na Anthropic: a organização pode definir um limite próprio abaixo do teto da faixa, e o erro devolvido é outro.
+
+### O portão que estoura
+
+Quando o bloqueio é duro, o portão precisa ser exato o bastante para não deixar passar a fila inteira (uma nota a mais numa corrida é tolerável, vinte a mais não), e o desenho ingênuo não é. O portão usa um contador por tenant e por mês, `plan_usage(tenant_id, period, used, included)`: quanto já foi reservado e quanto o plano inclui. "Confere se `used < included`, emite a nota, depois incrementa" deixa passar todas as emissões que conferem ao mesmo tempo. No laboratório, com o contador em 495 de 500 e 20 sessões concorrentes no Postgres, cada uma conferindo, esperando 0,3 segundo (o tempo de ida e volta até a Fazenda) e incrementando, as 20 passaram: o contador terminou em 515. Com a conferência e a reserva numa instrução só, o mesmo teste parou em 500:
+
+```sql
+-- Reserve one unit of the plan quota; zero rows back means over quota
+UPDATE plan_usage SET used = used + 1
+ WHERE tenant_id = $1 AND period = $2 AND used < included
+RETURNING used;
+```
+
+A instrução trava a linha daquele tenant e daquele mês até a transação terminar, não só até a instrução terminar. Por isso a reserva precisa ser confirmada (commit) na hora, antes de chamar a Fazenda: assim o custo é uma fila de milissegundos por tenant, não uma trava global. Se a transação ficar aberta durante a ida e volta à Fazenda, a linha fica presa pelo tempo da chamada e todas as emissões daquele cliente entram em fila. No laboratório, dez emissões do mesmo tenant com uma chamada simulada de 0,3 segundo levaram uns 4,6 segundos com a reserva aberta durante a chamada, praticamente uma depois da outra, contra uns 1,8 segundo com a reserva confirmada antes (boa parte disso, o custo de abrir as sessões do teste). A reserva tem o mesmo par de cuidados que o [artigo sobre o rate limiter distribuído](/blog/rate-limiter-distribuido/) deu para o custo reservado: a nota rejeitada pela Fazenda **devolve a reserva** (um `used = used - 1` em outra transação, quando a rejeição chega), e a reserva de uma emissão que morreu no meio precisa expirar ou ser conferida pela conciliação.
+
+O ponto fino é que **a reserva do portão e a medição da fatura são registros diferentes, e cada nota entra uma vez em cada um.** Por isso a função `record_usage` da seção anterior não soma nada no contador: o portão já reservou aquela nota, e somar de novo ao registrar o uso contaria a mesma nota duas vezes. A reserva é um contador que decide o futuro e pode ser corrigido; a medição é o livro, que registra o passado e só aceita lançamentos. A conciliação diária confere um contra o outro (o `used` de cada tenant deve ser igual aos eventos do período no livro mais as reservas ainda abertas), e a fatura sai do livro, nunca do contador. Se o portão errar por uma nota numa corrida, a cliente emitiu uma nota a mais do que a cota; se a fatura errar, ela pagou por uma nota que não emitiu. O primeiro erro é tolerável em quase todo plano; o segundo, em nenhum.
+
+### O cliente precisa saber qual limite bateu
+
+A documentação da Anthropic tem um detalhe que vale copiar em qualquer API com cota: quando o teto mensal é atingido, a resposta é um `429` do mesmo tipo do limite de taxa, mas **sem** o cabeçalho `retry-after`, e com um código próprio (`enforced_spend_limit_reached`) para que o cliente saiba distinguir. A página avisa que repetir, inclusive as novas tentativas automáticas das bibliotecas, falha até o acesso voltar. Quando o limite é o que a própria organização definiu, o erro é outro (`400`, com uma mensagem que diz quando o acesso volta).
+
+A razão é a mesma do contrato do `429` que o artigo do rate limiter distribuído tratou, levada um passo adiante. Limite de taxa diz "espere uns segundos"; cota do plano diz "espere o mês virar ou mude de plano". Se as duas respostas forem iguais, o aplicativo do caixa da padaria vai fazer o que faz com qualquer `429`: tentar de novo, a cada poucos segundos, até alguém notar. Para o SaaS de notas, se houver plano gratuito, o portão dele responde com um código e uma mensagem que nomeiam a cota, e o painel mostra o uso do mês antes de chegar lá.
+
+## Preço que o cliente consegue prever
+
+A rede de farmácias recebeu a fatura certa e reclamou com razão. Isso não é um problema de engenharia de medição; é um problema de modelo de preço e de aviso, e o time técnico costuma ser o primeiro a ver que vai acontecer, porque é ele que vê o livro de uso enchendo.
+
+A [página da Microsoft sobre modelos de preço](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/pricing-models) em SaaS multi-tenant, atualizada em outubro de 2026, é, na minha leitura, a melhor referência curta sobre o assunto, e três recomendações dela organizam a decisão. A primeira: se o modelo de preço é complexo ou abstrato demais, o cliente não consegue estimar quanto vai pagar, e o preço deve estar ligado a algo do negócio dele (nota emitida, loja, usuário), não da sua infraestrutura. A segunda: gerir muitos modelos de preço ao mesmo tempo é complexo e confunde o cliente, e a página recomenda implementar só um ou dois modelos, com poucas faixas. A terceira: modelos de preço e funções de cobrança devem ser testados, de preferência automaticamente, como qualquer outra parte do sistema, e quanto mais complexo o modelo, mais teste ele exige.
+
+A mesma página nomeia o problema da rede: *bill shock*, o choque da fatura, a reação negativa a uma conta inesperada. Ela fala do choque na mudança de modelo e dá o remédio que vale também no dia a dia: calcular ou simular a fatura de cada tenant antes e depois da mudança, para achar quem vai pagar muito mais. E registra a outra face: preço fixo sem limite pode virar prejuízo, e às vezes é preciso limitar o uso para que um preço fixo continue sustentável.
+
+### Faixas: a escolha que muda a conta sem mudar o uso
+
+Cobrar por faixas (mais barato por unidade a partir de certo volume) tem duas versões, e a diferença entre elas produz faturas estranhas. A [documentação da Stripe sobre preço escalonado](https://docs.stripe.com/subscriptions/pricing-models/tiered-pricing) usa um exemplo com três faixas por fonte tipográfica: US$ 7 da 1ª à 5ª, US$ 6,50 da 6ª à 10ª e US$ 6 da 11ª em diante. No preço **por volume**, a quantidade inteira paga o preço da faixa em que o total terminou: 6 fontes custam 6 × 6,50 = US$ 39. No preço **graduado**, cada unidade paga o preço da sua faixa: 6 fontes custam 5 × 7 + 6,50 = US$ 41,50. A página avisa que, no preço por volume, o total pode diminuir.
+
+Para ver por que isso importa, aplique ao excedente do SaaS de notas. Suponha que o excedente custe R$ 0,15 por nota até mil notas excedentes e R$ 0,10 a partir daí. Por volume, mil notas excedentes custam R$ 150,00 e mil e uma custam 1.001 × 0,10 = R$ 100,10: **o cliente que emite uma nota a mais paga R$ 49,90 a menos.** Graduado, mil e uma custam 150 + 0,10 = R$ 150,10. O preço por volume cria um degrau em que usar mais sai mais barato, e o cliente que percebe o degrau passa a desconfiar de todas as outras linhas da fatura. O graduado é contínuo: cada nota a mais custa o preço da faixa em que ela caiu. Na minha leitura, para cobrança por uso, graduado deveria ser o padrão, e por volume só quando o desconto é negociado como compromisso de compra, não descoberto no fechamento.
+
+### O choque, do lado de quem cobra
+
+Um caso conhecido de fatura surpresa recente é o de um site estático na Netlify, em fevereiro de 2024: o dono relatou uma conta de cerca de US$ 104 mil e a atribuiu a um ataque de negação de serviço (a causa não foi confirmada de forma independente). O relato do lado do cliente está no artigo sobre subir na nuvem, e a [discussão no fórum da Netlify](https://answers.netlify.com/t/i-am-the-op-of-that-104k-bill-post-and-i-have-some-follow-up-questions/113472) registra que o CEO declarou que, quando um pico de tráfego pode ser classificado como malicioso, a plataforma o bloqueia, e que padrões novos entram nas regras automáticas com a cobrança dispensada. O que interessa aqui é o que o fornecedor fez depois. Os [planos por crédito](https://www.netlify.com/changelog/netlify-pricing-update-introducing-credit-based-plans/), que a empresa passou a oferecer em 2025, dão ao plano gratuito um limite duro, deixam a recarga automática dos planos pagos desligada por padrão e oferecem, como forma de manter o custo previsível, esperar os créditos do mês seguinte em vez de pagar mais. O anúncio descreve o novo preço como *more transparent and predictable* (mais transparente e previsível), e o [texto de apresentação](https://www.netlify.com/blog/new-pricing-credits) atribui a mudança ao uso de recursos que passou a oscilar muito com o desenvolvimento assistido por IA. Na minha leitura, é uma empresa trocando faturamento possível por confiança, e a troca é a mesma que a rede de farmácias pediria.
+
+E há o aviso que não é teto. A [documentação de orçamentos do Google Cloud](https://docs.cloud.google.com/billing/docs/how-to/budgets) é explícita: um orçamento só de alertas não limita automaticamente o uso nem o gasto, e há atraso entre o uso e o custo aparecer na cobrança. O alerta chega depois, e chega sobre um número que ainda pode mudar até a fatura ser finalizada.
+
+Para o SaaS de notas, a lição se traduz em três peças de produto, todas baratas porque o livro de uso já existe: **o uso do mês visível no painel do cliente**, a qualquer hora, contado pela mesma consulta que fecha a fatura (se o painel e a fatura usam consultas diferentes, eles vão divergir); **avisos em 80% e 100% da franquia**, por e-mail e no próprio painel, e um aviso extra quando o uso do mês passa, digamos, do dobro da média dos três meses anteriores (o que teria avisado a rede no dia do lote de transferências); e **teto opcional de excedente** escolhido pelo cliente, com a escolha registrada. Para a rede, uma conversa antes do lote: notas de transferência entre lojas da mesma empresa podem ter preço próprio no contrato, e decidir isso em dezembro custa menos que um desconto em janeiro.
+
+## Conciliar antes de cobrar
+
+Nas entrevistas de system design que conduzo, uma falha comum, mesmo entre candidatos sênior e staff, é não conferir se a solução resolveu o problema: o desenho termina quando o último componente é desenhado. Em cobrança, essa conferência tem nome e é parte do sistema: **conciliação**. É a etapa que compara, por tenant e por período, três números que deveriam ser iguais: o fato (notas autorizadas, na tabela de notas), o livro (eventos de uso) e a fatura (a quantidade que o sistema de cobrança vai cobrar). Se a Twilio de 2013 é o caso de quem cobrou sem conferir, a conciliação é a conferência.
+
+A consulta é uma junção completa de três agregações. O `FULL JOIN` é deliberado: ele mostra tanto o uso sem nota (cobrança a mais) quanto a nota sem uso (cobrança a menos), e o período do fato é calculado com o fuso de cada tenant:
+
+```sql
+WITH fact AS (
+  SELECT n.tenant_id,
+         to_char(n.authorized_at AT TIME ZONE t.billing_tz, 'YYYY-MM') AS period,
+         count(*) AS qty
+  FROM nfe n JOIN tenant t USING (tenant_id)
+  WHERE n.status = 'authorized'
+  GROUP BY 1, 2
+), ledger AS (
+  SELECT tenant_id, period, sum(quantity) AS qty
+  FROM usage_event WHERE meter = 'invoice_authorized' GROUP BY 1, 2
+), billed AS (
+  SELECT tenant_id, period, sum(quantity) AS qty
+  FROM invoice_line WHERE meter = 'invoice_authorized' GROUP BY 1, 2
+)
+SELECT tenant_id, period,
+       coalesce(f.qty, 0) AS fact, coalesce(l.qty, 0) AS ledger, coalesce(b.qty, 0) AS billed
+FROM fact f
+FULL JOIN ledger l USING (tenant_id, period)
+FULL JOIN billed b USING (tenant_id, period)
+WHERE coalesce(f.qty, 0) <> coalesce(l.qty, 0)
+   OR coalesce(l.qty, 0) <> coalesce(b.qty, 0);
+```
+
+No laboratório, com cinco notas plantadas (uma autorizada às 23h30 de 31 de dezembro em Brasília e registrada no livro com o mês em UTC, outra autorizada e nunca registrada, uma rejeitada), a consulta devolveu as três divergências esperadas: a padaria com 2 notas em dezembro e 1 no livro, a mesma padaria com 1 evento em janeiro sem nota correspondente, e a farmácia com 2 notas e 1 evento. A rejeitada não apareceu, porque não é fato cobrável. Cada linha que a consulta devolve é um chamado de suporte que não aconteceu.
+
+Três regras tornam a conciliação útil, em vez de um relatório que ninguém lê. **Ela roda todo dia, não só no fechamento**: uma divergência de dia 3 é uma investigação; a mesma divergência no dia 31 é uma fatura atrasada. **Divergência segura a fatura daquele tenant**, não a de todos: os outros 1.999 seguem, e aquele espera uma pessoa olhar. **E o lado da fatura vem do sistema de cobrança, não do seu livro de novo**: se a cobrança é feita por um fornecedor, a consulta compara com o que ele agregou (a Stripe oferece [resumos por medidor e cliente](https://docs.stripe.com/api/billing/meter-event-summary/list), por hora ou por dia; o agrupamento por dia segue a virada do dia em UTC, então quem concilia no fuso de Brasília pede por hora e soma), porque é ali que aparecem os eventos que você mandou e ele não contou.
+
+Esse último ponto existe por causa de um detalhe da Stripe que pega muita gente: os eventos são processados de forma assíncrona, e os erros também chegam assim. Um evento com um cliente que não existe, um medidor arquivado, um horário fora da janela ou uma combinação de dimensões acima do limite (10 mil combinações por medidor por hora, 100 por cliente) **não aparece como erro da chamada**: como os eventos são processados de forma assíncrona, o erro chega depois, num evento `v1.billing.meter.error_report_triggered`. Quem não escuta esse evento descobre a falha pela receita que não entrou. A conciliação é o que pega o que o alarme não pegou.
+
+## Quando usar e quando evitar
+
+**Use a contagem direta da tabela de negócio, sem evento nenhum, quando** a unidade cobrada é uma linha que já existe no seu banco (nota autorizada, documento criado, loja ativa) e só um serviço a produz. No fechamento, uma consulta conta as linhas do período no fuso do tenant, e a fatura sai daí. A tabela de notas já é o livro; ela só precisa da regra de período e de que nota não seja apagada.
+
+**Use um livro de uso com eventos quando** o uso nasce em vários serviços ou em vários tipos (notas, armazenamento de XML, chamadas à API, tokens de um modelo), quando há saldo pré-pago que precisa baixar em tempo quase real, ou quando o fato não tem uma tabela própria (minutos de processamento, gigabytes transferidos).
+
+**Use um fornecedor de cobrança por uso** (Stripe, Lago, OpenMeter e outros) **quando** o trabalho difícil passa a ser preço, e não medição: faixas, créditos, compromissos, mudanças de plano no meio do mês, notas de crédito, cobrança em várias moedas. **Evite** tratá-lo como o seu livro: ele deduplica numa janela curta, aceita eventos que não cobra e reporta erros de forma assíncrona. O livro fica com você; o fornecedor recebe o que o livro manda.
+
+**Evite** cobrar por requisição numa aplicação usada por pessoas através de telas, pelo motivo que a página da Microsoft dá: o usuário não enxerga a relação entre o que fez e as chamadas que isso gerou. Cobrar por requisição faz sentido para API pública consumida por programas, em que o cliente controla as chamadas e as vê.
+
+**Evite** bloqueio duro em plano pago quando o bloqueio interrompe a operação do cliente. Use bloqueio duro no plano gratuito e como teto opcional escolhido pelo cliente.
+
+## Como falha em produção
+
+**1. O contador do limitador virou medidor.** A cobrança soma tentativas, novas tentativas e rejeições. Sintoma: a fatura do cliente diverge do relatório que ele vê na tela, quase sempre para mais, e mais nos clientes com rede ruim. Prevenção: medir o fato de negócio, nunca a requisição; contador de limitador nunca é fonte de fatura.
+
+**2. O identificador aleatório.** O evento ganha um UUID na hora do envio; cada nova tentativa da outbox é um evento novo. Sintoma: uso que cresce com a instabilidade do sistema, não com o uso do cliente. Prevenção: identificador derivado do fato e teste que gera o evento duas vezes e compara.
+
+**3. O horário de envio no lugar do horário do fato.** O evento atrasado cai no período seguinte, ou, num armazenamento que deduplica com o horário na chave, cada nova tentativa é cobrada de novo (a armadilha descrita pela Lago). Prevenção: horário do protocolo de autorização, enviado sempre, e chave de deduplicação sem o horário.
+
+**4. O mês em UTC.** As notas da noite do último dia caem no mês seguinte. Sintoma: diferença sistemática nas lojas que trabalham à noite, e o contador do cliente que não fecha o mês. Prevenção: fuso de cobrança como atributo do tenant e teste com uma nota às 23h30 do último dia.
+
+**5. Aceito, mas não cobrado.** O evento atrasado entra no painel do fornecedor e não entra em fatura nenhuma, porque chegou depois da finalização. Sintoma: receita no painel maior que a receita faturada. Prevenção: prazo de fechamento explícito, carência configurada de acordo, e regra de ajuste na fatura seguinte feita pelo seu sistema, não esperada do fornecedor.
+
+**6. O erro que chega depois.** O fornecedor aceita o evento e o rejeita depois, por cliente inexistente ou dimensão demais. Sintoma: cobrança a menos, sem alarme. Prevenção: escutar os eventos de erro do medidor e conciliar contra o agregado do fornecedor, não contra o próprio livro.
+
+**7. O portão que confere e depois conta.** O bloqueio duro deixa passar todas as emissões concorrentes do fim da cota (no laboratório, 515 numa cota de 500). Prevenção: reserva condicional numa instrução só, devolução da reserva na rejeição, e conciliação das reservas abertas.
+
+**8. A migração que mede duas vezes.** Na troca de fornecedor, de medidor ou de identificador, os dois caminhos ficam ligados ao mesmo tempo por segurança. A AWS documenta esse caso para a troca de identificador na Marketplace: cobrança duplicada. Prevenção: o caminho novo roda em sombra (registra, não cobra) e é conciliado contra o antigo por um ciclo inteiro antes da troca; na troca, um desliga antes do outro cobrar.
+
+**9. A fatura certa que ninguém esperava.** O cálculo bate com o contrato e o cliente se sente enganado. Sintoma: chamado de "cobrança indevida" sobre uma cobrança devida; desconto concedido para manter o cliente. Prevenção: uso visível, aviso por franquia e por anomalia, teto opcional, e a fatura de cada tenant simulada antes de qualquer mudança de preço.
+
+## Do tamanho do seu problema
+
+Preços consultados em 19 de dezembro de 2026: Stripe Billing pela [página de preços](https://stripe.com/billing/pricing) e Lago pela [página de preços](https://www.getlago.com/pricing). Os volumes são hipotéticos para o SaaS de notas: dois mil lojistas, uns 3 milhões de notas por mês e uma receita faturada de, digamos, R$ 300 mil por mês.
+
+| Opção | O que é | Custo aproximado |
+|---|---|---|
+| Contagem direta na tabela de notas | Uma consulta no fechamento, com o fuso do tenant; a fatura emitida pelo sistema que já existe | US$ 0 na fatura; dias de engenharia, a maior parte em escrever a regra do que conta |
+| Livro de uso próprio no Postgres | Outbox, tabela de eventos com chave única, conciliação diária | Uns 3 milhões de linhas por mês, da ordem de 1 GB por mês com índice: irrelevante na fatura da nuvem; uma a duas semanas de engenharia |
+| Stripe Billing | Assinaturas e cobrança, 0,7% do volume faturado no pagamento conforme o uso; a cobrança por uso avançada aponta para outra tabela de preços | 0,7% de R$ 300 mil ≈ R$ 2.100 por mês, sem a tarifa da cobrança por uso avançada, que não está na página |
+| Lago auto-hospedado | Código aberto (AGPLv3), operado por você | US$ 0 de licença; o custo é operar mais um sistema com banco próprio |
+| Lago na nuvem (Launch) | Primeiros US$ 100 mil faturados grátis (uma vez), depois 0,7%; primeiros 5 milhões de eventos grátis (uma vez), depois US$ 20 por milhão | Depois das franquias, ≈ R$ 2.100 mais uns US$ 60 por mês em eventos |
+
+**A opção mais simples que resolve** a abertura inteira não tem evento nenhum: a fatura conta notas autorizadas na tabela de notas, com o mês no fuso do tenant, e o painel do cliente mostra o resultado da mesma consulta. Os três defeitos (tentativas, mês em UTC, surpresa) somem com a unidade certa, a regra de período e um aviso de franquia. Para um SaaS com um fato cobrável e um serviço que o produz, eu ficaria aqui por bastante tempo.
+
+**A opção de escala** é o livro de uso com outbox, a conciliação diária e um fornecedor de cobrança para o preço, quando o SaaS passa a cobrar mais de uma coisa (notas, armazenamento de XML, chamadas da API pública) ou a vender créditos pré-pagos.
+
+**Os sinais para subir um degrau:** a segunda unidade cobrável que nasce fora do serviço de notas; o primeiro cliente com saldo pré-pago que precisa baixar em tempo quase real; a terceira mudança de preço num ano, cada uma com uma planilha à mão para simular faturas; e a primeira divergência entre o painel do cliente e a fatura que ninguém conseguiu explicar em uma hora.
+
+## Como decidir (visão staff)
+
+A primeira pergunta que eu faria naquele 2 de janeiro não seria "qual ferramenta de cobrança usamos?", e sim **"qual fato o cliente consegue conferir sozinho, e a nossa fatura conta exatamente esse fato?"**. Se a resposta envolve a palavra "requisição" e o cliente usa o produto por uma tela, a fatura vai gerar chamado, não importa o quanto o resto esteja certo.
+
+**Onde olhar primeiro num sistema que já cobra por uso.** Três números, que levam uma tarde: a diferença, por tenant, entre o que a fatura do último mês cobrou e o que a tabela de negócio registra como fato cobrável; a quantidade de eventos de uso que chegaram depois do fechamento nos últimos três meses (e para onde foram); e a quantidade de chamados com as palavras "cobrança" ou "fatura" no mês seguinte a cada fechamento. Se o primeiro número não é zero para todos, nenhuma outra melhoria vem antes.
+
+**A alavanca simples feita cedo.** Duas decisões que custam uma tarde no começo e meses depois: o fuso de cobrança como atributo do tenant, e o identificador do evento derivado do fato. As duas são invisíveis enquanto ninguém reclama, e caras de mudar depois que existem faturas emitidas com a regra antiga, porque cada fatura passada vira uma pergunta.
+
+**Como provar antes de apostar.** Cobrança nova roda em sombra por um ciclo inteiro: o medidor novo registra, a fatura continua saindo pelo caminho antigo, e a conciliação compara os dois por tenant. A troca só acontece quando a diferença é zero ou explicada linha a linha. É o mesmo princípio que a Microsoft recomenda para mudança de preço (simular a fatura de cada tenant antes e depois), aplicado à mudança de medição. E as funções de preço ganham testes como qualquer código: a nota 500 e a 501, a faixa que muda, o mês que vira às 23h30.
+
+Há uma última conversa, menos técnica. **Medir para cobrar é a única parte do sistema multi-tenant em que o cliente audita o seu trabalho todo mês**, com o próprio relatório na mão. Os outros artigos da série protegem o cliente de coisas que ele talvez nunca veja; esta protege a relação com ele, uma fatura por vez. Por isso a exatidão aqui não é perfeccionismo, e por isso ela não se estende ao resto: o custo de servir cada cliente, o assunto do próximo artigo, pode e deve ser aproximado.
+
+## Para aprofundar
+
+- Microsoft, [Pricing models for a multitenant solution](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/pricing-models) e [Measure consumption](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/measure-consumption) (atualizadas em outubro de 2026): transação-chave, telemetria que não serve para cobrar, poucos modelos com poucas faixas, *bill shock* e teste de funções de cobrança.
+- Stripe, [Record usage for billing with the API](https://docs.stripe.com/billing/subscriptions/usage-based/recording-usage-api) e [Configure an invoice finalization grace period](https://docs.stripe.com/billing/subscriptions/usage-based/configure-grace-period): identificador, janela de 35 dias, aceitar contra cobrar, carência de finalização e erros assíncronos.
+- AWS, [BatchMeterUsage](https://docs.aws.amazon.com/marketplacemetering/latest/APIReference/API_BatchMeterUsage.html) e [MeterUsage](https://docs.aws.amazon.com/marketplacemetering/latest/APIReference/API_MeterUsage.html): janela de 24 horas, carência de seis horas no fim do mês, idempotência por hora e a migração que cobra duas vezes.
+- Lago, [Ingest usage](https://www.getlago.com/docs/guide/events/ingesting-usage): identificador determinístico e o horário que, na chave de deduplicação, cobra a nova tentativa de novo.
+- Anthropic, [Rate limits](https://platform.claude.com/docs/en/api/rate-limits): uso dividido em campos com preços diferentes, teto mensal por faixa e o erro que distingue cota de limite de taxa.
+- Stripe, [Tiered pricing](https://docs.stripe.com/subscriptions/pricing-models/tiered-pricing): preço por volume contra graduado, com o exemplo em que a conta pode diminuir.
+- Netlify, [Netlify pricing update](https://www.netlify.com/changelog/netlify-pricing-update-introducing-credit-based-plans/) e [How credits work](https://docs.netlify.com/manage/billing/billing-for-credit-based-plans/how-credits-work/): um fornecedor trocando cobrança aberta por limite e previsibilidade.
+- Twilio, [Billing Incident Post-Mortem](https://www.twilio.com/en-us/blog/company/communications/billing-incident-post-mortem-breakdown-analysis-and-root-cause-html) (2013, marco histórico): o saldo que sumiu, a recarga que falhou de forma perigosa e a conferência contra um segundo registro.

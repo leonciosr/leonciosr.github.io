@@ -31,6 +31,7 @@ items:
   - title: 'Medir para cobrar: uso, cotas do plano e a fatura que não pode errar'
     level: S+
     summary: 'Eventos de uso idempotentes, cota exata contra limite aproximado, modelos de preço e a conta que surpreende o cliente.'
+    slug: medir-para-cobrar
   - title: Quanto custa cada cliente
     level: Staff
     summary: 'Custo de servir por tenant no pool, aproximação que basta, o plano barato que custa mais caro e o sinal para mudar o preço ou o modelo.'
