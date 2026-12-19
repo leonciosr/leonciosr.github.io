@@ -27,6 +27,7 @@ items:
   - title: 'Diagnóstico sob fogo: onde olhar nos primeiros 15 minutos'
     level: Staff
     summary: 'Separar saturação, contenção e dependência lenta sem sair reiniciando pod nem dobrando instância no escuro.'
+    slug: diagnostico-sob-fogo
 ---
 
 Quando um sistema moderno fica lento ou cai num pico de tráfego, quase nunca o culpado é falta de sintonia fina no coletor de lixo ou um algoritmo lento em memória. Na prática, o que derruba serviços em produção costuma ser mais simples e mais traiçoeiro: concorrência disparada sem limite dentro do código, pool de conexões esgotado esperando uma dependência lenta, amplificação de latência de cauda entre serviços ou um autoscaling configurado para reagir quando a fila já transbordou. Esta série pula o básico de monitoramento de infraestrutura e vai direto aos gargalos que realmente aparecem no dia a dia, como provar o limite real do sistema num teste de carga honesto e onde um engenheiro experiente olha primeiro quando a latência dispara.

@@ -1,0 +1,300 @@
+---
+title: 'Diagnóstico sob fogo: onde olhar nos primeiros 15 minutos'
+description: 'Quatro perguntas, em ordem, para achar onde a espera começa e separar saturação, contenção e dependência lenta. E as três reações que pioram o incidente: reiniciar em massa, escalar contra a dependência e repetir chamadas.'
+date: 2026-12-19
+tags: ['Performance', 'Observabilidade', 'Sistemas Distribuídos']
+series: capacidade-e-gargalos-em-producao
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma quarta-feira, 14h02. O alerta da API de pedidos dispara: o p99 (o tempo abaixo do qual ficam 99% das respostas) chegou a 2,4 segundos e começam a aparecer erros 504 no balanceador. Quem está de plantão abre o painel do serviço e vê CPU em 30%, memória estável, nenhum deploy desde a manhã. Em cinco minutos há três sugestões na conversa: reiniciar os pods da API "porque deve ter algo preso", dobrar o número de réplicas do serviço de estoque "porque o checkout chama ele" e aumentar o timeout do cliente HTTP "para parar os 504". As três são razoáveis à primeira vista. As três pioram o incidente.
+
+O que estava acontecendo, nesse exemplo hipotético, é que um processo de correção de dados em lote (um *backfill*) disparado à mão às 13h50 abriu uma transação no banco do serviço de estoque, atualizou alguns milhares de linhas e, às 13h58, parou com a transação aberta, segurando as travas dessas linhas. As reservas de estoque que tocavam as mesmas linhas passaram a esperar a trava. O pool de conexões do serviço de estoque encheu de sessões esperando. As chamadas da API de pedidos para o estoque passaram a esperar uma conexão livre. E o alarme tocou na API de pedidos, dois saltos acima de onde estava a espera, num serviço que não tinha nada de errado.
+
+A ideia que este artigo defende é esta: **nos primeiros quinze minutos o trabalho não é achar a causa raiz, é achar onde a espera começa.** O sintoma aparece em quem chama; a causa mora no primeiro recurso que tem fila. Quatro perguntas, numa ordem que importa (o que mudou, onde está a fila, quem está saturado, quem espera quem), levam até ele. A mitigação começa assim que se sabe *onde*, muito antes de se saber *por quê*. E as três reações reflexas da cena (reiniciar em massa, escalar o serviço que parece lento, repetir ou esperar mais) têm uma coisa em comum: aumentam a fila exatamente no ponto que já está cheio.
+
+Este é o fechamento da série. Cada artigo anterior entregou um instrumento para um tipo de gargalo; aqui eles viram um roteiro. Os papéis da sala de crise, a comunicação com o cliente e o pós-incidente ficam em [conduzir incidentes graves e escrever postmortems sem teatro](/blog/incidentes-graves-e-postmortems-sem-teatro/), que deixou para cá justamente a pergunta "onde olhar primeiro".
+
+## O painel que a série montou
+
+O diagnóstico rápido depende de os instrumentos já existirem quando o alerta toca. Nenhum deles é o painel de CPU e memória.
+
+| Sinal | O que denuncia | Onde a série o explicou |
+|---|---|---|
+| Requisições em voo por rota e por dependência, ao lado da taxa de chegada | Fila se formando: em voo subindo com a taxa estável significa que o tempo de permanência subiu, antes de o histograma de latência perceber | [Latência de cauda e Lei de Little](/blog/latencia-de-cauda-fan-out-e-lei-de-little/) |
+| Espera por conexão em cada pool (banco, HTTP por destino) | O pool virou o teto: a latência média da dependência passou do que o pool escoa | [Latência de cauda e Lei de Little](/blog/latencia-de-cauda-fan-out-e-lei-de-little/) e [teste de carga](/blog/teste-de-carga-que-preve-alguma-coisa/) |
+| Rejeitados rápido e tamanho da fila de admissão | O portão de admissão está trabalhando, e quanto da demanda ficou de fora | [Concorrência sem teto](/blog/concorrencia-sem-teto-e-backpressure/) |
+| Sockets em `TIME_WAIT` e em `CLOSE_WAIT` (o outro lado fechou, o seu processo ainda não), falhas no `conntrack`, pausas múltiplas de 5 s | Esgotamento de portas, conexão esquecida ou processo que parou de atender, perda de pacote de DNS | [Pools, keep-alive e esgotamento silencioso](/blog/pools-keep-alive-e-esgotamento-silencioso/) |
+| Tempo de CPU estrangulado (*throttled*) no contêiner | Latência ruim com CPU média baixa, por cota de CPU | [Teste de carga](/blog/teste-de-carga-que-preve-alguma-coisa/) e [autoscaling](/blog/autoscaling-na-vida-real/) |
+| Réplicas subindo com a taxa de chegada estável | O autoscaler está escalando a lentidão de uma dependência, não a demanda | [Autoscaling na vida real](/blog/autoscaling-na-vida-real/) |
+
+Se metade dessa tabela não existe no seu sistema, os quinze minutos vão ser gastos tentando adivinhar o que ela diria. **O diagnóstico rápido é instrumentação feita em tempo de paz.**
+
+## Três métodos que respondem perguntas diferentes
+
+Os **quatro sinais dourados** do [livro de SRE do Google](https://sre.google/sre-book/monitoring-distributed-systems/) (2016, um marco) e o **método RED** de Tom Wilkie, [descrito pela Grafana em 2018](https://grafana.com/blog/the-red-method-how-to-instrument-your-services/) (taxa, erros e duração por serviço), olham de fora e respondem "**qual serviço** está sofrendo e desde quando". O **método USE** de [Brendan Gregg](https://www.brendangregg.com/usemethod.html) (página atualizada pela última vez em 2017, ainda a referência) olha de dentro: para cada recurso, utilização, saturação (trabalho extra que ele não consegue atender, em geral enfileirado) e erros, e responde "**qual recurso** está faltando". Wilkie, segundo o post da Grafana, os via como complementares: RED do lado do usuário, USE do lado da máquina.
+
+Dois detalhes da página de Gregg fazem a diferença sob fogo e são os mais ignorados.
+
+**Recurso não é só hardware.** Gregg inclui travas, pools de threads, limite de processos e descritores de arquivo. Para uma trava de exclusão mútua (o *mutex*, que só deixa uma thread entrar de cada vez), a utilização é o tempo em que alguém a segura e a saturação é quantas threads esperam por ela. Na minha leitura, essa é a linha mais importante do método para serviços modernos. Todos os gargalos desta série (o semáforo, o pool de conexões, a tabela `conntrack`, o pool de threads que o Node.js usa para disco e DNS, as vagas do banco) são recursos de software, e quase todos saturam com a CPU sobrando. Quem aplica USE só a CPU, memória, disco e rede olha quatro gráficos verdes e conclui que o problema está em outro lugar.
+
+**A média esconde a saturação.** Gregg conta o caso de uma CPU que nunca passava de 80% em médias de cinco minutos e batia 100% por alguns segundos de cada vez, com latência a cada pico. Saturação é fila, e fila se forma nos segundos. Um gráfico com média de um minuto mostra um serviço tranquilo que passou metade desse minuto estrangulado.
+
+A ordem de uso decorre disso: RED ou sinais dourados para saber **onde** o sofrimento aparece, USE (com os recursos de software na lista) para saber **o que** falta, e uma terceira coisa que nenhum dos dois entrega diretamente: **quem está esperando quem**, que é o que liga o sintoma à causa.
+
+## As quatro perguntas, nesta ordem
+
+Um orçamento de tempo que eu usaria como ponto de partida, não como regra: até o minuto 3, a pergunta 1, e reverter se houver uma candidata clara e reversível; até o 8, a pergunta 2, em paralelo, com quem tem o painel de requisições em voo; até o 12, a assinatura do recurso (pergunta 3) e a primeira mitigação no ponto onde a espera começa; até o 15, a pergunta 4 já deve ter dito pelo que o recurso espera, ou o incidente sobe de nível para trazer quem conhece aquele componente. O número exato é opinião; o que importa é que cada pergunta tenha um relógio.
+
+### 1. O que mudou?
+
+É a primeira porque é a mais barata e, quando a resposta é limpa, já é a mitigação. Deploy, flag virada, configuração gerada, mudança de permissão, um job disparado à mão, uma migração de esquema, uma dependência que publicou versão nova, um cliente grande que mudou o padrão de uso. O [artigo sobre atribuir em minutos](/blog/atribuir-em-minutos-deploy-feature-flag-e-telemetria/) trata essa pergunta em profundidade, inclusive o caso em que a mudança causadora não passou pelo pipeline de entrega, como o *backfill* da abertura.
+
+Dois cuidados. "Mudou" inclui a **carga**: a mesma versão com o dobro de tráfego, ou com outra mistura de clientes, é uma mudança. E a mudança mais próxima no tempo não é necessariamente a causadora; o artigo de atribuição mostra o deploy das 14h10 sendo revertido sem efeito porque a flag virada às 14h19 era a causa. Reverter "por via das dúvidas" tudo o que mudou na última hora custa pouco quando é uma flag e custa caro quando é uma migração de dados.
+
+### 2. Onde está a fila?
+
+Esta é a pergunta que separa quem diagnostica de quem adivinha. Pela Lei de Little, usada ao longo de toda a série, o número de itens em voo (L) é a taxa de chegada (λ) vezes o tempo de permanência (W). Sob fogo, ela vira um teste: **em cada fronteira, as requisições em voo subiram mais do que a taxa de chegada?** Se a taxa está estável e o número em voo triplicou, o tempo de permanência triplicou ali. E como o histograma de latência só registra quem terminou, o contador em voo vê o problema minutos antes.
+
+A regra que torna isso um método, numa cadeia de chamadas síncronas: **a fila se acumula antes do gargalo, nunca depois.** Num caminho A → B → banco, se o gargalo é o banco, haverá requisições acumuladas em B esperando conexão, e em A esperando B; o banco recebe o que consegue processar. Então você segue as filas de cima para baixo: enquanto o serviço seguinte também tem fila, desça; o primeiro ponto em que o trabalho chega e não sai é onde a espera começa. (Com timeout e retentativa, o trabalho abandonado em cima ainda ocupa o recurso embaixo, e é por isso que o desempate final é a pergunta 4.)
+
+Na abertura, a API de pedidos tem 400 requisições em voo contra 40 normais, com a mesma taxa: a fila está ali. Mas o pool dela para o estoque está cheio e com centenas de chamadas esperando conexão: a espera aponta para baixo. O estoque tem as próprias requisições acumuladas e as 20 conexões do pool do banco ocupadas: aponta para baixo de novo. No banco, as sessões estão ativas, mas paradas. Ali a descida termina.
+
+### 3. Quem está saturado?
+
+Com o ponto localizado, o USE diz qual recurso dele acabou. A pergunta útil não é "a CPU está alta?", é "**qual recurso deste ponto tem trabalho esperando?**". Aqui aparecem três assinaturas, que pedem mitigações diferentes. Separá-las é o centro do diagnóstico:
+
+| Assinatura | Como aparece | O que costuma ser | Mitigação que age no ponto certo |
+|---|---|---|---|
+| **Saturação de recurso físico ou de cota** | Utilização alta no recurso e fila crescendo nele; vazão estaciona; latência sobe para tudo o que passa por ali | CPU no teto ou estrangulada pela cota do contêiner, disco no limite de operações, banda de rede, vizinho barulhento na mesma máquina | Tirar carga (descarte por prioridade), mover a carga, aumentar o recurso, quando o recurso é mesmo o limite |
+| **Contenção** | A vazão cai e a fila cresce **sem que o recurso físico esteja no limite**. No caso típico (trava, transação parada, pool de threads travado), CPU, disco e rede descem; muitas threads ou sessões esperando, poucas trabalhando. Contenção por espera ativa (travas internas disputadas por muitas CPUs, laços que repetem a tentativa sem dormir) gasta CPU e imita saturação | Trava de banco, trava na aplicação, pool de threads esgotado, conexões presas, um impasse | Remover quem segura a trava, desligar o caminho que serializa; mais máquinas não ajudam, porque todas esperam a mesma coisa |
+| **Dependência lenta** | Os recursos do serviço estão folgados; em voo sobe com a taxa estável; o tempo se concentra nas chamadas de saída e na espera por conexão | O próximo salto da cadeia, que tem a própria assinatura | Isolar (um pool e um limite de concorrência por dependência, no padrão de antepara ou *bulkhead*, como as divisórias de um navio: a lentidão de uma dependência esgota só a cota dela; e prazo curto), degradar a funcionalidade, e repetir o diagnóstico um salto abaixo |
+
+A segunda linha é a que mais engana, e nos dois sentidos. Um sistema em contenção por bloqueio parece **ocioso**: o painel de infraestrutura mostra recursos sobrando e conclui-se que "não é capacidade". É capacidade, de um recurso de software que não está no painel. Já a contenção por espera ativa queima CPU e manda a investigação para "precisamos de máquina maior". Nos dois casos o desempate não é o gráfico de CPU, é o retrato das esperas da pergunta seguinte: se o banco mostra dezenas de sessões esperando a mesma trava, ou se as threads estão todas paradas no mesmo ponto, é contenção, com a CPU alta ou baixa.
+
+### 4. Quem está esperando quem?
+
+A última pergunta transforma a fila numa cadeia de causa: **pelo que** as coisas estão esperando, que é o que aponta a mitigação. Cada camada tem a sua forma de responder, e nenhuma exige instalar nada no meio do incêndio se foi preparada antes:
+
+- **Entre serviços**, os rastreamentos distribuídos e os [eventos largos](/blog/opentelemetry-e-eventos-largos/) mostram em que trecho o tempo foi gasto: na chamada de saída, na espera por conexão, no próprio processamento. Agrupar as requisições lentas dos últimos dez minutos por dependência, réplica e versão responde em uma consulta se a lentidão é de todos ou de uma fatia.
+- **Dentro do banco**, o PostgreSQL mostra o estado de cada sessão em `pg_stat_activity`, inclusive [o tipo e o nome do evento pelo qual ela espera](https://www.postgresql.org/docs/current/monitoring-stats.html) (`wait_event_type` e `wait_event`): trava pesada de linha ou tabela (`Lock`), trava leve interna (`LWLock`), disco (`IO`), o cliente do outro lado do socket (`Client`). A função `pg_blocking_pids` diz qual sessão bloqueia qual; ela pesa no gerenciador de travas, então consulte uma vez, não em laço. Dezoito sessões esperando `Lock` atrás de uma sessão em `idle in transaction` (aberta numa transação e parada, sem executar nada) há minutos é uma cadeia de espera desenhada pelo próprio banco.
+- **Dentro do processo**, o equivalente é o retrato das threads ou tarefas: o *thread dump* da JVM (a lista de todas as threads com o ponto exato em que cada uma está), o perfil de *goroutines* do Go, o atraso do laço de eventos e a ocupação do pool de threads no Node.js. Eles respondem "estão todas paradas no mesmo ponto?". Se cem threads esperam a mesma trava, a pergunta passa a ser quem a segura.
+
+A diferença entre sintoma e causa mora inteira nesta pergunta. O alarme da abertura tocou na API de pedidos porque é ela que mede o que o cliente sente. A causa estava numa sessão de banco de outro serviço, que não aparecia em nenhum painel de latência porque não estava processando nada.
+
+<StepDiagram
+  caption="Exemplo hipotético da abertura: o alarme toca na API de pedidos, mas a espera começa numa sessão de banco do serviço de estoque. Seguir a fila de cima para baixo leva da latência ao recurso que está segurando todo mundo."
+  steps={[
+    {
+      title: '1. O alarme toca em quem mede o cliente',
+      text: 'A API de pedidos chega a 2,4 s de p99 e devolve 504. A CPU dela está em 30% e não houve deploy. O sintoma está aqui; nada indica ainda que a causa também esteja.',
+    },
+    {
+      title: '2. A fila está em A, mas a espera aponta para baixo',
+      text: 'Com a mesma taxa de chegada, as requisições em voo na API passaram de 40 para 400. O pool de conexões para o estoque está cheio e há centenas de chamadas esperando vaga.',
+    },
+    {
+      title: '3. O estoque parece saudável, e também espera',
+      text: 'CPU de 25% no estoque, e as rotas que não usam o banco seguem normais. As que usam passam o tempo esperando uma conexão: as 20 do pool estão ocupadas.',
+    },
+    {
+      title: '4. No banco, quem espera quem',
+      text: 'Das 20 conexões do estoque, 18 esperam uma trava de linha (Lock) e 2 ainda executam. A trava é de uma sessão à parte, idle in transaction desde 13h58: o backfill, que abriu a transação e parou.',
+    },
+    {
+      title: '5. Mitigar onde a espera começa',
+      text: 'Guardar o retrato das sessões, pausar o backfill e encerrar a sessão presa, o que desfaz a transação dele (ele precisa poder ser refeito). Em segundos o pool do estoque esvazia e a fila da API drena.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 300"
+    role="img"
+    aria-label="Três caixas em sequência: API de pedidos, serviço de estoque e Postgres. A cada passo aparecem anotações: alarme e CPU baixa na API, fila em voo e pool para o estoque cheio, pool do estoque para o banco cheio, sessões do banco esperando trava de uma transação parada do backfill, e por fim a mitigação de parar o backfill em vez de reiniciar a API ou escalar o estoque"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-dsf"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="20" y="40" width="170" height="70" rx="6" />
+    <text class="dg-text" x="105" y="72" text-anchor="middle">API de pedidos</text>
+    <text class="dg-text dg-text--soft" x="105" y="94" text-anchor="middle">serviço A</text>
+
+    <path class="dg-line" d="M190 75 L251 75" marker-end="url(#dg-arrow-dsf)" />
+
+    <rect class="dg-box" x="255" y="40" width="170" height="70" rx="6" />
+    <text class="dg-text" x="340" y="72" text-anchor="middle">Estoque</text>
+    <text class="dg-text dg-text--soft" x="340" y="94" text-anchor="middle">serviço B</text>
+
+    <path class="dg-line" d="M425 75 L486 75" marker-end="url(#dg-arrow-dsf)" />
+
+    <rect class="dg-box" x="490" y="40" width="170" height="70" rx="6" />
+    <text class="dg-text" x="575" y="72" text-anchor="middle">Postgres</text>
+    <text class="dg-text dg-text--soft" x="575" y="94" text-anchor="middle">banco do estoque</text>
+
+    <g data-from="1">
+      <text class="dg-text dg-text--mono" x="105" y="140" text-anchor="middle">p99 2,4 s · 504</text>
+      <text class="dg-text dg-text--soft" x="105" y="160" text-anchor="middle">CPU 30%</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line dg-line--thick" d="M190 75 L251 75" marker-end="url(#dg-arrow-dsf)" />
+      <text class="dg-text dg-text--mono" x="105" y="185" text-anchor="middle">em voo 40 → 400</text>
+      <text class="dg-text dg-text--soft" x="105" y="205" text-anchor="middle">espera conexão p/ B</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M425 75 L486 75" marker-end="url(#dg-arrow-dsf)" />
+      <text class="dg-text dg-text--mono" x="340" y="140" text-anchor="middle">CPU 25%</text>
+      <text class="dg-text dg-text--soft" x="340" y="160" text-anchor="middle">espera conexão do banco</text>
+      <text class="dg-text dg-text--mono" x="340" y="185" text-anchor="middle">pool 20 de 20</text>
+    </g>
+
+    <g data-from="4">
+      <rect class="dg-box dg-box--solid" x="490" y="40" width="170" height="70" rx="6" />
+      <text class="dg-text dg-text--on" x="575" y="72" text-anchor="middle">Postgres</text>
+      <text class="dg-text dg-text--on" x="575" y="94" text-anchor="middle">a espera começa aqui</text>
+      <text class="dg-text dg-text--mono" x="575" y="140" text-anchor="middle">18 de 20 em Lock</text>
+      <text class="dg-text dg-text--mono" x="575" y="160" text-anchor="middle">+1 idle in transaction</text>
+      <text class="dg-text dg-text--soft" x="575" y="185" text-anchor="middle">fora do pool, desde 13h58</text>
+    </g>
+
+    <g data-from="5">
+      <rect class="dg-box dg-box--ghost" x="20" y="232" width="640" height="56" rx="6" />
+      <text class="dg-text" x="340" y="256" text-anchor="middle">Mitigar onde a espera começa: pausar o backfill e encerrar a sessão</text>
+      <text class="dg-text dg-text--soft" x="340" y="276" text-anchor="middle">Reiniciar A ou escalar B só aumentaria a fila no banco</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## Ferramentas da primeira hora, pelo que respondem
+
+A pergunta não é "qual ferramenta temos", é "qual pergunta ela responde e qual pré-requisito ela exige que já esteja pronto".
+
+| Ferramenta | Responde | Não responde | O que precisa existir antes |
+|---|---|---|---|
+| **Rastreamento distribuído e eventos largos** | Em que trecho da cadeia o tempo foi gasto; se a lentidão é de todos ou de uma fatia (versão, réplica, cliente) | O que acontece dentro do processo ou do banco | Propagação de contexto em todos os saltos; atributos de versão e dependência no span de entrada; amostragem que guarde os lentos |
+| **Contadores em voo e espera por pool** | Onde está a fila, em tempo real, inclusive o que ainda não terminou | Por que a fila se formou | Instrumentação no cliente de cada dependência |
+| **`pg_stat_activity` e registro de esperas por trava** | Quem espera quem dentro do banco, e quem segura | O histórico: é uma foto do instante | Acesso de leitura pronto para o plantão; registro de esperas longas por trava ligado (`log_lock_waits`) |
+| **Retrato de threads, *goroutines* ou laço de eventos** | Se o processo está parado num ponto comum, e qual | Quanto tempo de CPU cada caminho gasta | Saber qual ferramenta enxerga o modelo de concorrência do seu runtime (veja o caso da Netflix adiante) |
+| **Perfilamento contínuo e *flame graphs*** | Onde a CPU está sendo gasta, comparando antes e depois da mudança; com perfil de tempo de parede, também onde as threads dormem | Espera, se o perfil for só de CPU | Agente rodando o tempo todo; o perfil de ontem é a linha de base |
+| **eBPF** | O que o kernel vê: fila de execução da CPU por contêiner, espera de disco, retransmissões, sem mexer no código | O significado de negócio da requisição | Acesso privilegiado ao kernel do nó; não existe em serviços gerenciados como o Fargate |
+
+**Perfil de CPU é a ferramenta errada para um problema de espera.** O *flame graph* (a visualização, popularizada por Brendan Gregg, que empilha as funções chamadas e dá a cada uma a largura do tempo de CPU que gastou) é imbatível para "o que está gastando CPU" e para comparar o perfil de hoje com o de ontem depois de um deploy. Mas um serviço com cem threads esperando uma trava gasta pouca CPU, e o perfil dele sai curto e enganosamente calmo. O que mostra a espera é o perfil de tempo de parede (*wall-clock*, que amostra todas as threads, inclusive as paradas, e mostra onde elas dormem) e, no Go, os perfis de bloqueio e de *mutex*. Vale confirmar que o seu runtime e a sua ferramenta oferecem algum deles antes de precisar. O valor do perfilamento **contínuo** está no "antes": ligar um perfilador no meio do incêndio mostra o agora, e o contínuo mostra também a terça-feira passada, e a diferença entre os dois aponta a função que mudou.
+
+**eBPF vê o que a aplicação não vê, e cobra acesso ao kernel.** eBPF são programas pequenos que o kernel do Linux executa com segurança em pontos escolhidos. A Netflix descreveu em [setembro de 2024](https://netflixtechblog.com/noisy-neighbor-detection-with-ebpf-64b1f4b3bbdd) como mede, por contêiner, a latência da fila de execução (onde uma thread pronta para rodar espera a sua vez de usar a CPU) e as preempções (o kernel tirando a CPU de um processo para dar a outro), com ganchos nos eventos do agendador. No exemplo do texto, subir um contêiner que ocupava todas as CPUs fez o p99 da fila de execução de outro contêiner passar de cerca de 83 microssegundos para 131 milissegundos, e a contagem de preempções por causa mostrou que quem tomava a CPU eram processos do sistema. A Netflix estima o custo em menos de 600 nanossegundos por gancho; o gargalo real foi outro: o volume de eventos fazia o programa que os lê consumir CPU demais, e a solução foi um limitador de taxa dentro do próprio programa eBPF. O texto deixa um alerta que vale para qualquer diagnóstico: a latência de fila sozinha engana, porque um contêiner estrangulado pela própria cota de CPU também a faz subir. O sinal de vizinho barulhento é a subida simultânea da fila e das preempções causadas por outro contêiner ou por processos do sistema.
+
+## Mitigar antes de entender tudo
+
+O [artigo sobre incidentes graves](/blog/incidentes-graves-e-postmortems-sem-teatro/) já mostrou que, para mitigar, basta saber **onde** a causa está. O que as quatro perguntas acrescentam é a escolha da mitigação pelo tipo de gargalo, que é a última coluna da tabela de assinaturas: reverter, se a pergunta 1 achou uma mudança reversível; remover quem segura o recurso, se é contenção; isolar e degradar, se é dependência lenta; descartar por prioridade e só então somar capacidade, se é saturação com demanda real. A mesma ação genérica ajuda num caso e piora no outro. Um cuidado da contenção: encerrar uma sessão desfaz a transação dela, então o trabalho interrompido precisa poder ser refeito sem efeito duplicado.
+
+Antes de qualquer ação que mate processo ou sessão, gaste trinta segundos guardando a evidência: o retrato das sessões do banco, um *dump* de threads de uma ou duas instâncias afetadas, um perfil curto. *Dump* de heap é a exceção: ele pausa a JVM por um tempo que cresce com o tamanho da memória e pode fazer a sonda de saúde reiniciar o processo, então só de uma instância já retirada do balanceador. Depois do reinício, a evidência do que estava preso não existe mais, e o pós-incidente vai discutir hipóteses.
+
+## Como não piorar
+
+As três reações da abertura têm nome, e cada uma já apareceu na série com números.
+
+**Reiniciar em massa.** Reiniciar tudo apaga a evidência, esvazia os caches locais, derruba as requisições em andamento (que os clientes vão repetir) e faz todas as instâncias reabrirem conexões ao mesmo tempo, justamente contra o recurso que estava apertado. O [artigo sobre incidentes graves](/blog/incidentes-graves-e-postmortems-sem-teatro/) conta o caso do Google Cloud em junho de 2025, em que as instâncias reiniciaram juntas (por falha, não por decisão do plantão, mas o efeito sobre o recurso apertado é o de um reinício em massa) e, sem recuo com variação aleatória, sobrecarregaram o banco de que dependiam e levaram a recuperação daquela região a cerca de duas horas e quarenta minutos. E, quando a causa é uma trava segurada por outro processo, reiniciar quem espera não solta a trava: as instâncias novas voltam a esperar a mesma coisa em segundos.
+
+**Escalar contra a dependência.** Dobrar as réplicas do serviço que parece lento quando o gargalo está abaixo dele multiplica as conexões contra o recurso saturado. O [artigo de autoscaling](/blog/autoscaling-na-vida-real/) mostra a dinâmica: os pools novos se somam, as filas presas nos pools antigos se soltam e o banco recebe mais trabalho exatamente quando menos aguenta.
+
+**Repetir e esperar mais.** Pela Lei de Little, timeout maior com a mesma taxa é mais requisições em voo, mais memória e mais conexões presas; retentativa é taxa de chegada nova que não depende de nada ter terminado. O [primeiro artigo da série](/blog/concorrencia-sem-teto-e-backpressure/) mostra onde isso termina: no estado metaestável, em que o gatilho já foi embora e o sistema continua caído, sustentado pelo próprio trabalho repetido. Sob fogo, a direção certa é a oposta: prazo mais curto, retentativas com orçamento ou desligadas na camada que não deveria repetir, e descarte rápido. Aumentar o pool entra na mesma família: mais conexões contra uma dependência lenta, como o [artigo sobre latência de cauda](/blog/latencia-de-cauda-fan-out-e-lei-de-little/) mostrou, costumam deixá-la mais lenta.
+
+## Três casos públicos, pelo que ensinam de diagnóstico
+
+### Recall.ai, março de 2025: o banco que ficou ocioso enquanto caía
+
+A Recall.ai, que grava reuniões com robôs, contou em [julho de 2025](https://www.recall.ai/blog/postgres-listen-notify-does-not-scale) três quedas do Postgres entre 19 e 22 de março de 2025, um caso que o [artigo sobre filas no Postgres](/blog/fila-no-postgres/) conta pelo ângulo do mecanismo de aviso e que aqui interessa pelo diagnóstico. A assinatura era de contenção em estado puro: dezenas de milhares de escritores simultâneos, carga e sessões em espera disparando, a vazão de consultas despencando e, ao mesmo tempo, CPU, disco e rede caindo. O time desconfiou de trava, mas não conseguia dizer se ela era causa ou sintoma.
+
+A prova veio de ligar o registro de esperas longas por trava (`log_lock_waits`) e correlacionar as lentidões com as chamadas a um endpoint que emitia `NOTIFY`, o mecanismo de aviso entre sessões do Postgres. Os registros mostraram filas de processos presos em `COMMIT`, esperando cerca de um segundo cada por uma trava exclusiva sobre um objeto do "banco 0", que não correspondia a nenhuma tabela nem linha. A leitura do código-fonte do Postgres, a partir de uma discussão antiga numa lista de e-mails, explicou: uma transação que emitiu `NOTIFY` toma, no `COMMIT`, uma trava global que serializa esses `COMMIT`s na instância inteira. Testes de carga com e sem `NOTIFY` fecharam a questão: sem ele, o banco usava todos os núcleos e se recuperava sozinho do pico.
+
+O time julgou inaceitável uma trava de exclusão mútua global dentro do `COMMIT` e tirou o `NOTIFY` do caminho, levando a lógica de aviso para a aplicação em menos de um dia, porque um único caminho crítico dependia dele. O preço foi manter essa lógica por conta própria. Em maio de 2026, a Recall.ai acrescentou ao post que um commit no núcleo do Postgres eliminou o gargalo. Eu leria com cuidado: esse commit, do PostgreSQL 19, barateia o despertar de sessões que não ouvem o canal, e uma [proposta de patch enviada à lista de desenvolvedores do Postgres](http://www.mail-archive.com/pgsql-hackers@lists.postgresql.org/msg245727.html) em novembro de 2026 ainda descreve a trava global do `COMMIT` como presente no 19, como o artigo sobre filas detalha. Eu trataria a trava como existente. A assinatura continua atual: muitos `COMMIT`s de transações que chamam `NOTIFY` ainda entram em fila.
+
+Para um time enxuto, a lição tem duas partes. "Carga subindo e recursos físicos descendo" deveria disparar a hipótese de contenção no primeiro minuto, em vez de "falta capacidade". E o registro de esperas por trava, que transformou suspeita em prova, se confere em tempo de paz, não no meio da terceira queda: o `log_lock_waits` só registra esperas maiores que o `deadlock_timeout` (1 segundo por padrão), e até o PostgreSQL 18 vem desligado; no 19, lançado em novembro de 2026, o padrão passou a ser ligado. Confira a versão e o parâmetro do seu banco gerenciado.
+
+### Netflix, julho de 2024: a JVM ociosa que não atendia ninguém
+
+A Netflix descreveu em [julho de 2024](https://netflixtechblog.com/java-21-virtual-threads-dude-wheres-my-lock-3052540e231d) instâncias que paravam de atender tráfego com a JVM de pé, depois da adoção do Java 21 com threads virtuais (threads leves que a JVM agenda sobre poucas threads do sistema operacional, chamadas carregadoras). O primeiro sinal claro foi o crescimento persistente de sockets em `CLOSE_WAIT`, que o [artigo sobre pools](/blog/pools-keep-alive-e-esgotamento-silencioso/) associa a conexão esquecida. Aqui ele queria dizer outra coisa: o processo tinha parado de trabalhar.
+
+O limite era pequeno e exato. Instâncias de 4 vCPUs, portanto 4 carregadoras. Quatro threads virtuais, dentro de blocos `synchronized`, esperavam uma mesma trava (num componente de rastreamento distribuído, ao encerrar um span, o trecho cronometrado de uma requisição no rastreamento) e, por uma limitação do Java 21, ficavam **presas** às suas carregadoras enquanto esperavam. Quando a trava foi liberada, a thread virtual seguinte da fila não tinha carregadora livre para rodar. Seis disputavam a trava; nenhuma avançava. O texto chama isso de variação do impasse clássico.
+
+A investigação ensina sobre ferramenta. O `jstack` tradicional mostrava uma JVM ociosa, porque não lista threads virtuais. O retrato pelo `jcmd` mostrou milhares de threads virtuais "em branco", em número parecido com o dos sockets em `CLOSE_WAIT`, e um *dump* de heap (uma cópia da memória do processo) analisado no Eclipse MAT mostrou o estado da trava. O time publicou um caso reproduzível. A lição de custo é de quem adotou a novidade cedo: no Java 21, threads virtuais traziam o risco de impasse por prendimento e um diagnóstico em que a ferramenta padrão mentia. A correção veio da plataforma: o JDK 24, de março de 2025, com a [JEP 491](https://openjdk.org/jeps/491), deixou de prender a thread virtual à carregadora em `synchronized` (chamadas nativas ainda prendem). O 24 não tem suporte de longo prazo; a primeira versão com suporte longo que traz a correção é o JDK 25, e quem continua no 21 com threads virtuais continua exposto.
+
+Para um time enxuto: saiba, para cada runtime que opera, qual ferramenta enxerga o modelo de concorrência dele, antes do incidente. O paralelo na abertura é a sessão do backfill: parada, ela não processa nada e não aparece em nenhum painel de latência; só a visão de esperas do banco a mostra.
+
+### OpenAI, dezembro de 2024: a causa em três minutos, a recuperação em mais de quatro horas
+
+Em 11 de dezembro de 2024, os serviços da OpenAI caíram depois da implantação de um serviço de telemetria novo. O [relatório](https://status.openai.com/incidents/ctrsv3lwd797) interessa por um motivo pouco comum: a pergunta "o que mudou" foi respondida quase na hora, e mesmo assim o incidente durou horas.
+
+A configuração do serviço novo fazia cada nó de cada cluster executar operações caras na API do Kubernetes, com custo crescendo com o tamanho do cluster. Os servidores de API dos maiores clusters ficaram sobrecarregados e o plano de controle (o conjunto de servidores que guarda e altera o estado do cluster: criar, mover e remover pods) caiu; com ele, a descoberta de serviço por DNS. O plano de dados, que serve o tráfego dos usuários, perdeu a capacidade de achar os próprios serviços. Os caches de DNS de cada nó continuaram servindo registros antigos por cerca de 20 minutos, o que escondeu o tamanho do problema enquanto a implantação seguia para todos os clusters. Os alertas tocaram às 15h13 (horário do Pacífico) e a causa foi identificada às 15h16.
+
+Reverter, o caminho normal, não era possível: remover o serviço exigia o plano de controle que estava sobrecarregado. Por isso a mitigação foi indireta e custosa: reduzir o tamanho dos clusters para baixar a carga agregada, bloquear o acesso de rede às APIs administrativas do Kubernetes para que os servidores pudessem se recuperar, aumentar os servidores de API e desviar tráfego para clusters saudáveis. O primeiro cluster voltou às 16h36; todos, às 19h38. Alguns ficaram degradados por mais tempo porque, na volta, muitos serviços tentaram baixar recursos ao mesmo tempo, a tempestade de partida do [artigo de autoscaling](/blog/autoscaling-na-vida-real/). O relatório é franco sobre por que nada disso apareceu antes: o problema só surgia nos clusters maiores, a homologação não o exercitou e as verificações olhavam CPU e memória, não a carga do servidor de API. As ações listadas incluem implantação em fases com a saúde do plano de controle no critério, injeção de falha, acesso de emergência ao plano de controle sob qualquer carga e desacoplar o plano de dados do de controle.
+
+É a lição mais fina dos três casos: diagnóstico rápido não garante mitigação rápida. Para um time enxuto, isso vira uma conferência de tempo de paz: o caminho que você usaria para reverter depende do componente que pode cair (o painel de flags que roda no mesmo banco, o pipeline que precisa do cluster saudável)?
+
+Nos três casos, **o recurso esgotado não estava no painel padrão**: uma trava global no `COMMIT`, quatro carregadoras de threads virtuais, a capacidade do servidor de API do Kubernetes. Em dois deles, os recursos físicos pareciam folgados ou ociosos. E em dois deles a prova veio de uma ferramenta que mostrava quem estava esperando o quê (o registro de esperas por trava, o retrato das threads), não de um gráfico de utilização; no terceiro, a causa veio da pergunta 1, e o que faltou foi um caminho de reversão que não dependesse do componente caído.
+
+## Quando usar e quando evitar
+
+O roteiro das quatro perguntas vale para todo incidente de desempenho, escrito no manual do plantão com o link do painel que responde cada uma. Duas ferramentas pedem sinal antes de entrar: **perfilamento contínuo**, quando os incidentes recentes incluem regressão de CPU depois de entregas ou episódios intermitentes que terminam antes de alguém conseguir perfilar; e **eBPF no nó**, quando você opera os próprios nós e suspeita de vizinho barulhento, fila de execução ou perda de pacotes que a aplicação não enxerga. E evite instalar ferramenta nova durante o incidente: o que não estava pronto antes raramente fica pronto em quinze minutos, e cada instalação é mais uma mudança em produção no pior momento.
+
+## Como falha em produção
+
+### 1. A investigação que para no sintoma
+
+O serviço que dispara o alarme recebe toda a atenção: três pessoas leem os logs dele, alguém encontra um aviso antigo e o incidente ganha uma hipótese errada. O sinal de que a investigação parou no sintoma é simples: os recursos do serviço investigado estão folgados e o tempo das requisições dele está nas chamadas de saída. Se a pergunta 2 aponta para baixo, desça.
+
+### 2. A evidência destruída
+
+Alguém reinicia os pods "para ganhar tempo", o sintoma some por dez minutos e volta. Agora não há retrato do que estava preso, as instâncias novas estão frias, e o pós-incidente vai discutir três hipóteses sem dado para escolher. O sinal processual: o manual do plantão não diz o que guardar antes de reiniciar, nem quem guarda.
+
+### 3. A mitigação que precisa do que caiu
+
+O botão de reverter depende do painel de flags que usa o banco em contenção; o desvio de tráfego depende do plano de controle sobrecarregado, como no caso da OpenAI. O sinal: ninguém sabe dizer de quais componentes cada mitigação depende. Liste, para cada mitigação do manual, o que precisa estar de pé para ela funcionar.
+
+## Do tamanho do seu problema
+
+Preços de lista conferidos em **dezembro de 2026**, em dólares: o Continuous Profiler da Datadog a [US$ 19 por host perfilado por mês no plano anual e US$ 23 no mensal](https://www.datadoghq.com/pricing/list/), incluído no APM Enterprise (US$ 40 por host por mês no anual); o perfilamento do [Grafana Cloud](https://grafana.com/pricing/) gratuito até 50 GB por mês com 14 dias de retenção e, no plano Pro, taxa de US$ 19 por mês mais uso a partir de US$ 0,05 por GB processado, US$ 0,40 por GB escrito e US$ 0,10 por GB retido. Trate como ordem de grandeza: contratos reais têm desconto e a definição de "host" muda com contêineres.
+
+| Porte | O que montar | Custo aproximado (dez/2026) | Sinal de troca |
+|---|---|---|---|
+| **Time enxuto** (poucos serviços, um banco, contêineres gerenciados como Fargate) | As quatro perguntas no manual do plantão; contador em voo e espera por pool em cada dependência; acesso de leitura a `pg_stat_activity` pronto e registro de esperas longas por trava ligado; perfilamento sob demanda que o próprio runtime oferece (perfis do Go, perfil de CPU do Node.js, `jcmd` e o gravador de voo da JVM); um ensaio de mesa por trimestre com um incidente de espera | **US$ 0 em licença.** O custo é algumas horas de instrumentação e de ensaio. No Fargate, ferramentas eBPF do nó não rodam: só se pode acrescentar a capacidade `SYS_PTRACE` ao contêiner, sem modo privilegiado | Regra de bolso minha: se dois dos últimos cinco incidentes de desempenho do seu time terminaram sem achar o código responsável porque o episódio passou antes de alguém perfilar, ou se a análise de regressão depois de cada entrega virou trabalho manual semanal |
+| **Escala intermediária** (dezenas de serviços, Kubernetes com nós próprios) | Tudo acima, mais perfilamento contínuo com linha de base por versão; painéis que juntam em voo, espera por pool e saturação de software por serviço; rastreamento com amostragem que guarde os lentos | Gerenciado: 20 hosts no Datadog, uns **US$ 380 por mês** no anual (US$ 460 no mensal). Grafana Cloud: **US$ 0** dentro de 50 GB por mês; acima disso, US$ 19 mais o uso. Aberto e hospedado por você (Pyroscope ou Parca, perfiladores contínuos de código aberto): o custo é o armazenamento e alguém que opere | A maioria dos incidentes passa a ser de recursos que a aplicação não vê (fila de execução da CPU, vizinho barulhento, retransmissão de rede), ou você opera centenas de nós compartilhados entre times |
+| **Plataforma** (centenas de serviços em nós compartilhados) | eBPF na frota inteira para fila de execução, preempções e rede por contêiner, no estilo do que a Netflix descreveu; perfilamento de todo o sistema sem instrumentação | **Um time de plataforma** para operar e calibrar o custo dos próprios coletores. O sinal de perfis do OpenTelemetry, com o perfilador eBPF como componente do Collector, entrou em [alfa público em 2026](https://opentelemetry.io/blog/2026/profiles-alpha/), e o próprio projeto diz para não usá-lo em carga crítica | Só se paga quando os incidentes de vizinho barulhento e de kernel custam mais horas de engenharia por trimestre do que manter os coletores |
+
+Repare onde está o valor. O primeiro degrau não custa um dólar e resolve a maioria dos incidentes que esta série descreveu, porque eles são de espera, e espera se diagnostica com contadores, visão de esperas do banco e retrato de threads. O perfilamento contínuo é um ótimo segundo degrau para uma classe específica de incidente. O eBPF na frota é coisa de quem opera os próprios nós em escala; para quem roda em Fargate, a pergunta nem se coloca.
+
+## Como decidir (visão staff)
+
+**Comece pelo último incidente.** Nos três últimos incidentes de desempenho do time, eu olharia o tempo entre o alerta e a primeira hipótese certa sobre **onde** estava a espera, e o que o encurtaria. Se a resposta é "investigamos o serviço que alarmou por meia hora", falta a pergunta 2 no manual. Se é "a CPU estava baixa e descartamos capacidade", falta a assinatura de contenção. Se é "reiniciamos e perdemos o que estava preso", falta a regra de guardar evidência. Nenhuma dessas respostas pede ferramenta nova.
+
+**Uma página no manual do plantão.** As quatro perguntas, e ao lado de cada uma o link do painel ou da consulta que a responde em menos de um minuto. Escrever essa página revela o que falta: se "onde está a fila" não tem link, falta o contador em voo; se "quem espera quem" não tem, falta o acesso de leitura ao banco ou o retrato de threads. Para a classe de incidente da abertura há ainda uma defesa barata no próprio banco: um limite de tempo para sessão parada dentro de transação (`idle_in_transaction_session_timeout`) nas conexões de tarefas manuais e em lote, que teria encerrado o backfill parado em poucos minutos, e um limite de espera por trava (`lock_timeout`) no caminho de reserva da aplicação, que faz a reserva falhar rápido em vez de ocupar a conexão do pool (é um erro a mais para o cliente, então vale com retentativa orçada); mais a regra de que *backfill* roda em lotes pequenos, cada um com o seu commit. O [artigo sobre fila no Postgres](/blog/fila-no-postgres/) explica o primeiro. É o mesmo raciocínio das entrevistas que conduzo, em que muito candidato desenha o sistema sem se perguntar como saberia se ele está saudável; na operação, a versão madura dessa pergunta é "como eu saberia, em cinco minutos, onde ele está esperando".
+
+**Ensaie uma espera, não uma queda.** Numa réplica de homologação com carga, abra uma transação que segura travas e deixe-a parada, ou deixe uma dependência dez vezes mais lenta, e cronometre quanto tempo o plantão leva para chegar ao ponto onde a espera começa, usando só o que existe. Repita com quem nunca viu o sistema. Se o roteiro só funciona com a pessoa que conhece tudo de cabeça, ele ainda não é roteiro.
+
+Na minha leitura, a diferença entre um sênior e um staff sob fogo não é saber mais comandos. O sênior conhece as ferramentas e investiga o serviço que alarmou. O sênior maduro segue a fila de cima para baixo e separa saturação de contenção. O staff garante que o sistema chegue ao incidente já instrumentado para essas perguntas, escolhe a mitigação pelo tipo de gargalo e segura a sala para não reiniciar, escalar ou repetir no escuro.
+
+É também onde a série fecha. Os cinco artigos anteriores ensinaram a reconhecer cada gargalo: a concorrência sem teto que afoga o banco, o pool que se esgota em silêncio, a cauda e a fila que a Lei de Little denuncia, o teste de carga que mede o recurso que satura primeiro, o autoscaler que chega atrasado. Este juntou os sinais num caminho. A ideia que atravessa os seis é a mesma: **o gargalo é o primeiro recurso com fila, e quase nunca é o que o painel padrão mostra.** Limitar o trabalho em voo, recusar cedo em vez de enfileirar sem fim e medir a espera antes que ela vire erro são as decisões baratas que fazem o sistema aguentar o pico e, quando não aguenta, contar depressa onde está doendo.
+
+## Para aprofundar
+
+- Recall.ai, [Postgres LISTEN/NOTIFY does not scale](https://www.recall.ai/blog/postgres-listen-notify-does-not-scale) (julho de 2025, atualizado em 2026): contenção com recursos físicos ociosos, provada pelo registro de esperas por trava e por teste de carga com e sem o mecanismo. Leia junto com o [artigo sobre fila no Postgres](/blog/fila-no-postgres/), que discute o que a atualização de 2026 de fato mudou.
+- OpenAI, [relatório do incidente de 11 de dezembro de 2024](https://status.openai.com/incidents/ctrsv3lwd797): causa achada em minutos, mitigação travada pelo próprio plano de controle e as ações para ter acesso de emergência.
+- Netflix TechBlog, [Java 21 Virtual Threads: Dude, Where's My Lock?](https://netflixtechblog.com/java-21-virtual-threads-dude-wheres-my-lock-3052540e231d) (julho de 2024) e [Noisy Neighbor Detection with eBPF](https://netflixtechblog.com/noisy-neighbor-detection-with-ebpf-64b1f4b3bbdd) (setembro de 2024): o retrato de threads que mente e a fila de execução por contêiner medida no kernel.
+- OpenTelemetry, [Profiles Enters Public Alpha](https://opentelemetry.io/blog/2026/profiles-alpha/) (2026): o perfilamento como quarto sinal e o perfilador eBPF no Collector, com o aviso de maturidade.
+- PostgreSQL, [Monitoring Database Activity](https://www.postgresql.org/docs/current/monitoring-stats.html) (documentação viva): `pg_stat_activity`, os estados das sessões e os tipos de evento de espera.
+- Brendan Gregg, [The USE Method](https://www.brendangregg.com/usemethod.html) (marco, atualizado em 2017): utilização, saturação e erros, com recursos de software e o alerta sobre médias.
+- Grafana, [The RED Method: How to Instrument Your Services](https://grafana.com/blog/the-red-method-how-to-instrument-your-services/) (marco, 2018), e Google, [Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/) (marco, 2016): a visão de fora, por serviço, que diz onde começar.
