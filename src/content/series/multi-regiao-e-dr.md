@@ -23,6 +23,7 @@ items:
   - title: 'Estabilidade estática: o sistema que não precisa mudar para sobreviver'
     level: Staff
     summary: Folga por zona, fallback que nunca rodou e por que uma região bem feita vem antes de duas.
+    slug: estabilidade-estatica
   - title: 'O plano de controle que cai junto: IAM, DNS e serviços globais'
     level: Staff
     summary: Os passos do runbook que dependem de uma API fora do ar, às vezes em outra região.

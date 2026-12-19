@@ -1,0 +1,278 @@
+---
+title: 'Estabilidade estática: o sistema que não precisa mudar para sobreviver'
+description: 'Um sistema estaticamente estável aguenta a perda de uma zona ou de uma dependência com o que já tem ligado e guardado, sem escalar, buscar nem trocar de caminho no pior momento. A folga por zona com a conta em São Paulo (preços de dezembro de 2026), o estado que precisa estar no lugar, o fallback que nunca rodou e por que uma região bem feita vem antes de duas.'
+date: 2026-12-19
+tags: ['System Design', 'Arquitetura', 'Sistemas Distribuídos', 'Custo']
+series: multi-regiao-e-dr
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético, na mesma varejista online dos artigos anteriores. O plano da [escada de estratégias](/blog/a-escada-de-estrategias-de-recuperacao/) foi aprovado: o pagamento ganhou uma reserva morna na Virgínia, o acompanhamento e a nota fiscal ficaram em pilot light (só o dado copiado, sem máquinas ligadas), o painel ficou no backup. Na semana seguinte, alguém do time de plataforma relê a lista do que precisa ser verdade no dia e faz uma pergunta menor, que ninguém tinha feito: "e se, em vez da região inteira, cair só uma zona de São Paulo?".
+
+A resposta está num documento antigo, escrito quando a aplicação foi para a nuvem. Os seis servidores do núcleo do pagamento rodam dois em cada uma das [três zonas de disponibilidade](https://docs.aws.amazon.com/global-infrastructure/latest/regions/aws-regions.html) de São Paulo (as zonas são grupos de datacenters isolados dentro da região, com energia e rede próprias). No pico de um dia comum, cada servidor trabalha a uns 85%. O banco tem cópia síncrona em outra zona. E a linha sobre a perda de uma zona diz: "o balanceador tira a zona com problema e o autoscaling sobe as máquinas que faltarem nas outras duas".
+
+A frase parece completa, mas descreve um sistema que só sobrevive se conseguir mudar no pior momento possível. Os quatro servidores que sobram recebem a carga de seis e passam de 120% da capacidade. O serviço só volta ao normal quando duas máquinas novas forem pedidas, criadas, iniciadas, aprovadas na verificação de saúde e postas para receber tráfego, e até lá o checkout trabalha com fila crescendo.
+
+A tese deste artigo, em duas frases:
+
+**Um sistema é estaticamente estável quando sobrevive às falhas que espera sem mudar nada no momento delas, porque a capacidade já está ligada, o estado já está guardado e o modo de operar na falha é o de todo dia; cada "escala", "busca" ou "troca para o caminho alternativo" deixada para a hora da falha é uma aposta contra as condições do próprio incidente. Por isso a primeira compra é uma região estaticamente estável entre zonas, não uma segunda região: custa menos, cobre a falha que mais vale planejar e é o princípio de que a segunda região precisaria para funcionar.**
+
+O plano de controle, a troca de tráfego entre regiões, as células e o ensaio de recuperação têm artigo próprio mais adiante na série e aparecem aqui só onde decidem o desenho. A convenção do site continua: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O problema: o plano que reage
+
+O plano da varejista não está errado no que faz; o problema é quando ele faz. Ele tem dois modos de operar: no dia normal, seis máquinas atendem e ninguém cria nada; na falha, quatro máquinas sobrecarregadas esperam que o sistema crie outras duas. O segundo modo roda raramente, sob pressão, e depende de coisas que o primeiro nunca usa.
+
+Para a reação funcionar, três coisas precisam ser verdade ao mesmo tempo, e cada uma fica menos provável justamente durante a falha.
+
+A primeira é que **a API responda**. Pedir uma máquina nova é uma chamada ao plano de controle do provedor, o conjunto de APIs que criam, alteram e apagam recursos. O tráfego das máquinas já ligadas passa pelo plano de dados, que roteia pacotes, lê e grava discos e executa o que já existe. Os dois são separados de propósito, e o de controle é o mais complexo; nos relatos usados neste artigo, foi ele o que falhou primeiro.
+
+A segunda é que **o provedor tenha a máquina**. Quando uma zona cai, todos os clientes daquela região que confiam no autoscaling pedem máquinas nas outras zonas ao mesmo tempo, e se não houver estoque a reposição não chega. Nenhum relatório público que eu conheça documenta esse caso, como o [artigo da escada](/blog/a-escada-de-estrategias-de-recuperacao/) já notou; o que os relatos mostram é a primeira condição e uma variante dela. Em outubro de 2025, na Virgínia, os pedidos de máquinas novas devolveram erros de capacidade insuficiente porque o sistema interno que acompanha os servidores físicos não conseguia restabelecer o controle deles, e depois a AWS limitou pedidos de propósito para se recuperar, durante horas. O nome do erro era de estoque; a causa era o plano de controle.
+
+A terceira é que **o sinal esteja certo e a espera caiba**. O autoscaling decide olhando métricas que a própria falha distorce e, mesmo decidindo certo, leva minutos para entregar uma máquina servindo bem. O [artigo sobre autoscaling](/blog/autoscaling-na-vida-real/) mede esse atraso; aqui basta lembrar que, durante ele, quem atende é a capacidade que sobrou.
+
+A alternativa não é um autoscaling mais esperto. É não precisar dele no momento da falha.
+
+## O conceito, como a AWS o define
+
+O nome vem da AWS. O texto que o popularizou é [Static stability using Availability Zones](https://aws.amazon.com/builders-library/static-stability-using-availability-zones/), da Amazon Builders' Library, de Becky Weiss e Mike Furr, publicado em dezembro de 2019 (a versão atual da página credita só Furr). É de 2019, mas continua sendo a referência que a documentação atual da AWS indica. A definição é curta: num desenho estaticamente estável, o sistema continua funcionando quando uma dependência se degrada.
+
+O exemplo central é o próprio EC2: lançar uma instância é trabalho do plano de controle; mantê-la rodando, do plano de dados, que guarda localmente o que precisa e continua encaminhando o tráfego que já sabia encaminhar quando o plano de controle tem problema. O texto descreve dois desenhos: o ativo-ativo, com a frota em três ou mais zonas e o balanceador desviando das máquinas doentes sem que ninguém faça nada; e o ativo com reserva, como o banco do RDS com uma cópia pronta em outra zona, em que um candidato que já existe assume, em vez de uma substituta ser criada na hora.
+
+O whitepaper de fronteiras de isolamento de falhas da AWS, na revisão de outubro de 2026, organiza a ideia em quatro padrões que servem de lista de revisão para qualquer sistema, dentro ou fora da AWS. Na [seção sobre estabilidade estática](https://docs.aws.amazon.com/whitepapers/latest/aws-fault-isolation-boundaries/static-stability.html), o primeiro é a **partida independente**: o serviço sobe, mesmo com funções reduzidas, quando as dependências estão fora, e evita o ciclo em que nada volta porque tudo espera tudo. O segundo é **pré-provisionar**: em vez de deixar o autoscaling repor a zona perdida, o que põe o plano de controle no caminho da recuperação, as máquinas já ficam ligadas nas outras zonas; e o texto estende a ideia ao que não é computação, como contas, buckets, papéis de acesso e filas. O terceiro é **manter o estado existente**: sem a dependência que fornece a configuração, o serviço segue com o último estado conhecido. O quarto é a **interação assíncrona**: o que vem do plano de controle chega por fila com limite de tamanho, para que um atraso não pare quem atende.
+
+O Well-Architected, o conjunto de boas práticas da AWS, dá nome ao inimigo na REL11-BP05: comportamento bimodal, quando a carga se comporta [de um jeito no modo normal e de outro no modo de falha](https://docs.aws.amazon.com/pt_br/wellarchitected/latest/framework/rel_withstand_component_failures_static_stability.html). O exemplo que a página dá é o documento da varejista, quase palavra por palavra: recuperar-se da falha de uma zona lançando instâncias em outra. A recomendação é que essas instâncias já existam antes da falha, e entre as práticas a evitar estão supor que recursos sempre poderão ser criados e pensar em estabilidade estática só para computação.
+
+O autoscaling não sai do desenho. Depois que o tráfego foi desviado, a mesma página manda usá-lo para [repor de forma assíncrona](https://docs.aws.amazon.com/pt_br/wellarchitected/latest/framework/rel_withstand_component_failures_static_stability.html) as máquinas da zona perdida nas zonas saudáveis. Ele deixa de ser a condição para sobreviver e passa a ser a forma de voltar à folga completa, quando e se der.
+
+## A folga por zona
+
+O passo a passo abaixo mostra a mesma frota nos dois desenhos.
+
+<StepDiagram
+  caption="A mesma carga de pico em três zonas, com seis e com nove máquinas. Caixa pequena cheia: máquina ligada; caixa pequena tracejada com interrogação: máquina que o plano precisa criar no dia. As caixas grandes são as zonas. Números do exemplo hipotético: o pico de um dia comum equivale a 5,1 máquinas cheias."
+  steps={[
+    { title: 'Seis máquinas, duas por zona', text: 'No pico de um dia comum, cada máquina trabalha a uns 85%. Tudo funciona, e é esse o desenho que o documento antigo descreve.' },
+    { title: 'A zona a cai', text: 'Sobram quatro máquinas para a carga de seis: uns 128% da capacidade. O balanceador desvia o tráfego, mas o serviço só volta ao normal quando duas máquinas novas forem criadas nas zonas b e c, por uma API de configuração, com capacidade que o provedor precisa ter e minutos de fila no checkout.' },
+    { title: 'Nove máquinas, três por zona', text: 'No mesmo pico, cada máquina trabalha a uns 57%. Três máquinas a mais: uma zona inteira de folga, 50% sobre as seis de antes.' },
+    { title: 'A zona a cai de novo', text: 'Sobram seis máquinas a 85%, o mesmo pico de todo dia. O balanceador tira a zona, e nada precisa ser criado. O autoscaling pode repor a zona perdida depois, sem pressa, porque o serviço já não depende disso.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 330" role="img" aria-label="Duas linhas, cada uma com três zonas lado a lado: a, b e c. Na linha de cima, chamada reage, há duas máquinas por zona, a 85% no pico. Quando a zona a cai, sobram quatro máquinas a uns 128%, e duas caixas pequenas tracejadas com interrogação nas zonas b e c mostram as máquinas que precisariam ser criadas no dia. Na linha de baixo, chamada estável, há três máquinas por zona, a 57% no pico. Quando a zona a cai, sobram seis máquinas a 85% e nada precisa ser criado.">
+    <text class="dg-text dg-text--soft" x="230" y="30" text-anchor="middle">zona a</text>
+    <text class="dg-text dg-text--soft" x="410" y="30" text-anchor="middle">zona b</text>
+    <text class="dg-text dg-text--soft" x="590" y="30" text-anchor="middle">zona c</text>
+    <text class="dg-text" x="16" y="100">reage</text>
+    <rect class="dg-box" x="150" y="45" width="160" height="90" rx="6" />
+    <rect class="dg-box" x="330" y="45" width="160" height="90" rx="6" />
+    <rect class="dg-box" x="510" y="45" width="160" height="90" rx="6" />
+    <g data-from="1" data-to="1">
+      <rect class="dg-box dg-box--solid" x="164" y="70" width="40" height="30" rx="4" />
+      <rect class="dg-box dg-box--solid" x="210" y="70" width="40" height="30" rx="4" />
+      <text class="dg-text dg-text--mono" x="150" y="160">pico: 6 máquinas a 85%</text>
+    </g>
+    <rect class="dg-box dg-box--solid" x="344" y="70" width="40" height="30" rx="4" />
+    <rect class="dg-box dg-box--solid" x="390" y="70" width="40" height="30" rx="4" />
+    <rect class="dg-box dg-box--solid" x="524" y="70" width="40" height="30" rx="4" />
+    <rect class="dg-box dg-box--solid" x="570" y="70" width="40" height="30" rx="4" />
+    <g data-from="2">
+      <text class="dg-text" x="230" y="94" text-anchor="middle">fora</text>
+      <rect class="dg-box dg-box--ghost" x="436" y="70" width="40" height="30" rx="4" />
+      <text class="dg-text dg-text--soft" x="456" y="90" text-anchor="middle">?</text>
+      <rect class="dg-box dg-box--ghost" x="616" y="70" width="40" height="30" rx="4" />
+      <text class="dg-text dg-text--soft" x="636" y="90" text-anchor="middle">?</text>
+      <text class="dg-text dg-text--mono" x="150" y="160">4 máquinas a 128%: criar 2 no dia</text>
+    </g>
+    <g data-from="3">
+      <text class="dg-text" x="16" y="250">estável</text>
+      <rect class="dg-box" x="150" y="195" width="160" height="90" rx="6" />
+      <rect class="dg-box" x="330" y="195" width="160" height="90" rx="6" />
+      <rect class="dg-box" x="510" y="195" width="160" height="90" rx="6" />
+      <rect class="dg-box dg-box--solid" x="344" y="220" width="40" height="30" rx="4" />
+      <rect class="dg-box dg-box--solid" x="390" y="220" width="40" height="30" rx="4" />
+      <rect class="dg-box dg-box--solid" x="436" y="220" width="40" height="30" rx="4" />
+      <rect class="dg-box dg-box--solid" x="524" y="220" width="40" height="30" rx="4" />
+      <rect class="dg-box dg-box--solid" x="570" y="220" width="40" height="30" rx="4" />
+      <rect class="dg-box dg-box--solid" x="616" y="220" width="40" height="30" rx="4" />
+    </g>
+    <g data-from="3" data-to="3">
+      <rect class="dg-box dg-box--solid" x="164" y="220" width="40" height="30" rx="4" />
+      <rect class="dg-box dg-box--solid" x="210" y="220" width="40" height="30" rx="4" />
+      <rect class="dg-box dg-box--solid" x="256" y="220" width="40" height="30" rx="4" />
+      <text class="dg-text dg-text--mono" x="150" y="310">pico: 9 máquinas a 57%</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text" x="230" y="244" text-anchor="middle">fora</text>
+      <text class="dg-text dg-text--mono" x="150" y="310">6 máquinas a 85%: nada a criar</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+A conta geral é simples. Com N zonas, para aguentar a perda de uma, cada zona precisa carregar sozinha a carga total dividida por (N − 1), e a folga sobre o necessário é de 1 / (N − 1). Com três zonas, 50%, o número que a AWS diz usar nos próprios serviços: [com três zonas, superdimensiona em 50%](https://aws.amazon.com/builders-library/static-stability-using-availability-zones/). Com duas, 100%: cada uma carrega sozinha a carga inteira. Com quatro, 33%. É por isso que a boa prática lembra que [mais zonas reduzem a computação extra](https://docs.aws.amazon.com/pt_br/wellarchitected/latest/framework/rel_withstand_component_failures_static_stability.html) necessária. São Paulo tem três zonas, então 50% é o piso para quem está lá, e quem roda em duas para economizar paga o dobro de folga no dia em que decide ser estaticamente estável.
+
+No exemplo, a conta fecha com sobra por arredondamento. O pico equivale a 5,1 máquinas cheias; duas zonas precisariam carregar 2,55 cada uma, e como máquina vem inteira são três por zona, nove no total. Os "50%" do diagrama são sobre as seis máquinas que já existiam (que tinham 15% de sobra); sobre o mínimo exato de 7,65 máquinas, a folga seria de 76%. É por isso que cada máquina fica a 57% no pico, e não nos dois terços que a Builders' Library usa como referência.
+
+### Quanto custa em São Paulo
+
+Na tabela de preços sob demanda da AWS publicada em 19 de dezembro de 2026, a mesma do artigo da escada, cada `m7g.xlarge` em São Paulo custa [US$ 0,2601 por hora](https://aws.amazon.com/ec2/pricing/on-demand/), uns US$ 190 por mês. As três máquinas a mais custam **uns US$ 570 por mês**: 50% da frota de aplicação e uns 30% do núcleo de referência de uns US$ 1.910 por mês da escada. Em duas zonas, a folga seria de seis máquinas, uns US$ 1.140.
+
+O banco já está pago. A cópia síncrona em outra zona (Multi-AZ, no RDS) é a estabilidade estática do banco no formato ativo com reserva: uma instância que já existe assume. Ela custa [US$ 0,76 por hora em vez de US$ 0,38](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/sa-east-1/index.csv) para um `db.r7g.large`, uns US$ 277 por mês a mais só na instância, o que o [artigo sobre o custo de cada nove](/blog/o-custo-de-cada-nove/) chamou de o primeiro nove comprado com redundância. Mas ela não é instantânea: a troca leva [tipicamente de 60 a 120 segundos](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.Failover.html), mais com transações grandes, e funciona mudando o registro de DNS do banco para a cópia. A aplicação precisa reabrir as conexões e não pode guardar o endereço antigo para sempre (a mesma página recomenda, na máquina virtual Java, guardar a resposta do DNS por no máximo 60 segundos). Esse detalhe volta adiante, porque mostra o limite de "guardar tudo".
+
+Espalhar também tem um custo contínuo: o tráfego entre zonas da mesma região é cobrado [na entrada e na saída](https://aws.amazon.com/about-aws/global-infrastructure/global-network/faqs/) dos recursos, a [US$ 0,01 por GB](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSDataTransfer/current/sa-east-1/index.csv) em São Paulo na lista de 16 de dezembro de 2026, o que dá uns US$ 0,02 por GB que atravessa de uma zona para outra. Para a maioria das aplicações, é ruído; para serviços muito falantes, vira linha da fatura, e é um dos motivos que levam alguns times a prender cada serviço à própria zona, desenho do artigo sobre células.
+
+A comparação que interessa à tese, com os números desta série:
+
+| O que se compra | Custo por mês a mais | Contra o quê | Precisa mudar algo no dia? |
+|---|---|---|---|
+| Folga de 50% na aplicação em São Paulo (3 máquinas) | ≈ US$ 570 | Perda de uma zona | Não: o balanceador desvia |
+| Banco com cópia em outra zona | ≈ US$ 277 (já pago) | Perda da zona ou da máquina do banco | A troca automática do RDS, de 1 a 2 minutos |
+| Reserva morna na Virgínia (escada) | ≈ US$ 645 | Perda da região | Sim: promover a réplica, escalar de 2 para 6, trocar o tráfego |
+| Ativo-passivo quente na Virgínia, seis máquinas ligadas (escada) | ≈ US$ 1.120 | Perda da região | Promover a réplica e trocar o tráfego |
+
+Preços sob demanda, sem impostos, das tabelas da AWS de 16 a 19 de dezembro de 2026. As linhas da Virgínia vêm do [artigo da escada](/blog/a-escada-de-estrategias-de-recuperacao/); lá, os mesmos US$ 1.120 também compram a reserva morna com capacidade reservada, que ainda depende de lançar as máquinas no dia.
+
+A folga por zona custa menos que a reserva morna e protege contra o evento que, na minha leitura, vale mais planejar: a perda de um prédio ou da rede de uma zona. E a reserva morna, mesmo custando mais, é ela mesma um plano que reage; a versão estaticamente estável dela, a quente, custa o dobro da folga de zona. Se a varejista pudesse pagar uma linha só neste ano, eu começaria pela de São Paulo.
+
+### A folga precisa existir na hora, não no papel
+
+Os 50% viram ficção de três jeitos, e nenhum aparece no diagrama de arquitetura.
+
+O primeiro é o **autoscaling comer a folga**. Uma frota com escala automática não tem tamanho fixo, então a folga de zona não é "nove máquinas", é uma relação: a qualquer hora, a capacidade ligada em duas zonas precisa dar conta da carga daquela hora. Com três zonas, isso pede ocupação média abaixo de uns dois terços, e um pouco menos na prática, porque 100% depois da perda já é sobrecarga. Um alvo de escala de 80% de CPU é incompatível com isso: o autoscaling, fazendo bem o trabalho de economizar, apaga a folga todos os dias. A documentação do ARC (Application Recovery Controller, o serviço da AWS para desviar tráfego de uma zona) diz o mesmo pelo outro lado: quem usa autoscaling nos ciclos normais deve configurar a [capacidade mínima para continuar operando com a perda de uma zona](https://docs.aws.amazon.com/r53recovery/latest/dg/arc-zonal-autoshift.html).
+
+O segundo é a **folga ser gasta duas vezes**. A mesma folga que cobre a zona costuma absorver a rampa de um pico, e o [artigo sobre autoscaling](/blog/autoscaling-na-vida-real/) mostra a conta: num pico com uma zona fora, ela já foi gasta. Aceitar essa coincidência é decisão de risco, não desconto, e na Black Friday a varejista precisa decidir se quer as duas coberturas ao mesmo tempo.
+
+O terceiro é a **folga não estar onde parece**. Depois de semanas de escalas e substituições, seis máquinas "em três zonas" podem ser quatro numa e uma em cada outra; os pods de um serviço no Kubernetes podem estar todos em nós da mesma zona se nada pedir que se espalhem; e a própria boa prática lembra que balanceadores às vezes são [configurados, por erro ou de propósito, para atender uma zona específica](https://docs.aws.amazon.com/pt_br/wellarchitected/latest/framework/rel_withstand_component_failures_static_stability.html). O mesmo vale para o que não é a frota: um cache com o primário numa zona, um armazenamento de zona única (a página diz que a classe de uma zona do S3 não deve ser considerada estaticamente estável), um NAT (a porta de saída da rede privada para a internet) numa zona só servindo as três. A folga que conta é a distribuída, e isso se confere olhando, não lendo o documento.
+
+E há um limite que nenhuma folga resolve sozinha. A estabilidade estática cobre bem a zona que some: as máquinas param de responder, a verificação de saúde falha e o balanceador desvia. A zona que fica doente sem sumir (lenta, perdendo parte dos pacotes) pode passar nas verificações, e tirá-la exige alguém, ou algum sistema, decidir o desvio, que é uma ação no dia. O desvio automático da AWS decide por telemetria própria e, como a documentação avisa, [sem olhar a saúde de cada recurso](https://docs.aws.amazon.com/r53recovery/latest/dg/arc-zonal-autoshift.html). A folga garante que, decidido o desvio, ninguém precise criar nada; a decisão continua sendo trabalho.
+
+### A alternativa barata: folga só para o que importa
+
+Nem toda carga precisa da folga inteira. Se as mesmas máquinas atendem o pagamento e coisas que podem parar por alguns minutos (as recomendações, o painel do vendedor, a busca textual, todos com números no [primeiro artigo da série](/blog/rpo-e-rto-por-capacidade/)), a perda de uma zona pode ser absorvida recusando de propósito a parte que não é crítica. Um exemplo hipotético: se um terço do que aquelas seis máquinas fazem no pico é descartável, as quatro que sobram seguram o resto a 85%, sem máquina nova. O custo deixa de ser US$ 570 por mês e passa a ser o de construir o descarte por prioridade e, principalmente, o de provar que ele funciona, assunto de [Concorrência sem teto e backpressure](/blog/concorrencia-sem-teto-e-backpressure/). Com uma condição, que a seção sobre fallback deixa clara: o descarte só é estaticamente estável se roda todo dia, não se é um interruptor que alguém lembra de virar no incidente.
+
+## Por que reagir no dia é instável
+
+Na teoria, o autoscaling resolve a perda de uma zona em alguns minutos. Os relatos públicos mostram a reação falhando justamente porque o incidente degrada aquilo de que ela precisa.
+
+O caso mais didático é o de 7 de dezembro de 2021 em `us-east-1`, um congestionamento da rede interna da AWS que afetou a região por horas. O [resumo da AWS](https://aws.amazon.com/message/12721/), de 10 de dezembro, separa com nitidez o que já existia do que precisava ser criado. Seguiram funcionando as instâncias do EC2 que já rodavam, os balanceadores existentes, as respostas de DNS, a invocação de funções do Lambda e as tarefas de contêiner já de pé. Falhou o resto: os erros nas APIs do EC2 começaram às 7h33 (horário do Pacífico) e o lançamento de instâncias novas só voltou às 14h40; as mudanças de registros no Route 53 ficaram bloqueadas das 7h30 às 14h30; e nos serviços de contêiner da AWS (ECS e Fargate) uma tarefa que falhasse não podia ser reiniciada. A parte da frota que já estava ligada seguiu atendendo. Quem dependia de criar, mudar ou repor alguma coisa esperou umas sete horas.
+
+A reação também falha por medir mal. Na Slack, em janeiro de 2021, a perda de pacotes fez a CPU cair enquanto as threads esperavam a rede; o autoscaling primeiro reduziu a frota e depois, com o autoscaling e a equipe tentando acrescentar 1.200 servidores em quinze minutos, o serviço interno que prepara máquinas novas esbarrou em limites e a maioria nunca chegou a servir ([relato de Laura Nolan](https://slack.engineering/slacks-outage-on-january-4th-2021/), um marco de 2021 que o artigo sobre autoscaling conta em detalhe). E falha por reagir em massa: na Datadog, em março de 2023, onde o provedor substituiu na hora os nós marcados como doentes, a substituição perdeu dados locais e virou uma manada contra os limites de requisição regionais da nuvem, enquanto reiniciar os nós no lugar foi o caminho mais rápido ([relato de Alexis Lê-Quôc](https://www.datadoghq.com/blog/2023-03-08-multiregion-infrastructure-connectivity-issue/)).
+
+O caso mais sutil é o do mecanismo de proteção que tira capacidade. No evento de outubro de 2025 em `us-east-1`, o [resumo da AWS](https://aws.amazon.com/message/101925/) registra que as instâncias lançadas antes do evento seguiram saudáveis. O estrago veio de outro lugar: o subsistema de verificação de saúde dos balanceadores de rede (NLB) passou a pôr instâncias novas em serviço antes de a configuração de rede delas se propagar, as verificações passaram a alternar entre falha e sucesso, e a troca automática de zona por DNS tirou de serviço capacidade saudável de várias zonas. Os engenheiros desligaram a troca automática às 9h36 e só a religaram às 14h09 (horário do Pacífico), e a AWS anunciou um controle de velocidade para limitar quanta capacidade um único NLB pode remover nessa situação. O artigo sobre [falhas, retry e backpressure](/blog/falhas-retry-dlq-e-backpressure/) conta outro pedaço do mesmo evento, a fila de retentativas que impedia o EC2 de voltar.
+## O estado que já está no lugar
+
+Máquinas ligadas são a parte visível. O que pega os times de surpresa é o estado: tudo o que o sistema busca em outro lugar para funcionar. Cada item buscado na hora do uso é uma dependência no caminho de toda requisição ou partida.
+
+Jacob Gabrielson, no texto da Builders' Library sobre fallback de que falo adiante, descreve a regra da Amazon: [empurrar o dado para onde ele será necessário](https://aws.amazon.com/builders-library/avoiding-fallback-in-distributed-systems/), para que nenhuma chamada remota aconteça na hora da falha. O exemplo é a credencial: as credenciais de um papel de acesso chegam à instância do EC2 com antecedência e valem por horas, então a instância não depende do serviço de credenciais a cada requisição. A REL11-BP05 traz o par para a configuração: em vez de uma falha de rede fazer o sistema recarregar toda a configuração de uma vez (carga inesperada sobre outro componente, que pode cair também), o desenho estável [faz trabalho constante](https://docs.aws.amazon.com/pt_br/wellarchitected/latest/framework/rel_withstand_component_failures_static_stability.html): atualiza num ritmo fixo e, quando uma chamada falha, usa o último valor guardado e dispara um alarme.
+
+Só que guardar não é guardar para sempre. O desenho que sobrevive a uma dependência fora do ar pode quebrar uma troca que depende de a informação mudar, e o banco visto acima é o exemplo: a troca do RDS muda o DNS, e a aplicação que guarda o endereço antigo indefinidamente continua batendo no banco que caiu (o artigo sobre [pools de conexão](/blog/pools-keep-alive-e-esgotamento-silencioso/) conta a versão de conexão disso). A regra que concilia os dois lados, na minha leitura, é **o último valor bom, com validade maior que a falha que se quer aguentar, renovação muito antes do vencimento e alarme quando a renovação falha.**
+
+| O que o sistema usa | Buscado na hora (instável) | Já no lugar (estável) | O cuidado |
+|---|---|---|---|
+| Configuração e feature flags | Lida do serviço de configuração a cada requisição ou partida | Cópia local, atualizada em ritmo fixo; na falha, o último valor bom e um alarme | Saber a idade da cópia e alarmar quando passa do limite |
+| Credenciais de nuvem | Pedidas ao emissor perto do vencimento | Renovadas bem antes, com validade de horas | Vida curta demais transforma a falha do emissor em queda da frota |
+| Certificados de identidade entre serviços | Emitidos na partida, com vida de minutos | Validade maior que a pior falha da autoridade, renovação antecipada | Alarme sobre o certificado mais velho da frota |
+| Endereço do banco e de serviços | Guardado para sempre, ou resolvido sem cache a cada conexão | Guardado por pouco tempo, reconsultado em ritmo fixo | Curto o bastante para seguir uma troca; o RDS sugere, para a JVM, até 60 s |
+| Segredos | Buscados no cofre a cada requisição | Lidos na partida e relidos em ritmo fixo | A rotação precisa conviver com o valor guardado |
+| Imagem de contêiner | Baixada de um registro distante a cada partida | Registro na mesma região, imagem já presente nos nós | Partir máquina nova é o momento de menor folga |
+
+As linhas de credenciais e certificados não são hipotéticas. Em dezembro de 2021, a latência do serviço que emite credenciais da AWS para identidades federadas causou falhas de login em serviços que dependiam dele, como o Redshift, o armazém de dados da AWS, até as 16h28, [segundo o mesmo resumo](https://aws.amazon.com/message/12721/): credenciais pedidas ao emissor na hora do uso, como na segunda coluna da tabela. E o artigo sobre [confiança zero entre serviços](/blog/confianca-zero-entre-servicos/) mostra o lado de dentro: com certificados de uma hora, uma autoridade de identidade fora por mais de uma hora derruba a frota certificado a certificado. Vida curta é boa para segurança e ruim para estabilidade estática, e a saída é escrever o número: quanto tempo a autoridade pode ficar fora antes de a frota cair.
+
+A partida independente, o padrão mais esquecido, pesa pouco na perda de uma zona, porque o que está ligado continua ligado. Pesa muito na volta de um evento grande, quando muita coisa reinicia ao mesmo tempo: é a diferença entre um sistema que volta sozinho e um que precisa de alguém religando peças na ordem certa.
+
+## O fallback que nunca rodou
+
+A forma mais comum de comportamento bimodal não é o autoscaling. É o fallback, o caminho alternativo que o código toma quando o principal falha: ler do banco quando o cache cai, chamar o segundo fornecedor quando o primeiro não responde. Parece prudência. Jacob Gabrielson, em [Avoiding fallback in distributed systems](https://aws.amazon.com/builders-library/avoiding-fallback-in-distributed-systems/), também da Builders' Library e de dezembro de 2019, explica por que a Amazon o evita nos sistemas distribuídos.
+
+Os motivos principais são quatro. O caminho alternativo é difícil de testar, porque as falhas que o disparam (sobrecarga, falha parcial de rede) são difíceis de reproduzir, e é fácil escrever um que quase nunca roda em produção. Ele costuma só melhorar a chance de sucesso, sem garanti-la. Esconde defeitos que só aparecem meses ou anos depois, no dia em que roda. E, num sistema distribuído, costuma piorar a falha.
+
+O exemplo de Gabrielson é da própria Amazon, de uns 25 anos atrás. Os servidores web guardavam num cache local os dados de velocidade de entrega e, se o cache falhasse, consultavam o banco direto. Os caches falharam mais ou menos ao mesmo tempo, todos os servidores foram ao banco, o banco travou, o site inteiro saiu do ar e os centros de distribuição da empresa pararam no mundo todo. A conclusão do texto é que o fallback ampliou o problema e foi pior do que não ter fallback nenhum. A REL11-BP05 trata o mesmo desenho como bimodal: deixar os clientes [contornarem o cache quando há falhas](https://docs.aws.amazon.com/pt_br/wellarchitected/latest/framework/rel_withstand_component_failures_static_stability.html) muda a demanda sobre o sistema e tende a derrubá-lo. O erro tem uma estrutura que vale reconhecer: o fallback mudou a carga de um sistema dimensionado para ela (os caches) para um que não estava (o banco), no momento em que todos faziam a mesma coisa.
+
+O caminho reserva das pessoas sofre do mesmo mal. Na queda global da Cloudflare de 2019, com o sistema de acesso da própria empresa fora do ar, os engenheiros precisaram chegar às ferramentas internas por um mecanismo de contorno que, segundo o relatório, [não era usado com frequência](https://blog.cloudflare.com/details-of-the-cloudflare-outage-on-july-2-2019/), anotado ali mesmo como algo a treinar depois. O caminho reserva, de máquina ou de gente, é o que menos rodou.
+
+O que a Amazon faz no lugar, segundo Gabrielson: torna o caminho principal mais confiável, em vez de criar alternativas entre armazenamentos; devolve o erro a quem chamou, com retentativas controladas; empurra o dado antes, como a credencial acima; e, quando o caminho alternativo é inevitável, transforma o fallback em failover, isto é, numa troca entre caminhos que já rodam juntos o tempo todo. Se o fallback é essencial, ele precisa ser exercitado [o mais frequentemente possível em produção](https://aws.amazon.com/builders-library/avoiding-fallback-in-distributed-systems/), até se comportar com a mesma confiabilidade do modo principal.
+
+### O modo degradado da varejista, visto por esse ângulo
+
+O [primeiro artigo](/blog/rpo-e-rto-por-capacidade/) deu ao pagamento um modo degradado (aceitar o pedido com frete de tabela, sem cupom nem recomendação) e já pedia que ele fosse um caminho alternativo exercitado. Este artigo dá o como. Antes, uma distinção: "modo degradado" ali tem dois sentidos. Um é o estado mínimo em que a capacidade fica enquanto a recuperação não termina, os 15 minutos da tabela daquele artigo. O outro é o código que entra sozinho quando uma dependência atrasa, que é um fallback no sentido de Gabrielson. O primeiro só é estável se o segundo for, e três perguntas, na minha leitura, separam o modo degradado estável do fallback perigoso.
+
+**Ele roda todo dia?** O frete de tabela pode ser calculado para todo pedido, sempre, e guardado ao lado da cotação em tempo real; quando a cotação não chega no prazo, o valor já está ali. Isso exercita o dado, não a decisão de usá-lo: o limite de tempo que faz o pedido seguir com o frete de tabela também precisa disparar todo dia, o que acontece naturalmente quando algumas cotações por hora estouram o prazo, ou pode ser forçado numa fração pequena do tráfego.
+
+**Ele tira carga ou põe carga em alguém?** O frete de tabela é uma conta local, que não chama ninguém: tira carga. O cache que cai no banco põe carga num componente que não foi dimensionado para ela. Um modo degradado que chama outro serviço ou outro fornecedor precisa ter esse destino dimensionado para receber tudo de uma vez, e é raro que seja verdade.
+
+**Quem decide que ele entra?** Um limite de tempo no código, sempre ativo, não depende de ninguém. Um interruptor que alguém precisa virar durante o incidente é uma ação no dia, com tudo o que isso implica.
+
+O mesmo raciocínio vale um nível acima: uma troca de região ensaiada uma vez por ano é o maior fallback do sistema, e o [artigo sobre o custo de cada nove](/blog/o-custo-de-cada-nove/) fez a conta de quando ela dá errado. E vale para os mecanismos de proteção. O NLB de 2025 rodou um fallback de infraestrutura (tirar a zona quando as verificações falham) em condição rara e tirou capacidade saudável. A correção anunciada, limitar quanto o mecanismo pode remover, tem um parente antigo no balanceador de aplicação da AWS: se todos os destinos de um grupo ficam doentes ao mesmo tempo, ele [passa a mandar tráfego para todos](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/target-group-health-checks.html), em vez de para nenhum. Um mecanismo automático que remove capacidade precisa de teto, porque a verificação de saúde também falha.
+
+## Uma região bem feita vem antes de duas
+
+A AWS, que vende regiões, abre o guia de multi-região dizendo que a maioria dos clientes [cumpre os objetivos de resiliência numa só região, usando várias zonas](https://docs.aws.amazon.com/prescriptive-guidance/latest/aws-multi-region-fundamentals/aws-multi-region-fundamentals.html), e que uma arquitetura multi-região mal construída pode reduzir a disponibilidade. "Região bem feita", depois deste artigo, tem conteúdo: folga ligada e distribuída, banco com cópia pronta, estado guardado com validade e nenhum fallback que só roda no incidente, somados ao backup restaurado de verdade do [artigo sobre backup e replicação](/blog/backup-replicacao-e-dr-nao-sao-a-mesma-coisa/). Vejo três razões para pô-la antes da segunda região, e a terceira é a mais forte.
+
+**Custo por proteção.** A folga de zona custa uns US$ 570 por mês e cobre a perda de uma zona sem ação no dia. A reserva morna na Virgínia custa uns US$ 645 e cobre a perda da região com ação no dia, para capacidades que aceitam um RTO de dezenas de minutos a horas, conforme a escada.
+
+**O tipo de falha que domina.** Na minha leitura (não conheço estatística pública de frequência por zona ou por região), perder uma máquina ou uma zona é bem mais comum do que perder uma região, e muitos incidentes grandes vêm de mudanças que chegam a vários lugares ao mesmo tempo, contra as quais uma segunda região pouco ajuda. Mesmo nas falhas regionais deste artigo, dezembro de 2021 e outubro de 2025 na Virgínia, as máquinas que já estavam ligadas seguiram saudáveis (em 2025, o que tirou capacidade do ar foi um mecanismo de proteção, não a falta de máquinas): a propriedade estática vale também dentro de uma região em apuros, e é ela que a segunda região precisaria ter, como diz a razão seguinte.
+
+**A segunda região herda o desenho da primeira.** Uma aplicação que, numa região, depende de escalar para sobreviver à perda de uma zona vai depender de escalar na outra região também, no dia em que ela receber o tráfego inteiro. Um serviço que busca configuração a cada requisição vai buscá-la na outra região, talvez num serviço que nem existe lá. Os itens da lista do dia da escada (cota, imagem, segredo, configuração) são, quase todos, casos de estado que não estava no lugar. Quem aprende a ser estaticamente estável entre zonas já fez a maior parte do trabalho que a segunda região vai exigir; quem pula essa etapa monta duas regiões frágeis em vez de uma.
+
+Nada disso torna a segunda região desnecessária. Quando o número assinado para a perda da região é de minutos, ou um contrato ou regulador exige, ela entra, e a versão estaticamente estável dela é o ativo-passivo quente da escada. Mesmo ele ainda depende de APIs de configuração para promover o banco e trocar o tráfego, e essas APIs têm endereço: algumas moram numa região só, às vezes outra que não a sua, assunto do próximo artigo da série.
+
+## Quando usar e quando evitar
+
+**Vale buscar estabilidade estática** quando o número da capacidade não cabe no tempo da reação. No primeiro artigo, o pagamento pleno tem duas horas de RTO, e num dia comum a reação do autoscaling caberia nelas; o que os US$ 570 compram é o pico, quando o modo degradado precisa entrar em cinco minutos, e o dia em que lançar máquinas fica impossível por horas, como em 2021. Para o estado (configuração, credenciais, certificados, endereços), vale sempre: é decisão de código, não de orçamento.
+
+**Vale aceitar a reação**, assinada, quando o RTO é de horas: o painel do vendedor pode esperar o autoscaling, ou até uma pessoa. A própria boa prática admite que é [mais barato provisionar menos e depender de lançar instâncias](https://docs.aws.amazon.com/pt_br/wellarchitected/latest/framework/rel_withstand_component_failures_static_stability.html), e que isso fica menos eficaz nas falhas grandes. **Evite** a folga de 50% para tudo por reflexo, que é o "warm standby para tudo" da escada repetido dentro da região.
+
+## Como falha em produção
+
+As formas grandes estão nas seções anteriores: a folga que o alvo de escala apaga, a distribuição torta, o fallback que muda a carga de lugar, o mecanismo de proteção sem teto e a reposição em massa. Sobra uma que merece nome próprio porque falha nos dois sentidos: **o prazo do estado guardado**. Curto demais, a credencial ou o certificado vencem antes de a dependência voltar, e a frota cai em câmara lenta, horas depois de o problema parecer resolvido. Longo demais, o endereço guardado faz a aplicação seguir batendo no banco antigo depois da troca, e a cópia pronta em outra zona, paga todo mês, não serve para nada. Os dois erros vêm da mesma omissão: ninguém escreveu qual é a falha mais longa que aquele valor guardado precisa atravessar, nem qual é a mudança mais rápida que ele precisa seguir.
+
+## Como verificar
+
+Estabilidade estática se prova tirando a zona, não lendo o desenho. Há três formas, da mais simples à mais completa.
+
+**Tirar o tráfego de uma zona, à mão.** O zonal shift do ARC desvia por um tempo definido o tráfego de balanceadores, grupos de autoscaling ou clusters do EKS (o Kubernetes gerenciado da AWS) para longe de uma zona, [sem custo adicional](https://aws.amazon.com/application-recovery-controller/pricing/). As máquinas continuam ligadas e o tráfego volta quando se quer; o que se observa é se as outras duas zonas aguentam. Vale conferir nas métricas por zona do balanceador que o tráfego de fato saiu, porque [conexões reaproveitadas podem continuar chegando](https://docs.aws.amazon.com/r53recovery/latest/dg/arc-zonal-autoshift.html) por mais tempo do que se espera. E há um limite: com o balanceador em fail-open (todos os destinos marcados como doentes, visto acima), o [zonal shift não tem efeito](https://docs.aws.amazon.com/r53recovery/latest/dg/arc-zonal-shift.resource-types.html), justamente quando a verificação de saúde está quebrada.
+
+**Deixar o provedor tirar a zona, toda semana.** O zonal autoshift autoriza a AWS a desviar o tráfego dos seus recursos quando a telemetria dela detecta uma zona com problema, e exige ensaios [semanais, de uns 30 minutos](https://docs.aws.amazon.com/r53recovery/latest/dg/arc-zonal-autoshift.html). O resultado de cada ensaio sai de um alarme que você define: se ele dispara, o ARC encerra o ensaio e o marca como falho. A documentação é taxativa sobre o pré-requisito, que é a tese deste artigo escrita por outra pessoa: pré-escalar a capacidade em todas as zonas e não depender de escalar sob demanda, porque o desvio não espera o autoscaling terminar. O preço é aceitar, toda semana, até uns 30 minutos de produção com uma zona a menos: se a folga não existir, o ensaio degrada a produção até o alarme que você definiu disparar e o ARC encerrá-lo, marcando o ensaio como falho. Para datas como a Black Friday, o ARC aceita janelas bloqueadas, em que o ensaio não roda. Por isso a ordem que a própria documentação descreve é pré-escalar, testar com um desvio manual de zona e só então ligar o autoshift; eu acrescentaria fazer esse primeiro desvio num horário calmo. Feito nessa ordem, é a forma mais honesta que conheço de manter a folga: um ensaio que reprova quando o alvo de escala a come.
+
+**Simular a perda de energia da zona.** O AWS Fault Injection Service é o serviço da AWS que injeta falhas de propósito, e o cenário dele de perda de energia de uma zona desliga as instâncias marcadas e faz falharem as chamadas para criar outras na zona, inclusive as do autoscaling (o simulador do próprio provedor parte do princípio de que, no dia, não haverá reposição ali); além disso, corta a rede das sub-redes por dois minutos, força a troca do banco e do cache, aciona o autoshift aos cinco minutos (o tempo que a AWS estima para detectar uma perda de verdade) e mantém os sintomas por [30 minutos, mais 30 de recuperação](https://docs.aws.amazon.com/fis/latest/userguide/az-availability-scenario.html). Ele pega o que o desvio de tráfego não pega (o banco que troca de zona, o cache que perde o primário, o serviço que tenta repor máquinas e não consegue), mas não vem com condição de parada: ponha um alarme que o interrompa e rode primeiro fora da produção. O preço é de [US$ 0,10 por ação-minuto](https://aws.amazon.com/fis/pricing/), e cada ação é cobrada à parte mesmo rodando em paralelo: seis ações de 30 minutos já somam US$ 18. Pela minha conta, uma execução fica entre uns US$ 10 e US$ 40, conforme quantas ações do cenário encontram alvo na sua conta.
+
+Em qualquer das três, a pergunta é uma só: **durante a perda, algum componente precisou criar, buscar ou trocar alguma coisa para continuar atendendo?** Se sim, é ali a próxima melhoria. A rotina desses testes, com pessoas e calendário, fica para o artigo sobre ensaio de recuperação.
+
+## Do tamanho do seu problema
+
+Preços sob demanda da AWS em São Paulo, sem impostos, de dezembro de 2026 (EC2 em 19/12, RDS em 18/12, transferência em 16/12), para o núcleo de referência da varejista.
+
+**O mais simples: três zonas, folga do tamanho de uma e estado guardado.** Banco com cópia em outra zona (uns US$ 277 por mês a mais na instância, que a maioria já paga), aplicação nas três zonas com o mínimo e o alvo do autoscaling calculados para a perda de uma (três máquinas a mais, uns US$ 570 por mês), configuração e credenciais guardadas com validade e alarme, e um desvio manual de zona por trimestre. Entrega: a perda de uma zona deixa de depender de criar máquinas; a aplicação segue atendendo e, se o primário do banco estava na zona perdida, quem escreve passa por uma troca de 1 a 2 minutos. Não entrega: proteção contra perda da região nem contra a mudança que chega a todo lugar.
+
+**A variante mais barata: descarte em vez de folga.** Se a parte descartável da carga daquela frota passa de um terço, o descarte por prioridade substitui a folga sem custo de máquina, ao preço de construí-lo e de exercitá-lo todo dia. Sem esse exercício, é um fallback a mais.
+
+**O intermediário: provar toda semana.** O mesmo desenho com o zonal autoshift e os ensaios semanais, sem custo adicional do serviço, e um experimento de perda de energia por trimestre, de uns US$ 10 a US$ 40 cada. Entrega: a folga provada de forma contínua, e o aviso quando ela some.
+
+**O de escala: a segunda região, estaticamente estável.** O ativo-passivo quente da escada, uns US$ 1.120 por mês na Virgínia, sobre a região já estável.
+
+**Os sinais de troca, com número:**
+
+- **Para a folga de zona:** num desvio de teste, o serviço precisou criar máquinas para voltar, ou o tempo até voltar ao normal passou do RTO degradado da capacidade no pico.
+- **Para o descarte no lugar da folga:** a parte descartável da carga daquela frota passa de um terço e o produto assina que ela pode parar por minutos.
+- **Para os ensaios semanais:** a folga já sumiu uma vez sem ninguém notar, ou o alvo de escala muda com frequência.
+- **Para a segunda região:** a região já é estaticamente estável e provada, e o número assinado para a perda da região ficou abaixo do tempo medido de restaurar, o sinal da escada.
+
+## Como decidir (visão staff)
+
+A primeira pergunta que eu faria numa revisão de desenho é a que o teste responde: **"na perda de uma zona, ou de cada dependência, o que este sistema precisa criar, buscar ou trocar para continuar atendendo?"**. Cada resposta diferente de "nada" é uma aposta, e a pergunta seguinte é quem a assinou, com o tempo que ela leva ao lado.
+
+Depois, eu passaria os quatro padrões do whitepaper como lista (o serviço sobe sem as dependências? a capacidade já está ligada e distribuída? o estado tem validade conhecida? o que vem do plano de controle chega por fila?) e procuraria os fallbacks: todo tratamento de erro que chama outra coisa, todo interruptor de modo degradado, cada um passado pelas três perguntas da seção anterior. Um fallback que falha nas três vira caminho sempre ativo ou é apagado, e apagar é uma resposta legítima. Na minha leitura, é uma revisão de uma hora que tende a achar mais problemas do que revisar um diagrama de multi-região inteiro, porque olha para o que muda no dia, não para o que está desenhado.
+
+Por último, eu amarraria a folga a um ensaio que reprova quando ela some, e defenderia a ordem diante de quem pede a segunda região: primeiro a região estaticamente estável e provada, depois a segunda, porque a segunda herda o desenho da primeira.
+
+Voltando à pergunta do começo, a resposta da varejista deixou de ser "o autoscaling sobe as máquinas". O pagamento roda com nove máquinas no pico e um alvo de escala que preserva a folga; configuração e credenciais sobrevivem a uma hora sem quem as fornece; o frete de tabela é calculado para todo pedido; e um desvio de zona por trimestre prova tudo isso. Quando a zona cair, ainda haverá um ou dois minutos de troca do banco e alguém olhando os painéis, mas nenhuma máquina para criar, por uns US$ 570 por mês e algumas tardes. A pergunta seguinte da pessoa de segurança, a mesma do artigo sobre backup, é sobre o que ainda precisa mudar no dia mesmo assim: promover o banco na Virgínia, trocar o DNS, entrar no console. Essas ações dependem de APIs que nem sempre moram na sua região, e são o assunto do próximo artigo.
+
+## Para aprofundar
+
+- AWS, [AWS Fault Isolation Boundaries: estabilidade estática](https://docs.aws.amazon.com/whitepapers/latest/aws-fault-isolation-boundaries/static-stability.html) (revisão de outubro de 2026): os quatro padrões numa página.
+- AWS Well-Architected, [REL11-BP05: usar estabilidade estática para evitar comportamento bimodal](https://docs.aws.amazon.com/pt_br/wellarchitected/latest/framework/rel_withstand_component_failures_static_stability.html) (em português): as práticas a evitar, o cache contornado, a configuração em ritmo fixo e a lista de serviços a revisar.
+- AWS, [Zonal autoshift no ARC](https://docs.aws.amazon.com/r53recovery/latest/dg/arc-zonal-autoshift.html) e [cenário de perda de energia de uma zona no FIS](https://docs.aws.amazon.com/fis/latest/userguide/az-availability-scenario.html) (documentação viva): como desviar e simular a perda de uma zona, e o aviso de pré-escalar.
+- Becky Weiss e Mike Furr, [Static stability using Availability Zones](https://aws.amazon.com/builders-library/static-stability-using-availability-zones/), e Jacob Gabrielson, [Avoiding fallback in distributed systems](https://aws.amazon.com/builders-library/avoiding-fallback-in-distributed-systems/) (Amazon Builders' Library, 2019): os dois textos de origem, mantidos porque a documentação atual ainda remete a eles.
+- Relatos: [AWS, dezembro de 2021](https://aws.amazon.com/message/12721/) (o que seguiu funcionando e o que não), [AWS, outubro de 2025](https://aws.amazon.com/message/101925/) (a verificação de saúde que tirou capacidade), [Datadog, março de 2023](https://www.datadoghq.com/blog/2023-03-08-multiregion-infrastructure-connectivity-issue/) (a reposição em massa) e, como marco de 2021, [Slack, janeiro de 2021](https://slack.engineering/slacks-outage-on-january-4th-2021/).
+- Neste site: [Autoscaling na vida real](/blog/autoscaling-na-vida-real/) (o atraso e a folga gasta duas vezes), [Concorrência sem teto e backpressure](/blog/concorrencia-sem-teto-e-backpressure/) (o descarte por prioridade), [Confiança zero entre serviços](/blog/confianca-zero-entre-servicos/) (a autoridade de identidade como ponto único de falha) e, na série, [A escada de estratégias](/blog/a-escada-de-estrategias-de-recuperacao/) (o que cada degrau deixa para o dia).
