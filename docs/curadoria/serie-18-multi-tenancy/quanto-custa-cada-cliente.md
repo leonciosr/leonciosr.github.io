@@ -1,0 +1,62 @@
+# Dossiê: Quanto custa cada cliente (série 18, artigo 8, Staff)
+
+Artigo: `src/content/blog/quanto-custa-cada-cliente.mdx` (rascunho de 19/12/2026). Complementa a seção 8 de `00-referencias.md`.
+
+**Pergunta central:** como atribuir o custo de servir a cada tenant num pool, com que precisão, e o que fazer quando o plano barato custa mais do que rende.
+
+**Tese:** no pool, custo por tenant não se mede, se divide. A fatura dá o numerador e para no recurso (tarefa, pod, prefixo); o denominador vem de direcionadores que o produto já tem (livro de uso, tempo de banco, contador de requisições, bytes por tenant), e a soma rateada precisa fechar com a fatura. A aproximação basta quando trocar o direcionador não muda a decisão. O plano barato que custa mais caro aparece na cauda, não na média, e quase sempre por custo que não é de nuvem (suporte, cobrança, integração defeituosa). Ordem de resposta: produto, cota de uso justo, preço, modelo.
+
+**Fronteiras:** "Medir para cobrar" (exatidão da fatura; aqui o livro de uso é só uma fonte de rateio); "Governança e FinOps" (série 23: FOCUS, showback, etiquetas obrigatórias; aqui só o recorte por cliente); "Observabilidade por tenant" (próximo: só uma frase sobre cardinalidade).
+
+## Fontes
+
+| Fonte | O que sustenta | Selo |
+|---|---|---|
+| [SaaS Lens, Expenditure awareness](https://docs.aws.amazon.com/wellarchitected/latest/saas-lens/expenditure-awareness.html), AWS (sem data na página) | Consumo fino remove ferramentas como tagging; S3 a 1% da fatura; contagem de chamadas como "reasonable compromise"; gráfico em que o tier Basic responde pela maior parte do custo; desenho em dois processos (fatura agregada + porcentagem de consumo). | Lido (19/12/2026) |
+| [Cost management and allocation](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/approaches/cost-management-allocation), John Downs, Microsoft, atualizado 21/08/2026 | Objetivo da medição define precisão; etiqueta por grupo (stamp, shard) em recurso compartilhado, não por tenant; regras de alocação (igual, percentuais definidos à mão, proporcional aos custos de cada destino; receita não é um método da Azure); antipadrões: ignorar custo, chutar sem dados, precisão demais, tempo real, ferramenta de monitoração para cobrança; identificar outliers para uso justo. | Lido (19/12/2026) |
+| [Measure consumption](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/measure-consumption), Microsoft, atualizado 11/10/2026 | COGS por tenant; estimar quando cada tenant < 2%; métrica indicativa engana (leitura vs. armazenamento); prejuízo pode ser escolha comercial. | Lido (19/12/2026) |
+| [Calculating Tenant Costs in SaaS Environments](https://aws.amazon.com/blogs/apn/calculating-tenant-costs-in-saas-environments/), Tod Golding, AWS, 25/08/2017 | Silo por conta ou etiqueta; pool por frequência de chamadas; computação e armazenamento sem correlação garantida; "good enough" se não vira cobrança; exemplo do plano dividido por tamanho de catálogo quando o custo seguia o mix de produtos. Marco histórico. | Lido (HTML baixado do site oficial e extraído localmente; a ferramenta de leitura veio vazia) |
+| [Understanding split cost allocation data](https://docs.aws.amazon.com/cur/latest/userguide/split-cost-allocation-data.html), AWS | ECS (inclusive Fargate), EKS, PCS, rede e S3 por prefixo; S3 exige Storage Lens avançado; etiquetas `aws:eks:*` e `aws:s3:PrefixLevel*`. | Lido (19/12/2026) |
+| [Split line item columns (CUR 2.0)](https://docs.aws.amazon.com/cur/latest/userguide/table-dictionary-cur2-split-line-item.html), AWS | `split_usage` = máximo entre reservado e usado; `unused_cost`; `net_split_cost` com descontos. | Lido |
+| [Example of split cost allocation data](https://docs.aws.amazon.com/cur/latest/userguide/example-split-cost-allocation-data.html), AWS | Pesos 9:1 CPU/memória derivados do Fargate; não usado redistribuído na proporção do alocado. | Lido |
+| [Split Cost Allocation Data para ECS e Batch](https://aws.amazon.com/blogs/aws-cloud-financial-management/la-improve-cost-visibility-of-containerized-applications-with-aws-split-cost-allocation-data-for-ecs-and-batch-jobs/), Bowen Wang, AWS, 12/04/2023 | "with no additional cost". | Lido (HTML baixado do site oficial e extraído localmente) |
+| [Cost allocation backfill](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/cost-allocation-backfill.html), AWS | Até 12 meses; muda só a ativação; custo de antes da etiqueta continua sem etiqueta. | Lido |
+| Lista de preços S3 us-east-1, [CSV](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/us-east-1/index.csv), publicada 14/12/2026 | Standard US$ 0,023/GB-mês (primeiros 50 TB); PUT US$ 0,005/mil; Storage Lens avançado US$ 0,20/milhão de objetos/mês; S3 Inventory US$ 0,0025/milhão listados. | Lido (arquivo baixado e filtrado) |
+| Lista de preços ECS/Fargate us-east-1, [CSV](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonECS/current/us-east-1/index.csv), publicada 10/12/2026 | US$ 0,04048/vCPU-h e US$ 0,004445/GB-h (x86, vigente desde 01/11/2026). | Lido (arquivo baixado e filtrado) |
+| [OpenCost specification](https://opencost.io/docs/specification) | Idle do cluster como parte não alocada; custo de carga = max(request, usage); compartilhados divididos, por exemplo, uniformemente. | Lido (resumo da ferramenta de leitura, citações curtas) |
+| [OpenCost advances to the CNCF Incubator](https://www.cncf.io/blog/2024/10/31/opencost-advances-to-the-cncf-incubator/), CNCF, 31/10/2024 | Incubação. | Lido |
+| [IBM acquires Kubecost](https://newsroom.ibm.com/blog-ibm-acquires-kubecost-to-broaden-hybrid-cloud-cost-management-capabilities), IBM, 17/09/2024 | Data da compra. Que o OpenCost nasceu do Kubecost vem de resultado de busca (blog da Apptio), não da página da IBM. | Lido (relação com OpenCost: Abstract) |
+| [AWS Data Exports FOCUS 1.2](https://aws.amazon.com/about-aws/whats-new/2025/11/aws-data-exports-focus-1-2-available), AWS, 19/11/2025 | Exportação FOCUS 1.2; mantém as quatro colunas de custo (List, Contracted, Billed, Effective); não menciona dados divididos. | Lido |
+| [FOCUS 1.3](https://www.linuxfoundation.org/press/finops-foundation-launches-focus-1.3-to-deepen-cloud-and-saas-billing-transparency-announces-expanded-vendor-support-for-focus-1.2), Linux Foundation, 11/12/2025 | Colunas de alocação para expor como o gerador dividiu o custo. | Lido |
+| [Cost attribution in Discord's API](https://discord.com/blog/cost-attribution-in-discords-api), Jim Benton, Discord, 30/06/2026 | 1.700+ rotas, custo só por implantação; descartados custo por requisição e latência (gevent); CPU por profiler a 10 Hz, rótulos no Pyroscope, job por hora; números ilustrativos; sem medida de erro. | Lido |
+| [Heroku's Next Chapter](https://www.heroku.com/blog/next-chapter), Bob Wise, 25/08/2022 | "Our product, engineering, and security teams are spending an extraordinary amount of effort to manage fraud and abuse of the Heroku free product plans"; fim em 28/11/2022. | Lido (trecho conferido no HTML) |
+| [PlanetScale forever](https://planetscale.com/blog/planetscale-forever), Sam Lambert, 06/03/2024 | Hobby aposentado em 08/04/2024; "prioritizing profitability". | Lido |
+| [Improved infrastructure pricing](https://vercel.com/blog/improved-infrastructure-pricing), Guillermo Rauch, Vercel, 04/04/2024 | Banda separada em métricas; "better representation of the work Vercel is doing"; maioria paga igual ou menos. | Lido |
+| [Application Cost Profiler](https://aws.amazon.com/pt/aws-cost-management/aws-application-cost-profiler/), AWS | Descontinuado em 30/09/2024, sem novos clientes (data pela revisão da rodada 2, conferida na página). | Lido (série 18, dossiê geral) |
+| Benchmarks de margem bruta de SaaS (Benchmarkit, Aleph, SaaS Capital) | Não usados: só resultados de busca e compilações secundárias com definições diferentes. | Não lido |
+
+## Verificações próprias
+
+- **Rateio em PostgreSQL 19** (contêiner próprio, removido ao fim): baldes US$ 592 (banco), 288 (API), 144 (workers), 214 (arquivos) e 600 (plataforma, não rateada); três tenants e um "resto". Resultado: padaria 95,5%, bar −85,9%, rede 67,1%; conferência de soma US$ 1.238 = 1.238.
+- **Sensibilidade:** consulta de estado com peso 0,1 → infraestrutura do bar de US$ 12,60 para 6,14, margem −40,9%; sem os três chamados, +54,1%.
+- **Mutação:** sem os direcionadores do balde de arquivos, a consulta de rateio roda sem erro, rateia US$ 1.024 e melhora todas as margens (rede 68,1%); a conferência acusa a diferença.
+- **Contas conferidas à mão:** Fargate 1 vCPU + 2 GB = US$ 0,04937/h, US$ 36,04/mês; 1,5 milhão de consultas = 4 terminais × 12.960 por dia × 30; rede no pool US$ 35,52 de banco contra US$ 372 dedicado (do artigo silo, pool e ponte), +US$ 336 ≈ R$ 1.850, margem de 67% para 36%; Storage Lens 260 milhões × 0,20 = US$ 52 contra balde de US$ 214.
+- **Rodada 2 (após revisão), PostgreSQL 19, contêiner próprio removido:** consulta como view, `qty::numeric` (com coluna `integer`, `sum()` devolve `bigint` e a divisão dá 0; com `bigint`, devolve `numeric`), conferência sobre o resultado final. Linha "resto" com receita e custo direto. Mutações: sem direcionador de arquivos, 1.024 contra 1.238; sem a linha "resto" na tabela de receitas, 71 contra 1.238. Cem bares iguais: infraestrutura de cada um US$ 4,96, custo R$ 104,80, −R$ 25,80 cada, −R$ 2.555 os 99 extras (≈ −R$ 2.600 os cem).
+- **Banco dedicado (corrigido):** a decisão custa a instância inteira, US$ 372 ≈ R$ 2.046; custo da rede ≈ R$ 4.017, margem ≈ 33% (36% só se o pool encolhesse).
+- **Receita e custo de servir (corrigido):** umas duas dezenas de corporativos fecham os R$ 300 mil; gerente de conta (R$ 15 mil) entra no custo de servir, que vai a ≈ R$ 70 mil, margem ≈ 77%, infraestrutura ≈ 14% do custo de servir.
+- **Rodada 3 (revisão 2):** a conferência de soma não pega perda parcial nem duplicação de direcionador (o denominador é a soma dos próprios direcionadores; o revisor reproduziu em PostgreSQL 17). O texto passou a exigir total de controle externo por direcionador (S3 Inventory, balanceador, livro de uso), bloqueio acima de ~2% e tolerância de centavos. Padaria com um chamado (cliente médio 0,8): custo incremental R$ 28,54, margem ≈ 64%. Coluna renomeada para custo incremental (plataforma fora). Cem bares: 1.880 do Básico fora da cauda. Arquivos em 8.000 GB (a lista da AWS usa 1 TB = 1.024 GB; 8.192 GB dariam US$ 218). US$ 0,74 = 150 mil ÷ 58,65 milhões × 288. SQL com NULLIF na receita e `period` em texto AAAA-MM. Discord: a fatura, mesmo com alocação do Kubernetes, chegava só à implantação.
+- **Renderização:** página servida pelo servidor de dev que já estava no ar, 19 textos do SVG presentes.
+
+## Análise crítica
+
+- As fontes oficiais concordam em aceitar aproximação, mas nenhuma dá um critério operacional além de "< 2%" (Microsoft) e "comece pelo que pesa" (AWS). O teste de sensibilidade (trocar o direcionador e ver se a decisão muda) é proposta própria do artigo; é simples e falsificável, mas não tem fonte externa.
+- O split cost allocation data é vendido como alocação de custo, e é, mas para no recurso. Para SaaS em pool ele só ajuda se a unidade for do tenant. Material de fornecedor tende a omitir isso.
+- Casos públicos com **números** de custo por tenant continuam ausentes (lacuna já registrada no dossiê geral). Heroku, PlanetScale e Vercel documentam decisões e razões, não contas. Discord é o melhor caso de método, mas é por rota, não por cliente, e os números do post são ilustrativos.
+- A tese de que infraestrutura é a menor parte do custo de servir vale para o SaaS do exemplo (baixo processamento, suporte humano); num produto com IA generativa ou processamento pesado a proporção se inverte. O artigo diz que é uma proporção "não rara", sem benchmark, porque os benchmarks encontrados não foram lidos.
+- Fontes da AWS para SaaS estão envelhecendo (Golding é de 2017; Cost Profiler descontinuado); a documentação de split cost e as páginas da Microsoft são as fontes vivas.
+
+## Pendências antes de publicar
+
+1. Reconferir preços (S3, Fargate) e as datas de atualização das páginas da Microsoft na véspera.
+2. Confirmar se o FOCUS 1.2 da AWS inclui os dados divididos (não confirmado; o artigo não afirma).
+3. Se aparecer caso público com custo por tenant em número, substituir ou complementar o exemplo hipotético.

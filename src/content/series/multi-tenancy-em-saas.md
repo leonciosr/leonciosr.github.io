@@ -35,6 +35,7 @@ items:
   - title: Quanto custa cada cliente
     level: Staff
     summary: 'Custo de servir por tenant no pool, aproximação que basta, o plano barato que custa mais caro e o sinal para mudar o preço ou o modelo.'
+    slug: quanto-custa-cada-cliente
   - title: Observabilidade por tenant sem explodir as métricas
     level: S+
     summary: 'Tenant no trace e no log, cardinalidade nas métricas, SLO por cliente e como enxergar o vizinho barulhento antes do suporte.'
