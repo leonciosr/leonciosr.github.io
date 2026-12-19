@@ -1,0 +1,331 @@
+---
+title: 'Banco gerenciado: RDS, Aurora, serverless e a conta'
+description: 'RDS cobra máquina e disco, Aurora cobra máquina e I/O, serverless cobra capacidade por segundo, e cada um tem o penhasco de custo num lugar diferente. A conta completa com preços de dezembro de 2026, o que o gerenciado não faz por você e quando sair.'
+date: 2026-12-19
+tags: ['Bancos de Dados', 'Custo', 'Arquitetura']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético. Um SaaS de gestão de frotas roda num Aurora PostgreSQL: uma instância de escrita e uma de leitura, as duas `db.r7g.large` (2 vCPUs, os núcleos virtuais, e 16 GiB de memória), uns 500 GB de dados. A fatura do banco em outubro foi de uns US$ 560. Em novembro, com o mesmo número de clientes e o mesmo tráfego, veio US$ 1.240. Ninguém mudou a instância. O que mudou foi um job novo que recalcula o histórico de quilometragem toda madrugada e lê tabelas inteiras que não cabem na memória. No Aurora padrão, cada leitura que vai ao armazenamento é cobrada por milhão, e o job multiplicou essas leituras.
+
+Na mesma semana, o time de dados descobre que o banco de relatórios, um RDS PostgreSQL 13 com réplica de espera, está pagando desde 1º de março uma linha que ninguém tinha visto: suporte estendido, cerca de US$ 290 por mês, porque a versão saiu do suporte padrão e o serviço inscreveu o banco sozinho.
+
+Nenhuma das duas surpresas é defeito do gerenciado. As duas são o gerenciado funcionando como está escrito. E é por isso que a pergunta "RDS ou Aurora?" costuma ser feita do jeito errado: como se a escolha fosse de produto, quando ela é de **modelo de cobrança**.
+
+A tese deste artigo:
+
+**"Banco gerenciado" é o nome de três contratos diferentes: o RDS aluga máquina e disco, o Aurora aluga máquina e cobra o armazenamento como serviço, o serverless aluga capacidade por segundo. Cada contrato tem o penhasco de custo num lugar diferente (IOPS, as operações de disco por segundo, e versão velha no RDS, I/O no Aurora padrão, a carga que nunca dorme no serverless), e em nenhum deles o fornecedor assume vacuum, índices, conexões ou a troca de versão principal. Escolha pelo formato da carga medida e ponha as datas do fornecedor na decisão.**
+
+Este é o 16º artigo da série "Bancos de Dados para Quem Decide". A decisão de gerenciar ou não, com horas de gente, plantão e frota grande, está em [Gerenciado, autogerenciado ou serverless: a conta completa](/blog/gerenciado-autogerenciado-ou-serverless/), da série Arquitetura do Tamanho Certo; este artigo fica com a fatura do banco por dentro. Multi-AZ e PITR (voltar o banco a um instante) estão em [Backup, PITR e o RPO que você promete](/blog/backup-pitr-e-o-rpo-que-voce-promete/); réplicas e pooler (o intermediário que reaproveita conexões), em [Escalar o relacional](/blog/escalar-o-relacional/); o Aurora DSQL, em [Sharding, parte 2](/blog/sharding-parte-2-sql-distribuido/). O que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O que o gerenciado tira de você, e o que continua seu
+
+A promessa do gerenciado é concreta: você não instala, não troca disco, não escreve o script de backup, não monta o failover (a troca automática para a cópia de espera quando a principal cai). O erro é estender essa promessa para o resto do banco. A tabela abaixo separa os dois lados no RDS e no Aurora; nos concorrentes a divisão é parecida.
+
+| Assunto | O serviço faz | Continua com você |
+|---|---|---|
+| Hardware e sistema operacional | Troca máquina, aplica correções de segurança na janela de manutenção | Escolher a janela e ler os avisos de atualização obrigatória |
+| Versão menor (dentro da mesma versão principal, como 17.x) | Atualiza sozinho se a opção estiver ligada | Testar antes, ou aceitar a atualização às cegas |
+| Backup e PITR (restauração para um instante qualquer) | Backup diário e log contínuo, restauração para um ponto no tempo | Ensaiar a restauração e medir quanto tempo leva |
+| Failover | Promove a espera ou o leitor | Fazer a aplicação reconectar e repetir o que falhou |
+| VACUUM e wraparound (a limpeza das versões antigas de linhas e o contador de transações que, se estourar, para o banco; detalhes em [Escalar o relacional](/blog/escalar-o-relacional/)) | Deixa o autovacuum, a limpeza automática, ligado com parâmetros genéricos | Ajustar por tabela, matar a transação longa, vigiar a idade do XID (o número da transação mais antiga ainda sem limpeza) |
+| Índices e consultas | Nada | Tudo: o índice que falta, o que sobra, o plano que mudou |
+| Conexões | Fixa um `max_connections` por fórmula; vende o RDS Proxy à parte | O tamanho do pool, o pooler e a conta de conexões por pod |
+| Versão principal (16 → 17) | Oferece ferramentas (upgrade no lugar, *blue/green*) | Decidir quando, testar extensões e planos, executar e voltar se der errado |
+| Capacidade | Troca a instância (com reinício) ou escala o serverless | Dimensionar e saber quando o tamanho acaba |
+| Garantias de isolamento | Roda o motor, às vezes com diferenças | Ler a análise do serviço, não só a do motor |
+
+A última linha não é retórica. O [artigo sobre isolamento](/blog/isolamento-e-anomalias/) mostra que o Jepsen achou no RDS PostgreSQL com Multi-AZ em cluster uma anomalia que o Postgres comum não tem. O gerenciado é o motor mais uma camada de engenharia do fornecedor, e a camada tem comportamento próprio.
+
+Das linhas da tabela, três mordem de um jeito que pouca gente antecipa.
+
+### A janela de manutenção não é sua
+
+O RDS reserva uma [janela semanal de 30 minutos](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_UpgradeDBInstance.Maintenance.html) para aplicar mudanças. Se você não escolhe, ela é sorteada num bloco de oito horas da região; em São Paulo, de 00:00 às 08:00 UTC, ou seja, das 21h às 5h no horário de Brasília. Atualizações classificadas como obrigatórias têm data de aplicação, e a documentação é explícita: mudar a janela repetidamente não impede a atualização, que pode ser aplicada fora da janela preferida depois da data. Em Multi-AZ (a cópia de espera em outra zona de disponibilidade, um prédio de data center separado na mesma região), a correção de sistema operacional vai primeiro para a espera, que é promovida, e o primário antigo é atualizado depois: o custo é um failover curto. A atualização de versão do motor é diferente: as duas instâncias são atualizadas ao mesmo tempo e ficam indisponíveis até terminar.
+
+A consequência prática: "o banco reiniciou de madrugada" é comportamento esperado, e a aplicação precisa aguentar. Como o failover do RDS troca o registro de DNS (o serviço que traduz o nome do banco para um endereço), a documentação recomenda que a JVM (a máquina virtual do Java) guarde o endereço por no máximo 60 segundos; uma JVM que o guarda para sempre transforma um failover de [60 a 120 segundos](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.Failover.html) numa queda que só acaba quando alguém reinicia a aplicação.
+
+### A versão principal é sua, e o calendário é do fornecedor
+
+O Postgres lança uma versão principal por ano e mantém cada uma por cinco. O RDS segue a comunidade com atraso pequeno e publica as datas num [calendário](https://docs.aws.amazon.com/AmazonRDS/latest/PostgreSQLReleaseNotes/postgresql-release-calendar.html). As que importam em dezembro de 2026:
+
+| Versão | Fim do suporte da comunidade | Fim do suporte padrão no RDS | Suporte estendido |
+|---|---|---|---|
+| PostgreSQL 13 | novembro de 2025 | 28/02/2026 | cobrado desde 01/03/2026, até 28/02/2029 |
+| PostgreSQL 14 | novembro de 2026 | **28/02/2027** | a partir de 01/03/2027; preço do terceiro ano a partir de 01/03/2029 |
+
+Passada a data do suporte padrão, o banco entra no [suporte estendido](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/extended-support-charges.html) e a cobrança começa no dia seguinte, em todas as instâncias: a [página de preços do RDS para PostgreSQL](https://aws.amazon.com/rds/postgresql/pricing/) diz que ela vale para todas as instâncias de um Multi-AZ e para qualquer réplica de leitura numa versão vencida. O preço do PostgreSQL 13, na [lista oficial de preços do RDS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.csv) publicada em 18 de dezembro de 2026, é US$ 0,10 por vCPU-hora nos dois primeiros anos e US$ 0,20 no terceiro. A mesma lista ainda não traz o preço do 14; uso o do 13 como referência. A conta por instância e o peso disso na decisão de gerenciar estão no [artigo sobre gerenciado, autogerenciado ou serverless](/blog/gerenciado-autogerenciado-ou-serverless/); aqui ficam duas pegadinhas.
+
+A primeira: em 19 de dezembro de 2026, faltam 71 dias para o PostgreSQL 14 sair do suporte padrão no RDS. Na minha leitura, um upgrade de versão principal bem feito, com teste de extensões, comparação de planos de consulta e ensaio, raramente cabe em menos que isso num time ocupado.
+
+A segunda: dá para recusar o suporte estendido (o parâmetro se chama `EngineLifecycleSupport`), mas, se a versão já passou da data, desligar a inscrição dispara o upgrade automático para uma versão suportada, e a documentação diz que ele pode começar imediatamente. Quem desliga para economizar sem ter testado a versão nova troca uma linha na fatura por um upgrade não ensaiado em produção.
+
+### O *blue/green* ajuda, e tem letras miúdas
+
+A ferramenta que a AWS oferece para trocar de versão principal com pouca parada é o [blue/green deployment](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/blue-green-deployments-overview.html): ela cria uma cópia do ambiente (o verde), mantém a cópia sincronizada com produção (o azul), você atualiza e testa o verde, e a troca leva tipicamente menos de um minuto. Para mudar de versão principal no Postgres, a sincronização usa replicação lógica (o envio das mudanças linha a linha, em vez da cópia do disco), e as [limitações](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/blue-green-deployments-considerations.html) vêm dela:
+
+- **Esquema congelado.** Um `CREATE TABLE`, um `ALTER` ou mesmo um `GRANT` no azul deixa o verde em estado degradado, e o único remédio é apagar e recriar o verde. Isso inclui a partição nova que o `pg_partman` cria sozinho todo mês, e por isso a extensão precisa estar desligada. Na prática, o deploy de esquema para durante o processo.
+- **Escrita alta pode não caber.** O processo que aplica as mudanças no verde roda numa linha só e pode não acompanhar uma carga de escrita contínua alta; para esse caso, a própria documentação sugere outra ferramenta, o AWS DMS (o serviço de migração de bancos da AWS).
+- **Tabelas sem chave primária** não aceitam `UPDATE` nem `DELETE` durante o processo; a saída é `REPLICA IDENTITY FULL`, que deixa a replicação mais pesada.
+- **O histórico de PITR não atravessa a troca.** O banco novo só restaura para pontos depois da criação do verde. Se o seu RPO (quanto dado você aceita perder) depende de voltar 14 dias, mantenha o azul antigo vivo, e pago, por 14 dias.
+
+E o blue/green do RDS [não existe para o Multi-AZ em cluster](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/blue-green-deployments-considerations.html), a variante descrita mais abaixo: quem escolhe essa configuração troca de versão principal por outro caminho, como a replicação lógica montada à mão ou o upgrade no lugar.
+
+Nada disso torna o blue/green ruim. Torna o upgrade um projeto, com congelamento de esquema combinado com os times de produto e uma decisão escrita sobre por quanto tempo o ambiente antigo fica de pé.
+
+## Três jeitos de cobrar o mesmo Postgres
+
+Todos os preços desta seção e das próximas são da lista oficial da AWS publicada em 18 de dezembro de 2026 ([us-east-1](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.csv) e [São Paulo](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/sa-east-1/index.csv)), sob demanda, sem impostos, com mês de 730 horas.
+
+### RDS: você aluga a máquina e o disco
+
+No RDS, a fatura tem a forma de uma VM: a instância por hora (`db.r7g.large` a US$ 0,239), o disco por GB-mês (gp3, o SSD de uso geral, a US$ 0,115) e, se você pedir, desempenho de disco extra. Multi-AZ dobra as duas coisas (US$ 0,478 e US$ 0,23), porque existe uma segunda máquina com um segundo disco. E a espera [não atende leitura](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZSingleStandby.html): ela só existe para assumir. Se você precisa de leitura em paralelo, paga uma terceira instância, a réplica, com um terceiro disco.
+
+O penhasco do RDS mora no disco. O gp3 do RDS para Postgres tem [duas faixas](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Storage.html). De 20 a 399 GiB, o desempenho é fixo em 3.000 IOPS (operações de leitura ou escrita por segundo) e 125 MiB/s, e não dá para comprar mais. A partir de 400 GiB, o RDS divide o dado em quatro volumes e o piso sobe para 12.000 IOPS e 500 MiB/s, com IOPS extra a US$ 0,02 por IOPS-mês (o dobro em Multi-AZ). Um banco de 300 GB batendo em 3.000 IOPS tem duas saídas: o io2, disco com IOPS provisionado e cobrado usando ou não (US$ 0,125 por GB-mês mais US$ 0,10 por IOPS-mês, o dobro em Multi-AZ), ou crescer o disco para 400 GiB e quadruplicar o piso de IOPS. A segunda é quase sempre a mais barata (saindo de 300 GB, uns US$ 11,50 por mês a mais em Single-AZ, US$ 23 em Multi-AZ), e tem uma armadilha: a passagem de um para quatro volumes não é instantânea; o RDS copia os dados para volumes novos, consome IOPS dos dois lados e pode levar horas com a latência alta. Feita cedo, numa madrugada calma, custa pouco. Feita no dia em que o disco já está saturado, piora o incidente que queria resolver.
+
+Existe uma variante que muda a conta, o [Multi-AZ em cluster](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/multi-az-db-clusters-concepts.html): um escritor e dois leitores em três zonas, com replicação semissíncrona (a escrita só confirma depois que ao menos um leitor a recebeu), em que os leitores atendem leitura e servem de alvo de failover. Ele só roda em classes com disco local (`db.r6gd`, `db.m6gd` e similares), custa US$ 0,722 por hora pelo trio de `db.r6gd.large` e US$ 0,345 por GB-mês de gp3, e é a configuração em que o Jepsen encontrou a anomalia citada acima. A AWS fala em failover típico abaixo de 35 segundos nessa variante, contra um a dois minutos do Multi-AZ de instância ([página do Multi-AZ](https://aws.amazon.com/rds/features/multi-az/)), e a documentação avisa que o tempo depende do atraso do leitor.
+
+### Aurora: você aluga a máquina, e o disco vira serviço
+
+O Aurora separa a computação do armazenamento. As instâncias são máquinas sem disco de dados; os dados moram num volume do cluster que guarda [seis cópias em três zonas](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Concepts.AuroraHighAvailability.html), independentemente de quantas instâncias existem. Três consequências na fatura:
+
+- **A instância custa mais.** A `db.r7g.large` do Aurora sai por US$ 0,276 por hora, uns 15% acima da do RDS.
+- **O armazenamento é cobrado uma vez.** US$ 0,10 por GB-mês do que você usa, não do que alocou, e o espaço [volta quando você apaga uma tabela](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Overview.StorageReliability.html). Uma réplica nova não copia dado nenhum; ela se conecta ao volume. Até 15 réplicas, e cada uma é também candidata a assumir a escrita: o failover com réplica leva, segundo a documentação, menos de 60 segundos, muitas vezes menos de 30. Sem réplica, a recuperação do host leva até uns 10 minutos.
+- **O I/O é cobrado por operação.** Na configuração Standard, US$ 0,20 por milhão de operações de I/O. Grosso modo, conta como I/O a leitura de uma página que não estava na memória da instância e a escrita que vai ao volume. Foi isso que dobrou a fatura do exemplo.
+
+Para quem tem muito I/O, existe desde 2023 a configuração **I/O-Optimized**: a instância fica uns 30% mais cara (US$ 0,359 por hora na `r7g.large`), o armazenamento sobe para US$ 0,225 por GB-mês, e o I/O deixa de ser cobrado. A [documentação](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Overview.StorageReliability.html) dá a regra de bolso: compensa quando o I/O passa de uns 25% do gasto total com o Aurora. Duas restrições: dá para ir do Standard para o I/O-Optimized só uma vez a cada 30 dias (voltar é livre), e em instâncias com disco local NVMe (o disco da própria máquina, muito rápido) a troca reinicia o motor.
+
+O diagrama mostra por que, para quem precisa de alta disponibilidade e leitura em paralelo, a soma às vezes favorece o Aurora mesmo com a instância mais cara.
+
+<StepDiagram
+  caption="O mesmo banco de 500 GB com alta disponibilidade e uma réplica de leitura. No RDS, três instâncias e três discos, uma delas parada à espera de falha. No Aurora, duas instâncias sobre um volume só, e o leitor é também o alvo do failover; em troca, cada I/O no volume é cobrado na configuração Standard."
+  steps={[
+    { title: 'RDS Multi-AZ', text: 'O primário escreve no próprio disco e replica de forma síncrona para a espera, em outra zona, que tem o próprio disco. A espera não atende leitura: você paga duas instâncias e dois discos para ter uma que trabalha.' },
+    { title: 'RDS com réplica de leitura', text: 'Para ler em paralelo, entra uma terceira instância com um terceiro disco, alimentada por replicação assíncrona. São três máquinas e 1.500 GB de disco pagos para 500 GB de dados.' },
+    { title: 'Aurora', text: 'Escritor e leitor apontam para o mesmo volume do cluster, que já guarda seis cópias em três zonas. O leitor atende leitura e é o primeiro candidato a assumir a escrita. O armazenamento é cobrado uma vez.' },
+    { title: 'Onde mora a conta de cada um', text: 'No RDS, o custo cresce com o número de instâncias e de discos, e o penhasco é o IOPS. No Aurora Standard, o custo cresce com o I/O: a mesma topologia pode custar o dobro num mês em que um job lê tabelas fora da memória.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 330" role="img" aria-label="À esquerda, o RDS: primário e espera lado a lado, cada um com um disco gp3 de 500 GB; a espera não atende leitura; abaixo, uma réplica de leitura com um terceiro disco. Total: três instâncias e três discos. À direita, o Aurora: escritor e leitor apontando para um único volume do cluster com seis cópias em três zonas; o leitor atende leitura e assume se o escritor cair. Total: duas instâncias, um volume e o I/O cobrado por operação.">
+    <defs>
+      <marker id="dg-arrow-gerenciado" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <path class="dg-line dg-line--dashed" d="M340 16 L340 300" />
+    <g data-from="1">
+      <text class="dg-text" x="170" y="30" text-anchor="middle">RDS</text>
+      <rect class="dg-box dg-box--solid" x="30" y="50" width="120" height="40" rx="6" />
+      <text class="dg-text dg-text--on" x="90" y="75" text-anchor="middle">primário</text>
+      <rect class="dg-box dg-box--ghost" x="30" y="110" width="120" height="30" rx="4" />
+      <text class="dg-text dg-text--mono" x="90" y="130" text-anchor="middle">gp3 500 GB</text>
+      <path class="dg-line" d="M150 70 L188 70" marker-end="url(#dg-arrow-gerenciado)" />
+      <rect class="dg-box" x="190" y="50" width="120" height="40" rx="6" />
+      <text class="dg-text" x="250" y="75" text-anchor="middle">espera</text>
+      <rect class="dg-box dg-box--ghost" x="190" y="110" width="120" height="30" rx="4" />
+      <text class="dg-text dg-text--mono" x="250" y="130" text-anchor="middle">gp3 500 GB</text>
+      <text class="dg-text dg-text--soft" x="250" y="162" text-anchor="middle">não atende leitura</text>
+    </g>
+    <g data-from="2">
+      <path class="dg-line dg-line--dashed" d="M90 140 L90 196" marker-end="url(#dg-arrow-gerenciado)" />
+      <rect class="dg-box" x="30" y="198" width="120" height="40" rx="6" />
+      <text class="dg-text" x="90" y="223" text-anchor="middle">réplica</text>
+      <rect class="dg-box dg-box--ghost" x="30" y="252" width="120" height="30" rx="4" />
+      <text class="dg-text dg-text--mono" x="90" y="272" text-anchor="middle">gp3 500 GB</text>
+      <text class="dg-text dg-text--soft" x="165" y="223" text-anchor="start">assíncrona, lê</text>
+    </g>
+    <g data-from="3">
+      <text class="dg-text" x="510" y="30" text-anchor="middle">Aurora</text>
+      <rect class="dg-box dg-box--solid" x="370" y="50" width="120" height="40" rx="6" />
+      <text class="dg-text dg-text--on" x="430" y="75" text-anchor="middle">escritor</text>
+      <rect class="dg-box" x="530" y="50" width="120" height="40" rx="6" />
+      <text class="dg-text" x="590" y="75" text-anchor="middle">leitor</text>
+      <path class="dg-line" d="M430 90 L430 148" marker-end="url(#dg-arrow-gerenciado)" />
+      <path class="dg-line" d="M590 90 L590 148" marker-end="url(#dg-arrow-gerenciado)" />
+      <rect class="dg-box dg-box--solid" x="370" y="150" width="280" height="44" rx="6" />
+      <text class="dg-text dg-text--on" x="510" y="177" text-anchor="middle">volume do cluster</text>
+      <text class="dg-text dg-text--soft" x="510" y="216" text-anchor="middle">seis cópias em três zonas</text>
+      <text class="dg-text dg-text--soft" x="510" y="240" text-anchor="middle">o leitor lê e assume se o escritor cair</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text" x="170" y="314" text-anchor="middle">3 instâncias, 3 discos</text>
+      <text class="dg-text" x="510" y="314" text-anchor="middle">2 instâncias, 1 volume, I/O</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### Serverless v2: você aluga capacidade por segundo
+
+O Aurora Serverless v2 troca a instância fixa por uma faixa de capacidade medida em ACU (Aurora Capacity Unit, cerca de 2 GiB de memória com a CPU e a rede correspondentes), cobrada a US$ 0,12 por ACU-hora (US$ 0,16 com I/O-Optimized; US$ 0,25 em São Paulo). Em dezembro de 2026, a [documentação](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-serverless-v2.how-it-works.html) lista a faixa de 0 a 384 ACUs nas versões e plataforma mais recentes (de 0 a 256 nas anteriores), com passos a partir de meia ACU, maiores quanto maior a capacidade atual. A conta de quando ele empata com a instância fixa, e o tempo de acordar da pausa, estão no [artigo sobre gerenciado, autogerenciado ou serverless](/blog/gerenciado-autogerenciado-ou-serverless/). Aqui ficam três detalhes da mecânica que mudam a fatura e que a conta simples não mostra.
+
+**O mínimo é uma decisão de desempenho, não só de custo.** A memória reservada para o cache de páginas (o *buffer pool*) encolhe quando a instância encolhe. A própria AWS recomenda um mínimo que segure o conjunto de dados quente da aplicação, para que o cache não seja descartado nos períodos calmos. Na minha leitura, essa recomendação esconde um custo cruzado: no Aurora Standard, cache descartado vira leitura no volume, e leitura no volume é I/O cobrado. Um mínimo baixo demais economiza ACU de madrugada e paga I/O de manhã, quando o cache é reconstruído.
+
+**O leitor de alta disponibilidade acompanha o escritor.** Leitores nos níveis de promoção 0 e 1 têm como mínimo a capacidade atual do escritor, para estarem prontos a assumir. Ótimo para disponibilidade, e significa que a alta disponibilidade dobra a conta de ACU. Leitores nos níveis 2 a 15 escalam sozinhos e podem estar pequenos no momento em que são promovidos.
+
+**O teto de conexões vem do máximo.** O `max_connections` é fixado pela capacidade máxima configurada, não pela atual. Um máximo baixo para "proteger a fatura" também limita quantas conexões o banco aceita.
+
+O Aurora DSQL, que também é serverless e cobra por unidade de processamento (DPU) em vez de ACU, é outro produto: um banco distribuído com controle otimista e limites próprios, tratado na [parte 2 de sharding](/blog/sharding-parte-2-sql-distribuido/). Ele não é "o Aurora Serverless mais novo", e a troca de um pelo outro é uma migração, não uma configuração.
+
+### Fora da AWS, numa tabela
+
+A mesma configuração pequena com alta disponibilidade (HA na tabela; 2 vCPUs, 16 GiB, 100 GB), em dezembro de 2026, nas páginas oficiais: [Cloud SQL](https://cloud.google.com/sql/pricing) e [AlloyDB](https://cloud.google.com/alloydb/pricing) em Iowa, Azure pela [API de preços](https://prices.azure.com/api/retail/prices) em East US.
+
+| Serviço | Modelo | Ordem de grandeza por mês | O que muda na conta |
+|---|---|---|---|
+| RDS PostgreSQL Multi-AZ | máquina e disco, espera parada | ~US$ 372 | IOPS no disco; espera não lê |
+| Cloud SQL Enterprise, HA | vCPU e memória separados, tudo em dobro no HA | ~US$ 318 | suporte estendido de US$ 0,07 por vCPU-hora (o dobro no HA) desde maio de 2025 |
+| AlloyDB, HA | armazenamento compartilhado, dois nós | ~US$ 485 | armazenamento cobrado uma vez, sem cobrança de I/O |
+| Azure Flexible Server, HA com zona redundante | espera com a mesma máquina e o mesmo disco | ~US$ 365 de computação, mais uns US$ 12 a 23 de disco | failover de 60 a 120 segundos; janela de manutenção de 60 minutos |
+| Azure HorizonDB, sem HA | armazenamento compartilhado | ~US$ 267 de computação (2 vCores, 16 GB no total, a 8 GB por vCore) e US$ 25 de armazenamento | US$ 0,18266 por vCore-hora, vigente desde 01/11/2026; sem cobrança de I/O |
+
+Duas observações. A primeira: entre os Postgres de armazenamento compartilhado, só o Aurora Standard cobra I/O por operação. O AlloyDB e o Azure HorizonDB, que a [InfoQ noticiou como disponível em produção](https://infoq.com/news/2026/12/azure-horizondb-postgresql-ga/) em 4 de dezembro de 2026, cobram computação e armazenamento usado; por isso a comparação justa com eles é o I/O-Optimized. A segunda: a linha do AlloyDB supõe a espera cobrada como um segundo nó (a página diz que a alta disponibilidade usa dois nós, sem tabela própria), e a do HorizonDB não inclui uma segunda máquina; as duas pedem a calculadora oficial antes de virar orçamento.
+
+## Os novos: Neon, Supabase, PlanetScale e o modelo de branch
+
+Três fornecedores mudaram a conversa do Postgres pequeno nos últimos anos, e cada um vende uma coisa diferente sob o mesmo rótulo de "Postgres serverless" ou "Postgres para desenvolvedores".
+
+**Neon** separa computação e armazenamento como o Aurora, com computação que [desliga após 5 minutos](https://neon.com/docs/introduction/scale-to-zero) sem uso e volta, segundo o fornecedor, "em poucas centenas de milissegundos" (número sem metodologia publicada). O plano Launch cobra [US$ 0,106 por CU-hora](https://neon.com/pricing) (CU é a unidade de computação da Neon) e US$ 0,35 por GB-mês, sem mínimo.
+
+**Supabase** é uma plataforma em volta de um Postgres por projeto (autenticação, arquivos, API gerada). O Pro custa [US$ 25 por mês](https://supabase.com/pricing) com US$ 10 de crédito de computação; 16 GB com 4 vCPUs, US$ 210. O que pouca gente olha antes de assinar: a alta disponibilidade com failover automático, o [Multigres](https://supabase.com/docs/guides/database/multigres), está em alfa privada em dezembro de 2026, fora do SLA, e o PITR é um adicional de US$ 100 por mês para cada 7 dias de janela.
+
+**PlanetScale**, conhecido pelo MySQL com Vitess (a camada que fatia o MySQL em vários servidores), vende também Postgres: o menor nó custa [US$ 5 por mês](https://planetscale.com/pricing) (US$ 15 com três nós), e 2 vCPUs e 16 GiB com três nós, US$ 286 em Arm, com armazenamento, backup e transferência à parte.
+
+O que os três trouxeram de novo para a conversa é o **branch**: um banco derivado de outro, criado em segundos, para testar uma migração ou abrir um ambiente por pull request. O detalhe que decide se a ideia serve para você é o que o branch carrega, e aqui os três divergem:
+
+| Fornecedor | O que o branch leva | Como é cobrado |
+|---|---|---|
+| Neon | Esquema e dados, por cópia sob demanda ([copy-on-write](https://neon.com/docs/introduction/branching)): só o que muda ocupa espaço novo | Computação do branch, espaço das mudanças, branches extras |
+| Supabase | [Nada por padrão](https://supabase.com/docs/guides/deployment/branching): esquema vem das migrações, dados de um arquivo de carga; com o complemento de PITR, a opção ["Include data"](https://supabase.com/docs/guides/deployment/branching/dashboard) copia os dados de produção | Instância própria, US$ 0,01344 por hora |
+| PlanetScale | [Nem esquema nem dados](https://planetscale.com/docs/postgres/branching), exceto restaurando um backup | Banco isolado, a partir de US$ 5 por mês |
+
+O branch com dados é o que mais ensina: testar a migração de esquema contra o tamanho real da tabela mostra, por exemplo, um bloqueio de dezenas de minutos que o banco de desenvolvimento vazio esconde. E é também o que mais cobra em outra moeda, no Neon e no Supabase com essa opção: um branch com dados de produção é uma cópia de dado pessoal num ambiente com menos controle de acesso, e isso tem consequência de LGPD que a [parte 1 do artigo sobre LGPD na arquitetura](/blog/lgpd-na-arquitetura-real-parte-1/) trata. Uma decisão barata, se tomada cedo, é definir no primeiro dia se o branch nasce com dados mascarados, com amostra sintética ou só com esquema, em vez de descobrir depois que cada desenvolvedor tem uma cópia da base de clientes.
+
+## A conta completa, com data
+
+Volto ao SaaS de frotas, agora com números completos. Hipóteses: us-east-1, 500 GB de dados, 16 GiB de memória bastam (`r7g.large`), um leitor para relatórios e alta disponibilidade, 14 dias de backup com uns 140 GB acima da franquia gratuita. O I/O do Aurora em dois cenários: 200 operações por segundo na média do mês (o mês calmo) e 1.500 (o mês do job). No RDS, os 500 GB colocam o gp3 na faixa de 12.000 IOPS de piso, então o I/O não aparece como linha.
+
+| Linha (us-east-1, sob demanda, dez/2026) | RDS Multi-AZ + réplica | Aurora Standard, mês calmo | Aurora Standard, mês do job | Aurora I/O-Optimized |
+|---|---|---|---|---|
+| Instâncias | US$ 523 (primário + espera + réplica) | US$ 403 (escritor + leitor) | US$ 403 | US$ 524 |
+| Armazenamento | US$ 173 (gp3 em dobro + disco da réplica) | US$ 50 | US$ 50 | US$ 113 |
+| I/O | incluso no gp3 | US$ 105 (525 milhões) | US$ 788 (3,9 bilhões) | zero |
+| Backup acima da franquia | US$ 13 | US$ 3 | US$ 3 | US$ 3 |
+| **Total** | **~US$ 709** | **~US$ 561** | **~US$ 1.244** | **~US$ 640** |
+| Mesma conta em São Paulo | ~US$ 1.174 | ~US$ 888 | ~US$ 1.845 | ~US$ 1.053 |
+
+Quatro leituras.
+
+**Neste formato, o Aurora sai mais barato que o RDS no mês calmo.** Não porque o Aurora seja barato (a instância é 15% mais cara), mas porque o RDS paga uma máquina e um disco que não atendem ninguém. Se o seu banco não precisa de réplica de leitura, a comparação muda: o RDS Multi-AZ sem réplica fica perto de US$ 477, abaixo de qualquer coluna do Aurora.
+
+**O empate entre Standard e I/O-Optimized fica em uns 350 operações de I/O por segundo** neste tamanho (uns US$ 184 de I/O por mês, perto de 30% da fatura do Standard). Em São Paulo, onde o I/O custa US$ 0,28 por milhão, o empate sobe para uns 420 por segundo. Os 25% da documentação são uma boa regra de bolso; a conta do seu cluster é melhor que ela. Para medir, some as métricas `VolumeReadIOPs` e `VolumeWriteIOPs` do CloudWatch e converta para média por segundo no mês.
+
+**O I/O-Optimized compra previsibilidade.** A coluna dele não muda entre o mês calmo e o mês do job. Para um time que precisa prever a fatura (orçamento anual, cliente que paga preço fixo), isso vale dinheiro mesmo quando o Standard sairia um pouco mais barato na média.
+
+**São Paulo custa de 1,5 a 1,7 vez mais** nas quatro colunas, e a ordem entre elas se mantém.
+
+Agora as linhas que não estão na tabela, porque dependem de decisão e de calendário:
+
+- **Suporte estendido.** Se este banco estivesse no PostgreSQL 13: mais US$ 438 por mês no RDS (três instâncias de 2 vCPUs, porque a espera e a réplica de leitura também pagam) e mais US$ 292 no Aurora (escritor e leitor; no Aurora, só as versões menores marcadas como elegíveis no [calendário](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraPostgreSQLReleaseNotes/aurorapostgresql-release-calendar.html) entram no suporte estendido: no 13, a 13.9 e a 13.23). Some 62% à coluna do RDS e 52% à do Aurora no mês calmo. É o lugar em que a espera parada do RDS custa duas vezes.
+- **Reserva de um ano**, sem pagamento antecipado: a instância cai uns 23% nos dois serviços, e os totais vão para uns US$ 589 (RDS) e US$ 469 (Aurora no mês calmo). Reserva não desconta I/O: no mês do job, o Aurora Standard reservado ainda fica em uns US$ 1.152. Os Database Savings Plans (compromisso de gasto por hora em troca de desconto) estão no [artigo sobre gerenciado, autogerenciado ou serverless](/blog/gerenciado-autogerenciado-ou-serverless/).
+- **Transferência entre zonas.** Aplicação numa zona e banco em outra pagam a [tarifa regional](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSDataTransfer/current/us-east-1/index.csv) de US$ 0,01 por GB. Com 2 TB por mês atravessando a fronteira, são dezenas de dólares: pouco neste porte, não desprezível numa API que devolve listas grandes. A replicação interna do Multi-AZ e do volume do Aurora não aparece como linha separada na sua fatura.
+
+## Quando usar e quando evitar
+
+**RDS** quando o banco cabe numa instância, a leitura cabe no primário ou numa réplica e você quer o Postgres mais fácil de levar embora (dump e replicação lógica funcionam como no Postgres comum). Evite quando precisa de várias réplicas, de failover abaixo de um minuto no Multi-AZ de instância (o de cluster promete uns 35 segundos, mas só em classes com disco local) ou de disco acima do que o gp3 entrega sem io2.
+
+**Aurora Standard** quando há leitores e o I/O é baixo e estável. Evite com jobs de varredura, conjunto de dados quente maior que a memória ou I/O que ninguém acompanha.
+
+**Aurora I/O-Optimized** quando o I/O passa de uns 30% da fatura (a documentação diz um quarto) por dois meses seguidos, ou quando a previsibilidade vale mais que a média. Evite em bancos grandes e frios, em que o armazenamento a US$ 0,225 por GB-mês pesa.
+
+**Aurora Serverless v2** quando a carga tem vales longos e profundos e o mínimo escolhido segura o cache. Evite com carga estável.
+
+**Neon, Supabase ou PlanetScale** quando o branch vale dinheiro ou o produto ainda cabe num plano de US$ 5 a US$ 25. Evite quando o contrato exige failover com SLA que o plano não tem, região que o fornecedor não oferece ou rede privada fora do seu orçamento.
+
+**Autogerenciado** quando o ágio do gerenciado (o quanto ele cobra a mais pela mesma máquina), já com desconto, passa do custo de um time que já existe, ou quando você precisa de extensão ou configuração que nenhum gerenciado oferece. Evite num time sem gente que saiba Postgres a fundo.
+
+## Sair do gerenciado: CloudNativePG ou VM
+
+Quando a saída se paga, há dois caminhos maduros em 2026.
+
+O primeiro é o Postgres em máquina virtual com Patroni (o software que vigia o primário e promove a réplica) e um armazenamento de consenso como o etcd. É o caminho de quem já opera VMs e não tem Kubernetes.
+
+O segundo é o **CloudNativePG**, um operador de Kubernetes (um programa que roda dentro do cluster e mantém o banco no estado declarado: quantas réplicas, qual versão, para onde vai o backup). Licença Apache 2.0, projeto em incubação na CNCF, a fundação que abriga o Kubernetes, desde [2 de novembro de 2026](https://www.cncf.io/projects/cloudnativepg/). Faz failover automático, backup contínuo para armazenamento de objetos, PITR e atualização gradual. Dois detalhes que entram na conta de quem opera: cada versão menor do operador tem suporte de seis a nove meses (a [1.30](https://cloudnative-pg.io/docs/1.30/supported_releases), de 29 de junho de 2026, vai até por volta de março de 2027); e o suporte embutido ao Barman Cloud, a ferramenta de backup mais usada com ele, sai na 1.32, o que obriga a migrar o backup para o plugin antes. O gerenciado tinha um calendário que não era seu; o autogerenciado tem um que é todo seu.
+
+A conta da fatura parece óbvia: três `r7g.large` na EC2 (primário e duas réplicas) com discos de 100 GB saem por uns US$ 260 por mês, contra US$ 372 do RDS Multi-AZ, antes do backup e do cluster Kubernetes. Os US$ 110 de diferença pagam poucas horas de alguém que entenda de Postgres; o caso da Stream, adiante, mostra o tamanho do trabalho.
+
+## Como falha em produção
+
+**O I/O que ninguém estava olhando.** Um backfill (reprocessar dados antigos), um `REINDEX`, um relatório novo ou um conjunto de dados quente que deixou de caber na memória multiplicam o I/O do Aurora Standard. O sinal aparece antes da fatura, nas métricas de I/O do volume e na linha de I/O do Aurora no Cost Explorer; um alerta de custo diário pega o problema em dias, não no fim do mês.
+
+**O disco preso abaixo de 400 GiB.** O banco de 350 GB batendo em 3.000 IOPS, e a equipe aumentando a instância, o que não resolve nada. A métrica que mostra isso é `DiskQueueDepth` (a fila de operações esperando o disco), com `ReadIOPS` e `WriteIOPS` encostados no piso.
+
+**A inscrição automática no suporte estendido.** Ninguém decide pagar; o banco é inscrito na data. E a saída apressada (desligar a inscrição) dispara um upgrade automático sem ensaio.
+
+**O blue/green que degradou.** Um deploy de produto roda um `ALTER TABLE` durante o processo, o verde fica degradado, e o time descobre na véspera da troca que precisa recomeçar. Ou a troca acontece, e uma semana depois alguém precisa restaurar para antes dela e descobre que o histórico de PITR ficou no banco antigo, já apagado.
+
+**O failover que demorou dez minutos.** Ou porque a aplicação guardou o endereço antigo do banco (o DNS em cache), ou porque o cluster Aurora não tinha leitor e a recuperação foi do próprio host, ou porque o leitor do Serverless estava num nível de promoção que escala sozinho e assumiu a escrita com meia ACU.
+
+**O banco que não acorda.** Em maio e junho de 2025, segundo o [relato da própria Neon](https://neon.com/blog/an-apology-and-a-recap-on-may-june-stability), limites de Kubernetes e de rede em us-east-1 e depois um salto de 50 vezes na criação de branches sobrecarregaram o plano de controle, a parte que liga e desliga bancos. Os mais afetados foram os bancos parados pelo scale-to-zero, cuja primeira conexão dependia exatamente do que estava quebrado; em maio, uns 3,5% dos bancos ativos ficaram abaixo de 99,95% de disponibilidade. Escalar a zero põe o plano de controle no caminho da primeira requisição.
+
+## Três casos públicos
+
+Três empresas que mexeram no contrato do banco e contaram o que aconteceu, com o que dá para aproveitar num time pequeno.
+
+**Rewind, para o Aurora I/O-Optimized (outubro de 2023).** O [post da Rewind](https://rewind.com/blog/lowering-aws-rds-spend-aurora-io-optimized/) descreve uns 15 bancos em Aurora e RDS PostgreSQL; nos Aurora, a maior parte do custo era I/O. Antes de trocar, o time modelou cada banco com custo e perfil reais, e alguns ficaram de fora porque sairiam iguais ou mais caros. O preço aceito está escrito: instância uns 30% mais cara, com a reserva crescendo na mesma proporção (no exemplo do post, dez reservas viram treze), um upgrade de versão menor para habilitar o recurso e a regra da época de trocar só uma vez por mês, que transformava um erro em 30 dias de fatura errada (hoje a volta para o Standard é livre; só a ida continua limitada a uma vez a cada 30 dias). O resultado: 54% e 57% de economia nos dois primeiros bancos e "bem acima de 50%" na média, mais do que o modelo previa, porque ele usou preço sob demanda e a empresa pagava reserva. **Para o seu time:** a regra dos 25% decide se vale abrir a planilha; a decisão sai da planilha, cluster por cluster.
+
+**Atlassian, o Jira de RDS para Aurora (julho de 2025).** A escala do [post da Atlassian](https://www.atlassian.com/blog/atlassian-engineering/migrating-jira-database-platform-to-aws-aurora) não é a de quase ninguém (uns 4 milhões de bancos, um por cliente, em uns 3 mil servidores e 13 regiões), mas o motivo é o do diagrama acima: no RDS, só uma instância trabalhava. No Aurora, escritor e leitor trabalham, o que permitiu manter a memória e reduzir as CPUs (de `m5.4xlarge` para `r6.2xlarge`, ou de 16 para 8 vCPUs pela tabela de tipos da AWS), com o SLA subindo de 99,95% para 99,99%. O limite apareceu no meio do caminho: com uns 5 mil arquivos por banco e até uns 4 mil bancos por cluster, a réplica nova estourava o tempo de inicialização. O preço foi drenar clientes das instâncias antes de convertê-las (picos de uns 90 mil bancos movidos por dia, contra mil num dia normal) e terminar com quase o triplo de instâncias, menores. Cada conversão passava por checagens automatizadas e feature flags, com menos de três minutos de troca, e o projeto terminou antes do prazo, com a meta de custo atingida, sem número publicado. **Para o seu time:** antes de discutir Aurora contra RDS, some quanto da sua fatura é espera que não trabalha.
+
+**Stream, de RDS para CloudNativePG no Google Cloud (dezembro de 2026).** O [post da Stream](https://getstream.io/blog/rds-to-cloudnativepg-migration/) descreve a saída de umas 50 instâncias do RDS, metade na casa do terabyte, dentro de uma mudança da empresa inteira para o Google Cloud com meta de custo. Os limites citados são os da fatura: a espera que não lê, a réplica cobrada à parte e o IOPS que só crescia com instância maior. Um protótipo de réplicas lidas pela aplicação foi descartado, e o Cloud SQL entrou como degrau, para separar o risco de trocar de nuvem do de trocar de operação. O preço aceito: um time que se descreve como pequeno operando o CloudNativePG com ferramentas de linha de comando e automações próprias. A prova foi a parte mais cuidadosa: tráfego real espelhado por um proxy para clusters do mesmo tamanho, ensaios de failover, escala, upgrade e restauração, e comparação de horários de atualização em tabelas críticas para provar que nenhuma escrita se perdeu. O que quebrou: na cópia inicial, o WAL (o log de alterações do Postgres) encheu o disco e derrubou o cluster, e a primeira versão do corte parava 3 a 5 minutos. Até o post, 26 bancos e 17 TB tinham migrado, com economia "como esperada", sem número. **Para o seu time:** sair do gerenciado é um projeto de meses, com um ensaio de cada operação que o gerenciado fazia por você. O dinheiro aparece no fim; as horas, no começo.
+
+## Do tamanho do seu problema
+
+Preços sob demanda das listas e páginas oficiais lidas em 18 e 19 de dezembro de 2026, us-east-1 salvo menção.
+
+**Produto sem clientes pagantes, ou ambiente de teste.** Neon Launch com scale-to-zero (alguns dólares se o banco dorme quase sempre), PlanetScale de US$ 5, Supabase Pro a US$ 25 se você usa a plataforma em volta, ou um RDS `db.t4g.micro` com 20 GB por uns US$ 14. O que não negociar: um backup já restaurado uma vez e o branch sem dado pessoal.
+
+**Produto com clientes e um banco de até uns 16 GiB de memória.** RDS Multi-AZ com `db.r7g.large` e 100 GB, uns US$ 372 por mês (US$ 599 em São Paulo); Cloud SQL (uns US$ 318, na tabela acima) e PlanetScale (US$ 286 mais armazenamento) ficam na mesma faixa, e o Neon sempre ligado com 4 CU dá uns US$ 345 (4 × US$ 0,106 × 730 horas, mais 100 GB a US$ 0,35). O que fazer cedo, enquanto é barato: começar o disco em 400 GiB se o banco faz muito I/O (US$ 92 por mês de disco em Multi-AZ, contra US$ 23 dos 100 GB, com piso de 12.000 IOPS) e escrever na decisão a data de fim de suporte da versão.
+
+**Banco médio, com leitor e algumas centenas de GB.** É a tabela da conta completa: RDS com réplica uns US$ 709; Aurora Standard uns US$ 561 com I/O baixo; Aurora I/O-Optimized uns US$ 640 fixos. Comece pelo Standard, meça o I/O por dois meses e troque quando ele passar de uns 30% da fatura.
+
+**Frota grande, carga estável e um time de operação que já existe.** É o terreno do autogerenciado, com a conta de frota do [artigo sobre gerenciado, autogerenciado ou serverless](/blog/gerenciado-autogerenciado-ou-serverless/) e o CloudNativePG ou o Patroni como ferramenta. Comece por um banco e meça as horas de verdade.
+
+**Os sinais de troca, com número** (os cortes são meus, a partir das contas acima; ajuste ao seu caso):
+
+- do Aurora Standard para o I/O-Optimized: I/O acima de uns 30% da fatura do cluster por dois meses seguidos (a documentação diz 25%; neste exemplo o empate é 29%, porque a instância sobe 30%), ou acima de uns 350 operações por segundo na média num banco do tamanho do exemplo;
+- do I/O-Optimized de volta para o Standard: armazenamento passou a ser a maior linha (banco grande e frio) ou o I/O caiu para menos de 25% da conta equivalente no Standard (a folga entre 25% e 30% evita ir e voltar todo mês);
+- do RDS para o Aurora: você precisa de mais de uma réplica, ou de failover abaixo de um minuto e o Multi-AZ em cluster (abaixo de 35 segundos típicos, segundo a AWS) não serve, ou paga io2 para sair do teto do gp3;
+- do Aurora para o RDS: um banco só, sem leitor, com I/O que você não controla;
+- do serverless para o provisionado: o uso médio passa de uns 29% do pico em us-east-1 (22% em São Paulo), pela conta do artigo sobre gerenciado e serverless, ou a instância quase nunca pausa;
+- do Neon, Supabase ou PlanetScale para RDS ou Aurora: o contrato exige failover com SLA que o plano não tem, ou a fatura sempre ligada passou da instância equivalente;
+- urgente, em qualquer porte: a data de fim do suporte padrão da sua versão está a menos de seis meses e o upgrade ainda não foi ensaiado. Para o PostgreSQL 14 no RDS, essa data é 28 de fevereiro de 2027.
+
+## Como decidir (visão staff)
+
+Antes de aprovar a fatura de um banco, estas são as cinco perguntas que eu faria.
+
+**Qual é o formato da carga, medido?** Três números por algumas semanas: o I/O do volume por segundo (`VolumeReadIOPs` mais `VolumeWriteIOPs` no Aurora; `ReadIOPS` e `WriteIOPS` no RDS), a memória usada como cache e a razão entre CPU média e de pico. O formato decide o contrato: carga estável e I/O baixo favorecem máquina fixa; I/O alto e previsível favorece o I/O-Optimized; vales longos favorecem o serverless. Sem medição, o time escolhe pela marca.
+
+**Quanto da fatura é capacidade parada?** A espera que não lê, o leitor que só existe para o failover, o mínimo de ACU que nunca é usado, o branch esquecido. No suporte estendido, essa capacidade parada paga duas vezes.
+
+**Quais são as datas?** Fim do suporte padrão da versão, fim da reserva ou do Savings Plan, fim do suporte da versão do operador, se for autogerenciado. Escreva as datas no registro da decisão (o ADR, documento curto com a decisão e o motivo) e ponha um lembrete seis meses antes de cada uma. No Aurora, as versões menores também têm data própria de fim: no [calendário do Aurora PostgreSQL](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraPostgreSQLReleaseNotes/aurorapostgresql-release-calendar.html), a 17.4 saiu do suporte padrão em 30/11/2026, enquanto a 17.7, de suporte longo, vai até 28/02/2030. Quem fixa a versão menor precisa olhar as duas datas.
+
+**O que o fornecedor não faz, e quem faz?** Vacuum, índices, conexões, upgrade de versão principal, ensaio de restauração e de failover. Cada linha da tabela do começo precisa de um nome ao lado. "O RDS cuida" não é um nome.
+
+**Quanto custa sair?** RDS e Cloud SQL rodam Postgres comum; sair é um dump ou uma replicação lógica. Aurora, AlloyDB e HorizonDB são Postgres no protocolo e na linguagem, com armazenamento próprio por baixo: a saída também é replicação lógica, mas os recursos exclusivos (o failover rápido, a clonagem, o I/O-Optimized) não vêm junto. O Neon tem a mesma propriedade, e o branch com dados é um desses recursos. Não é motivo para evitar nenhum deles; é motivo para saber, antes, o tamanho da porta.
+
+A visão staff aqui é tratar a fatura do banco como parte do desenho, não como consequência dele. A escolha entre RDS, Aurora e serverless não diz quanto o banco vai custar; diz em qual linha a conta vai crescer quando o produto mudar. Um time que sabe qual é essa linha põe um alerta nela no primeiro dia. Um time que não sabe descobre no fim do mês, como o SaaS de frotas da abertura.
+
+## Para aprofundar
+
+- [Amazon Aurora storage](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Overview.StorageReliability.html) e [How Aurora serverless works](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-serverless-v2.how-it-works.html), AWS: o volume do cluster, a regra do I/O-Optimized, a faixa de ACU e o efeito do mínimo no cache.
+- [Limitations for blue/green deployments](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/blue-green-deployments-considerations.html), AWS: a lista completa do que quebra a sincronização, incluindo o histórico de PITR.
+- [Release calendar for RDS for PostgreSQL](https://docs.aws.amazon.com/AmazonRDS/latest/PostgreSQLReleaseNotes/postgresql-release-calendar.html), AWS: as datas que deveriam estar no seu registro de decisão.
+- [Lowering our AWS RDS spend using Aurora I/O-Optimized](https://rewind.com/blog/lowering-aws-rds-spend-aurora-io-optimized/), Rewind (2023): a modelagem por cluster antes da troca.
+- [Migrating the Jira Database Platform to AWS Aurora](https://www.atlassian.com/blog/atlassian-engineering/migrating-jira-database-platform-to-aws-aurora), Atlassian (2025): o leitor que trabalha e o limite de arquivos que ninguém previa.
+- [Navigating Unknowns While Migrating 50-ish Database Instances Online](https://getstream.io/blog/rds-to-cloudnativepg-migration/), Stream (2026): sair do gerenciado com espelhamento de tráfego e o WAL que encheu o disco.
+- [An apology and a recap on May/June stability](https://neon.com/blog/an-apology-and-a-recap-on-may-june-stability), Neon (2025): o plano de controle no caminho do banco que dorme.
+- [CloudNativePG, supported releases](https://cloudnative-pg.io/docs/1.30/supported_releases): o calendário do operador, para quem vai sair do gerenciado.
+- Na série e fora dela: [Gerenciado, autogerenciado ou serverless](/blog/gerenciado-autogerenciado-ou-serverless/) (a decisão geral e a conta do serverless), [Escalar o relacional](/blog/escalar-o-relacional/) (réplica, pooler e RDS Proxy), [Backup, PITR e o RPO que você promete](/blog/backup-pitr-e-o-rpo-que-voce-promete/) (restaurar de verdade), [Sharding, parte 2](/blog/sharding-parte-2-sql-distribuido/) (Aurora DSQL) e [a bazuca e o carro básico](/blog/a-bazuca-e-o-carro-basico/) (o custo que não aparece na tabela de preços).

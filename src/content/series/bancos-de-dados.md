@@ -67,6 +67,7 @@ items:
   - title: 'Banco gerenciado: RDS, Aurora, serverless e a conta'
     level: Staff
     summary: IOPS, armazenamento, réplicas, Neon e Supabase e o penhasco de custo.
+    slug: banco-gerenciado-rds-aurora-serverless
   - title: 'Persistência poliglota: quando dois bancos valem'
     level: Staff
     summary: O custo de sincronizar, a consistência entre eles e o banco que sobra.
