@@ -19,6 +19,7 @@ items:
   - title: Chat
     level: S+
     summary: Conexões persistentes, ordem das mensagens, presença e entrega em vários aparelhos.
+    slug: chat
   - title: Feed de notícias
     level: S+
     summary: Fan-out na escrita ou na leitura, celebridades e ranqueamento.

@@ -1,0 +1,330 @@
+---
+title: 'Chat: a conexão é otimização, o log é a verdade'
+description: 'O desenho clássico de entrevista começa no WebSocket. O que define um chat é o que acontece quando a conexão cai, e ela cai o tempo todo: número de sequência por conversa, cursor por aparelho, envio idempotente, espalhar a mensagem em grupo grande (fan-out), presença que custa caro, reconexão em massa depois do deploy e o que a criptografia ponta a ponta tira do servidor, da versão de US$ 180 por mês à de escala.'
+date: 2026-12-19
+tags: ['System Design', 'Sistemas Distribuídos', 'Mensageria']
+series: projetos-classicos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Na manhã de 22 de fevereiro de 2022, muita gente abriu o Slack e não conseguiu entrar. O [relato do incidente](https://slack.engineering/slacks-incident-on-2-22-22/), publicado em abril por Laura Nolan, conta uma cadeia que começa longe do chat. Uma atualização do Consul (o serviço de descoberta que diz a cada máquina onde estão as outras) foi aplicada a 25% da frota, e os reinícios tiraram nós de cache do catálogo; o sistema que gerencia o cache os trocou por nós vazios. Com o cache frio, uma consulta específica passou a ir ao banco: a que monta, na abertura do aplicativo, a lista das outras pessoas que estão nas conversas diretas em grupo de cada usuário. Essa consulta precisava visitar todos os shards (as fatias) da tabela, porque a tabela era fatiada por usuário e a pergunta era por conversa. A carga no banco cresceu mais do que proporcionalmente à taxa de erros do cache, as consultas estouraram o tempo, o cache não conseguiu se reencher, e a abertura do app passou a falhar.
+
+O detalhe que interessa a quem desenha um chat está no meio do texto: cliente que reinicia ou recupera a rede precisa fazer a abertura de novo. Cada reconexão é uma abertura completa, e cada abertura é carga no banco. Os clientes já usavam retentativa com espera exponencial (esperas que crescem a cada falha) e um pouco de aleatoriedade (o *jitter*), mas as tentativas automáticas ainda somaram carga num sistema sobrecarregado. A contenção foi pôr um limite apertado de aberturas por vez, deixar quem já estava dentro continuar e subir o limite em degraus; a primeira tentativa de subir foi grande demais e fez a carga do banco disparar de novo. A correção de fundo veio por outro lado: a consulta passou a buscar no banco só o que faltava no cache e a ler também de réplicas, e depois passou a ler de uma tabela fatiada por canal, que é como a abertura pergunta.
+
+O desenho clássico de entrevista raramente mostra isso. O desenho clássico de chat começa numa escolha ("WebSocket") e termina numa caixa ("servidor de chat"), e o que acontece quando os aparelhos se desconectam, voltam, trocam de rede, ficam dias desligados ou reconectam todos de uma vez fica de fora. A tese deste artigo:
+
+**Um chat não é um sistema de mandar mensagens em tempo real. É um sistema de sincronizar um log por conversa entre aparelhos que vivem desconectando. A conexão persistente é uma otimização de latência; a verdade é o histórico com número de sequência dado pelo servidor e o cursor de cada aparelho. Desenhe primeiro a volta da conexão, porque ela cai o tempo todo, e o resto do sistema fica mais simples.**
+
+O que já tem artigo próprio no blog (SSE e WebSocket para avisar o cliente, ordem por chave, idempotência, o armazenamento do Discord, o push com o app fechado) entra aqui por link, no ponto em que é usado.
+
+## O problema de verdade
+
+Um exemplo hipotético para ter números na mão: um app de comunicação entre escolas e famílias. Umas 300 escolas, 150 mil usuários (pais, professores, coordenação). Há conversa entre duas pessoas (um pai e a professora), grupo de turma (uns 40 pais e dois professores) e o grupo da escola, onde a coordenação dá avisos e, por decisão de produto, os pais podem responder: o maior tem 3 mil membros. Uns 1,5 milhão de mensagens por dia, concentradas no começo da manhã e à noite. No pico, uns 15 mil aparelhos conectados ao mesmo tempo, 10% dos usuários; é a proporção que vou usar nas contas. Muitos pais usam o celular e o computador do trabalho; professores, às vezes, o tablet da escola.
+
+Antes do diagrama, as perguntas que costumam ficar implícitas:
+
+- **O que é "chegou"?** Para quem manda, é ver o tique de enviado. Para quem recebe, é ver a mensagem em qualquer aparelho, inclusive no que estava desligado desde sexta. São promessas diferentes, e cada uma tem um mecanismo.
+- **O que é "em ordem"?** Num grupo de 40 pais, duas pessoas mandam ao mesmo tempo. Qual vem primeiro? A pergunta parece filosófica e tem uma resposta de engenharia.
+- **Quanto tempo o histórico vive?** Para sempre, por um ano letivo, até ser entregue? Cada resposta muda o banco, o custo e o que se pode prometer a um aparelho novo.
+- **Quem pode ler o conteúdo?** Se o servidor não pode (criptografia de ponta a ponta), metade das decisões deste texto muda de lugar.
+- **Como saber se está funcionando?** Não "quantas conexões estão abertas", e sim quanto tempo uma mensagem leva do envio à tela do outro, e quantos aparelhos estão atrasados no histórico.
+
+Nas entrevistas técnicas que conduzo, vejo muito candidato desenhar para uma máquina só, e poucos se perguntam sozinhos como saberiam que a operação está saudável. No chat, esse desenho tem uma cara previsível: um mapa em memória, do usuário para a conexão dele, e a mensagem vai direto do remetente para o destinatário. É o primeiro passo certo. O problema é a segunda máquina atrás do balanceador: o destinatário está conectado na outra, e o mapa não sabe. E a pergunta que falta é como você saberia que as mensagens estão atrasando.
+
+## A versão inicial, com pouco recurso
+
+Para o exemplo das escolas, eu começaria assim:
+
+1. **O histórico no Postgres que já existe.** Uma tabela de conversas, uma de membros e uma de mensagens, com chave primária `(conversation_id, seq)`. O `seq` é um número inteiro por conversa, atribuído pelo servidor na mesma transação que grava a mensagem.
+2. **Dois servidores de conexão**, pequenos, atrás do balanceador, que só seguram WebSocket e repassam. Dois porque um deploy ou uma queda não pode desconectar todo mundo.
+3. **Um canal entre os servidores** para avisar "mensagem nova na conversa X". Com dois servidores, a solução mais simples serve: cada aviso vai para os dois, e cada um entrega aos aparelhos conectados que pertencem à conversa. Um Redis com Pub/Sub (publicar e assinar: quem assina um canal recebe o que for publicado nele) resolve.
+4. **Sincronização por cursor**: cada aparelho guarda, por conversa, o último `seq` que viu, e ao conectar pergunta "o que veio depois disso?".
+5. **Envio idempotente**: o aparelho gera um identificador para cada mensagem antes de mandar, e o servidor recusa gravar o mesmo identificador duas vezes.
+6. **Push para quem não confirmou a entrega**, pelo caminho do [sistema de notificações](/blog/sistema-de-notificacoes/). Não para "quem não está conectado": uma conexão que parece viva pode estar morta (a conexão zumbi, mais adiante). O servidor espera alguns segundos pela confirmação de entrega do aparelho e, sem ela, manda o push.
+
+Repare no que fica de fora: nenhum broker, nenhum banco novo, nenhum serviço de presença. O custo está em "Do tamanho do seu problema", e é da ordem de US$ 180 por mês. E repare na ordem das peças: a lista começa pelo histórico e pelo número de sequência, não pela conexão. Essa ordem é a tese aplicada.
+
+## A conexão: WebSocket, SSE ou long polling
+
+O básico das três opções, com o limite de 6 conexões por domínio no HTTP/1.1, está em [Consistência eventual na experiência do usuário](/blog/consistencia-eventual-na-experiencia-do-usuario/). Para um chat, o que importa é o que cada uma faz quando a conexão cai.
+
+O **long polling** (o cliente pergunta, e o servidor só responde quando há novidade ou o prazo vence) não tem conexão para cair: o cursor vai em cada requisição, e por isso funciona em qualquer rede. O **SSE** (*Server-Sent Events*) tem uma vantagem esquecida: a [especificação](https://html.spec.whatwg.org/multipage/server-sent-events.html) já traz a retomada. Cada evento pode ter um `id`, o navegador reenvia o último no cabeçalho `Last-Event-ID` ao reconectar, e o servidor controla a espera com o campo `retry`; a mesma especificação recomenda um comentário a cada 15 segundos, mais ou menos, porque proxies antigos derrubam conexões caladas. O **WebSocket**, de mão dupla, é o que quase todo chat usa, porque o cliente também manda muito (mensagens, confirmações, "digitando"); o preço é que retomar de onde parou vira responsabilidade sua.
+
+Em 2016, o LinkedIn [escolheu SSE](https://www.linkedin.com/blog/engineering/archive/instant-messaging-at-linkedin-scaling-to-hundreds-of-thousands-) para o seu chat porque funciona sobre HTTP tradicional e dava a maior compatibilidade com a base de membros, que acessa de redes variadas; disse que iria para WebSocket quando pudesse. É um caso antigo, e a lição continua: a rede de quem usa é parte do requisito. O que eu faria no app das escolas: WebSocket por padrão, com o mesmo protocolo de sincronização por cursor disponível por requisição HTTP comum. Se o WebSocket não sobe na rede da empresa do pai, o cliente cai para consulta periódica e continua correto, só mais lento. Isso só é possível porque a correção mora no cursor, não na conexão.
+
+### Quantas conexões cabem numa máquina
+
+O número famoso é o do WhatsApp: 2 milhões de conexões por servidor em 2012, depois de medir e corrigir disputa por travas na máquina virtual do Erlang, contado em [Como sistemas famosos começaram pequenos](/blog/como-sistemas-famosos-comecaram-pequenos/). O Discord, em 2017, [contava](https://discord.com/blog/how-discord-scaled-elixir-to-5-000-000-concurrent-users) com até 500 mil sessões por máquina virtual Erlang. O LinkedIn, no texto de 2016, chegou a 100 mil conexões simultâneas por nó em produção e documentou onde bateu no caminho: a memória acabou perto de 90 mil conexões com 8 GB para a aplicação Java (o *heap* da JVM, a máquina virtual Java; uns 20 KB por conexão TLS, a conexão segura); a fila de aceitação do Linux vinha com o padrão de 128 conexões pendentes (`net.core.somaxconn`); o limite de 30 mil descritores de arquivo por processo (cada conexão é um) precisou ser elevado; e uma biblioteca vazava threads.
+
+São números de 2012 a 2017, com hardware e runtimes que mudaram; servem para a ordem de grandeza e para a lista do que acaba primeiro. Quase nunca é a CPU: é memória por conexão, descritores de arquivo, a fila de aceitação, os limites do balanceador. Para o exemplo das escolas, 15 mil conexões a uns 20 KB dão uns 300 MB. Uma máquina pequena segura todas com folga.
+
+A pergunta que importa mais do que "quantas cabem" é **quantas você quer perder de uma vez**. Uma máquina com 500 mil conexões que reinicia joga 500 mil negociações de conexão segura (os *handshakes* TLS) e 500 mil sincronizações nas máquinas que sobraram, no mesmo segundo. O número de conexões por máquina é uma decisão de raio de explosão (quanto do sistema uma falha atinge), não só de capacidade.
+
+### O balanceador e a conexão que dura horas
+
+O balanceador distribui conexões novas, e uma conexão WebSocket fica presa à máquina que a recebeu enquanto viver. Três cuidados saem daí.
+
+**Tempo ocioso.** O Application Load Balancer (ALB) da AWS fecha, [por padrão](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-load-balancer-attributes.html), conexões sem tráfego por 60 segundos, e proxies corporativos e operadoras têm prazos próprios. O remédio é um batimento (*heartbeat*), em intervalo menor que o menor prazo do caminho, que serve também para descobrir o cliente que sumiu sem avisar. O Discord descreve na [documentação do gateway](https://docs.discord.com/developers/events/gateway) o caso que o batimento pega: a conexão zumbi, aberta para o sistema operacional e morta na prática; sem confirmação do batimento, o cliente deve fechar e reconectar.
+
+**Desequilíbrio depois do deploy.** Depois de reiniciar metade da frota, a metade antiga está cheia e a nova, vazia, e um balanceador em rodízio puro continuaria mandando metade das conexões novas para cada lado. No nginx e no HAProxy, o algoritmo de "menos conexões" corrige isso. No ALB, a [documentação](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-target-group-attributes.html) diz que, no WebSocket, a conexão nova vai para o alvo com menos requisições em andamento, e não diz se uma conexão já aberta conta como requisição em andamento; então não confie que ele equilibre sozinho. Meça as conexões por servidor depois do deploy e, se a metade nova ficar vazia, faça o servidor cheio recusar conexões acima de um teto (o cliente reconecta e cai em outro). O balanceador mede o que ele conhece como carga, não a memória que cada conexão custa.
+
+**Conexão com prazo de validade.** No WebSocket gerenciado do API Gateway, as [cotas](https://docs.aws.amazon.com/apigateway/latest/developerguide/apigateway-execution-service-websocket-limits-table.html) são de 2 horas de duração máxima e 10 minutos de ociosidade, que não podem ser aumentadas, e 500 conexões novas por segundo por conta e região, que podem. Toda conexão será cortada pelo menos a cada duas horas. Não é defeito: é a plataforma obrigando a reconexão a ser caminho normal.
+
+## Do remetente ao servidor que segura o destinatário
+
+Com mais de um servidor de conexão, a mensagem da Ana precisa achar o servidor onde o Bruno está. Há dois jeitos de organizar isso, e a diferença aparece nos grupos.
+
+**Endereçar por pessoa.** Um registro guarda onde cada aparelho está conectado, com prazo de validade renovado pelo batimento, para que o registro de uma máquina morta expire sozinho. Para entregar, consulta-se o registro de cada destinatário. É simples e serve bem para conversa entre duas pessoas.
+
+**Assinar por conversa.** Cada servidor de conexão assina as conversas dos aparelhos que segura. A mensagem é publicada uma vez no canal da conversa e chega a cada servidor com pelo menos um membro conectado; cada um entrega aos seus. Num grupo de 3 mil pessoas espalhadas por 20 servidores, são 20 envios pela rede interna, não 3 mil.
+
+O Slack descreveu em 2023 uma versão em escala do segundo modelo. No [texto sobre mensagens em tempo real](https://slack.engineering/real-time-messaging/), há servidores de canal, que guardam em memória o estado de um pedaço das conversas, distribuídas por hash consistente (uma forma de repartir chaves entre máquinas que move pouca coisa quando uma entra ou sai); servidores de gateway (os que seguram os WebSockets, o que venho chamando de servidor de conexão), espalhados por regiões; e um caminho em que a mensagem vai à aplicação web, depois a um servidor administrativo, que acha pelo anel o servidor de canal da conversa, que repassa a todos os gateways do mundo assinantes daquele canal, que entregam aos clientes. Quando um servidor de canal cai, um substituto fica pronto em menos de 20 segundos, com latência maior nesse intervalo. A entrega leva uns 500 ms para qualquer lugar do mundo, segundo o texto.
+
+Duas escolhas desse desenho valem para qualquer tamanho. O envio não vai pelo WebSocket, vai por uma chamada à API da aplicação web; a conexão persistente é só o caminho de volta, e a gravação, a autorização e a idempotência ficam no mesmo lugar de qualquer outra escrita do produto. E existe um dono por conversa para o estado em memória e o roteamento. O texto do Slack não diz quem numera as mensagens; na proposta deste artigo, é esse dono que resolve a ordem, como a próxima seção mostra.
+
+Na versão inicial, o canal entre servidores pode ser o Pub/Sub do Redis, com a ressalva que a [documentação](https://redis.io/docs/latest/develop/pubsub/) diz com todas as letras: a entrega é [no máximo uma vez](/blog/semanticas-de-entrega/), e o aviso enviado a um assinante que caiu está perdido para sempre. Para um chat com histórico e cursor, é aceitável: o Pub/Sub é o atalho, e o que se perder nele o aparelho recupera na próxima sincronização. Uma alternativa sem peça nova é o `LISTEN/NOTIFY` do Postgres (o mecanismo de avisos entre sessões do banco), e vale conhecer um caso antes: em março de 2025, a Recall.ai [teve três quedas](https://www.recall.ai/blog/postgres-listen-notify-does-not-scale) porque o `COMMIT` de uma transação que emitiu `NOTIFY` pega uma trava global do banco de dados, e com dezenas de milhares de escritores os commits andaram em fila. O post credita a correção a um commit no núcleo do Postgres (o 282b1cd, que o benchmark a seguir situa na versão 19), mas um [benchmark independente](https://dev.to/desty2k/listennotify-performance-in-postgresql-3a82) com a 18.6 e a 19 RC1 mediu o mesmo teto de commits nas duas: o commit evita acordar sessões que não escutam o canal, e a trava do commit continua. Com volume baixo funciona; meça na sua versão antes de apostar nele.
+
+## A ordem é um número que o servidor dá
+
+O relógio do celular da Ana está quatro minutos adiantado. Se o chat ordenar pela hora do aparelho, a resposta do Bruno aparece antes da pergunta da Ana. Hora do cliente não serve para ordenar, e hora do servidor também não, se houver mais de um servidor gravando: os relógios de máquinas diferentes também divergem.
+
+A solução é um **número de sequência por conversa, atribuído pelo servidor no momento da gravação**. A mensagem 4821 vem depois da 4820, ponto. A ordem é a de chegada ao dono da conversa, a única que todos os aparelhos conseguem concordar em ver. A [documentação do Telegram](https://core.telegram.org/api/updates) descreve o mecanismo com precisão: cada canal tem a sua própria sequência, ordenada de forma independente das outras, e uma lacuna num canal não afeta nenhum outro.
+
+Há dois tipos de número, e a diferença importa:
+
+- **Denso** (1, 2, 3, sem buracos): permite ao aparelho detectar que perdeu algo. Se chegou a 4823 e o último que ele tem é a 4821, falta a 4822. O Telegram usa essa conta: se o número local mais a quantidade de eventos da atualização é igual ao número recebido, aplica; se é maior, já aplicou e ignora; se é menor, há uma lacuna. E recomenda esperar até meio segundo antes de buscar, porque a peça que falta pode estar só atrasada.
+- **Ordenável, mas esparso**, como os identificadores no estilo Snowflake (tempo mais máquina mais contador, discutidos no [encurtador de URL](/blog/encurtador-de-url/)), que o Discord usa para as mensagens: ordenam sem coordenação, mas não dizem se faltou algo entre dois deles.
+
+Para o chat, o denso compensa. Na mesma transação que insere a mensagem, incrementa-se o contador da conversa (`UPDATE conversations SET last_seq = last_seq + 1 ... RETURNING last_seq`). O preço é que as mensagens de uma conversa são gravadas uma de cada vez, porque disputam a mesma linha. Para um grupo de 40 pais, que manda algumas mensagens por minuto, essa fila é invisível; ela só aparece em conversas com muita gente falando ao mesmo tempo.
+
+Num desenho em escala, o dono por conversa seria um processo em memória, como os servidores de canal do Slack, e o número sairia dele sem ir ao banco a cada mensagem. É proposta minha, não algo que o Slack descreva, e tem um modo de falha que precisa estar no desenho: depois de uma troca de dono, o novo precisa recuperar do armazenamento durável o último número gravado antes de numerar; e o antigo, que pode estar só lento e não morto, precisa ser impedido de continuar. A forma usual é um número de mandato (*fencing token*): cada novo dono recebe um mandato maior, cada gravação leva o mandato, e o armazenamento recusa gravação com mandato menor que o último visto. Sem isso, dois donos entregam a mesma 4821 com conteúdos diferentes.
+
+### O que "ordem" quer dizer num grupo
+
+Ana e Carla mandam uma mensagem no grupo da turma no mesmo segundo. No aparelho de cada uma, a própria mensagem aparece primeiro, na hora, como pendente. O servidor grava a da Carla como 4821 e a da Ana como 4822. A partir daí, **todo mundo vê a mesma ordem**, inclusive a Ana, cuja mensagem pula uma posição quando a confirmação chega. O número garante uma ordem total por conversa, igual para todos os membros e aparelhos. Não garante que seja a ordem de quem apertou o botão primeiro, porque isso não é observável por ninguém.
+
+Também não há ordem entre conversas, e não precisa haver. Quando existe dependência de verdade, como uma resposta citando outra mensagem, ela vai explícita: a resposta carrega o identificador da original. É a ordem causal de [Ordenação, partições e chave](/blog/ordenacao-particoes-e-chave/), carregada por quem depende.
+
+Duas consequências aparecem tarde. Editar e apagar não mudam a ordem: são eventos novos na sequência ("a 4821 foi editada"), não reescritas da linha antiga, senão o aparelho que já passou da 4821 nunca fica sabendo. E as mensagens pendentes do próprio aparelho ficam no fim da lista até ganharem número.
+
+## Enviado, entregue e lido são três cursores
+
+Por trás dos tiques há três fatos diferentes, de três fontes diferentes. **Enviado** quer dizer que o servidor gravou e deu número; é a resposta da escrita. **Entregue** quer dizer que pelo menos um aparelho do destinatário confirmou o recebimento; a mensagem ter saído pelo WebSocket não prova nada, porque a conexão pode ter morrido no meio. **Lido** quer dizer que a pessoa abriu a conversa com a mensagem visível, e quem informa é o app.
+
+O erro comum de modelagem é guardar isso por mensagem: uma linha de "entregue" e outra de "lido" para cada mensagem e cada destinatário. Num grupo de 40, cada mensagem gera 80 linhas de estado. A forma que escala é a mesma da sincronização: **cursores**. Para cada membro e cada conversa, duas colunas: "entregue até" e "lido até". O Bruno leu até a 4830; logo, leu tudo antes dela. Atualizar é mover um número para frente, e só para frente. Mostrar "lida por 32 de 40" é contar quantos cursores de leitura estão em 4821 ou além. O estado cresce com o número de membros, não com o de mensagens.
+
+O mesmo cursor sincroniza a leitura entre os aparelhos do próprio Bruno: ele leu no computador, o celular recebe "lido até 4830" e zera o contador de não lidas. É uma das falhas que mais irritam (o celular apitando por mensagem já lida no notebook) e uma das mais baratas de acertar com esse modelo.
+
+Nos grupos grandes, vale uma decisão de produto antes da técnica. No grupo de 3 mil da escola, "lido por 2.140 de 3.000" é útil para a coordenação; a lista nominal, além de cara, levanta perguntas de privacidade. Recibo agregado em grupo grande e nominal em grupo pequeno é uma escolha que eu levaria ao produto.
+
+### O envio que não pode duplicar
+
+O pai manda "a Júlia vai faltar amanhã" do celular, no ônibus, e a rede cai entre o servidor gravar e a resposta chegar. O app não sabe se foi. Reenviar sem cuidado duplica; não reenviar pode perder.
+
+A solução é a de [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/), e os protocolos públicos de chat a escrevem de forma explícita. No Telegram, o envio exige um [`random_id`](https://core.telegram.org/method/messages.sendMessage), identificador único gerado pelo cliente para evitar reenvio, e o servidor devolve `RANDOM_ID_DUPLICATE` se ele se repetir. No Matrix, o protocolo aberto de mensagens, cada envio leva um [identificador de transação](https://spec.matrix.org/latest/client-server-api/) cuja função declarada é distinguir pedido novo de retransmissão; o escopo é o aparelho e o endpoint, e a repetição recebe a mesma resposta do original.
+
+No desenho: o aparelho gera o identificador (um UUID, identificador aleatório de 128 bits) quando a pessoa aperta enviar, guarda a mensagem localmente como pendente e manda. O servidor tem restrição de unicidade em `(sender_device_id, client_msg_id)`; se o identificador já existe, devolve o `seq` que já tinha dado. O aparelho retenta com espera exponencial e aleatoriedade até ter resposta. Quando ela chega, ou quando a mensagem aparece na sincronização, o aparelho casa as duas pelo identificador. Sem esse casamento, a mensagem aparece duas vezes na tela do próprio remetente, como pendente e como confirmada, mesmo sem duplicar no servidor.
+
+<StepDiagram
+  caption="O caminho de uma mensagem num grupo: o servidor dá o número, os aparelhos conectados recebem pelo gateway, e o aparelho que estava desligado se recupera pelo cursor, lendo do histórico. Nenhuma etapa depende de a conexão ter ficado de pé."
+  steps={[
+    { title: 'O aparelho gera o identificador', text: 'A Ana aperta enviar. O celular cria um identificador único para a mensagem, mostra a mensagem como pendente e manda. Se a rede cair, retenta com o mesmo identificador.' },
+    { title: 'O dono da conversa dá o número', text: 'Na mesma transação, o servidor confere que o identificador é novo, incrementa o contador da conversa e grava a mensagem como 4821 no histórico. Se o identificador já existia, devolve o número antigo sem gravar de novo.' },
+    { title: 'Enviado', text: 'A resposta volta ao celular da Ana com o número. O pendente vira enviado e a mensagem assume a posição definitiva na conversa, a mesma que todos vão ver.' },
+    { title: 'Roteado para quem está conectado', text: 'O aviso de mensagem nova vai uma vez a cada gateway que tem membros da conversa conectados, e cada gateway entrega aos seus aparelhos. Se este aviso se perder, nada se perde: a mensagem já está no histórico.' },
+    { title: 'Entregue e lido são cursores', text: 'O celular do Bruno confirma que recebeu até a 4821; quando ele abre a conversa, o cursor de leitura avança até lá. O servidor guarda dois números por membro, não duas linhas por mensagem.' },
+    { title: 'O aparelho desligado volta', text: 'O notebook do Bruno ficou fechado desde sexta. Ao conectar, pergunta o que veio depois da 4790 e recebe o que falta, lido do histórico. A conexão é só o atalho; o cursor é a garantia.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 260" role="img" aria-label="Diagrama em duas linhas. Na primeira, da esquerda para a direita: Celular da Ana, Gateway 1, Dona da conversa e Histórico, com o rótulo seq 4821 sobre a dona da conversa. Uma linha tracejada volta da dona da conversa ao celular da Ana com o rótulo enviado. Da dona da conversa, uma seta desce ao Gateway 2, na segunda linha, que entrega ao Celular do Bruno, com os rótulos entregue até 4821 e lido até 4821. À esquerda do Gateway 2, o Notebook do Bruno, que estava desligado, pede o que veio depois da 4790, e uma linha tracejada sobe do Gateway 2 ao Histórico, rotulada lê do histórico.">
+    <defs>
+      <marker id="dg-arrow-chat" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box dg-box--solid" x="10" y="40" width="140" height="44" rx="6" />
+    <text class="dg-text" x="80" y="67" text-anchor="middle">Celular da Ana</text>
+    <path class="dg-line" d="M150 62 L188 62" marker-end="url(#dg-arrow-chat)" />
+    <rect class="dg-box dg-box--solid" x="190" y="40" width="120" height="44" rx="6" />
+    <text class="dg-text" x="250" y="67" text-anchor="middle">Gateway 1</text>
+    <g data-from="2">
+      <path class="dg-line" d="M310 62 L348 62" marker-end="url(#dg-arrow-chat)" />
+      <rect class="dg-box dg-box--solid" x="350" y="40" width="140" height="44" rx="6" />
+      <text class="dg-text" x="420" y="67" text-anchor="middle">Dona da conversa</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="420" y="28" text-anchor="middle">seq 4821</text>
+      <path class="dg-line dg-line--thick" d="M490 62 L528 62" marker-end="url(#dg-arrow-chat)" />
+      <rect class="dg-box" x="530" y="40" width="100" height="44" rx="6" />
+      <text class="dg-text" x="580" y="67" text-anchor="middle">Histórico</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line dg-line--dashed" d="M370 84 L370 100 L80 100 L80 86" marker-end="url(#dg-arrow-chat)" />
+      <text class="dg-text dg-text--soft" x="225" y="118" text-anchor="middle">enviado: seq 4821</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M410 84 L410 158" marker-end="url(#dg-arrow-chat)" />
+      <rect class="dg-box dg-box--solid" x="350" y="160" width="140" height="44" rx="6" />
+      <text class="dg-text" x="420" y="187" text-anchor="middle">Gateway 2</text>
+      <path class="dg-line" d="M490 182 L518 182" marker-end="url(#dg-arrow-chat)" />
+      <rect class="dg-box dg-box--solid" x="520" y="160" width="115" height="44" rx="6" />
+      <text class="dg-text" x="577" y="187" text-anchor="middle">Celular Bruno</text>
+    </g>
+    <g data-from="5">
+      <text class="dg-text dg-text--soft" x="635" y="228" text-anchor="end">entregue até 4821</text>
+      <text class="dg-text dg-text--soft" x="635" y="248" text-anchor="end">lido até 4821</text>
+    </g>
+    <g data-from="6">
+      <rect class="dg-box dg-box--ghost" x="190" y="160" width="120" height="44" rx="6" />
+      <text class="dg-text" x="250" y="187" text-anchor="middle">Notebook Bruno</text>
+      <path class="dg-line" d="M310 182 L348 182" marker-end="url(#dg-arrow-chat)" />
+      <text class="dg-text dg-text--soft" x="250" y="228" text-anchor="middle">o que veio depois da 4790?</text>
+      <path class="dg-line dg-line--dashed" d="M475 160 L475 122 L600 122 L600 86" marker-end="url(#dg-arrow-chat)" />
+      <text class="dg-text dg-text--soft" x="630" y="142" text-anchor="end">lê do histórico</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## Vários aparelhos: cada um tem o seu cursor
+
+Com número de sequência e envio idempotente, o suporte a vários aparelhos vira consequência. Cada aparelho é um leitor independente do mesmo histórico, com os seus cursores. O celular está na 4830, o notebook parou na 4790 na sexta, o tablet da escola nunca abriu essa conversa. Ao conectar, cada um pede o que falta.
+
+Há duas formas de organizar o pedido. **Por conversa**: o aparelho manda o último número visto em cada conversa. Funciona, mas um aparelho com 300 conversas manda 300 cursores a cada reconexão. **Por caixa do usuário**: além da sequência de cada conversa, cada usuário tem uma sequência própria de "coisas que mudaram para mim", e o aparelho guarda um cursor só. O preço da caixa é escrever uma entrada por membro a cada mensagem: no grupo de 3 mil, cada mensagem vira 3 mil escritas. É a divisão que o Telegram faz: uma sequência comum para conversas privadas e grupos básicos, e uma por canal ou supergrupo, cujos atrasos o servidor sinaliza à parte para o cliente buscar só os que precisam. Para o app das escolas, eu faria o mesmo: caixa por usuário para conversas e turmas, cursor por conversa para o grupo da escola.
+
+O aparelho desligado por dias é o teste do desenho. A resposta para "o que mudou desde sexta?" precisa vir paginada; o Telegram devolve uma fatia e o estado intermediário, e o cliente repete até acabar. E há um ponto em que não vale recuperar tudo: as caixas do Telegram têm tamanho limitado (a documentação cita 100 mil eventos para canais e 5 milhões para a caixa comum, e avisa que o número exato é detalhe do servidor em que o cliente não deve confiar), e o aparelho que pede algo mais antigo recebe um "atrasado demais", busca o estado atual e preenche o passado só se a pessoa rolar para cima. No app das escolas, a regra equivalente seria: aparelho com mais de 30 dias de atraso recebe as últimas mensagens de cada conversa e os contadores de não lidas, e o resto vem sob demanda.
+
+A reconexão é a operação mais cara do sistema por usuário, e acontece toda vez que o metrô passa por um túnel. Por isso a documentação do Discord insiste na **retomada** (*resume*): o cliente manda o identificador da sessão e o último número de sequência recebido, e o gateway reenvia só os eventos perdidos, sem refazer a identificação. A alternativa, uma abertura completa com lista de conversas, membros e estado de tudo, é a operação que o Slack não conseguiu servir em 2022. **Desenhe a retomada barata e deixe a abertura completa para quando a retomada falhar.**
+
+## Presença: o recurso que parece barato e é o mais caro
+
+A bolinha verde de "online" é provavelmente o recurso mais caro do chat, por uma conta que ninguém faz antes de prometer: cada mudança de estado precisa chegar a todos que poderiam vê-la. Uma pessoa que entra e sai do app dez vezes por dia, com 3 mil pessoas que poderiam vê-la, gera 60 mil eventos. E a presença muda justamente no pico: às 7h, todo mundo fica online ao mesmo tempo, em cima da carga das mensagens.
+
+Os chats grandes aproximam, e as aproximações são a mesma ideia: **mandar presença só para quem está olhando**. O Slack, no texto de 2023, diz que os clientes recebem presença só dos usuários visíveis na tela. A [documentação da API](https://docs.slack.dev/apis/web-api/user-presence-and-status) mostra o contrato da API de tempo real (RTM, o canal por WebSocket dos apps): desde janeiro de 2018, o cliente assina a presença das pessoas que quer acompanhar, mandando a lista completa a cada mudança, com recomendação de uns 500 usuários no máximo; a assinatura vale só para aquela conexão; os eventos chegam em lote; e a pessoa vira ausente depois de 10 minutos sem atividade.
+
+As aproximações que eu usaria, da mais barata para a mais cara: **presença sob demanda**, em que o app pergunta "essas 12 pessoas na tela estão online?" ao abrir a conversa, e provavelmente é tudo o que o app das escolas precisa; **presença com prazo**, em que online é "mandou batimento nos últimos 60 segundos", guardado com expiração, e ninguém precisa avisar que saiu; **assinatura do que está na tela**, como o Slack, quando a bolinha em tempo real é parte do produto; e **precisão grosseira de propósito** ("visto hoje" em vez de "visto às 14h32", nada de presença em grupo grande), que é também privacidade: pouca gente quer que 3 mil pessoas saibam quando abriu o app.
+
+O "digitando" é primo da presença, e efêmero. O Slack trata esse tipo de evento como transitório: segue um caminho parecido com o das mensagens, mas não é gravado.
+
+## Grupos grandes: o fan-out é quadrático
+
+O *fan-out* (espalhar uma mensagem para todos os destinatários) de uma conversa entre duas pessoas é uma entrega por mensagem; num grupo de 40, são 40. Até aí, linear. O problema é que, num grupo, o número de mensagens também cresce com o de membros, porque mais gente fala. Se cada um dos 3 mil membros do grupo da escola mandar uma mensagem por dia, são 3 mil mensagens para 3 mil pessoas: 9 milhões de destinatários por dia, num grupo só, contra 1,5 milhão de mensagens no app inteiro.
+
+O Discord publicou em outubro de 2023 o relato mais claro desse efeito: [Maxjourney](https://discord.com/blog/maxjourney-pushing-discords-limits-with-a-million-plus-online-users-in-a-single-server), de Yuliy Pisetsky, sobre o servidor do Midjourney, com mais de 10 milhões de membros e mais de 1 milhão online. Cada servidor (*guild*) é um único processo Elixir que roteia cada evento para a sessão de cada membro online. A conta do texto: mil usuários online mandando uma mensagem cada geram 1 milhão de notificações; 10 mil, 100 milhões; 100 mil, 10 bilhões. Operações que percorrem todos os membros, como uma menção a todo mundo, levavam segundos. É a continuação de um problema que o Discord já descrevia em [2017](https://discord.com/blog/how-discord-scaled-elixir-to-5-000-000-concurrent-users), quando, pela conta deles, publicar um evento num servidor grande podia levar de 0,9 a 2,1 segundos no pico.
+
+O que mudou o jogo em 2023 foi uma decisão de produto: **sessões passivas**. Cerca de 90% das ligações entre usuário e servidor, nos servidores grandes, eram de gente que não estava com ele aberto. Essas sessões deixaram de receber cada evento até a pessoa abrir o servidor, e o fan-out ficou 90% mais barato. O texto faz uma observação que vale para qualquer grupo grande: como o custo é quadrático, reduzir o trabalho em 10 vezes aumenta o tamanho máximo da comunidade em só umas 3 vezes. Depois vieram os *relays*, processos intermediários que dividem o fan-out e conferem permissões, até 15 mil sessões cada.
+
+A tradução para o app das escolas:
+
+- **Grupo grande é outro produto.** O grupo de 3 mil em que todos falam é uma decisão com custo quadrático. A maioria dos produtos acaba criando um "canal de avisos": poucos publicam, os outros reagem ou respondem em particular. O fan-out vira linear, e o grupo vira útil, porque ninguém lê 3 mil mensagens por dia.
+- **Tempo real só para quem está olhando.** Quem não está com a conversa aberta recebe o contador de não lidas e sincroniza pelo cursor quando abrir.
+- **Agrupe por servidor, não por pessoa.** A assinatura por conversa faz isso de graça.
+- **O push de grupo grande é um disparo em massa**, com o problema de manada do [sistema de notificações](/blog/sistema-de-notificacoes/).
+
+O fan-out de grupo parece com o de feed e não é o mesmo: no chat, todo membro precisa de todas as mensagens, na mesma ordem; no feed, cada pessoa vê uma seleção, e a escolha entre espalhar na escrita ou na leitura é o assunto do próximo caso da série.
+
+## O histórico: só cresce, e é lido do fim para o começo
+
+O padrão de acesso decide o banco: escreve-se no fim de uma conversa, lê-se quase sempre o fim (as últimas 50 mensagens, ao abrir) e raramente se rola para trás. Para o exemplo, 1,5 milhão de mensagens por dia a uns 500 bytes cada, contando texto, metadados e índice, dão uns 750 MB por dia, uns 270 GB por ano. Um Postgres com índice em `(conversation_id, seq)` serve "as 50 últimas da conversa X" com uma busca no índice; particionar por mês tira o antigo do caminho quente e torna barata a retenção. Anexos vão para armazenamento de objetos, e a mensagem guarda a referência.
+
+O caso de referência é o do Discord, que guardou mensagens num único MongoDB, depois em Cassandra e, em 2022, em ScyllaDB, com a chave formada pelo canal e por um balde de tempo. A leitura completa, com partições quentes, lápides (marcas de exclusão) que travaram consultas e a camada de serviços que junta pedidos iguais, está em [Cassandra e ScyllaDB](/blog/cassandra-e-scylladb-escrita-em-massa/). Duas lições bastam aqui: **a chave do histórico é a conversa**, e uma conversa muito ativa é partição quente em qualquer banco; e o Discord trocou de banco duas vezes levando o modelo de dados junto, porque o que precisa estar certo desde o começo é a chave e a sequência, não o motor.
+
+E uma decisão que não é técnica: por quanto tempo guardar. Histórico eterno é custo eterno e dado pessoal eterno. Mensagens de pais sobre a saúde de filhos são dado pessoal sensível (que a LGPD, no [art. 5º e no art. 11](https://www.planalto.gov.br/ccivil_03/_ato2015-2018/2018/lei/l13709.htm), só permite tratar em hipóteses restritas) e, quando são de criança, ainda entram no art. 14, que exige tratamento no melhor interesse dela. Num app de escola, eu não guardaria isso além do ano letivo sem um motivo escrito; o mapa por finalidade está em [LGPD na arquitetura real](/blog/lgpd-na-arquitetura-real-parte-1/).
+
+## Onde a criptografia de ponta a ponta muda o desenho
+
+Tudo até aqui supõe que o servidor pode ler o conteúdo. Com criptografia de ponta a ponta (E2EE, na sigla em inglês: só os aparelhos dos participantes têm as chaves), ele não pode, e várias peças mudam de lugar. O protocolo fica de fora; importa o impacto.
+
+**O servidor vira carteiro de envelopes fechados.** Continua vendo quem fala com quem, quando, o tamanho e o número de sequência; não vê o texto. Busca no servidor, prévia de link, moderação automática e o texto dentro do push passam a ser feitos no aparelho ou deixam de existir. O WhatsApp [diz](https://engineering.fb.com/2021/07/14/security/whatsapp-multi-device/) que as mensagens não ficam no servidor depois de entregues: o servidor é uma fila para aparelhos offline, não um histórico.
+
+**Vários aparelhos ficam muito mais difíceis.** Sem E2EE, o aparelho novo pede o histórico ao servidor. Com E2EE, cada aparelho tem a sua chave, e a mensagem precisa ser cifrada para cada aparelho. No texto de 2021, a Meta descreve isso para o WhatsApp: até quatro aparelhos além do celular, cada um com a sua chave de identidade; o servidor guarda a lista de aparelhos de cada conta, e quem envia cifra a mensagem separadamente para cada aparelho do destinatário e do próprio remetente. É fan-out no cliente: com cinco aparelhos de cada lado, uma mensagem vira nove cópias cifradas (os cinco do destinatário e os outros quatro do remetente). Grupos usam um esquema de chave de remetente. E o aparelho recém-vinculado não baixa o histórico do servidor: o celular cifra um pacote com as conversas recentes e o entrega.
+
+**Histórico entre aparelhos vira um produto de criptografia.** Quando o Messenger começou a migrar para E2EE por padrão, em dezembro de 2023, a Meta [contou](https://engineering.fb.com/2023/12/06/security/building-end-to-end-security-for-messenger/) que o histórico, antes num banco do servidor, precisou de um sistema novo de armazenamento cifrado, o Labyrinth, em que os aparelhos sobem textos cifrados e os baixam sob demanda, com troca de chaves quando um aparelho é removido; que recursos dependentes do servidor foram refeitos para funcionar de aparelho para aparelho; e que evitar vazar conteúdo pela telemetria virou requisito.
+
+O que não muda: número de sequência, identificador do cliente, cursores, presença, fan-out e roteamento. São metadados, e o servidor continua precisando deles. A conclusão prática: **decida cedo se o produto terá E2EE.** Acrescentá-la depois desfaz busca, histórico em aparelho novo, moderação e push com conteúdo; tirá-la depois de prometer é crise de confiança. No app das escolas, há um ingrediente a mais: a escola pode precisar responder por uma mensagem ofensiva num grupo de pais, e com E2EE ela só lê o que um participante denunciar.
+
+## Reconexão em massa: o deploy é o pior momento do dia
+
+O momento mais perigoso para um chat não é o pico de mensagens. É quando muitos aparelhos reconectam juntos: deploy dos servidores de conexão, queda de uma zona, volta da rede de uma operadora. O [artigo sobre autoscaling](/blog/autoscaling-na-vida-real/) descreve a versão traiçoeira: o autoscaler remove pods de conexão, e os clientes de todos eles reconectam nos que sobraram, justo quando o autoscaler os julgou ociosos.
+
+As defesas, de cada lado:
+
+- **No servidor, drenar devagar.** No deploy, os novos sobem antes, e cada servidor velho para de aceitar conexões e fecha as existentes aos poucos, ao longo de minutos, avisando antes "reconecte em outro lugar". A drenagem precisa ser da aplicação: no ALB, o atraso de desregistro padrão é de [300 segundos](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-target-group-attributes.html); a documentação trata de requisições em andamento e não detalha o destino de uma conexão longa ainda aberta depois disso, então planeje a drenagem para terminar antes.
+- **No cliente, espera aleatória desde a primeira tentativa.** O Discord manda esperar um tempo aleatório entre zero e o intervalo do batimento antes do primeiro batimento, para evitar que clientes demais reconectem no mesmo instante. Espera exponencial sem aleatoriedade só sincroniza a manada em ondas.
+- **Retomada barata, e limite para a cara.** Reconectar com sessão e número de sequência custa uma consulta ao histórico. Para a abertura completa, uma vazão máxima por segundo, com fila, existe antes do incidente, não durante, como o Slack precisou improvisar.
+- **O servidor diz quando voltar.** O SSE tem o `retry`; num protocolo próprio, uma mensagem "volte em N segundos", com N espalhado pelo servidor, dá o ritmo a quem vê a carga.
+
+## Como falha em produção
+
+- **A tempestade de reconexão.** Deploy, queda de zona ou volta da rede, todos com abertura completa. Defesa: drenagem lenta, aleatoriedade, retomada por cursor, limite de aberturas.
+- **A conexão zumbi.** Aberta para o sistema operacional, morta na prática; o servidor acha que entrega, e o push não sai porque o aparelho "está conectado". Defesa: batimento com confirmação nos dois sentidos e push decidido pela confirmação de entrega, não pela conexão.
+- **O consumidor lento.** Um aparelho em rede ruim não drena o que o gateway manda, e o buffer daquela conexão cresce até a memória do servidor acabar para todos. Defesa: teto de buffer por conexão; quem passa dele é desconectado e volta pelo cursor.
+- **A duplicata na tela do remetente.** Defesa: casar pelo identificador do cliente.
+- **O aviso que some no Pub/Sub.** Defesa: o aviso é atalho; um batimento que traz o último número de cada conversa aberta faz o aparelho perceber a lacuna sem esperar a próxima mensagem.
+- **Dois donos numerando a mesma conversa**, depois de uma troca de dono no desenho em memória. Defesa: mandato crescente e armazenamento que recusa o mandato velho.
+- **O grupo que vira gargalo.** Defesa: canal de avisos no produto, tempo real só para quem olha, agrupamento por servidor.
+- **A presença que derruba a manhã.** Defesa: presença sob demanda ou por assinatura, em lote.
+- **O histórico sem retenção.** Defesa: partição por tempo e política de retenção escrita no primeiro mês.
+
+Como saber se a operação está saudável? O tempo entre gravar e o aparelho do destinatário confirmar a entrega, no p99 (o tempo que 99% das mensagens não ultrapassam), por tipo de conversa: é a métrica que o usuário sente. A taxa de reconexões por minuto e a proporção entre retomadas e aberturas completas, porque é ali que a tempestade começa. O atraso dos cursores de entrega dos aparelhos conectados, que mostra mensagem presa sem ninguém reclamar. A memória e o buffer por conexão. E as conexões por servidor, para ver o desequilíbrio depois do deploy. A contagem de conexões abertas sozinha não diz se as mensagens estão chegando.
+
+## A versão em escala
+
+Quando o produto crescer uma ou duas ordens de grandeza, as peças da versão inicial se separam, num desenho próximo do que o Slack descreve:
+
+- **Gateways por região**, que só seguram conexões, perto de quem usa.
+- **Donos de conversa em memória**, distribuídos por hash consistente como os servidores de canal do Slack, que mantêm a lista de gateways assinantes e podem dar o número de sequência sem ir ao banco a cada mensagem, desde que haja recuperação do último número e exclusão do dono antigo.
+- **Presença como serviço separado**, com o usuário como chave, porque a carga dela nada tem a ver com a das mensagens.
+- **Histórico num banco de escrita em massa**, com a conversa como chave e uma camada que junta pedidos iguais, como o Discord.
+- **Aberturas e retomadas com vazão controlada**, e a abertura completa servida de dados preparados, não de consultas espalhadas por todos os shards.
+
+**Ou se compra a camada de conexão.** Pusher, Ably e o WebSocket gerenciado do API Gateway seguram as conexões; o histórico, a sequência, os cursores e a idempotência continuam seus. Para quase todo produto, a conexão não é diferencial; o histórico e a experiência de sincronização são.
+
+## Do tamanho do seu problema
+
+Preços consultados em 19 de dezembro de 2026, us-east-1, sob demanda. Trate como ordem de grandeza.
+
+As contas usam as premissas do cenário: 1,5 milhão de mensagens por dia, em média 15 destinatários por mensagem (a maioria em grupos de turma) e 10% deles conectados na hora, a proporção do pico. Isso dá uns 2,3 milhões de entregas por conexão por dia; o resto dos destinatários sincroniza depois, pelo cursor. Usar 10% para todas as entregas do dia é conservador: as mensagens se concentram nos picos, mas a média de conectados, com 40 minutos de uso por pessoa por dia, é de uns 4 mil (menos de 3%).
+
+**O mais simples, construído:** a versão inicial. Dois servidores de conexão `m7g.large` (2 vCPU, 8 GiB) a [US$ 0,0816 por hora](https://aws.amazon.com/ec2/pricing/on-demand/) dão uns US$ 120 por mês. Um `cache.t4g.small` para o Pub/Sub, a [US$ 0,032 por hora no Redis OSS](https://aws.amazon.com/elasticache/pricing/), uns US$ 23 (no Valkey, a alternativa de código aberto ao Redis, a US$ 0,0256, uns US$ 19). O [balanceador de aplicação](https://aws.amazon.com/elasticloadbalancing/pricing/) cobra US$ 0,0225 por hora (uns US$ 16) mais US$ 0,008 por unidade de capacidade por hora, em que cada unidade vale 3 mil conexões ativas: 15 mil no pico são 5 unidades, e umas 2 em média somam uns US$ 12. A saída de dados, a 1 KB por evento, fica entre uns 70 GB (só as entregas) e uns 120 GB por mês (com presença, "digitando" e leituras), na fronteira da franquia gratuita de 100 GB por mês que a AWS soma na conta inteira; o excedente, se houver, é cobrado por GB e fica em poucos dólares nesse volume. O banco é o Postgres que já existe, com uns 270 GB por ano a mais. Total da ordem de **US$ 170 a 180 por mês** de peças novas, para 15 mil conexões que caberiam numa máquina só; a segunda existe para o deploy e a queda.
+
+**A conexão gerenciada da nuvem:** o WebSocket do API Gateway cobra [US$ 1,00 por milhão de mensagens e US$ 0,25 por milhão de minutos de conexão](https://aws.amazon.com/api-gateway/pricing/), medindo mensagens em blocos de 32 KB; os quadros de controle do batimento (ping e pong) não entram na conta. Com 150 mil usuários e o app aberto em média 40 minutos por dia, são 180 milhões de minutos por mês (US$ 45). As mensagens contam nos dois sentidos: 1,5 milhão de envios, 2,3 milhões de entregas, outro tanto de confirmações de entrega e uns 2 milhões de leituras e "digitando" dão uns 8 milhões por dia, uns 240 milhões por mês (US$ 240). Total da ordem de **US$ 300 por mês**, mais as funções que processam cada mensagem e uma tabela para guardar quem está em qual conexão, que o API Gateway não guarda por você. Fica umas 1,7 vez a versão construída, sem servidor de conexão para operar e com as duas horas máximas como regra.
+
+**A conexão comprada de um fornecedor:** na [Pusher](https://pusher.com/channels/pricing/), o plano Growth, com 15 mil conexões simultâneas e 40 milhões de mensagens por dia (a Pusher conta a publicação e cada entrega), custa **US$ 699 por mês**, sem folga nas conexões (o pico do cenário é o teto do plano; o seguinte, de 20 mil, custa US$ 899) e com muita folga nas mensagens (uns 4 milhões por dia, de 40 milhões). O histórico, a sequência e a sincronização continuam no seu banco.
+
+**A versão em escala construída:** o custo é de engenharia, não de máquina: gateways regionais, donos de conversa com troca automática, serviço de presença e um time que trata reconexão como produto. Só se paga quando o tempo real é o produto e o volume é de milhões de conexões.
+
+Uma observação sobre a conta do API Gateway: metade das mensagens cobradas não são mensagens, são confirmações, leituras e "digitando". Cursores em vez de confirmação por mensagem, presença sob demanda e "digitando" com limite de frequência derrubam a fatura de qualquer opção cobrada por mensagem.
+
+**Os sinais de troca:**
+
+- **De consulta periódica para conexão persistente:** a latência de entrega que o produto quer fica abaixo do intervalo de consulta que o servidor aguenta servir.
+- **Do Pub/Sub com envio para todos os servidores para assinatura por conversa:** o tráfego interno passa a crescer com servidores vezes mensagens, ou passam de uns dez servidores de conexão (ordem de grandeza; confirme com teste de carga).
+- **Do contador no Postgres para um dono de conversa em memória:** a disputa pela linha do contador aparece entre as esperas do banco, em grupos ativos.
+- **Do histórico no Postgres para um banco de escrita em massa:** a tabela de mensagens domina o banco principal, em tamanho ou em escrita, mesmo particionada e com retenção.
+- **Da conexão gerenciada para servidores próprios:** a linha de mensagens da fatura passa a ordem de grandeza de alguns servidores dedicados, ou o corte de duas horas vira problema de experiência.
+- **O sinal para descer:** se quase ninguém conversa em tempo real (as mensagens são lidas horas depois), uma caixa de entrada com push e consulta periódica resolve, e a conexão persistente é custo sem uso.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de chat, eu começaria pela pergunta que o quadro branco pula: "o que acontece quando a conexão cai no meio do envio, e quando o aparelho volta depois de três dias?". Se a resposta passa pela conexão, o desenho está de cabeça para baixo. Se passa por um identificador do cliente, um número dado pelo servidor e um cursor por aparelho, o resto é otimização.
+
+A segunda é o que "ordem" e "entregue" querem dizer para este produto, em uma frase cada. "Todos os membros veem as mensagens de uma conversa na mesma ordem, a de chegada ao servidor" e "entregue quer dizer que um aparelho do destinatário confirmou" são promessas que se implementam e se medem.
+
+A terceira é o raio da reconexão: quantas conexões uma falha derruba de uma vez, quanto custa cada reconexão e o que limita a manada. A resposta precisa de um número, testado, e não de um "o autoscaler resolve".
+
+A quarta é o tamanho máximo de grupo, como decisão de produto com custo explícito. Grupo em que 3 mil pessoas falam é quadrático; canal de avisos é linear. Quem decide o limite precisa ver a conta.
+
+A quinta é a criptografia de ponta a ponta, decidida antes da primeira linha de busca, prévia ou moderação, porque cada uma muda de lugar com ela.
+
+Só então WebSocket ou SSE, e aí a conversa é curta. O que Slack, Discord, Telegram e WhatsApp ensinam juntos é que a parte difícil de um chat nunca foi manter a conexão aberta; foi saber o que cada aparelho já viu, e ter uma resposta barata para quando ele volta.
+
+## Para aprofundar
+
+- [Real-time Messaging](https://slack.engineering/real-time-messaging/), Slack, 2023. Gateways, servidores de canal por hash consistente e presença separada.
+- [Slack's Incident on 2-22-22](https://slack.engineering/slacks-incident-on-2-22-22/), Slack, 2022. Cache frio, consulta espalhada e a reconexão que custa uma abertura completa.
+- [Maxjourney: Pushing Discord's Limits with a Million+ Online Users in a Single Server](https://discord.com/blog/maxjourney-pushing-discords-limits-with-a-million-plus-online-users-in-a-single-server), Discord, 2023. O fan-out quadrático, as sessões passivas e os relays.
+- [Gateway](https://docs.discord.com/developers/events/gateway), documentação do Discord. Número de sequência, retomada, batimento com aleatoriedade e conexão zumbi.
+- [Working with Updates](https://core.telegram.org/api/updates), documentação do Telegram. Sequência por caixa e por canal, detecção de lacuna e o aparelho atrasado demais.
+- [How WhatsApp enables multi-device capability](https://engineering.fb.com/2021/07/14/security/whatsapp-multi-device/), Meta, 2021, e [Building end-to-end security for Messenger](https://engineering.fb.com/2023/12/06/security/building-end-to-end-security-for-messenger/), Meta, 2023. Vários aparelhos e histórico com criptografia de ponta a ponta.
+- [Instant Messaging at LinkedIn](https://www.linkedin.com/blog/engineering/archive/instant-messaging-at-linkedin-scaling-to-hundreds-of-thousands-), LinkedIn, 2016. Um caso antigo, e ainda a lista mais honesta do que acaba primeiro numa máquina de conexões.
+- [Cassandra e ScyllaDB](/blog/cassandra-e-scylladb-escrita-em-massa/), [Ordenação, partições e chave](/blog/ordenacao-particoes-e-chave/) e [Sistema de notificações](/blog/sistema-de-notificacoes/), neste blog. O histórico em escala, a ordem por chave e o aviso que acorda o celular fechado.
