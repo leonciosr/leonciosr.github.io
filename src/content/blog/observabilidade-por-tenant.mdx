@@ -1,0 +1,336 @@
+---
+title: 'Observabilidade por tenant sem explodir as métricas'
+description: 'A média da plataforma responde a pergunta errada: num SaaS, o que importa é quantos clientes estão mal agora e quem são. O tenant vai em todo evento, a métrica só leva dimensões com teto, e uma contagem de clientes fora do objetivo enxerga a padaria antes do telefone tocar.'
+date: 2026-12-19
+tags: ['Observabilidade', 'Arquitetura', 'Multi-tenancy']
+series: multi-tenancy-em-saas
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+O SaaS de notas fiscais que acompanha esta série tem, a esta altura, dois mil lojistas no pool, doze instâncias da aplicação, um painel de observabilidade caprichado e uma meta de disponibilidade de 99,9% para a emissão de notas. O [artigo sobre o vizinho barulhento](/blog/vizinho-barulhento/) deixou para este uma coisa: o tempo de banco de cada cliente, medido, sem que a conta das métricas exploda.
+
+Imagine agora uma quinta-feira qualquer. Às 14h sai um deploy que muda a montagem do XML da nota de consumidor (a NFC-e, a nota do balcão). A mudança tem um erro que só aparece para quem emite para a Secretaria da Fazenda de um estado específico, e nesse estado o SaaS tem doze clientes do plano Básico: uma padaria, duas farmácias de bairro, um bar, uma papelaria. São as lojas de balcão mais movimentadas do plano, que já passam das 500 notas incluídas e pagam excedente; cada uma emite umas quinze notas por hora no movimento da tarde. Todas voltam com erro.
+
+O painel da plataforma, às 15h, mostra 99,4% de sucesso na emissão. A conta é simples: na hora de pico, o sistema recebe perto de 30 mil pedidos de emissão; os doze clientes somam 180 por hora, e 180 falhas em 30 mil são 0,6%. Com uma meta de 99,9%, o orçamento de erro (a fração de falhas que a meta permite) é 0,1%, e o sistema está gastando esse orçamento seis vezes mais rápido do que deveria. Parece grave, mas não dispara nada. O [capítulo sobre alertas do livro de SRE do Google](https://sre.google/workbook/alerting-on-slos/) recomenda chamar o plantão quando o gasto corre 14,4 vezes mais rápido que o permitido numa janela de uma hora (e também na janela curta de cinco minutos), ou 6 vezes numa janela de seis horas, e abrir um chamado quando corre acima de 1 vez ao longo de três dias. Seis vezes durante quatro horas não passa em nenhum dos três: fica abaixo de 14,4 na janela de uma hora; na de seis horas, quatro horas a 6 e duas a zero dão média 4, abaixo de 6; e em três dias a média é um terço. O alerta configurado pelo livro fica quieto, e com razão: para a plataforma, isso é ruído.
+
+Para a padaria, é 100% de falha. Às 17h10 a dona liga para o suporte, que abre o painel, vê tudo verde e pede um print do erro. O segundo chamado chega às 17h25, de uma farmácia. O terceiro, às 17h40. Alguém junta os três por volta das 18h, porque os três são do mesmo estado, e o deploy é revertido às 18h20. Doze clientes ficaram mais de quatro horas sem emitir nota de balcão, e o sistema de observabilidade, que estava medindo tudo, não disse nada a ninguém.
+
+O GitLab escreveu sobre os seus dois incidentes de outubro de 2025 (os mesmos que o artigo do vizinho barulhento conta pelo lado do limite) uma frase que serve de epígrafe para este artigo. A [revisão pública](https://gitlab.com/gitlab-com/gl-infra/production/-/issues/20692) diz que os sintomas apareciam em toda parte na observabilidade, e mesmo assim o time teve dificuldade de diagnosticar o problema; e que a observabilidade precisa ser desenhada para levar ao diagnóstico, não só à detecção. No GitLab, a detecção funcionou e o diagnóstico (quem estava causando aquilo) demorou. Na quinta-feira do SaaS de notas, nem a detecção funcionou. Os dois problemas têm a mesma raiz: **o sistema não sabia olhar por cliente.**
+
+A tese do artigo cabe numa frase. **A média da plataforma responde a pergunta errada. Num SaaS, a pergunta de operação é "quantos clientes estão mal agora, e quem são?", e ela se responde sem pôr o identificador do tenant em métrica nenhuma: o tenant vai em todo evento, trace e log, onde custa bytes; a métrica carrega só dimensões com teto conhecido (plano, célula, a lista curta de clientes com contrato de nível de serviço); e um processo conta, a partir dos eventos, quantos clientes estão fora do objetivo, um número de uma série só que enxerga a padaria antes do telefone tocar.** O vizinho barulhento é o mesmo problema visto do outro lado: primeiro aparecem as vítimas nessa contagem, e o culpado aparece quando o custo, e não o número de requisições, é somado por cliente.
+
+Duas observações de vocabulário, como nos artigos anteriores. **Tenant** é o cliente do SaaS, a empresa dona dos dados (aqui, o lojista), não o usuário que faz login. E o que é cardinalidade (quantas combinações distintas de valores de rótulos uma métrica tem; cada uma é uma série cobrada), por que um rótulo de alta cardinalidade multiplica a conta, como funciona a amostragem na cauda e quanto custa cada sinal estão no [artigo sobre a fatura de observabilidade](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/); o evento largo (um registro rico por requisição) está em [OpenTelemetry e eventos largos](/blog/opentelemetry-e-eventos-largos/). Aqui o assunto é o que muda quando a dimensão que todo mundo quer em todo lugar é o cliente.
+
+## Onde o tenant custa bytes, e onde custa séries
+
+Num **trace** (o registro de uma requisição atravessando os serviços, feito de *spans*, um por etapa) e num **log** ou **evento largo**, o tenant é um campo a mais num registro que já existe. Ele custa os bytes do campo, e o custo cresce com o tráfego, não com a quantidade de clientes. Ter dois mil ou duzentos mil clientes não muda o preço de escrever `acme.tenant_id` em cada evento.
+
+Numa **métrica**, o tenant é um rótulo, e a [documentação do Prometheus](https://prometheus.io/docs/practices/naming/) lembra a regra que decide a conta: cada combinação única de valores de rótulos é uma série temporal nova, e não se deve usar rótulo para dimensões de alta cardinalidade. O custo cresce com o produto das dimensões. A métrica de emissão do SaaS de notas tem 20 rotas e 3 classes de resposta (sucesso, erro do cliente, erro do sistema), 60 combinações. Com o tenant, 60 × 2.000 = **120 mil combinações**, e cada cliente novo acrescenta 60.
+
+A diferença de ordem de grandeza aparece quando se põe preço. Nas tabelas públicas de dezembro de 2026, e supondo que a métrica é uma distribuição de duração (que também dá a contagem):
+
+| Onde o tenant entra | O que cresce | Conta (lista de dezembro de 2026) | Por mês |
+|---|---|---|---|
+| Campo no evento largo ou log | ~50 bytes × 60 milhões de requisições por mês ≈ 3 GB | Ingestão a [US$ 0,10/GB no Datadog](https://www.datadoghq.com/pricing/list/) ou [US$ 0,50/GB no CloudWatch Logs](https://aws.amazon.com/cloudwatch/pricing/); a quantidade de eventos indexados não muda | US$ 0,30 a US$ 1,50 |
+| Rótulo de métrica no Datadog | 120 mil combinações × 5 métricas por distribuição ([regra de contagem](https://docs.datadoghq.com/account_management/billing/custom_metrics/)) = 600 mil métricas customizadas, menos a franquia de 1.200 (100 por host no Pro, doze instâncias) | US$ 5 por 100 | ≈ US$ 30 mil |
+| Rótulo de métrica no Grafana Cloud | Histograma clássico com ~15 faixas ≈ 17 séries por combinação: ~2 milhões de séries ativas, com coleta a cada 60 segundos (a 30 segundos, a regra de pontos por minuto dobra a conta, como mostra o [artigo sobre métricas e alertas](/blog/metricas-e-alertas/)) | [US$ 6,50 por mil séries](https://grafana.com/pricing/) além das 10 mil incluídas no Pro | ≈ US$ 13 mil |
+| Dimensão de métrica no CloudWatch | 120 mil métricas (cada combinação de dimensões é uma métrica) | US$ 0,30 nas primeiras 10 mil e US$ 0,10 da 10.001ª à 250.000ª ([preços](https://aws.amazon.com/cloudwatch/pricing/)) | ≈ US$ 14 mil |
+
+O volume de 60 milhões de requisições por mês é hipotético, o mesmo do [artigo sobre quanto custa cada cliente](/blog/quanto-custa-cada-cliente/), coerente com os 3 milhões de notas mensais do [artigo sobre medir para cobrar](/blog/medir-para-cobrar/) mais as consultas, as telas e a API. Menos de um décimo de centavo de dólar por cliente por mês no evento; de seis a quinze dólares por cliente por mês na métrica. Num plano Básico de R$ 79 (uns US$ 14), o segundo número consome de 45% a 100% da mensalidade só para observar o cliente, e a conta inteira (US$ 13 mil a US$ 30 mil) é de 7 a 16 vezes a fatura de nuvem do SaaS inteiro, que no artigo sobre custo por cliente é de uns US$ 1.840 por mês.
+
+### O limite que esconde a padaria
+
+Há um detalhe que torna a última coluna da tabela enganosa. Quem instrumenta com o OpenTelemetry (o padrão aberto de instrumentação que a maioria das ferramentas aceita) e põe o tenant como atributo de métrica geralmente **não recebe** a fatura de US$ 13 mil. A [especificação do SDK de métricas](https://opentelemetry.io/docs/specs/otel/metrics/sdk/), estável, define um limite de cardinalidade por métrica, com padrão de **2.000** pontos por ciclo de coleta, e manda agregar o que passar disso numa série sintética marcada com o atributo `otel.metric.overflow = true`. Nada é perdido nem contado duas vezes: as medições excedentes vão todas para o mesmo balde.
+
+Para ver o que isso significa num SaaS, vale um teste pequeno, feito no laboratório com o SDK de métricas do OpenTelemetry para JavaScript (versão 3.2.0, Node 24): um contador de requisições com o atributo do tenant, 2.400 tenants fazendo uma requisição cada, na ordem de chegada, e o último deles, a padaria, fazendo sete. O resultado da coleta tem exatamente 2.000 pontos: 1.999 tenants com série própria e um ponto de transbordo com valor 407, que soma os 400 tenants que chegaram depois do limite mais as sete requisições da padaria. O total, 2.406, bate. A padaria não tem série. Com o mesmo teste e o limite elevado para 3.000, as verificações quebram: aparecem 2.400 pontos e a série da padaria volta a existir.
+
+Repare na coincidência infeliz: o SaaS de notas tem dois mil clientes, exatamente o padrão do limite. Se a métrica levasse só o tenant, tudo funcionaria até o dia em que o cliente 2.001 assina, e a partir dele **cada cliente novo nasceria invisível**, somado num balde que ninguém olha. Na métrica real, que leva também a rota e a classe de resposta, o limite conta combinações, e um cliente que usa dez das 60 combinações ocupa dez lugares: os 2.000 enchem com uns duzentos clientes ativos na mesma instância (no extremo, com 34 clientes que usem todas as combinações); a partir daí, quem tem série própria é quem chegou primeiro. Cada instância da aplicação tem o próprio limite e preenche os 2.000 lugares na ordem em que os tenants aparecem nela, então quais clientes somem varia de instância para instância e de reinício para reinício. Isso vale para a temporalidade cumulativa (o modo em que cada ponto exportado é o total desde o início), a do Prometheus e a do teste; na temporalidade delta (cada ponto é só o que mudou no intervalo, modo comum ao exportar por OTLP para fornecedores), a especificação deixa o SDK escolher qualquer subconjunto, e o limite conta por intervalo de coleta, de modo que o transbordo só aparece quando mais de 2.000 combinações estiveram ativas no mesmo intervalo. A fatura não explode; o dado passa a mentir, e de um jeito que parece certo no painel. E nem todo SDK tem essa trava: a [matriz de conformidade da especificação](https://github.com/open-telemetry/opentelemetry-specification/blob/main/spec-compliance-matrix.md) marca o limite como implementado em Go, Java, JavaScript, C++ e .NET, e não em Python. Nessas linguagens sem trava, a primeira tabela vale como está.
+
+O mesmo teste, com uma *view* (a configuração do SDK que reescreve uma métrica antes de exportá-la) que deixa passar só o plano e a rota, produz dois pontos: corporativo e Básico. É a primeira alavanca deste artigo. A versão que a próxima seção pede faz uma coisa a mais: o cliente com contrato de SLA mantém o próprio identificador, e todos os outros viram o nome do plano. Cabe em poucas linhas:
+
+```ts
+import { MeterProvider, createAllowListAttributesProcessor, type IAttributesProcessor } from '@opentelemetry/sdk-metrics';
+
+const contractTenants = new Set(['t_81', 't_92']); // read from the control plane, not from traffic
+
+// the tenant becomes its own id if it has a contract, otherwise its plan
+const group: IAttributesProcessor = {
+  process: ({ 'acme.tenant_id': tenant, ...rest }) => ({
+    ...rest,
+    'acme.group': contractTenants.has(String(tenant)) ? String(tenant) : String(rest['acme.plan']),
+  }),
+};
+
+const provider = new MeterProvider({
+  readers: [reader], // e.g. a PeriodicExportingMetricReader
+  views: [{
+    instrumentName: 'notas.requests',
+    // only bounded dimensions reach the metric; the tenant stays on the event
+    attributesProcessors: [group, createAllowListAttributesProcessor(['acme.group', 'acme.cell', 'http.route'])],
+  }],
+});
+```
+
+No mesmo laboratório, com os 2.400 tenants espalhados por quatro células e dois deles com contrato, a coleta tem dez pontos: os dois clientes de contrato, cada um na sua célula, e o corporativo e o Básico em cada uma das quatro células. Nenhum ponto leva o tenant ou o plano solto, e a soma continua 2.400. O `process` roda a cada medição, então a lista precisa ser um conjunto em memória, atualizado pelo plano de controle, e não uma consulta.
+
+A lista de atributos permitidos vale mais que a disciplina de quem escreve a instrumentação, pela mesma razão que o artigo sobre [cache, fila, busca e arquivos](/blog/alem-do-banco-cache-fila-busca-e-arquivos/) defendeu para o isolamento: a regra que mora num lugar só não depende de cada pessoa lembrar. Quem precisar do tenant na métrica precisa mudar a lista, e a mudança passa por revisão.
+
+## O tenant no contexto, do primeiro span ao último log
+
+Se o tenant vai morar nos eventos, ele precisa estar em todos, inclusive nos que nascem longe da requisição que chegou. Há quatro caminhos, e cada um tem uma pegadinha.
+
+**No span de entrada, a partir do contexto em que o servidor confia.** O [primeiro artigo da série](/blog/tenant-nao-e-usuario/) estabeleceu que o tenant vem do token validado, nunca de um cabeçalho que o cliente escreve. A observabilidade herda a regra: o atributo `acme.tenant_id` é escrito pelo mesmo código que resolve o tenant para o banco, no mesmo momento. Se a telemetria lê o tenant de um lugar e o banco de outro, um dia os dois discordam, e o trace aponta o cliente errado justamente no incidente de vazamento, quando a pergunta "quem viu o quê" vale mais.
+
+**Nos spans filhos e nos outros serviços, pelo *baggage*, com duas travas.** O *baggage* é o mecanismo do OpenTelemetry (padronizado pelo W3C) que carrega pares chave-valor junto com o contexto do trace por todos os saltos. A [página oficial](https://opentelemetry.io/docs/concepts/signals/baggage/) cita a identificação de conta como caso de uso típico, e avisa duas coisas que decidem o desenho. A primeira: o baggage não vira atributo de span, log ou métrica sozinho; alguém precisa copiá-lo, e o processador que faz isso deve ler só as chaves esperadas, senão quem chama o seu serviço injeta atributos na sua telemetria (o [artigo sobre atribuir em minutos](/blog/atribuir-em-minutos-deploy-feature-flag-e-telemetria/) detalha esse processador). A segunda, que é a pegadinha multi-tenant: o baggage pode seguir para APIs de terceiros mesmo quando a sua requisição fica dentro da sua rede. O padrão do OpenTelemetry para os propagadores, a [variável `OTEL_PROPAGATORS`](https://opentelemetry.io/docs/languages/sdk-configuration/general/), é `tracecontext,baggage`. Se o tenant está no baggage e a instrumentação automática do cliente HTTP está ligada, o identificador do seu cliente viaja no cabeçalho de toda chamada de saída: para a Secretaria da Fazenda, para o provedor de pagamento, para a API de CEP. O identificador opaco não é segredo, mas é a lista dos seus clientes, um a um, entregue a fornecedores que não precisavam dela. A página recomenda tirar do caminho as entradas que não devem sair da rede, no código que chama ou num proxy de saída.
+
+**No recurso, só quando o processo é de um tenant.** O OpenTelemetry separa atributos de *recurso* (que descrevem o processo que emite: serviço, versão, região, definidos uma vez na inicialização) de atributos de span (que descrevem a operação). No pool, um processo atende dois mil clientes, e o tenant não pode ser atributo de recurso. No silo, ou na ponte do [artigo sobre silo, pool ou ponte](/blog/silo-pool-ou-ponte/), em que a rede de farmácias ganhou banco e instâncias próprias, o tenant **é** um atributo de recurso daquele ambiente, e todas as métricas de infraestrutura (CPU, memória, conexões do banco dedicado) ganham o cliente de graça, sem cardinalidade nova, porque o ambiente tem um tenant só. A consequência prática é que o modelo de tenancy decide quanto a observabilidade custa: o cliente em silo é observado por cliente pela própria arquitetura; o cliente no pool precisa do trabalho deste artigo.
+
+**Nas mensagens, pelo envelope.** O consumidor escreve no próprio span e nos próprios logs o tenant que o produtor pôs no envelope da mensagem, como no artigo sobre [cache, fila, busca e arquivos](/blog/alem-do-banco-cache-fila-busca-e-arquivos/). O que acrescento ao [artigo sobre observar sistemas assíncronos](/blog/observar-sistemas-assincronos/) é que a idade da mensagem mais antiga também precisa de uma versão por grupo de clientes, senão a fila justa do artigo do vizinho barulhento funciona e ninguém consegue provar.
+
+### O nome do cliente no log
+
+A [pergunta OPS 1 da SaaS Lens da AWS](https://wa.aws.amazon.com/saas.question.OPS_1.en.html), sobre a saúde operacional de um ambiente multi-tenant, recomenda incluir nos logs o identificador do tenant e, se possível, um nome amigável. A primeira metade é a base deste artigo. Da segunda eu discordo, pelo menos no Brasil. O nome empresarial de um microempreendedor individual (MEI), desde dezembro de 2022, é a raiz do CNPJ seguida do [nome civil ou social do titular, segundo o Portal do Empreendedor](https://www.gov.br/empresas-e-negocios/pt-br/empreendedor/perguntas-frequentes). Num SaaS para lojas pequenas, quando o nome amigável sai do nome empresarial cadastrado, uma parte grande dele é o nome de uma pessoa, e o log passa a ser um cadastro de pessoas físicas com prazo de retenção que ninguém decidiu. O ganho de ler o nome no log é pequeno perto disso: o console de operação resolve o identificador opaco para o nome na hora de exibir, para quem tem permissão, e o log guarda só o identificador. O identificador opaco continua sendo dado pessoal pseudonimizado se a tabela de tenants o liga a uma pessoa, mas a ligação fica fora do log, onde o prazo e o acesso são outros.
+
+## Métricas com teto: plano, célula e a lista curta
+
+Tirar o tenant da métrica não é desistir de métrica por cliente. É escolher **quais agrupamentos de clientes** cabem numa métrica, com um critério: o conjunto de valores tem teto conhecido e muda devagar.
+
+**O plano.** Três ou quatro valores, que mudam quando o produto muda. Responde "o Básico está pior que o corporativo?", que é a pergunta comercial mais comum, e a primeira que separa um problema de capacidade (todo mundo) de um problema de isolamento (só o pool).
+
+**A célula ou o shard.** Se o pool é dividido em grupos (os *stamps* do artigo sobre silo, pool ou ponte, ou os grupos de consumidores do shuffle sharding do artigo do vizinho barulhento), a célula é a dimensão que mais ajuda a diagnosticar, porque é a unidade em que o barulho se espalha. A quinta-feira da abertura ficaria visível numa dimensão parecida: "estado da Secretaria da Fazenda", 27 valores, porque o defeito seguia o estado. Na minha leitura, vale perguntar, para cada produto, qual é a fronteira natural por onde as falhas andam, e torná-la dimensão.
+
+**A lista curta de clientes com contrato.** Os clientes que assinaram um acordo de nível de serviço (o SLA, a promessa contratual com multa ou crédito) ganham uma série própria. No SaaS de notas são, digamos, os vinte do plano corporativo. A lista vem do plano de controle (o cadastro de contratos), não do tráfego: o processador do código acima troca o tenant pelo próprio identificador se ele está na lista, e pelo nome do plano se não está. O cliente de contrato não precisa de todas as rotas; precisa da que o SLA cobre, a de emissão, com as 3 classes de resposta. Com 23 grupos (os vinte clientes mais três planos), a métrica de emissão tem 23 × 3 = 69 combinações por célula; com o pool dividido em quatro células, 276. A métrica geral, com todas as rotas, fica só por plano e célula: 3 × 4 × 60 = 720 combinações. Somadas, perto de mil combinações em vez de 120 mil, e a conta da tabela anterior cai de dezenas de milhares de dólares para algumas centenas, no máximo.
+
+A tentação é fazer a lista dinâmica: séries próprias para os cinquenta clientes que mais usaram na última hora. Eu evitaria. A lista dinâmica cria rotatividade de séries (séries que aparecem e somem), o problema da cardinalidade visto ao longo do tempo na [fatura de observabilidade](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/); e, pior, a série do plano muda de significado a cada recálculo, porque perde e ganha clientes, e o gráfico mostra degraus que são da lista, não do sistema. "Quem mais usou na última hora" é pergunta de consulta sobre eventos, e volta na seção do vizinho barulhento.
+
+### A ponte entre a métrica e o cliente
+
+Uma métrica por plano diz que o p99 do Básico subiu (o tempo abaixo do qual ficam 99% das requisições); ela não diz de quem. O elo é o *exemplar*: um ponto de amostra, guardado junto de uma faixa do histograma, que carrega o identificador do trace de uma requisição que caiu ali. A mesma especificação do SDK de métricas define os exemplares como estáveis, com o filtro padrão `TraceBased` (só guarda exemplar de requisição cujo trace foi amostrado), e recomenda deixá-los ligados. Na prática depende da linguagem: na [matriz de conformidade](https://github.com/open-telemetry/opentelemetry-specification/blob/main/spec-compliance-matrix.md), Go, Java, Python e .NET implementam, e o SDK de JavaScript, o mesmo do teste acima, ainda não. Onde existem, o ponto lento do p99 do Básico vira um clique para um trace, e o trace tem o tenant. A mesma matriz registra que, nessas linguagens, o exemplar guarda os atributos que a *view* tirou da métrica, então ele pode carregar o próprio tenant sem que a métrica o carregue.
+
+O exemplar tem dois limites que vale conhecer antes de prometer demais. Ele é uma amostra: poucos por faixa por período, sem garantia estatística nenhuma (a especificação diz isso com todas as letras), então mostra *um* cliente lento, não *quais* clientes estão lentos. E ele depende do resto da pilha: no Prometheus, guardar exemplares ainda exige ligar um recurso desligado por padrão, da lista de recursos opcionais, a [opção `exemplar-storage`](https://prometheus.io/docs/prometheus/latest/feature_flags/). É uma ponte para a investigação, não uma resposta de operação.
+
+A AWS tem a versão mais explícita do mesmo padrão. No [formato de métrica embutida do CloudWatch](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format_Specification.html) (EMF, um log em JSON do qual o CloudWatch extrai métricas), o mesmo registro carrega as dimensões da métrica e outros campos que não viram métrica nenhuma. O exemplo da própria especificação põe a versão da função como dimensão e o identificador da requisição como campo solto, e a página avisa que um identificador de alta cardinalidade usado como dimensão cria uma métrica customizada para cada valor. Trocando o identificador da requisição pelo do tenant: `acme.plan` como dimensão, `acme.tenant_id` como campo, e o mesmo evento alimenta o painel barato e a consulta por cliente.
+
+## A média que esconde a padaria
+
+A conta da abertura não é um acidente de calibração. Ela é a forma geral do problema: **num pool, a meta de disponibilidade da plataforma é dominada pelos clientes que mais usam, e um cliente pequeno pode ficar 100% fora do ar por horas sem disparar nada.** Os doze clientes da quinta-feira eram 0,6% do tráfego do pico. Um cliente só, a padaria, com quinze emissões por hora, seria 0,05%: metade do orçamento de erro, um gasto que nenhum alerta por velocidade de gasto pega.
+
+O texto mais claro que conheço sobre isso é de Adrian Hilton, engenheiro de confiabilidade do Google Cloud, sobre o que ele chama de [*deemed SLIs*](https://cloud.google.com/blog/products/management-tools/using-deemed-slis-to-measure-customer-reliability) (indicadores de nível de serviço "considerados": métricas que o operador escolhe como representantes da satisfação de um cliente que não definiu as próprias). É de janeiro de 2020, e o argumento continua atual. O argumento central é que métricas agregadas sobre todos os clientes perdem os casos de borda, e os clientes mais importantes provavelmente dependem justamente desses casos. O exemplo dele é a quinta-feira da abertura com outro nome: um cliente fictício com dez mil máquinas virtuais, um padrão de uso diferente da média (imagens grandes, lidas a cada reinício), um defeito que só afeta objetos grandes, a taxa de sucesso geral sem mudança visível, e o cliente furioso. A receita é escolher os clientes que importam, entender o que *para eles* seria uma queda, medir isso por cliente, e alertar quando sai da faixa normal.
+
+Dois detalhes do texto merecem atenção. O primeiro é o custo, que ele mesmo faz: três pontos por minuto para vinte mil clientes são sessenta mil pontos por minuto, e por isso o indicador por cliente costuma ficar restrito a um subconjunto, como os que pagam suporte. É a lista curta da seção anterior, com outro nome. O segundo é um uso que vale ouro para o plantão: quando os indicadores de **vários** clientes disparam juntos, a causa provável está na plataforma; quando dispara o de um só, repetidas vezes, pode ser o próprio cliente, e a conversa é com ele.
+
+### SLO por cliente, para quem tem contrato
+
+Para os vinte clientes da lista curta, a meta por cliente é simples de montar: a mesma meta de disponibilidade da plataforma (o SLO, o objetivo interno), calculada só sobre as requisições daquele cliente, com os mesmos alertas por velocidade de gasto do orçamento. Ela existe por um motivo que não é técnico: o SLA é por cliente, e se o contrato promete 99,9% à rede de farmácias, alguém vai medir a disponibilidade *dela*.
+
+A pergunta é quem. O [SLA do Amazon S3](https://aws.amazon.com/s3/sla/), atualizado em novembro de 2023, é um bom retrato de como os provedores grandes fazem: a taxa de erro é calculada por conta, em intervalos de cinco minutos, e para receber o crédito o cliente precisa abrir um chamado com os próprios registros de requisição documentando os erros; sem eles, perde o direito. O ônus da prova é do cliente. Um SaaS pequeno costuma copiar o contrato e esquecer a parte de medir, e descobre a diferença quando o cliente grande chega com a planilha dele numa renovação. Na minha leitura, quem vende SLA por cliente precisa ter o número por cliente antes do cliente, ou o primeiro número da conversa vai ser o dele.
+
+### Para os outros 1.980: contar os clientes fora do objetivo
+
+Um SLO por cliente para dois mil clientes não funciona, e não é pela cardinalidade. É pelo tamanho da amostra e pelo plantão. A padaria emite quinze notas por hora; numa janela de cinco minutos, uma ou duas. Uma única falha é 50% de erro, e dois mil alertas por cliente, cada um com essa estatística, acordam alguém toda noite por nada. O mesmo capítulo do livro de SRE tem uma seção sobre serviços de baixo tráfego que se aplica letra por letra ao cliente pequeno: é difícil separar o evento sem importância do problema real quando há pouco sinal, e as saídas propostas são gerar tráfego artificial ou juntar serviços pequenos num maior para fins de monitoramento.
+
+As duas saídas viram duas peças.
+
+**Uma contagem com uma série só.** Um processo roda a cada cinco minutos sobre os eventos dos últimos quinze, agrupa por tenant e conta quantos clientes estão fora do objetivo, com uma regra que respeita a estatística do cliente pequeno: por exemplo, pelo menos três tentativas na janela e nenhuma com sucesso, ou taxa de erro acima de 20% com pelo menos vinte tentativas. A regra conta recusas e erros que o cliente não consegue corrigir sozinho; uma recusa da Secretaria por XML malformado parece erro de negócio, mas é defeito do SaaS. Para o cliente que emite uma ou duas notas por hora, a janela de 15 minutos é curta demais: ele precisa de uma janela de horas e, antes disso, do cliente sintético descrito logo abaixo. O resultado é publicado como uma métrica sem rótulo de tenant, `acme.tenants_out_of_slo`, e a lista dos clientes vai junto, como evento, para quem for investigar. Numa tarde normal, o número fica entre zero e dois (sempre há alguém com o certificado digital vencido; ele entra na contagem, e por isso o alerta olha a subida do número, não o valor absoluto). Na quinta-feira da abertura, às 14h15, ele pula para doze. O alerta não é "o cliente X está mal", que seria um alerta por cliente; é "o número de clientes mal passou de três" ou "subiu cinco em quinze minutos". Uma série, um alerta, e a lista para o diagnóstico. E, pelo argumento do Google, quando o número é grande, a causa provavelmente é sua.
+
+**Um cliente sintético por célula.** Um tenant de teste, em cada célula, que emite uma nota por minuto contra o ambiente de homologação da Secretaria da Fazenda e verifica o resultado. É o tráfego artificial do livro, com um ganho específico de multi-tenancy: o cliente sintético tem o perfil do cliente pequeno (plano Básico, um CNPJ, poucas notas) e mora na mesma célula dele, então ele sofre o que o pequeno sofre, na hora. Com um sintético por estado de Secretaria, a quinta-feira teria sido pega pelo sintético daquele estado em um ou dois minutos (antes, confira com a Secretaria os limites de uso do ambiente de homologação).
+
+Só uma das quatro peças é cara de pensar (a regra de "fora do objetivo"); as outras são encanamento.
+
+<StepDiagram
+  caption="Observabilidade por tenant em quatro peças: o tenant em cada evento, métricas só com dimensões de teto conhecido, uma contagem por cliente feita sobre os eventos e o número de clientes fora do objetivo como sinal de operação."
+  steps={[
+    {
+      title: '1. O tenant viaja no evento, não na métrica',
+      text: 'Cada requisição gera um evento largo, um trace e logs com o identificador opaco do tenant, lido do token validado. O custo é de bytes: dois mil ou duzentos mil clientes custam o mesmo.',
+    },
+    {
+      title: '2. A métrica só leva o que tem teto',
+      text: 'Uma lista de atributos permitidos deixa passar plano, célula e rota, e os vinte clientes com contrato de SLA ficam com o próprio identificador; todos os outros viram o nome do plano. Perto de mil combinações em vez de 120 mil.',
+    },
+    {
+      title: '3. Um processo conta por cliente, sobre os eventos',
+      text: 'A cada cinco minutos, uma consulta agrupa os eventos dos últimos quinze por tenant e aplica a regra de "fora do objetivo", que exige um mínimo de tentativas para não alarmar o cliente pequeno por uma falha só.',
+    },
+    {
+      title: '4. Uma série, um alerta e a lista',
+      text: 'O resultado é uma métrica sem tenant: quantos clientes estão fora do objetivo. O alerta olha esse número; a lista de quem são vai para o diagnóstico e para o painel de cada cliente.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 280"
+    role="img"
+    aria-label="Diagrama: a requisição gera um evento com o tenant e uma métrica sem o tenant; a métrica alimenta o SLO da plataforma por plano e célula; um processo conta por cliente sobre os eventos e produz o número de clientes fora do objetivo, com a lista de quem são"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-tenant-obs"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <rect class="dg-box" x="16" y="110" width="118" height="70" rx="6" />
+      <text class="dg-text" x="75" y="140" text-anchor="middle">Requisição</text>
+      <text class="dg-text dg-text--soft" x="75" y="162" text-anchor="middle">tenant do token</text>
+
+      <path class="dg-line" d="M134 130 L176 90" marker-end="url(#dg-arrow-tenant-obs)" />
+      <rect class="dg-box" x="180" y="40" width="180" height="90" rx="6" />
+      <text class="dg-text" x="270" y="68" text-anchor="middle">Evento, trace, log</text>
+      <text class="dg-text dg-text--mono" x="270" y="92" text-anchor="middle">{'tenant_id=t_8f3k'}</text>
+      <text class="dg-text dg-text--soft" x="270" y="114" text-anchor="middle">custo: bytes</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line" d="M134 160 L176 200" marker-end="url(#dg-arrow-tenant-obs)" />
+      <rect class="dg-box" x="180" y="160" width="180" height="90" rx="6" />
+      <text class="dg-text" x="270" y="188" text-anchor="middle">Métrica</text>
+      <text class="dg-text dg-text--mono" x="270" y="212" text-anchor="middle">plano · célula · rota</text>
+      <text class="dg-text dg-text--soft" x="270" y="234" text-anchor="middle">custo: séries</text>
+
+      <path class="dg-line" d="M360 205 L396 205" marker-end="url(#dg-arrow-tenant-obs)" />
+      <rect class="dg-box dg-box--ghost" x="400" y="160" width="140" height="90" rx="6" />
+      <text class="dg-text" x="470" y="188" text-anchor="middle">SLO da plataforma</text>
+      <text class="dg-text dg-text--soft" x="470" y="212" text-anchor="middle">por plano e célula</text>
+      <text class="dg-text dg-text--soft" x="470" y="234" text-anchor="middle">{'+ 20 de contrato'}</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M360 85 L396 85" marker-end="url(#dg-arrow-tenant-obs)" />
+      <rect class="dg-box" x="400" y="40" width="140" height="90" rx="6" />
+      <text class="dg-text" x="470" y="68" text-anchor="middle">Conta por cliente</text>
+      <text class="dg-text dg-text--mono" x="470" y="92" text-anchor="middle">a cada 5 min</text>
+      <text class="dg-text dg-text--soft" x="470" y="114" text-anchor="middle">sobre os eventos</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M540 85 L566 85" marker-end="url(#dg-arrow-tenant-obs)" />
+      <rect class="dg-box dg-box--solid" x="570" y="40" width="100" height="90" rx="6" />
+      <text class="dg-text dg-text--on" x="620" y="68" text-anchor="middle">Fora do</text>
+      <text class="dg-text dg-text--on" x="620" y="90" text-anchor="middle">objetivo:</text>
+      <text class="dg-text dg-text--on" x="620" y="112" text-anchor="middle">12 clientes</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Uma decisão de implementação importa mais do que parece: **a contagem precisa rodar sobre todos os eventos, ou sobre uma fonte que não foi amostrada.** A [fatura de observabilidade](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/) recomenda amostragem na cauda (guardar todos os erros e uma fração pequena dos sucessos) e mostra que qualquer taxa de erro calculada depois dela fica inflada. Por cliente, o efeito é pior: a padaria, com quinze requisições por hora e 2% dos sucessos guardados, fica com uma requisição de sucesso guardada a cada pouco mais de três horas, e qualquer erro dela parece uma queda total. A contagem roda antes da amostragem, num ramo do Collector (o processo do OpenTelemetry que recebe e encaminha a telemetria) que recebe todo o tráfego, ou sobre os logs completos, que não passam pela amostragem dos traces.
+
+## Ver o vizinho antes do suporte
+
+Volte à segunda-feira do [artigo sobre o vizinho barulhento](/blog/vizinho-barulhento/): a integração da rede de farmácias põe o banco no teto às 9h, e às 9h20 o suporte tem quarenta chamados. Com as peças acima, o que muda é a ordem em que as pessoas descobrem as coisas.
+
+**Primeiro aparecem as vítimas.** A contagem de clientes fora do objetivo sobe de dois para trinta entre 9h e 9h05, porque as lojas pequenas que emitem no balcão começam a estourar o tempo de espera. A [página de antipadrões da Microsoft](https://learn.microsoft.com/en-us/azure/architecture/antipatterns/noisy-neighbor/noisy-neighbor) sobre o vizinho barulhento descreve exatamente esse sinal do lado do serviço: falhas numa operação de um cliente que não está consumindo uma fatia grande dos recursos são o indício de que ele sofre por causa de outro. Trinta clientes fora do objetivo, nenhum deles grande: é vizinho, não é o código de nenhum deles. O alerta dispara às 9h05, quinze minutos antes de o suporte chegar a quarenta chamados.
+
+**Depois aparece o culpado, se o custo estiver somado por cliente.** O mesmo processo que conta as vítimas soma, por tenant, o que cada um gastou nos recursos que acabam: tempo de banco, requisições em andamento, mensagens em processamento. A tabela de recursos do artigo do vizinho barulhento é a lista do que somar, e a coluna "unidade que mede o gasto" é a unidade da soma. O relatório que importa é a fração do total: "a rede de farmácias usou 74% do tempo de banco nos últimos dez minutos, contra 9% na média da semana". A Microsoft pede o mesmo na mesma página: registrar o consumo de cada requisição com o identificador do tenant, para poder agregar o consumo por cliente.
+
+A palavra "custo" ali não é detalhe, e o caso da InfluxData mostra por quê. A [análise do incidente de janeiro de 2024](https://status.influxdata.com/incidents/0nv242ckc5s4) no InfluxDB Cloud conta que achar a causa demorou por duas razões que são de observabilidade, não de capacidade: a organização responsável era pequena demais para se destacar nas métricas, e as métricas dependiam de chamadas concluídas, que as consultas pesadas nunca concluíam (elas estouravam o tempo na camada de consulta e continuavam rodando no armazenamento). As ações preventivas da análise são exatamente as deste artigo: melhor relatório de uso por organização e visualizações que tornem o vizinho barulhento mais fácil de ver. Duas lições para o desenho. Um ranking por número de requisições teria posto esse cliente no fim da fila; o ranking que acha o vizinho é por custo. E o custo precisa ser registrado **enquanto** o trabalho acontece (requisições em andamento por tenant, amostradas a cada poucos segundos), não só quando ele termina, senão o pior caso, o que nunca termina, é o único que não aparece.
+
+O GitLab ensina a terceira. As ações corretivas da revisão de 2025 são todas de limite (por volume, por rota, em camadas, disjuntores) e de monitoramento de contenção no banco; nenhuma é de atribuição por usuário ou namespace. Na minha leitura, é a que faltou: o time só ligou o padrão ao pipeline recorrente de um cliente pouco antes do segundo incidente. Com o custo por cliente somado, a primeira pergunta do incidente seria respondida por uma consulta, não pela memória de quem notou o padrão.
+
+Na prática, há dois jeitos de fazer a soma sem montar nada grande. Ferramentas que guardam eventos com cardinalidade alta (ClickHouse, Honeycomb e similares) respondem "top 10 tenants por tempo de banco nos últimos dez minutos" como uma consulta comum. Na AWS, o [Contributor Insights do CloudWatch](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/ContributorInsights.html) faz isso sobre os logs, em tempo real: uma regra define o campo que identifica o contribuidor (o tenant) e o valor somado (o tempo de banco), e o relatório mostra os maiores contribuidores. A regra também produz métricas com uma série só que se pode [colocar num alarme](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/ContributorInsights-GraphReportData.html): `UniqueContributors` (quantos tenants distintos casaram com a regra, que, com um filtro de erros, é a contagem de vítimas) e `MaxContributorValue` (o valor do maior contribuidor; dividido por `Sum`, na matemática de métricas do CloudWatch, dá a fatia do culpado). As duas perguntas desta seção, em duas séries, sem tenant em métrica nenhuma.
+
+### O custo por unidade de negócio
+
+Uma última peça separa o cliente que cresceu do cliente que ficou patológico. A rede de farmácias usar muito banco numa segunda-feira de remanejamento de estoque não é anomalia; usar muito banco **por nota autorizada** é. O [livro de uso do artigo sobre medir para cobrar](/blog/medir-para-cobrar/) já tem, por tenant e com exatidão, o número de notas autorizadas. Dividir o tempo de banco de cada cliente pelas notas dele no mesmo período dá um custo por unidade que é estável para quem usa o produto normalmente e salta quando uma integração começa a consultar tudo de novo a cada cinco minutos. O livro continua sendo o registro de cobrança, e essa divisão é uma consulta de análise que lê dele, fora do caminho da fatura; a telemetria não passa a valer para cobrar, que é a regra daquele artigo. É também a ponte para o próximo assunto da série, o custo de servir cada cliente, que é essa mesma divisão com o dinheiro no lugar do tempo.
+
+## Os dados do cliente dentro da telemetria
+
+O identificador opaco do tenant é o único dado de cliente que deveria estar em todo evento; o que jamais entra está no [artigo sobre eventos largos](/blog/opentelemetry-e-eventos-largos/), e o prazo e o acesso ao log, na [segunda parte de LGPD na arquitetura real](/blog/lgpd-na-arquitetura-real-parte-2/). Num SaaS de notas, o corpo da requisição tem dado pessoal de clientes dos seus clientes (o CPF de quem comprou, na nota de consumidor). O que é próprio do multi-tenant são duas coisas.
+
+**A ferramenta de observabilidade é um pool sem isolamento.** Todo o trabalho da série (RLS, a regra do banco que filtra as linhas por tenant; tenant na chave do cache, credencial com escopo) protege o dado de um cliente da tela de outro. A ferramenta de logs, em quase todo SaaS, tem o dado de todos os clientes num índice só, e qualquer pessoa com acesso de leitura lê qualquer cliente. Para o time de plataforma isso é necessário; para o suporte, raramente. As ferramentas comerciais permitem restringir a visão por consulta ou por índice; o desenho que eu defenderia é o suporte enxergar por padrão só o tenant do chamado aberto, por tempo limitado, com registro de quem consultou qual tenant. É a mesma lógica do registro de acesso a dado pessoal que o artigo de LGPD descreve, aplicada à pergunta "quem do suporte olhou os dados da rede de farmácias?", que o questionário de segurança do cliente corporativo vai fazer.
+
+**O painel do cliente não lê da ferramenta de observabilidade.** A tentação, quando o produto ganha uma tela de saúde por cliente (a próxima seção), é consultar o índice de logs com um filtro `tenant_id = X`. É o filtro esquecido do [artigo sobre RLS](/blog/isolar-dados-parte-1-rls/), num lugar sem RLS: um erro no filtro mostra os logs de outro cliente, com o CPF dos consumidores dele. O que o cliente vê vem de uma tabela própria, por tenant, gravada pelo processo de contagem e lida com as mesmas regras de isolamento do resto do produto.
+
+## Mostrar ao cliente a própria saúde
+
+O [AWS Health](https://docs.aws.amazon.com/health/latest/ug/aws-health-concepts-and-terms.html) separa os eventos públicos, da página de status, dos específicos da conta, com os recursos afetados: um responde "a AWS está bem?", o outro "eu estou bem?". Num SaaS, quase sempre existe só o primeiro, e na quinta-feira da abertura a página de status estava verde enquanto a padaria tinha razão.
+
+A contagem por cliente da seção anterior entrega, quase de graça, o segundo. Se o processo sabe a cada cinco minutos quais clientes estão fora do objetivo, ele pode gravar o estado de cada um, e a tela do lojista pode mostrar "suas notas de consumidor estão sendo recusadas desde 14h03; já sabemos e estamos corrigindo". Três efeitos, todos em chamados a menos: o lojista não liga para saber se o problema é dele; o suporte, quando o telefone toca, já vê o estado do cliente antes de pedir print; e o time descobre a falha antes do cliente quando a tela de status é a mesma informação que dispara o alerta.
+
+O que mostrar é decisão de produto, e eu começaria pelo mínimo que o cliente consegue verificar sozinho: as notas pendentes e recusadas dele, com o motivo; o estado da Secretaria da Fazenda do estado dele (que o SaaS já precisa monitorar para operar); e o consumo dos limites do plano, que o [artigo sobre medir para cobrar](/blog/medir-para-cobrar/) já pediu para tornar visível. A disponibilidade calculada por cliente, em número, é a parte delicada: para quem tem SLA, mostrar o próprio número é transparência que desarma a planilha da renovação; para os outros, um número que oscila por causa de uma falha em quinze tentativas gera mais dúvida que confiança.
+
+## Quando usar e quando evitar
+
+**Use o tenant em todo evento, trace e log desde o primeiro cliente.** É um campo, escrito num lugar só, e é a única peça deste artigo que não dá para pôr depois: os eventos antigos sem tenant não se consertam.
+
+**Use a lista de atributos permitidos nas métricas desde o primeiro cliente também.** Ela custa uma configuração e impede tanto a fatura que explode quanto o transbordo silencioso do OpenTelemetry. Revise a lista quando um contrato com SLA entra ou sai.
+
+**Use a contagem de clientes fora do objetivo quando** o número de clientes passa de algumas dezenas e o maior deles domina a média, que é quase sempre. **Evite** antes disso: com vinte clientes, o tenant cabe direto na métrica (o teto é conhecido e baixo, que é a exceção honesta que a fatura de observabilidade registra) e um painel por cliente resolve.
+
+**Use SLO por cliente só para quem tem contrato que o exija**, e use a mesma conta que o contrato usa (o intervalo, a janela, o que conta como erro). **Evite** SLO por cliente como prática geral: a estatística do cliente pequeno não sustenta, e o plantão não sobrevive a dois mil alertas.
+
+**Use um cliente sintético por célula quando** a falha mais provável é parcial (um estado, uma versão de certificado, uma célula) e o tráfego real de cada grupo é baixo. **Evite** usá-lo no lugar da contagem por cliente: ele prova que o caminho do cliente típico funciona, não que o de cada cliente funciona.
+
+## Como falha em produção
+
+**1. O cliente que nasce invisível.** O tenant está como atributo de métrica, e o limite padrão de 2.000 do SDK do OpenTelemetry absorve no transbordo (com temporalidade cumulativa) todo cliente que aparece depois que a instância encheu. Sintoma: um painel por cliente em que os clientes novos não aparecem, ou aparecem numa instância e não na outra; uma série com `otel.metric.overflow` que ninguém plota. Prevenção: lista de atributos permitidos sem o tenant, e um alerta sobre a existência da série de transbordo em qualquer métrica.
+
+**2. A lista que muda de significado.** As séries próprias vão para os N clientes que mais usaram na última hora. Sintoma: a série `outros` mostra degraus a cada recálculo, a fatura de métricas oscila com a rotatividade, e o histórico de um cliente tem buracos nas horas em que ele saiu do top. Prevenção: lista estática, vinda do cadastro de contratos; o top N dinâmico fica nas consultas sobre eventos.
+
+**3. O tenant que a telemetria leu de outro lugar.** O span de entrada pega o tenant de um cabeçalho da requisição ou do baggage que chegou de fora, e o banco usa o do token. Sintoma: num incidente de acesso indevido, o trace aponta um cliente e o banco mostra outro. Prevenção: um único ponto de código resolve o tenant e escreve, ao mesmo tempo, o contexto do banco e o atributo do span; baggage que chega de fora da sua rede é descartado na entrada.
+
+**4. O identificador dos clientes entregue aos fornecedores.** Com os propagadores padrão e a instrumentação automática do cliente HTTP, o baggage com o tenant sai em toda chamada para terceiros. Sintoma: nenhum, até alguém olhar os cabeçalhos de saída num proxy. Prevenção: limpar o baggage nas chamadas para fora da rede, no código ou num proxy de saída, e um teste que inspeciona os cabeçalhos enviados a um destino externo simulado.
+
+**5. A métrica que só conta o que terminou.** Duração e erros são registrados no fim da requisição ou da consulta, e o trabalho que nunca termina não aparece. É a InfluxData de 2024. Sintoma: o banco no teto e nenhum cliente com consumo alto nas métricas. Prevenção: amostrar as requisições em andamento por tenant a cada poucos segundos, e registrar o início do trabalho caro, não só o fim.
+
+**6. A taxa de erro do cliente pequeno calculada depois da amostragem.** Sintoma: clientes pequenos fora do objetivo por uma falha só, e o alerta desligado por descrédito. Prevenção: contar antes da amostragem na cauda, ou sobre os logs completos.
+
+**7. Dois mil alertas.** Sintoma: o plantão ignora o canal na primeira semana. Prevenção: alerta sobre a contagem de clientes, com a lista anexada; alerta por cliente só para quem tem contrato.
+
+**8. O suporte que lê todos os clientes.** A ferramenta de logs é aberta para o suporte inteiro, com corpos de requisição que têm CPF de consumidores. Sintoma: o questionário de segurança do cliente corporativo pergunta quem pode ver os dados dele, e a resposta honesta é "uns quarenta funcionários, sem registro". Prevenção: visão do suporte restrita ao tenant do chamado, com prazo e registro, e corpos de requisição fora do log.
+
+## Do tamanho do seu problema
+
+Preços de lista conferidos em 19 de dezembro de 2026 nas páginas do [Datadog](https://www.datadoghq.com/pricing/list/), do [Grafana Cloud](https://grafana.com/pricing/) e do [CloudWatch](https://aws.amazon.com/cloudwatch/pricing/) (us-east-1). Volumes hipotéticos do SaaS de notas: dois mil clientes em quatro células, 60 milhões de requisições por mês, eventos de ~1,5 KB, 20 rotas e 3 classes de resposta.
+
+| Peça | Conta | Por mês |
+|---|---|---|
+| Tenant em todo evento, trace e log | ~3 GB a mais de ingestão | US$ 0,30 (Datadog) a US$ 1,50 (CloudWatch) |
+| Métrica com tenant como rótulo (para comparar) | 120 mil combinações, ver a primeira tabela | US$ 13 mil a US$ 30 mil, ou dados errados com o limite padrão do OpenTelemetry |
+| Métrica com plano, célula e 20 clientes de contrato | Emissão: 23 grupos × 3 classes × 4 células = 276; geral: 3 planos × 4 células × 60 = 720; total 996 combinações; distribuição no Datadog (× 5) ou histograma no Grafana (× ~17) ou métrica no CloudWatch | ≈ US$ 190 (Datadog, depois da franquia dos hosts), ≈ US$ 64 (Grafana, com a taxa do Pro) ou ≈ US$ 300 (CloudWatch) |
+| Contagem de clientes fora do objetivo por consulta nos logs | Janela de 15 min a cada 5 min: ~90 GB de eventos por mês, cada um lido três vezes, ~270 GB lidos, à tarifa de leitura do Logs Insights, de meio centavo de dólar por GB | ≈ US$ 1,35 |
+| A mesma contagem pelo Contributor Insights | Regra que casa só as falhas (~0,5% de 60 milhões = 300 mil eventos); a primeira regra e o primeiro milhão de eventos por mês saem de graça, depois US$ 0,50 por regra e US$ 0,02 por milhão | US$ 0 a poucos dólares |
+| Cliente sintético por célula | Uma emissão por minuto em homologação, ~43 mil por mês por célula | Perto de zero; o custo é o código do teste |
+| SLO por cliente para os 20 de contrato | Já incluído nas séries da linha de métricas | Dias de engenharia para alinhar a conta ao contrato |
+
+**A opção mais simples que resolve** a quinta-feira da abertura custa menos de dez dólares por mês além do que já se paga: o tenant em todo evento, a lista de atributos permitidos nas métricas, e uma consulta agendada que conta clientes fora do objetivo e publica uma série. É uma semana de trabalho de uma pessoa, e a consulta de quinze linhas é a peça que teria transformado quatro horas de padaria sem nota em um alerta às 14h15.
+
+**A opção de escala**, com milhares de clientes, várias células e SLA por cliente corporativo: armazenamento de eventos que aceita alta cardinalidade como consulta comum, contagem por cliente em fluxo contínuo, custo por cliente em todos os recursos da tabela do vizinho barulhento, sintéticos por fronteira natural de falha e a tela de saúde por cliente no produto.
+
+**Os sinais para subir um degrau:** o primeiro incidente descoberto por um chamado em que o painel estava verde; o primeiro contrato com SLA por cliente; a primeira vez que a pergunta "quem está causando isso?" levou mais de quinze minutos para ser respondida num incidente; e a primeira série de transbordo encontrada numa métrica.
+
+## Como decidir (visão staff)
+
+Nas entrevistas de system design que conduzo, uma pergunta que quase ninguém faz sem ser provocado é "como eu sei que isto está saudável em produção?". Em multi-tenancy, a versão madura dessa pergunta tem uma palavra a mais: saudável **para quem?** A média responde pela plataforma; o cliente só se importa com ele mesmo; e o contrato, quando existe, é escrito por cliente. Se eu chegasse num SaaS com o time e uma hora de conversa, faria três coisas nesta ordem.
+
+**Primeiro, olhe.** Três perguntas, que levam uma tarde: quantos eventos de requisição têm o tenant hoje (se a resposta não for 100%, nada mais vem antes); alguma métrica tem o tenant como rótulo, e alguma delas tem uma série de transbordo; e, nos últimos três incidentes, quanto tempo passou entre o começo do impacto e o momento em que alguém soube quais clientes estavam afetados, e quem soube primeiro, o alerta ou o suporte.
+
+**O que fazer cedo.** O tenant em todo evento e a lista de atributos permitidos nas métricas. As duas custam um dia no começo; a primeira não tem conserto retroativo e a segunda, depois de instalada a cultura de "põe o tenant na métrica", vira uma negociação com cada time. É o mesmo argumento do `tenant_id` no modelo, do primeiro artigo da série, aplicado à telemetria: barato no começo, caro depois.
+
+**Antes de apostar, ensaie.** Um ensaio com o cliente sintético: quebre de propósito o caminho de um tenant de teste pequeno numa célula de homologação (um certificado inválido, uma regra da Secretaria que recusa) e meça quanto tempo leva até a contagem de clientes fora do objetivo subir e o alerta disparar. O critério não é "o painel mostrou"; é "o alerta disparou antes de qualquer pessoa olhar, com o tenant certo na lista". E, num teste automatizado do repositório, o mesmo teste da seção sobre o limite: mais tenants que o limite numa métrica, e a verificação de que a lista de atributos permitidos mantém o número de séries constante. É o tipo de regra que a máquina confere melhor que a revisão.
+
+A última conversa é com o produto, não com a infraestrutura. Tudo o que este artigo constrói (a contagem por cliente, o estado de cada um, o custo de cada um) é a mesma informação que o lojista gostaria de ver e que o comercial gostaria de usar na renovação. Observabilidade por tenant que fica só no painel do plantão paga metade do que custou. O que acontece quando um desses clientes sai, e o que da telemetria dele precisa sair junto, é assunto do próximo artigo da série, sobre o ciclo de vida do tenant.
+
+## Para aprofundar
+
+- Adrian Hilton, Google Cloud, [Using deemed SLIs to measure customer reliability](https://cloud.google.com/blog/products/management-tools/using-deemed-slis-to-measure-customer-reliability) (janeiro de 2020): a média que esconde o cliente importante, o indicador por cliente para uma lista curta e o alerta de vários clientes como sinal de que a causa é da plataforma.
+- Google SRE, [Alerting on SLOs](https://sre.google/workbook/alerting-on-slos/) (The Site Reliability Workbook, vivo): os alertas por velocidade de gasto do orçamento e a seção sobre serviços de baixo tráfego, que vale para o cliente pequeno.
+- OpenTelemetry, [Metrics SDK](https://opentelemetry.io/docs/specs/otel/metrics/sdk/) (estável): limite de cardinalidade de 2.000, a série de transbordo e os exemplares (estáveis na especificação; confira o suporte da sua linguagem na [matriz de conformidade](https://github.com/open-telemetry/opentelemetry-specification/blob/main/spec-compliance-matrix.md)).
+- OpenTelemetry, [Baggage](https://opentelemetry.io/docs/concepts/signals/baggage/) (vivo): identificação de conta como caso de uso, o processador com lista de chaves e o baggage que segue para terceiros.
+- AWS, [SaaS Lens, OPS 1](https://wa.aws.amazon.com/saas.question.OPS_1.en.html) e [OPS 2](https://wa.aws.amazon.com/saas.question.OPS_2.en.html): o tenant como dimensão de primeira classe na operação e os alertas por estado de saúde de cada tenant.
+- AWS, [CloudWatch Contributor Insights](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/ContributorInsights.html) e o [formato de métrica embutida](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch_Embedded_Metric_Format_Specification.html): os maiores contribuidores sobre logs e o campo de alta cardinalidade que não vira métrica.
+- Microsoft, [Noisy Neighbor antipattern](https://learn.microsoft.com/en-us/azure/architecture/antipatterns/noisy-neighbor/noisy-neighbor) (julho de 2025): detectar pela falha do cliente que consome pouco e registrar o consumo por tenant.
+- InfluxData, [análise do incidente de janeiro de 2024](https://status.influxdata.com/incidents/0nv242ckc5s4): o cliente pequeno demais para aparecer e a métrica que só contava chamadas concluídas.
+- GitLab, [revisão dos incidentes INC-4589 e INC-4641](https://gitlab.com/gitlab-com/gl-infra/production/-/issues/20692) (outubro de 2025): sintomas em toda parte e diagnóstico difícil.
+- Nesta coleção: [a fatura de observabilidade](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/) (cardinalidade, amostragem e retenção em geral), [OpenTelemetry e eventos largos](/blog/opentelemetry-e-eventos-largos/), [observar sistemas assíncronos](/blog/observar-sistemas-assincronos/) e [o vizinho barulhento](/blog/vizinho-barulhento/).

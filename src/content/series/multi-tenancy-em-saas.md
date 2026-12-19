@@ -38,6 +38,7 @@ items:
   - title: Observabilidade por tenant sem explodir as métricas
     level: S+
     summary: 'Tenant no trace e no log, cardinalidade nas métricas, SLO por cliente e como enxergar o vizinho barulhento antes do suporte.'
+    slug: observabilidade-por-tenant
   - title: 'Entrar e sair: o ciclo de vida do tenant'
     level: Staff
     summary: 'Onboarding automático, suspensão, exclusão de verdade, backup com vários clientes dentro e a lição do apagão da Atlassian.'
