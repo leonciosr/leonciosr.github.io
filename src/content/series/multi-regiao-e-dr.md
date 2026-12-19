@@ -31,6 +31,7 @@ items:
   - title: 'Dados entre regiões, parte 1: replicação assíncrona, perda e conflito'
     level: Staff
     summary: As escritas que ficam para trás, o failover que diverge e a reconciliação na volta.
+    slug: dados-entre-regioes-parte-1
   - title: 'Dados entre regiões, parte 2: consenso geográfico e o preço da consistência'
     level: Staff
     summary: Quando RPO zero vale os milissegundos em toda escrita, e o que isso custa no Brasil.

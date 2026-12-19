@@ -1,0 +1,362 @@
+---
+title: 'Dados entre regiões, parte 1: replicação assíncrona, perda e conflito'
+description: 'Na réplica assíncrona entre regiões, o RPO é o atraso no momento da falha, e as escritas desse intervalo não somem: ficam num disco abandonado e voltam. Como medir o atraso no pior momento, cercar a antiga primária, reconciliar na volta e o que prometer ao cliente nesse intervalo (preços de dezembro de 2026).'
+date: 2026-12-19
+tags: ['System Design', 'Bancos de Dados', 'Sistemas Distribuídos', 'Arquitetura']
+series: multi-regiao-e-dr
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético, na mesma varejista online dos artigos anteriores. O [artigo sobre o plano de controle](/blog/plano-de-controle-que-cai-junto/) terminou com o runbook de troca do pagamento revisado: o plantão consegue entrar na Virgínia mesmo com São Paulo fora, o interruptor da troca de tráfego mora na Virgínia e a conta de emergência já chega a ler a réplica do banco. A reserva morna custa uns US$ 645 por mês, promete 30 minutos de RTO (o tempo máximo que o pagamento pode ficar fora), e a [escada de estratégias](/blog/a-escada-de-estrategias-de-recuperacao/) escreveu na coluna de RPO (quanto dado se aceita perder) uma frase curta: "segundos de atraso da réplica; pedidos pagos nesse intervalo reconciliados com o gateway".
+
+Na revisão seguinte, a pessoa do financeiro lê essa frase em voz alta e faz três perguntas. Quantos segundos? Quem faz a reconciliação, e com quê? E o que o cliente vê enquanto isso, se ele pagou e o pedido sumiu? O time responde à primeira com o gráfico de atraso da réplica, que fica perto de zero o mês inteiro. Ninguém responde às outras duas. E alguém do time de pedidos acrescenta uma quarta, que estraga a tarde: "quando São Paulo voltar, o banco de lá ainda vai ter esses pedidos. O que acontece com eles?".
+
+A tese deste artigo:
+
+**Numa réplica assíncrona entre regiões, o RPO não é um número de configuração: é o atraso no momento da falha, e o atraso cresce justamente quando a falha começa. As escritas desse intervalo não desaparecem; ficam confirmadas num disco que você abandonou, e voltam quando a região volta. Por isso a troca de região que preserva o dado tem três partes que o diagrama de arquitetura não mostra: medir o atraso no pior momento, não na média; cercar a antiga primária antes de promover a nova, para que só uma região aceite escrita; e desenhar a reconciliação da volta (com identificadores que não colidem, eventos que podem chegar duas vezes e uma regra por tipo de dado) junto com a promessa que o produto faz ao cliente durante o intervalo. Sem essas três partes, a troca "funciona" e o dado diverge.**
+
+Este é o primeiro de dois artigos sobre dados entre regiões. O segundo trata da alternativa que elimina a janela, esperar a outra região confirmar cada escrita, e do preço disso em latência e em dinheiro quando a outra região fica a mais de 100 ms. A troca de tráfego, a escolha da segunda região a partir do Brasil e o ensaio com pessoas e calendário também têm artigo próprio mais adiante na série. A convenção do site continua: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O problema: "segundos" é a média
+
+A frase "o RPO é de segundos" está certa e engana. A documentação do Aurora Global Database, o banco da AWS que replica entre regiões, diz que o RPO [costuma ser medido em segundos](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database-disaster-recovery.html) e, na mesma frase, explica de onde vem: a perda se deve, em geral, ao atraso da replicação assíncrona. O número que importa no dia não é o típico; é o atraso no instante em que a primária parou de responder.
+
+Assíncrona quer dizer que a primária confirma a escrita ao cliente sem esperar a réplica. O cliente recebe "pedido pago", e a cópia na outra região chega depois, com algum atraso. Entre São Paulo e a Virgínia, a distância física já impõe mais de 100 ms a cada ida e volta (a [escada](/blog/a-escada-de-estrategias-de-recuperacao/) citou perto de 115 ms, em medições de terceiros), e o atraso real soma a isso o tempo de enviar, receber e reaplicar cada mudança.
+
+O [artigo sobre o que um banco promete quando a energia cai](/blog/o-que-um-banco-promete-quando-a-energia-cai/) já mostrou esse mecanismo dentro de uma região. Este fica com o que muda quando a réplica está em outro continente: o atraso maior e menos previsível, a promoção decidida sem enxergar a primária, a antiga primária que volta escrevendo, e a volta.
+
+## O que fica para trás
+
+### O que as métricas medem de fato
+
+Todo serviço gerenciado publica uma métrica de atraso, e cada uma mede uma coisa ligeiramente diferente:
+
+| Serviço | Métrica | O que mede | Detalhe que pega |
+|---|---|---|---|
+| RDS para Postgres, réplica em outra região (o desenho da varejista) | `ReplicaLag` | [Tempo atual menos o horário da última transação reaplicada](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReadRepl.Monitoring.html) na réplica | Devolve `-1` quando o RDS não consegue determinar o atraso; `Oldest Replication Slot Lag` mostra o log ainda não recebido |
+| Aurora Global Database | `AuroraGlobalDBRPOLag` (versões antigas do Aurora com MySQL: `AuroraGlobalDBReplicationLag`) | [Quanto a replicação para cada secundário está atrás da primária](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database-disaster-recovery.html), em milissegundos | Algumas métricas de atraso só existem nas secundárias: depois de uma troca, alarmes e painéis precisam ser refeitos |
+| DynamoDB, tabelas globais no modo padrão | `ReplicationLatency` | [Tempo entre gravar numa réplica e a mudança aparecer na outra](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrec.html), por par de regiões | Tipicamente um segundo ou menos, segundo a documentação |
+| S3, cópia de objetos com controle de tempo (S3 RTC) | Operações e bytes pendentes, tempo máximo | [A maioria dos objetos em segundos, 99,9% em até 15 minutos](https://docs.aws.amazon.com/AmazonS3/latest/userguide/replication-time-control.html) | A janela dos objetos (o PDF da nota, a foto do produto) é bem maior que a do banco |
+
+A primeira linha é o desenho da varejista, e a fórmula da `ReplicaLag` tem duas pegadinhas. Com a primária sem escrever (de madrugada, por exemplo), a métrica cresce sem atraso nenhum, porque a última transação reaplicada fica velha. E, quando a primária morre, ela continua subindo: passa a medir há quanto tempo a réplica está órfã. O RDS também devolve `-1` quando não consegue determinar o atraso, e um alarme do tipo "maior que X" não dispara com `-1` nem com dado ausente. Um alarme útil trata os dois como alerta.
+
+### Por que o atraso cresce justamente no pior momento
+
+A palavra "atraso" sugere uma constante pequena. Os relatos públicos mostram outra coisa: o atraso é uma fila, e filas crescem quando a entrada aumenta ou a saída piora. As duas coisas acontecem no pico e no começo de uma falha.
+
+Pelo lado da entrada, o pico: o Shopify, ao descrever em 2021 o MySQL das lojas, com réplicas em duas regiões do Google Cloud, registrou que [carga alta pode causar atraso de replicação](https://shopify.engineering/upgrading-mysql-shopify) e que atraso maior aumenta o risco aos dados se a primária falhar; a Black Friday aparece no texto como período de carga alta.
+
+Pelo lado da saída, a degradação que antecede a queda, porque regiões raramente desaparecem de uma vez. O Datadog descreveu em junho de 2026 um ensaio de falha (*game day*) em homologação, com latência de rede injetada na zona das primárias de clusters Postgres: a primária [continuou aceitando escritas enquanto a replicação atrasava](https://www.datadoghq.com/blog/engineering/postgresql-ha-kubernetes/), todas as réplicas passaram do limite de atraso, e o gerenciador de failover se recusou a promover qualquer uma. Foi entre zonas, num ensaio; entre regiões, a dinâmica é a mesma, com distâncias maiores.
+
+E pelo lado de um evento real: em outubro de 2025, durante a falha do DynamoDB em `us-east-1`, clientes com tabelas globais conseguiram usar as réplicas em outras regiões, mas viram [atraso de replicação prolongado de e para as réplicas da Virgínia](https://aws.amazon.com/message/101925/); o impacto começou às 23h48 (horário do Pacífico) de 19 de outubro, e todas as réplicas só estavam em dia às 2h32 do dia seguinte. O relato não informa o atraso máximo, só o intervalo: quase três horas entre o início do impacto e o momento em que todas as réplicas estavam em dia, e nesse tempo "tipicamente um segundo ou menos" não era uma promessa em que se pudesse apoiar.
+
+A regra que sai disso, na minha leitura: **o RPO real é o atraso no pior momento, e o pior momento é o da falha.** O gráfico do mês inteiro, perto de zero, responde a uma pergunta que ninguém fez.
+
+### A conta em pedidos
+
+Para a varejista, vale traduzir segundos em pedidos. O [primeiro artigo da série](/blog/rpo-e-rto-por-capacidade/) usou um faturamento online de R$ 50 milhões por ano. Suponha um valor médio de pedido de R$ 250 (hipótese; use o seu): são uns 200 mil pedidos por ano, perto de 23 por hora em média. Na Black Friday, com dez vezes o movimento, uns 230 por hora, perto de 4 por minuto.
+
+Com 2 segundos de atraso no momento da falha, a perda esperada é uma fração de pedido. Com 5 minutos (hipótese de um atraso plausível numa região que se degrada antes de cair), são uns 20 pedidos pagos, perto de R$ 5 mil. O dinheiro é pouco para essa empresa; o que pesa é que cada um desses 20 é uma pessoa cobrada pelo gateway que vai procurar o pedido num sistema que não o tem. E cada pedido são várias escritas (itens, estoque, status, pagamento), cada uma com a sua regra na volta.
+
+Para uma fintech com milhares de transações por segundo, a mesma janela tem outra escala. Para a varejista, ela é pequena o bastante para ser tratada à mão, desde que alguém saiba exatamente quais pedidos estão nela.
+
+### O que não é banco também fica para trás
+
+O banco não é o único com atraso. A fila de emissão de nota fiscal mora em São Paulo e se perde com a região (a [escada](/blog/a-escada-de-estrategias-de-recuperacao/) já decidiu reconstruí-la a partir dos pedidos pagos na réplica, e a reconstrução precisa reemitir sem duplicar); os objetos têm a janela de até 15 minutos da tabela; o cache da Virgínia começa vazio. E o gateway de pagamento não fica para trás: ele tem a transação, o que o transforma na melhor testemunha do intervalo.
+
+## O failover que diverge
+
+O diagrama abaixo segue um pedaço da linha do tempo na perda de São Paulo, com a varejista no desenho atual (Postgres no RDS em São Paulo, réplica de leitura na Virgínia).
+
+<StepDiagram
+  caption="A troca de região com réplica assíncrona, da esquerda para a direita no tempo. Caixa cheia: escrita confirmada ao cliente. Caixa tracejada: o que ficou para trás ou foi recusado. O corte T é o último ponto que a Virgínia reaplicou; tudo o que São Paulo confirmou depois dele está num disco que a troca abandonou."
+  steps={[
+    { title: 'Dia normal', text: 'São Paulo confirma os pedidos 1 e 2 e os envia à Virgínia, que os reaplica um pouco depois. O atraso é de segundos e ninguém olha para ele.' },
+    { title: 'A degradação', text: 'A rede entre as regiões piora antes de São Paulo cair. São Paulo continua confirmando os pedidos 3, 4 e 5 aos clientes, mas eles não chegam à Virgínia. O atraso cresce justamente agora.' },
+    { title: 'A promoção', text: 'Com São Paulo fora, a réplica da Virgínia é promovida. O que ela tem vai até o corte T. O próximo pedido aceito na Virgínia pode receber um número que São Paulo já usou para outro cliente (aqui, o 3, para simplificar).' },
+    { title: 'A antiga primária', text: 'Quando São Paulo volta, o banco de lá ainda acha que é primário. Um processo que voltou com ele (o consumidor da fila de nota fiscal, por exemplo) tenta gravar. Se nada impedir, há dois históricos; a cerca faz a escrita ser recusada.' },
+    { title: 'A volta', text: 'Antes de reconstruir São Paulo como réplica da Virgínia, os pedidos 3 a 5 são extraídos do disco antigo, comparados com a Virgínia e com o gateway, e cada um é reaplicado, descartado ou levado a uma pessoa.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 320" role="img" aria-label="Duas faixas horizontais, São Paulo em cima como primária e Virgínia embaixo como réplica, com o tempo correndo da esquerda para a direita. Os pedidos 1 e 2 são confirmados em São Paulo e copiados para a Virgínia. Os pedidos 3, 4 e 5 são confirmados em São Paulo dentro de uma janela marcada como confirmados que não chegaram. Uma linha vertical marca a queda de São Paulo. Na Virgínia, uma linha tracejada marca o corte T, último ponto aplicado; depois da queda, a Virgínia é promovida e aceita um pedido que pode receber um número que São Paulo já usou, aqui o 3, para outro cliente. Em São Paulo, depois da queda, uma escrita tardia é recusada pela cerca. Embaixo, a nota da volta: comparar os pedidos 3 a 5 com a Virgínia e com o gateway; reaplicar, descartar ou levar a uma pessoa.">
+    <defs>
+      <marker id="dg-arrow-dados1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text" x="16" y="86">São Paulo</text>
+    <text class="dg-text dg-text--soft" x="16" y="104">primária</text>
+    <text class="dg-text" x="16" y="206">Virgínia</text>
+    <text class="dg-text dg-text--soft" x="16" y="224">réplica</text>
+    <line class="dg-line dg-line--dashed" x1="130" y1="90" x2="664" y2="90" />
+    <line class="dg-line dg-line--dashed" x1="130" y1="210" x2="664" y2="210" />
+    <g data-from="1">
+      <rect class="dg-box dg-box--solid" x="140" y="72" width="70" height="36" rx="6" />
+      <text class="dg-text dg-text--on" x="175" y="95" text-anchor="middle">nº 1</text>
+      <rect class="dg-box dg-box--solid" x="220" y="72" width="70" height="36" rx="6" />
+      <text class="dg-text dg-text--on" x="255" y="95" text-anchor="middle">nº 2</text>
+      <line class="dg-line" x1="175" y1="110" x2="213" y2="188" marker-end="url(#dg-arrow-dados1)" />
+      <line class="dg-line" x1="255" y1="110" x2="293" y2="188" marker-end="url(#dg-arrow-dados1)" />
+      <rect class="dg-box" x="180" y="192" width="70" height="36" rx="6" />
+      <text class="dg-text" x="215" y="215" text-anchor="middle">nº 1</text>
+      <rect class="dg-box" x="260" y="192" width="70" height="36" rx="6" />
+      <text class="dg-text" x="295" y="215" text-anchor="middle">nº 2</text>
+    </g>
+    <g data-from="2">
+      <rect class="dg-box dg-box--ghost" x="312" y="62" width="246" height="56" rx="8" />
+      <text class="dg-text dg-text--soft" x="435" y="50" text-anchor="middle">confirmados, não chegaram</text>
+      <rect class="dg-box dg-box--solid" x="320" y="72" width="70" height="36" rx="6" />
+      <text class="dg-text dg-text--on" x="355" y="95" text-anchor="middle">nº 3</text>
+      <rect class="dg-box dg-box--solid" x="400" y="72" width="70" height="36" rx="6" />
+      <text class="dg-text dg-text--on" x="435" y="95" text-anchor="middle">nº 4</text>
+      <rect class="dg-box dg-box--solid" x="480" y="72" width="70" height="36" rx="6" />
+      <text class="dg-text dg-text--on" x="515" y="95" text-anchor="middle">nº 5</text>
+      <line class="dg-line dg-line--thick" x1="572" y1="30" x2="572" y2="132" />
+      <text class="dg-text" x="564" y="34" text-anchor="end">São Paulo cai</text>
+    </g>
+    <g data-from="3">
+      <line class="dg-line dg-line--dashed" x1="342" y1="176" x2="342" y2="244" />
+      <text class="dg-text dg-text--soft" x="342" y="262" text-anchor="middle">T: último aplicado</text>
+      <text class="dg-text" x="627" y="182" text-anchor="middle">promovida</text>
+      <rect class="dg-box dg-box--solid" x="590" y="192" width="74" height="36" rx="6" />
+      <text class="dg-text dg-text--on" x="627" y="215" text-anchor="middle">nº 3</text>
+      <text class="dg-text dg-text--soft" x="627" y="246" text-anchor="middle">outro pedido</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text" x="627" y="60" text-anchor="middle">cercada</text>
+      <rect class="dg-box dg-box--ghost" x="590" y="72" width="74" height="36" rx="6" />
+      <text class="dg-text dg-text--soft" x="627" y="95" text-anchor="middle">recusa</text>
+    </g>
+    <g data-from="5">
+      <text class="dg-text" x="16" y="300">Volta: comparar 3 a 5 com a Virgínia e o gateway, e decidir cada um.</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O ponto central do diagrama é o corte T. Tudo o que São Paulo confirmou depois dele está no disco da primária antiga, na memória de quem fez o pedido e, no caso da varejista, no gateway que cobrou; não está na Virgínia. A promoção não apaga essas escritas, só deixa de olhar para elas. Por isso "perda" engana um pouco: o mais comum é a escrita ficar órfã, não destruída, e reaparecer quando a região volta, se alguém for buscá-la.
+
+### O corte T, medido na hora
+
+Na varejista, o corte T sai da própria réplica (o horário da última transação reaplicada, o mesmo que a `ReplicaLag` usa) e, na minha leitura, deveria ser o primeiro registro do incidente, anotado antes de promover: "a Virgínia tem, no mínimo, tudo até as 14h32min07s; tudo o que São Paulo confirmou depois disso é suspeito". É um limite inferior: a promoção ainda pode aplicar um pouco de log já recebido, e a margem de segundos do parágrafo seguinte cobre a diferença; a lista de suspeitos fica maior, nunca menor. Com ele, a lista de suspeitos existe antes de São Paulo voltar: toda transação aprovada pelo gateway depois de T cujo pedido não exista na Virgínia é um pedido da janela. A mesma lista pega um caso que não tem disco antigo para consultar: o pagamento aprovado nos minutos em que não havia primária em lugar nenhum, cobrado sem pedido em nenhuma das duas regiões.
+
+O horário é do relógio de São Paulo, gravado no commit; o do gateway, do relógio do gateway. Uma margem de alguns segundos para cada lado resolve a diferença entre relógios, e o custo de olhar alguns pedidos a mais é pequeno.
+
+### O que fazer com as escritas órfãs
+
+Há três destinos possíveis para cada escrita da janela, e a escolha é por tipo de dado, não por incidente:
+
+- **Descartar**, conscientemente, o dado que se refaz sozinho ou vale pouco (visualizações, carrinho, preferências). Descartar sem decidir é o que acontece por padrão; descartar decidindo é uma linha na tabela de RPO.
+- **Reaplicar** na nova primária, de preferência pela aplicação (para passar pelas regras de negócio e gerar os eventos certos), não por SQL copiado de um banco para o outro: o pedido pago que não existe na Virgínia.
+- **Reconciliar** quando a escrita da janela e o estado novo tocaram no mesmo dado, e uma regra ou uma pessoa decide: a baixa de estoque feita em São Paulo para um item que a Virgínia vendeu de novo.
+
+A tabela de decisão da varejista, num exemplo hipotético, cabe numa página:
+
+| Dado da janela | Destino | Fonte da verdade na volta | Quem decide |
+|---|---|---|---|
+| Pedido pago que não existe na Virgínia | Reaplicar, com a mesma chave de idempotência do gateway | Disco antigo de São Paulo; se ele não voltar, o gateway (valor e referência) e o e-mail de confirmação enviado ao cliente | Regra automática; exceções ao atendimento |
+| Pedido pago cujo número já foi usado na Virgínia | Reaplicar com número novo e registro do número antigo | Disco antigo | Regra automática, com auditoria |
+| Baixa de estoque | Reconciliar: recalcular o saldo a partir dos pedidos | Pedidos das duas regiões | Regra; venda acima do estoque vai para pessoa |
+| Mudança de status de entrega | Reaplicar se for mais recente que o da Virgínia; senão, pedir de novo à transportadora | Transportadora | Regra |
+| Cancelamento | Reconciliar sempre: um cancelamento perdido não pode ressuscitar um pedido | Disco antigo e gateway (estorno) | Pessoa |
+| Carrinho, visualizações, preferências | Descartar | Nenhuma | Decidido antes, na tabela de RPO |
+
+O RPO assinado deixa de ser "segundos" e passa a ser "segundos de janela, com esta tabela para o que cair nela".
+
+### O que os bancos gerenciados fazem por você, e o que não fazem
+
+#### RDS com réplica de leitura em outra região
+
+Promover a réplica é transformá-la numa instância independente: o RDS [reinicia a instância, e o processo leva alguns minutos ou mais](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReadRepl.Promote.html), conforme o tamanho; depois disso, ela não pode voltar a ser réplica. O primeiro pré-requisito da mesma página é parar as escritas na primária e esperar a réplica aplicar tudo: o procedimento certo para uma troca planejada, com RPO zero, e impossível num desastre, quando a primária não está ali para receber a ordem. E nada no RDS impede a primária antiga de aceitar escritas quando voltar. A cerca, nesse desenho, é sua.
+
+#### Aurora Global Database: troca planejada e troca de emergência
+
+Aqui o serviço faz bem mais, e a documentação é honesta sobre o limite. Há duas operações distintas. A **troca planejada** (*switchover*, antes chamada de failover gerenciado planejado) espera os secundários ficarem em dia antes de mudar qualquer coisa e por isso tem [RPO zero](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database-disaster-recovery.html); só serve quando tudo está saudável. A **troca de emergência** (*failover*) promove um secundário sem esperar, e a perda depende do atraso no momento da falha; no console, a opção se chama, sem eufemismo, "Failover (allow data loss)", e na linha de comando exige o parâmetro `--allow-data-loss`.
+
+#### O que o Aurora faz na troca de emergência
+
+Na troca de emergência gerenciada, o Aurora faz três coisas que a varejista teria de fazer à mão no RDS:
+
+- **Tenta cercar a antiga primária.** Ao iniciar a troca, o Aurora tenta parar o tráfego de escrita pela camada de armazenamento, o que a documentação chama de [cerca de escrita](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database-disaster-recovery.html) (*write fencing*), e emite um evento quando consegue. A mesma página diz que a cerca é tentativa de melhor esforço: se várias zonas da região estiverem com problema, ela pode não terminar a tempo, e escritas podem ser aceitas por um momento na região antiga, causando o que ela chama de *split-brain* (duas regiões aceitando escrita ao mesmo tempo, assunto da próxima seção).
+- **Guarda o disco antigo.** Quando a região antiga volta, o Aurora cria um volume novo para ela e, antes, tenta tirar uma cópia do volume antigo no ponto da falha, com o nome `rds:unplanned-global-failover-...`, para que você possa [restaurá-la e recuperar os dados que faltaram](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database-disaster-recovery.html). Um detalhe que vira modo de falha: essa cópia é de sistema e obedece ao período de retenção de backup do cluster antigo; para guardá-la além disso, é preciso copiá-la como manual.
+- **Reconstrói a antiga como secundária.** A topologia original volta sozinha, com São Paulo como réplica da nova primária. A reconstrução pode levar [de alguns minutos a várias horas](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database-disaster-recovery.html), conforme o tamanho do volume e a distância.
+
+O que o Aurora não faz é a reconciliação: ele entrega a cópia do disco antigo, e decidir o que fazer com o que está nela continua sendo trabalho da aplicação.
+
+#### Encaminhamento de escrita e teto de RPO
+
+Duas peças do Aurora costumam ser confundidas com escrita em duas regiões. O **encaminhamento de escrita** (*write forwarding*) deixa a aplicação conectada a um secundário executar comandos de escrita, que o secundário [encaminha à primária, onde são executados e depois replicados](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database-write-forwarding.html); a primária continua sendo a única fonte da verdade. É conveniência de conexão, não uma segunda região que escreve. E o **teto de RPO** do Aurora com Postgres, o parâmetro `rds.global_db_rpo`, faz a primária [bloquear os commits](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database-disaster-recovery.html) quando todos os secundários estão mais atrasados que o alvo, até que pelo menos um volte para dentro dele. O menor valor aceito é de 20 segundos. No pior momento, a primária recusa pedidos em vez de aceitar pedidos que podem se perder; com só duas regiões, a documentação recomenda manter o valor padrão no secundário, porque, depois da troca, o Aurora pode pausar as transações da nova primária.
+
+#### DynamoDB, tabelas globais no modo padrão
+
+No modo padrão (o MREC, consistência eventual entre regiões), não há promoção: toda réplica aceita escrita. Uma réplica isolada [continua aceitando escritas locais](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrec.html), e as mudanças que não chegaram às outras são replicadas quando ela se recupera. As escritas órfãs voltam sozinhas, sem ninguém pedir, e quem decide o que fica é a regra de conflito da seção sobre escrever nas duas regiões.
+
+## Split-brain e a cerca
+
+*Split-brain*, o "cérebro dividido", é o estado em que duas cópias acreditam ao mesmo tempo que são a primária e aceitam escritas, cada uma criando um histórico que a outra não tem. O [artigo sobre consistência por operação](/blog/consistencia-por-operacao/) definiu o termo e mostrou como o consenso por maioria evita isso dentro de um cluster. Entre regiões, com réplica assíncrona, não há maioria nenhuma: há duas regiões, uma delas sem enxergar a outra.
+
+### O caso que ensina: GitHub, outubro de 2018
+
+O caso já apareceu na série e em [Consistência por operação](/blog/consistencia-por-operacao/); aqui interessa pelo ângulo da volta. É de 2018, anterior aos guias de recuperação atuais, e segue sendo um dos relatos públicos mais detalhados de divergência entre regiões.
+
+Uma manutenção de equipamento óptico cortou a conexão entre o centro de rede da costa leste dos Estados Unidos e o datacenter principal da mesma costa, que voltou em [43 segundos](https://github.blog/news-insights/company-news/oct21-post-incident-analysis/). Nesse intervalo, o Orchestrator, a ferramenta que gerenciava a topologia do MySQL, promoveu primárias na costa oeste, e a aplicação passou a escrever lá. A costa leste tinha alguns segundos de escritas que não tinham chegado ao oeste; num dos clusters mais movimentados, 954. Como cada lado passou a ter escritas que o outro não tinha, não dava para voltar a primária para a costa leste com segurança.
+
+O time decidiu, com essas palavras, [priorizar a integridade dos dados sobre a usabilidade do site e o tempo de recuperação](https://github.blog/news-insights/company-news/oct21-post-incident-analysis/): pausou os webhooks (os avisos que o GitHub envia a sistemas de clientes quando algo acontece) e as publicações do GitHub Pages, restaurou bancos de backup e ficou 24 horas e 11 minutos degradado; a fila chegou a mais de 5 milhões de eventos de webhook, e uns 200 mil foram descartados por passar do prazo de validade interno. As escritas órfãs da costa leste foram capturadas dos logs binários do MySQL (o registro de cada mudança; no Postgres, o equivalente é o WAL, o *write-ahead log*), para separar o que dava para reconciliar sozinho do que exigiria contato com os usuários.
+
+Duas lições do relato servem para qualquer time, na minha leitura:
+
+1. **A promoção entre regiões foi automática, e uma das ações de melhoria foi tirá-la.** O GitHub listou ajustar o Orchestrator para [impedir a promoção de primárias através de fronteiras regionais](https://github.blog/news-insights/company-news/oct21-post-incident-analysis/). Uma interrupção de 43 segundos não justificava trocar de região; a decisão automática não sabia disso.
+2. **A reconciliação levou mais tempo que a troca:** 43 segundos de partição viraram um dia inteiro de degradação.
+
+### Cercar antes de promover
+
+Cercar (o termo em inglês é *fencing*) é garantir que a primária antiga não consiga mais aceitar escrita antes que a nova comece a aceitar. Dentro de um cluster, isso tem soluções conhecidas; o [artigo sobre lock distribuído](/blog/redis-lock-distribuido/) mostrou a mais elegante, o *fencing token*: um número que cresce a cada troca de dono e que o armazenamento usa para recusar escritas com número antigo. Entre regiões, a dificuldade é outra: a primária antiga está justamente na região que você não alcança. Qualquer cerca que dependa de chegar lá (mudar uma regra de rede em São Paulo, trocar a senha do banco de São Paulo, desligar as máquinas de São Paulo) depende do plano de controle da região que caiu, o problema do [artigo anterior](/blog/plano-de-controle-que-cai-junto/).
+
+Por isso, a cerca que funciona no dia precisa ser montada do lado que sobrevive, ou estar embutida em quem escreve. Para a varejista, uma proposta de desenho em três camadas, sem fonte que a descreva nesses termos:
+
+- **Uma chave de escrita fora de São Paulo, com prazo.** Um registro pequeno, guardado na Virgínia, diz qual região escreve e em que época: "Virgínia, época 8". Todo processo que escreve no banco (a API, os consumidores de fila, os jobs agendados) lê essa chave com prazo curto de validade, de alguns segundos, e só escreve se a região dele for a dona da época atual e a leitura for mais nova que esse prazo. É um arrendamento (*lease*): o direito de escrever vence sozinho se não for renovado. Na troca, o primeiro passo do runbook é virar a chave; o segundo é esperar o prazo, mais uma margem para diferença de relógio, porque um processo de São Paulo que leu a chave um segundo antes ainda se acha dono e continua confirmando pedidos. Só então se promove.
+- **A época dentro do dado.** A época atual vai em cada escrita e em cada evento publicado. É a ideia do *fencing token* aplicada à região, com uma diferença que importa: no token de verdade, o recurso protegido recusa o número antigo, e aqui o banco de São Paulo não confere a época. Ela não impede nada; serve para detectar e separar depois as escritas e os eventos que vieram da primária antiga.
+- **A primária antiga volta somente leitura.** Quando São Paulo voltar, o banco de lá não é religado como primário; a primeira coisa feita nele, já com o plano de controle de volta, é colocá-lo em modo somente leitura e tirar a cópia do disco. Só depois ele é reconstruído como réplica.
+
+O preço da primeira camada precisa estar escrito. A escrita de São Paulo passa a depender, mesmo num dia normal, de uma chave que mora na Virgínia: se a leitura falhar por mais que o prazo, o processo recusa escrita, e a escolha é deliberada (parar de vender por alguns minutos em vez de arriscar dois históricos). Se a própria Virgínia cair, nenhuma região escreve até alguém decidir onde a chave passa a morar, e os segundos de espera da troca entram no RTO. Copiar a chave de forma assíncrona para São Paulo, para fugir desse custo, devolve o problema que ela resolve. E as três camadas reduzem a janela de dois históricos sem eliminá-la: um processo que pausou entre conferir a chave e gravar, ou que obedece mal, ainda escreve. É por isso que a volta começa por congelar e preservar.
+
+O vetor de *split-brain* mais provável na varejista, na minha leitura, não é a API: o tráfego de clientes já está apontado para a Virgínia. É o processo de fundo que volta junto com a região, como o consumidor da fila de nota fiscal de São Paulo, que acorda, encontra mensagens na fila local e começa a gravar no banco local. A chave de escrita existe por causa dele.
+
+Mudar o DNS não é cerca. Para quem usa o endereço de escrita global do Aurora, que segue a primária depois da troca, a documentação manda [reduzir o tempo de cache de DNS para algo como 5 segundos](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database-disaster-recovery.html), justamente porque a cerca do armazenamento não é garantida; mas processos que guardam o endereço antigo, ou que nunca usaram o endereço global, continuam escrevendo onde estavam.
+
+A mesma lógica vale para a decisão de trocar. A [escada](/blog/a-escada-de-estrategias-de-recuperacao/) já citou o aviso da AWS de usar a troca automática com cautela, e o GitHub mostra o preço de ignorá-lo: com réplica assíncrona, decidir errado não custa minutos fora, custa divergência. Na minha leitura, entre regiões, a troca do banco deve ser iniciada por uma pessoa, com os passos automatizados e uma pergunta obrigatória antes do botão: "qual é o corte T, e a região antiga está cercada?".
+
+## Escrever nas duas regiões e o conflito
+
+Tudo até aqui supôs uma região que escreve por vez. A alternativa tentadora é deixar as duas escreverem sempre: some o problema da promoção e aparece o do conflito, todo dia, não só no desastre. A [escada](/blog/a-escada-de-estrategias-de-recuperacao/) apresentou os três modelos de escrita do whitepaper da AWS; aqui interessa o que cada um faz com o dado.
+
+### Última escrita vence
+
+No modo padrão das tabelas globais do DynamoDB, quando o mesmo item é alterado ao mesmo tempo em duas regiões, vence a versão com o [horário interno mais recente](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrec.html), e a resolução vale para o item inteiro, não para cada atributo. É a regra "última escrita vence" (*last writer wins*). Ela converge sempre e apaga em silêncio a escrita que perdeu, sem erro para ninguém.
+
+Para dado em que a última versão é a correta, como o endereço preferido do cliente, isso basta. Para dado que se acumula, é perda. Um exemplo hipotético na varejista: o estoque de um produto é 1. Um cliente compra em São Paulo, que grava estoque 0; um cliente compra na Virgínia, que também grava estoque 0. A última escrita vence, o estoque fica 0, as duas vendas estão confirmadas, e uma delas vai virar um pedido sem produto.
+
+Na volta de uma região isolada, a regra pesa mais: as escritas que ela aceitou voltam com o horário de quando foram feitas, perdem para tudo o que a outra região tocou depois e aparecem do nada, quando a região se recupera, em tudo o que ninguém mais tocou, como o pedido criado só em São Paulo para um cliente que talvez já tenha comprado de novo. [Cassandra e ScyllaDB](/blog/cassandra-e-scylladb-escrita-em-massa/) usam a mesma regra com o relógio de quem escreve, e lá o relógio adiantado vence sempre; [Simulação comentada](/blog/simulacao-comentada/) mostra a mesma armadilha numa entrevista.
+
+E uma transação nas tabelas globais é atômica [só na região em que foi feita](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrec.html); outra região pode ver só parte dela enquanto a replicação acontece.
+
+### Região dona e tipos que convergem
+
+Os outros dois caminhos não salvam o pagamento. Dar a cada dado uma região dona (*home region*), que é a única a escrever nele, evita o conflito e é ótimo para latência e soberania, mas na perda da região dona a posse dos registros precisa mudar, e essa mudança é exatamente uma promoção, com corte T, janela e cerca, só que menor; com quase todos os clientes no Brasil, a varejista teria uma região dona só. E os CRDTs (tipos de dados replicados sem conflito), estruturas como contadores e conjuntos que [convergem sem coordenação](https://crdt.tech/), servem para carrinho, curtidas e edição colaborativa, não para um estoque que não pode ficar negativo: "não pode passar de zero" exige que alguém decida antes, e decidir antes é coordenar.
+
+A conclusão, para o pagamento, é não escrever nas duas regiões. O pedido pago e o estoque têm invariantes (um pedido por pagamento, estoque não negativo) que nenhuma regra automática de conflito preserva; escrever nas duas com segurança pede que as regiões concordem antes de confirmar, o assunto do próximo artigo.
+
+## A reconciliação na volta
+
+Trocar de região é metade do trabalho. A outra metade começa quando a região antiga volta, e as fontes concordam que ela merece plano próprio: a REL13-BP02 da AWS manda [ressincronizar a região principal a partir da de recuperação](https://docs.aws.amazon.com/wellarchitected/latest/framework/rel13-bp02.html) antes de voltar, e o Azure recomenda [tratar a volta como processo separado](https://learn.microsoft.com/en-us/azure/well-architected/reliability/disaster-recovery). O que nenhum guia faz por você é a parte entre "a região voltou" e "a região virou réplica": as escritas órfãs.
+
+### A ordem
+
+Na minha leitura, a volta tem uma ordem que não se inverte:
+
+1. **Congelar.** A primária antiga em modo somente leitura e os processos de São Paulo sem permissão de escrita (a chave de escrita já garante isso se estiver no lugar).
+2. **Preservar.** Uma cópia do disco antigo antes de qualquer outra ação. No RDS, um snapshot manual da instância antiga; no Aurora, conferir que o snapshot automático existe e copiá-lo como manual, para que a retenção não o apague.
+3. **Extrair.** Tudo o que a primária antiga confirmou depois do corte T. Pelo log de mudanças é exato e trabalhoso; restaurar o snapshot numa instância à parte e consultá-la por colunas de "criado em" e "alterado em" é o caminho viável para a maioria dos times, se toda escrita as preencher.
+4. **Comparar.** Cada registro extraído contra o estado atual da Virgínia, pela chave de negócio (o identificador do pagamento no gateway, por exemplo), não pela chave técnica do banco.
+5. **Classificar e aplicar.** Pela tabela de destinos: reaplicar pela aplicação, descartar com registro, ou abrir caso para uma pessoa.
+6. **Auditar.** Cada decisão vai para um registro: qual escrita, qual destino, quem ou que regra decidiu. A pergunta "o pedido do cliente X foi perdido?" precisa ter resposta seis meses depois.
+7. **Reconstruir.** Só então São Paulo vira réplica da Virgínia. No RDS, é uma réplica nova a partir da Virgínia; trazer 500 GB de volta custa uns US$ 10 de transferência (a saída da Virgínia para São Paulo sai a [US$ 0,02 por GB](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSDataTransfer/current/us-east-1/index.csv), contra US$ 0,138 no sentido contrário), e horas de cópia.
+
+A volta para São Paulo como primária, se for o caso, é então uma troca planejada, com RPO zero: parar as escritas, esperar o atraso zerar, promover. Pode esperar dias: voltar com pressa é como se faz a segunda divergência.
+
+### Eventos que chegam duas vezes
+
+Reaplicar um pedido publica de novo eventos ("pedido pago" para a nota fiscal, o estoque, o e-mail) que São Paulo talvez já tenha publicado antes da queda. Se os consumidores não forem idempotentes (processar o mesmo evento duas vezes ter o mesmo efeito que processá-lo uma), a reconciliação gera nota fiscal em dobro e e-mail em dobro.
+
+A defesa é a do [artigo sobre idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/): cada evento leva uma chave estável, derivada do fato de negócio (o identificador do pagamento, não o número do pedido gerado pelo banco), e o consumidor guarda as chaves já processadas. Se a publicação de eventos usa uma tabela de saída no mesmo banco, o padrão do [artigo sobre Outbox e CDC](/blog/outbox-e-cdc/), as mensagens que estavam nessa tabela em São Paulo e não foram publicadas também são escritas órfãs, e entram na mesma extração.
+
+Com chave de idempotência na integração, o gateway não cobra de novo um pedido reaplicado; e a notificação dele (o webhook de "pagamento aprovado") pode chegar duas vezes, uma para cada região, e precisa do mesmo tratamento.
+
+### Identificadores que não colidem
+
+O diagrama mostrou o problema mais traiçoeiro da volta: o número que São Paulo já usou. No Postgres, uma sequência (`serial`, `identity`) avança a partir do estado que a réplica conhece; na minha leitura do mecanismo, números que a primária antiga gerou depois do último avanço replicado podem sair de novo da nova primária, para outros pedidos. O Postgres registra a sequência no log 32 valores à frente (no código-fonte, a constante `SEQ_LOG_VALS`), então a réplica costuma retomar um pouco adiante do último número entregue: uma janela de poucos pedidos pode escapar da colisão, uma janela de dezenas de minutos ou uma tabela de itens (várias linhas por pedido) tende a não escapar, e a folga some sem aviso quando a janela cruza um desses blocos. Não é uma folga com que se possa contar. Quando colide, o pedido 3 de São Paulo e o pedido 3 da Virgínia são pessoas diferentes, e qualquer reconciliação por número mistura os dois.
+
+Há três saídas, da mais barata à mais trabalhosa:
+
+- **Chave de negócio externa.** Reconciliar pelo identificador que veio de fora (o do pagamento no gateway, o do pedido do cliente no aplicativo), nunca pelo número interno.
+- **Identificador gerado pela aplicação.** Um UUID, de preferência ordenado no tempo, para não piorar o índice; o Postgres 18 trouxe a função [`uuidv7()`](https://www.postgresql.org/docs/18/release-18.html), que gera esse tipo. A colisão entre regiões é desprezível na prática, porque parte do identificador é aleatória.
+- **Número com região.** Prefixo ou faixa por região ("SP-000123", "VA-000123"), para quem precisa de número curto para o cliente ler ao telefone.
+
+O número que o cliente vê e o identificador interno podem ser coisas diferentes; o que não pode é o identificador interno ser gerado por um contador que só uma região conhece.
+
+## O que o produto promete no intervalo
+
+Tudo o que foi dito até aqui acontece longe do cliente, mas ele vive o intervalo. Entre a queda de São Paulo e a reconciliação, há uma pessoa com um e-mail de "pedido confirmado", uma cobrança no cartão e um aplicativo que não mostra o pedido. O que o produto diz a ela é uma decisão de desenho, e precisa ser tomada antes.
+
+Um caso de 2018 mostra essa decisão tomada em público. Em 4 de setembro daquele ano, a falha de um datacenter do Azure na região South Central US deixou o Visual Studio Team Services (hoje Azure DevOps) fora; recuperar todos os serviços na região levou [mais de 21 horas](https://devblogs.microsoft.com/devopsservice/postmortem-vsts-4-september-2018/). O time não trocou de região. O relato, assinado por Buck Hodges, explica: os backups estavam defasados, replicar de forma síncrona custaria uns 70 ms a cada escrita, e ele não queria decidir pelos clientes se aceitavam perder dados, já que uns aceitariam para voltar a trabalhar e outros prefeririam esperar. A proposta, exploratória, era deixar cada cliente escolher trocar de região, com reconciliação manual depois.
+
+A lição, na minha leitura, é que **a escolha entre esperar e perder é de produto**, e às vezes de cada cliente. Para a varejista, a escolha já foi feita pela tabela de RPO (trocar em 30 minutos e reconciliar a janela), e falta a parte que o cliente vê:
+
+- **Um estado para o pedido incerto.** Um pedido pago cujo registro está só no disco de São Paulo não pode aparecer como "não encontrado". O aplicativo e o atendimento precisam de um estado "em confirmação" para o pagamento que o gateway confirma e a Virgínia não conhece, até a reconciliação.
+- **Um prazo e um fim certo.** A promessa escrita, num exemplo hipotético: "na perda da região, pedidos pagos nos últimos segundos antes da falha podem ficar em confirmação por até 24 horas; ao fim desse prazo, cada um estará confirmado ou estornado, com aviso por e-mail". Nenhum cliente fica cobrado sem pedido; o estorno automático no fim do prazo é a rede de segurança se o disco de São Paulo nunca voltar.
+- **O que não funciona no intervalo.** Algumas telas podem ficar somente leitura, ou mostrar dado com aviso de defasagem, o tema do [artigo sobre consistência eventual na experiência do usuário](/blog/consistencia-eventual-na-experiencia-do-usuario/).
+- **Quem fala.** O atendimento precisa de um roteiro para o cliente que liga com um pedido "sumido", escrito antes do dia.
+
+A linha da tabela de RPO do pagamento muda de "segundos de atraso da réplica; pedidos reconciliados com o gateway" para algo que o financeiro e o atendimento conseguem cumprir: "janela medida no último ensaio; pedidos da janela em confirmação por até 24 horas; confirmados ou estornados ao fim; tabela de destinos por tipo de dado".
+
+## Quando usar e quando evitar
+
+- **Réplica assíncrona entre regiões com troca manual:** para RPO de segundos a minutos com uma região que escreve por vez. Evite quando o negócio não aceita escrita confirmada fora do sistema por horas, mesmo com reconciliação.
+- **Troca automática do banco entre regiões:** quase nunca com réplica assíncrona. Ela não distingue uma interrupção de 43 segundos de uma perda de região.
+- **Escrita nas duas regiões com última escrita vence:** para dados em que a última versão é a correta e a perda da outra é aceitável (preferências, sessão, carrinho). Evite para saldo, estoque e pedido.
+- **Região dona do dado:** quando há usuários perto de regiões diferentes ou exigência de soberania. Evite como resposta a recuperação de desastre: na perda da região dona, o problema volta, menor.
+
+## Como falha em produção
+
+Reunidos, os modos de falha do texto viram uma lista de revisão:
+
+- **O atraso medido na média**, e não no pior momento conhecido (o pico do ano, o último ensaio com rede degradada).
+- **O alarme que mente:** a `ReplicaLag` do Postgres sobe de madrugada sem atraso nenhum, sobe sem limite depois que a primária morre e pode virar `-1`, que um alarme de limite não vê.
+- **A promoção automática e a primária antiga que volta escrevendo**, os dois caminhos para dois históricos (ver a seção sobre a cerca).
+- **O número que colide** e junta, na reconciliação, pedidos de pessoas diferentes.
+- **O evento reaplicado sem idempotência:** nota, e-mail e baixa de estoque em dobro.
+- **O snapshot da antiga primária que expira** pela retenção do cluster antigo, levando junto a prova das escritas órfãs.
+- **A volta com pressa**, antes de reconciliar ou por troca de emergência em vez de planejada, que abre uma segunda janela.
+
+## Do tamanho do seu problema
+
+Preços sob demanda da AWS, sem impostos, de dezembro de 2026 (RDS em 18/12, transferência em 16/12), com São Paulo como primária e a Virgínia como recuperação.
+
+**O mais simples: a réplica que você já tem, com as três partes em volta.** Para a varejista, a réplica de leitura do RDS na Virgínia já existe: uns US$ 360 por mês, dos quais uns US$ 124 são a ponte, a transferência de dados entre as regiões (a hipótese de 30 GB de log por dia, 900 GB por mês, a [US$ 0,138 por GB](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSDataTransfer/current/sa-east-1/index.csv); meça o seu). O que falta não custa máquina: um alarme de atraso que entende a métrica, a chave de escrita lida por todo processo que escreve, o corte T como primeiro registro do runbook, um script de reconciliação com o gateway (transações aprovadas depois de T sem pedido na Virgínia), a tabela de destinos por tipo de dado, identificadores que não colidem e o estado "em confirmação" no produto. Custo: semanas de trabalho de um time, uma vez, e um ensaio por trimestre. Entrega: RPO igual ao atraso medido no ensaio, sem divergência silenciosa, e reconciliação em horas.
+
+**O de escala: Aurora Global Database com Postgres.** Ganha a troca de emergência gerenciada, a cópia do disco antigo, a reconstrução e o teto de RPO. O secundário na Virgínia, em ordem de grandeza: uma instância `db.r7g.large` do Aurora com Postgres a [US$ 0,276 por hora](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.csv) (uns US$ 200 por mês), 500 GB a US$ 0,10 por GB-mês (uns US$ 50), as escritas replicadas a US$ 0,20 por milhão de operações de I/O (uns US$ 70, supondo uns 340 milhões de operações por mês: os 900 GB da ponte divididos em operações de 2,75 KB, a razão que a [página de preços do Aurora](https://aws.amazon.com/rds/aurora/pricing/) usa nos exemplos para converter operações em dados transferidos; é palpite, porque o I/O do Aurora não é o log do Postgres, e supõe o preço da região da secundária, que a página não especifica; com os US$ 0,28 de São Paulo, seriam uns US$ 95) e a mesma ponte de uns US$ 124. Total: **uns US$ 445 por mês**, contra uns US$ 360 da réplica do RDS. No Aurora com Postgres, o secundário pode ficar [sem instância](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database-disaster-recovery.html) e ganhar uma só depois da troca: sai uns US$ 245 por mês, e a criação da instância entra no RTO (quanto ela soma, só o ensaio diz). A diferença mensal é pequena; o custo real é a migração do banco de São Paulo para o Aurora (onde a instância equivalente sai a [US$ 0,43884 por hora](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/sa-east-1/index.csv) e o disco é cobrado por GB consumido mais operações de I/O, uma conta diferente da do RDS) e o ensaio de um novo caminho de troca. A reconciliação e a promessa ao cliente continuam sendo suas.
+
+**Tabelas globais do DynamoDB para uma fatia do dado.** Para dados que aceitam a última escrita vencendo (sessão, carrinho, preferências), escrever nas duas regiões tira essa fatia do problema da promoção. Não serve para o pedido nem para o estoque.
+
+**RPO zero.** Nenhuma das opções acima o entrega numa troca de emergência. Comprá-lo é esperar a outra região em toda escrita, e essa conta é a do próximo artigo.
+
+**Os sinais de troca, com número:**
+
+- **Da réplica sem cerca para a réplica com as três partes:** a tabela de RPO tem qualquer capacidade com escrita entre regiões, ou seja, já.
+- **Do RDS para o Aurora Global:** o tempo medido para promover, cercar e reconstruir no último ensaio passou da metade do RTO assinado, ou a reconciliação manual da janela no ensaio levou mais que o prazo prometido ao cliente.
+- **Para consistência entre regiões a cada escrita:** a janela, mesmo pequena, ficou inaceitável para uma capacidade (dinheiro, regulador, contrato), e o negócio aceita pagar a latência por isso.
+
+## Como decidir (visão staff)
+
+A primeira pergunta que eu faria numa revisão de desenho que diz "réplica na outra região com RPO de segundos" é: **"qual foi o atraso no pior momento que vocês já mediram, e o que fica na janela se a falha for nesse momento?"**.
+
+Depois, eu perguntaria **quem pode escrever depois da troca**: não "para onde vai o tráfego", e sim quais processos têm credencial e endereço para escrever no banco antigo quando a região voltar, e o que os impede. Se a resposta for "o DNS", a cerca não existe.
+
+Terceiro, eu pediria **a tabela de destinos e o roteiro da volta**, com a ordem (congelar, preservar, extrair, comparar, aplicar, auditar, reconstruir) e com o dono de cada linha. Num ensaio, eu mediria o tempo da reconciliação ao lado do tempo da troca: é a parte mais longa e a menos ensaiada.
+
+Quarto, eu olharia **os identificadores e os eventos**: contador do banco usado como referência fora dele, ou consumidor que não aguenta o mesmo fato duas vezes. Baratos de mudar antes do dia, caros durante.
+
+Por último, eu levaria a **promessa ao cliente** para quem a assina: o que a pessoa que pagou e não vê o pedido ouve, por quanto tempo, e como o caso termina. Sem produto e atendimento na sala, essa decisão é tomada no dia, por quem estiver de plantão.
+
+Voltando à revisão do começo. O pior atraso medido virou o RPO escrito; o runbook começa por anotar o corte T e virar a chave de escrita, e termina com "não voltar antes de reconciliar"; os pedidos ganharam identificador gerado pela aplicação; e o aplicativo ganhou o estado "em confirmação". Nada disso aumentou a fatura de US$ 645 por mês; custou algumas semanas de um time. A pergunta que sobrou é a do financeiro, feita de outro jeito: e se, para o pagamento, nem essa janela for aceitável? Esperar a Virgínia confirmar cada pedido tem um preço em milissegundos e em dinheiro, e é a conta do próximo artigo.
+
+## Para aprofundar
+
+- AWS, [Aurora Global Database: troca planejada e de emergência](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-global-database-disaster-recovery.html) (documentação viva): o que um banco gerenciado faz e não faz numa troca de região.
+- AWS, [tabelas globais do DynamoDB no modo eventual](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrec.html) (documentação viva): a última escrita vencendo e a réplica isolada que continua escrevendo.
+- AWS, [monitoramento de réplicas de leitura do RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReadRepl.Monitoring.html) e [promoção de réplica](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_ReadRepl.Promote.html) (documentação viva): o que a `ReplicaLag` calcula e o que a promoção deixa para você.
+- Datadog, [PostgreSQL de alta disponibilidade no Kubernetes](https://www.datadoghq.com/blog/engineering/postgresql-ha-kubernetes/), junho de 2026: o ensaio em que o atraso cresceu com a rede degradada e o failover foi recusado.
+- Relatos: [AWS, outubro de 2025](https://aws.amazon.com/message/101925/) (o atraso das tabelas globais), [Shopify, dezembro de 2021](https://shopify.engineering/upgrading-mysql-shopify) (o atraso sob carga) e, como marcos de 2018, [GitHub](https://github.blog/news-insights/company-news/oct21-post-incident-analysis/) (a divergência entre costas e a reconciliação) e [Azure DevOps](https://devblogs.microsoft.com/devopsservice/postmortem-vsts-4-september-2018/) (a decisão de não trocar de região).
+- [crdt.tech](https://crdt.tech/), mantido por Martin Kleppmann, Annette Bieniusa e Marc Shapiro: o ponto de partida para os tipos que convergem sem coordenação.
+- Neste site: [O que um banco promete quando a energia cai](/blog/o-que-um-banco-promete-quando-a-energia-cai/) (o atraso da réplica dentro da região), [Consistência por operação](/blog/consistencia-por-operacao/) (*split-brain*, consenso e o caso do GitHub), [Lock distribuído com Redis](/blog/redis-lock-distribuido/) (o *fencing token*), [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/) e [Outbox e CDC](/blog/outbox-e-cdc/) (eventos que chegam duas vezes) e, na série, [A escada de estratégias](/blog/a-escada-de-estrategias-de-recuperacao/) (o RPO do pilot light para cima) e [O plano de controle que cai junto](/blog/plano-de-controle-que-cai-junto/) (por que a cerca não pode depender da região que caiu).
