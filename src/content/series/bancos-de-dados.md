@@ -35,6 +35,7 @@ items:
   - title: 'Postgres com JSONB ou MongoDB, parte 2: escala, operação e custo'
     level: Staff
     summary: Réplicas, sharding, transações, licença e a fatura de cada caminho.
+    slug: jsonb-ou-mongodb-parte-2
   - title: 'DynamoDB: modelar pelo padrão de acesso'
     level: S+
     summary: Chave de partição, tabela única, partição quente e a conta por requisição.

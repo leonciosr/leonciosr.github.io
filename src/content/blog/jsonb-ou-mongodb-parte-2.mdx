@@ -1,0 +1,374 @@
+---
+title: 'Postgres com JSONB ou MongoDB, parte 2: escala, operação e custo'
+description: 'Quando o documento não cabe numa máquina, os dois cobram a mesma escolha de chave de fatia. O que muda é onde o fatiamento mora, quanto dura uma transação, o que o padrão de fábrica promete, a licença como porta de saída e a fatura em configurações equivalentes, com preços de dezembro de 2026.'
+date: 2026-12-19
+tags: ['Bancos de Dados', 'Arquitetura', 'Performance']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Volte à empresa de entregas da [parte 1](/blog/jsonb-ou-mongodb-parte-1/), dois anos depois, num exemplo hipotético. O recorte do pedido foi feito: status em coluna, rastreio em tabela própria, itens e entrega como documento. Deu certo. Agora a empresa atende três países, o banco de pedidos passou de 3 TB e cresce uns 150 GB por mês, e a escrita no pico de fim de ano chega perto do que o maior primário aceitável no orçamento aguenta. O time de plataforma abre o assunto que estava guardado.
+
+Na reunião, a conversa da parte 1 volta com roupa nova. Um lado diz: "o MongoDB fatia sozinho, o Postgres não fatia; se vamos ter de dividir o banco, vamos para quem faz isso de fábrica". O outro responde: "o Postgres tem Citus e a AWS tem o Aurora Limitless; e o MongoDB tem uma licença estranha e uma transação que morre em um minuto". E alguém do financeiro pergunta o que ninguém trouxe: quanto custa cada caminho, com réplica e backup, por mês.
+
+As três frases têm um pedaço de verdade, e nenhuma decide. A tese deste artigo:
+
+**Quando o documento não cabe numa máquina, o MongoDB e o Postgres cobram a mesma coisa primeiro: a escolha da chave de fatia, porque nos dois a consulta sem essa chave vai a todas as fatias. O que separa os dois na escala não é "quem fatia", e sim onde o fatiamento mora e quão reversível ele é: no MongoDB, dentro do motor, com troca de chave suportada; no Postgres, numa extensão, num serviço ou na aplicação, com limites de SQL que variam por caminho. Na fatura, a computação fica na mesma ordem de grandeza nos dois, e quase igual quando a classe casa (mesmas vCPUs, mesma memória); a conta total depende do preço do disco no Atlas, que a página não publica; o que não muda de lado é o backup contínuo, mais caro no Atlas, e o que pesa mais que a fatura é a licença como porta de saída e o que o time já sabe operar.**
+
+Este é o oitavo artigo da série "Bancos de Dados para Quem Decide". A parte 1 tratou do documento numa máquina só: modelagem, índices, validação e o custo de atualizar um campo. Aqui o assunto é o que acontece quando uma máquina não basta, ou quando o time não quer operar o banco. A fronteira com outros textos da série fica clara desde já: os degraus que vêm **antes** de fatiar (réplica, pooler, instância maior, partição) estão em [Escalar o relacional](/blog/escalar-o-relacional/), e a escolha da chave de fatia em profundidade, com Vitess, Notion, Figma e Instagram, fica para "Sharding, parte 1 e 2", mais adiante. Este artigo compara a mecânica e o custo dos dois lados. A convenção da série vale aqui: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## Antes de fatiar, o teto de cada um
+
+Fatiar (*sharding*: dividir os dados de uma coleção ou tabela entre várias máquinas, cada uma com uma parte) é o degrau mais caro da escada, nos dois bancos. Antes dele, vale saber onde fica o teto de uma máquina em cada caminho, porque às vezes o teto é de produto, não de hardware.
+
+No **Atlas**, o serviço gerenciado do MongoDB, a [tabela de preços](https://www.mongodb.com/pricing.md) (atualizada em 18 de dezembro de 2026, já com os reajustes que entram em vigor entre 1º de janeiro e 1º de fevereiro de 2027) vai do M10 (2 GB de memória) ao M700 (768 GB), e o armazenamento de um cluster sem fatias vai até 4 TB. A própria página diz o que fazer acima disso: cluster fatiado. Existe também o [armazenamento estendido](https://www.mongodb.com/docs/atlas/customize-storage/) (até 8 TB no M50 e no M60, em cluster de uma região só), que a documentação chama de solução temporária: deixa mais lentas as sincronizações iniciais e as restaurações entre projetos, pode reduzir a alta disponibilidade, e a própria MongoDB recomenda fatiar para crescer a longo prazo. Existe uma exceção nova, o Atlas Infinite, que separa computação de armazenamento e chega a 128 TB por fatia, mas em dezembro de 2026 ele está em *public preview*. Para a empresa de entregas, com 3 TB crescendo 150 GB por mês, o teto padrão de 4 TB chega em uns sete meses (o armazenamento estendido, descrito acima, compra mais uns dois anos, com os custos que a documentação lista), mesmo que a CPU esteja sobrando (a data exata depende da compressão: o teto do Atlas é de disco ocupado pelo WiredTiger, que comprime, e os 3 TB medidos no Postgres não ocupam o mesmo espaço lá). Esse é um motivo para fatiar que não tem nada a ver com carga.
+
+No **Postgres** gerenciado da AWS, o RDS aceita [até 64 TiB](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Storage.html) de disco por instância, e o Aurora até 256 TiB por cluster. O teto do Postgres numa máquina costuma ser outro: a escrita que o primário aguenta, o VACUUM de uma tabela enorme e o tempo de recuperação, os três sinais descritos em [Escalar o relacional](/blog/escalar-o-relacional/). Uma tabela de vários terabytes funciona; mantê-la (VACUUM, criar índice, restaurar) é que vira o problema.
+
+Repare na assimetria. O MongoDB no Atlas empurra para o fatiamento por tamanho de disco antes do Postgres no RDS, e o Postgres empurra por manutenção antes de chegar ao limite de disco. Nenhum dos dois tetos é "o banco não aguenta"; os dois são "o jeito de operar este banco muda daqui em diante".
+
+## Como o MongoDB fatia
+
+O MongoDB traz o fatiamento dentro do produto, com quatro peças. Vale conhecê-las pelo nome, porque cada uma tem um jeito de falhar.
+
+**O roteador, `mongos`.** A aplicação não fala com as fatias; fala com o `mongos`, que, segundo o [manual](https://www.mongodb.com/docs/manual/core/sharded-cluster-query-router/), não tem estado persistente: guarda em cache o mapa de onde está cada pedaço dos dados e decide a quais fatias mandar cada operação. Os **config servers** (um *replica set* próprio, o grupo de réplicas que guarda os metadados) são a fonte desse mapa. Cada **fatia** (*shard*) é, ela mesma, um replica set com primário e secundários.
+
+**A chave de fatia e os intervalos.** Cada coleção fatiada tem uma chave de fatia (*shard key*), um campo ou combinação de campos presente em todo documento. Os valores da chave são divididos em intervalos contíguos, os *chunks*, de [128 MB por padrão](https://www.mongodb.com/docs/manual/core/sharding-data-partitioning/), e cada intervalo mora numa fatia. A chave pode ser por faixa (valores vizinhos no mesmo intervalo) ou por hash (o banco espalha os valores por uma função de hash). O menor pedaço possível é um valor só da chave: se um valor sozinho passa do tamanho do intervalo, o manual chama o intervalo de *jumbo*, e ele não se divide mais.
+
+**O balanceador.** Um processo de fundo compara a quantidade de dados de cada coleção em cada fatia. Segundo a [página do balanceador](https://www.mongodb.com/docs/manual/core/sharding-balancer-administration/), uma coleção está equilibrada se a diferença entre fatias for menor que três vezes o tamanho do intervalo: com o padrão de 128 MB, só há migração quando a diferença passa de 384 MB. Cada fatia participa de no máximo uma migração por vez, e um cluster de *n* fatias faz no máximo *n*/2 migrações ao mesmo tempo. A mesma página avisa o custo: migrar consome banda e carga, a remoção dos dados na origem causa pressão significativa de cache e de I/O, e as operações na coleção ficam bloqueadas por instantes enquanto os metadados mudam. Por isso existe a janela de balanceamento, que restringe as migrações a um horário.
+
+**A troca de chave.** Esta é a peça que mais distingue o MongoDB. Desde a 5.0, o [`reshardCollection`](https://www.mongodb.com/docs/manual/core/sharding-reshard-a-collection/) troca a chave de uma coleção fatiada com ela no ar, e o preço está escrito no manual: cada fatia de destino precisa de espaço livre igual a duas vezes o tamanho da coleção mais os índices, dividido pelo número de fatias; a aplicação precisa tolerar **dois segundos** de escrita bloqueada no fim; a operação leva no mínimo cinco minutos; o I/O deve estar abaixo de 50% e a CPU abaixo de 80% (o banco não confere isso; se faltar recurso, ele pode ficar sem disco e parar). Durante a troca, não se cria índice nem se altera a coleção. Desde a 8.0, dá para refazer a distribuição mantendo a mesma chave, para espalhar os dados por fatias novas. E existe o caminho mais leve, o `refineCollectionShardKey`, que acrescenta um campo ao fim da chave atual, a saída típica para intervalos *jumbo* por cardinalidade baixa.
+
+Duas regras de roteamento completam o quadro, e ambas aparecem no código da aplicação. Primeira: `updateOne`, `replaceOne` e `deleteOne` [precisam](https://www.mongodb.com/docs/manual/core/sharded-cluster-query-router/) da chave de fatia ou do `_id` no filtro; sem eles, o banco devolve erro. Segunda: `updateMany` e `deleteMany` vão a todas as fatias, a menos que o filtro traga a chave completa. E uma regra de esquema: um índice único entre fatias só é possível se a chave de fatia for prefixo dele, segundo a [página de limites](https://www.mongodb.com/docs/manual/reference/limits/). O e-mail único de cliente, numa coleção fatiada por outra coisa, deixa de ser garantido pelo banco.
+
+## A mesma consulta, com e sem a chave
+
+O ponto que decide quase tudo em qualquer banco fatiado cabe num desenho. Ele vale para o `mongos`, para o coordenador do Citus e para o roteador do Aurora Limitless, porque os três fazem a mesma coisa: olham o filtro, procuram a chave de fatia nele e decidem quantas fatias consultar.
+
+<StepDiagram
+  caption="Um roteador (o mongos do MongoDB, o coordenador do Citus ou o roteador do Aurora Limitless) diante de três fatias por cliente_id. Com a chave no filtro, a consulta vai a uma fatia; sem ela, vai a todas, e o roteador espera a mais lenta antes de responder. O desenho é o mesmo nos três produtos."
+  steps={[
+    { title: 'A topologia', text: 'Pedidos fatiados por cliente_id em três fatias. O roteador conhece o mapa: qual faixa (ou qual hash) de cliente mora em qual fatia. A aplicação fala só com o roteador.' },
+    { title: 'Com a chave', text: 'O aplicativo abre os pedidos do cliente 42. O filtro traz cliente_id, o roteador consulta o mapa e manda a consulta para uma fatia só. É uma ida, e o custo não muda quando o cluster passa de três para trinta fatias.' },
+    { title: 'Sem a chave', text: 'O painel da operação procura os pedidos com status enviado. O filtro não traz cliente_id, então o roteador manda a consulta para todas as fatias, espera todas responderem, junta, ordena e aplica o limite. O manual do MongoDB chama isso de scatter/gather e avisa que pode ser demorado.' },
+    { title: 'Com mais fatias', text: 'A consulta com a chave continua custando uma ida. A consulta sem a chave passa a custar uma ida por fatia, e o tempo de resposta é o da fatia mais lenta. Fatiar barateia a primeira e encarece a segunda.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Duas metades. À esquerda, com a chave: a consulta cliente_id igual a 42 chega ao roteador, que manda uma seta só para a fatia A; nota: uma fatia, uma ida, o custo não muda com mais fatias. À direita, sem a chave: a consulta status igual a enviado chega ao roteador, que manda setas tracejadas para as fatias A, B e C; nota: todas as fatias respondem, o roteador junta, ordena e espera a mais lenta. Embaixo: com 30 fatias, a primeira continua uma ida; a segunda vira 30 idas.">
+    <defs>
+      <marker id="dg-arrow-shard" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text" x="180" y="22" text-anchor="middle">Com a chave</text>
+    <text class="dg-text" x="540" y="22" text-anchor="middle">Sem a chave</text>
+    <path class="dg-line dg-line--dashed" d="M360 34 L360 392" />
+
+    <text class="dg-text dg-text--mono" x="180" y="52" text-anchor="middle">cliente_id = 42</text>
+    <rect class="dg-box" x="60" y="66" width="240" height="40" rx="6" />
+    <text class="dg-text" x="180" y="91" text-anchor="middle">roteador</text>
+
+    <text class="dg-text dg-text--mono" x="540" y="52" text-anchor="middle">status = enviado</text>
+    <rect class="dg-box" x="420" y="66" width="240" height="40" rx="6" />
+    <text class="dg-text" x="540" y="91" text-anchor="middle">roteador</text>
+
+    <rect class="dg-box" x="24" y="200" width="96" height="56" rx="6" />
+    <text class="dg-text" x="72" y="224" text-anchor="middle">fatia A</text>
+    <text class="dg-text dg-text--mono" x="72" y="244" text-anchor="middle">1 a 1000</text>
+    <rect class="dg-box" x="132" y="200" width="96" height="56" rx="6" />
+    <text class="dg-text" x="180" y="224" text-anchor="middle">fatia B</text>
+    <text class="dg-text dg-text--mono" x="180" y="244" text-anchor="middle">1001 a 2000</text>
+    <rect class="dg-box" x="240" y="200" width="96" height="56" rx="6" />
+    <text class="dg-text" x="288" y="224" text-anchor="middle">fatia C</text>
+    <text class="dg-text dg-text--mono" x="288" y="244" text-anchor="middle">2001 a 3000</text>
+
+    <rect class="dg-box" x="384" y="200" width="96" height="56" rx="6" />
+    <text class="dg-text" x="432" y="224" text-anchor="middle">fatia A</text>
+    <text class="dg-text dg-text--mono" x="432" y="244" text-anchor="middle">1 a 1000</text>
+    <rect class="dg-box" x="492" y="200" width="96" height="56" rx="6" />
+    <text class="dg-text" x="540" y="224" text-anchor="middle">fatia B</text>
+    <text class="dg-text dg-text--mono" x="540" y="244" text-anchor="middle">1001 a 2000</text>
+    <rect class="dg-box" x="600" y="200" width="96" height="56" rx="6" />
+    <text class="dg-text" x="648" y="224" text-anchor="middle">fatia C</text>
+    <text class="dg-text dg-text--mono" x="648" y="244" text-anchor="middle">2001 a 3000</text>
+
+    <g data-from="2">
+      <path class="dg-line dg-line--thick" d="M160 106 L84 196" marker-end="url(#dg-arrow-shard)" />
+      <rect class="dg-box dg-box--solid" x="24" y="200" width="96" height="56" rx="6" />
+      <text class="dg-text dg-text--on" x="72" y="224" text-anchor="middle">fatia A</text>
+      <text class="dg-text dg-text--on" x="72" y="244" text-anchor="middle">1 a 1000</text>
+      <text class="dg-text dg-text--soft" x="180" y="290" text-anchor="middle">uma fatia, uma ida</text>
+      <text class="dg-text dg-text--soft" x="180" y="310" text-anchor="middle">o custo não muda com mais fatias</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--dashed" d="M500 106 L440 196" marker-end="url(#dg-arrow-shard)" />
+      <path class="dg-line dg-line--dashed" d="M540 106 L540 196" marker-end="url(#dg-arrow-shard)" />
+      <path class="dg-line dg-line--dashed" d="M580 106 L640 196" marker-end="url(#dg-arrow-shard)" />
+      <rect class="dg-box dg-box--solid" x="384" y="200" width="96" height="56" rx="6" />
+      <text class="dg-text dg-text--on" x="432" y="224" text-anchor="middle">fatia A</text>
+      <text class="dg-text dg-text--on" x="432" y="244" text-anchor="middle">1 a 1000</text>
+      <rect class="dg-box dg-box--solid" x="492" y="200" width="96" height="56" rx="6" />
+      <text class="dg-text dg-text--on" x="540" y="224" text-anchor="middle">fatia B</text>
+      <text class="dg-text dg-text--on" x="540" y="244" text-anchor="middle">1001 a 2000</text>
+      <rect class="dg-box dg-box--solid" x="600" y="200" width="96" height="56" rx="6" />
+      <text class="dg-text dg-text--on" x="648" y="224" text-anchor="middle">fatia C</text>
+      <text class="dg-text dg-text--on" x="648" y="244" text-anchor="middle">2001 a 3000</text>
+      <text class="dg-text dg-text--soft" x="540" y="290" text-anchor="middle">todas as fatias respondem</text>
+      <text class="dg-text dg-text--soft" x="540" y="310" text-anchor="middle">o roteador junta, ordena e espera</text>
+    </g>
+
+    <g data-from="4">
+      <rect class="dg-box" x="40" y="336" width="280" height="40" rx="6" />
+      <text class="dg-text dg-text--mono" x="180" y="361" text-anchor="middle">30 fatias: 1 ida</text>
+      <rect class="dg-box" x="400" y="336" width="280" height="40" rx="6" />
+      <text class="dg-text dg-text--mono" x="540" y="361" text-anchor="middle">30 fatias: 30 idas</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O desenho explica três coisas que voltam no resto do texto.
+
+A primeira: **a consulta que não traz a chave não fica mais rápida quando você acrescenta fatias**. Cada fatia faz menos trabalho, mas o roteador passa a esperar mais respostas, e a latência de cauda (o tempo das respostas mais lentas, o p99) é a da fatia mais lenta da rodada. Um painel que filtra por status, cidade e janela, que numa máquina só era uma busca em índice, num cluster de trinta fatias vira trinta buscas e uma junção no roteador.
+
+A segunda: **a chave de fatia é escolhida pela consulta mais importante, e todas as outras pagam**. No exemplo, `cliente_id` serve ao aplicativo (o cliente vê os próprios pedidos) e cobra do painel da operação. Se a chave fosse a cidade, o painel ficaria barato e o aplicativo também, mas uma cidade grande viraria uma fatia quente. Não existe chave que sirva a todo mundo; existe a que serve à consulta mais frequente e mais sensível à latência, e um plano para as demais (um índice secundário, uma réplica de leitura para o painel, ou um sistema analítico à parte).
+
+A terceira, que é a tese aplicada: **esse problema é idêntico no MongoDB, no Citus e no Limitless**. Ter o fatiamento dentro do motor não muda o desenho; muda quem opera as peças e o que acontece quando a chave foi mal escolhida.
+
+## Como o Postgres fatia: três caminhos
+
+O Postgres comunitário não fatia sozinho. Em dezembro de 2026 há três caminhos maduros o bastante para entrar numa decisão, com formas e limites diferentes.
+
+### Citus: a extensão
+
+O [Citus](https://github.com/citusdata/citus) é uma extensão de código aberto (licença AGPL-3.0, a mais recente é a 14) que transforma um grupo de Postgres num banco distribuído, com um coordenador que recebe as consultas e nós de trabalho que guardam as fatias. A peça central é a **coluna de distribuição**, que a [documentação de modelagem](https://docs.citusdata.com/en/stable/sharding/data_modeling.html) trata como uma das decisões mais importantes: as linhas com o mesmo valor dela ficam sempre na mesma máquina, **inclusive em tabelas diferentes**. Isso se chama co-localização, e é o que faz o Citus valer a pena. Se `pedidos`, `itens` e `rastreio` são distribuídas por `cliente_id`, a consulta de um cliente, com junção entre as três, acontece dentro de uma máquina, com SQL completo, transação e chave estrangeira. Tabelas pequenas e compartilhadas (países, tipos de produto) viram **tabelas de referência**, copiadas inteiras em todos os nós.
+
+Os dois padrões que a documentação recomenda são o *multi-tenant* (a coluna de distribuição é o cliente da sua empresa, e quase toda consulta fica dentro de um cliente) e o de tempo real (um identificador de alta cardinalidade, como dispositivo, com agregações em paralelo em todas as fatias). Desde o Citus 12, existe ainda o fatiamento por *schema*: cada schema do Postgres vira uma fatia lógica, uma forma barata de distribuir um SaaS que já tem um schema por cliente.
+
+O preço está na [lista de limitações](https://docs.citusdata.com/en/stable/develop/reference_workarounds.html), e ela é o que o time precisa ler antes de escolher. Subconsultas correlacionadas e junções externas entre tabelas distribuídas só funcionam pela coluna de distribuição; CTE recursiva, `SELECT ... FOR UPDATE` e *grouping sets* só funcionam em consulta que cai numa fatia só; chave estrangeira entre schemas distribuídos não existe. Repare que a régua é a fatia, não a co-localização: quando a consulta traz a coluna de distribuição e cai numa fatia só, o Citus se comporta como Postgres; quando ela vai a várias fatias (o painel que filtra por status, por exemplo), valem as regras acima, mesmo entre tabelas co-localizadas.
+
+Onde rodar é uma decisão à parte. O serviço gerenciado que o próprio projeto cita é o Elastic Clusters, no Azure Database for PostgreSQL; o produto anterior da Microsoft, o Azure Cosmos DB for PostgreSQL, está [em retirada](https://learn.microsoft.com/azure/cosmos-db/postgresql/migrate-postgresql-elastic-cluster), com novos usos bloqueados. Fora da Azure, o caminho é operar o Citus por conta própria, em máquinas ou em Kubernetes, e aí a conta de gente entra pesada.
+
+### Aurora Limitless: o serviço
+
+O [Aurora PostgreSQL Limitless Database](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/limitless-architecture.html), disponível desde outubro de 2024, é a resposta da AWS: um grupo de roteadores e fatias (o *DB shard group*) que a aplicação enxerga como um banco só. O desenho é parecido com o do Citus: tabelas fatiadas por uma chave (só por hash, nunca por faixa), tabelas co-localizadas declaradas como tal, tabelas de referência copiadas em todas as fatias e tabelas *standard*, as comuns, que moram todas numa fatia escolhida pelo sistema e ficam limitadas à capacidade dela.
+
+A [página de requisitos e considerações](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/limitless-reqs-limits.html) é onde mora a decisão, e ela é longa. Destaco o que pesa:
+
+- **A chave de fatia não muda.** Nem a definição, nem o valor numa linha: a documentação diz que não se faz `UPDATE` na chave "de nenhuma forma", e que para trocá-la é preciso apagar e recriar. É o oposto do `reshardCollection` do MongoDB.
+- **Sem serializable.** Os níveis disponíveis são repeatable read, read committed e read uncommitted. Quem depende de serializable para invariantes (o caso de [Isolamento e anomalias](/blog/isolamento-e-anomalias/)) precisa de outra proteção.
+- **Muita coisa do ecossistema não vem junto:** réplicas de leitura, RDS Proxy, Global Database, Blue/Green, AWS Backup, integrações zero-ETL, clonagem; e o cluster não pode ser origem de replicação.
+- **Só no modo I/O-Optimized** do Aurora, em versões próprias (`16.x-limitless`), com Performance Insights (retenção mínima de 31 dias), Enhanced Monitoring e logs no CloudWatch obrigatórios, todos cobrados à parte.
+- A capacidade máxima do grupo vai de 16 a 6.144 ACUs (a unidade de capacidade do Aurora sem servidor); dá para dividir fatias, mas não para juntá-las.
+
+O que o Limitless compra é não operar o fatiamento: o roteamento, a transação distribuída e o crescimento ficam com a AWS. O que ele cobra é a lista acima, um produto mais novo e um preço por ACU-hora que aparece na seção da fatura.
+
+### Fatiar na aplicação: o caminho dos casos famosos
+
+O terceiro caminho é não ter um banco distribuído: ter muitos Postgres comuns e uma camada na aplicação (ou um proxy próprio) que sabe qual cliente mora em qual banco. É o que Notion, Figma e Instagram fizeram, cada um a seu modo, e o que [Escalar o relacional](/blog/escalar-o-relacional/) cita como o degrau depois do particionamento vertical. Os detalhes (fatias lógicas e físicas, como mover uma fatia, quanto tempo levou) são assunto de "Sharding, parte 1". Para esta comparação, basta o resumo: é o caminho de mais controle e mais trabalho, e o único que funciona igual em qualquer Postgres gerenciado.
+
+### Lado a lado
+
+| | MongoDB fatiado | Citus | Aurora Limitless | Fatiar na aplicação |
+|---|---|---|---|---|
+| Onde mora o roteamento | `mongos`, no produto | Coordenador, na extensão | Roteadores, no serviço | No seu código ou proxy |
+| Faixa ou hash | Os dois | Hash (por coluna de distribuição) ou por schema | Só hash | O que você escrever |
+| Trocar a chave | `reshardCollection` no ar (2× de espaço, 2 s de escrita bloqueada) | Redistribuir a tabela, operação planejada | Apagar e recriar | Projeto de migração |
+| Rebalancear | Balanceador automático, com janela | Rebalanceador da extensão | Dividir fatias (sem juntar) | Ferramenta própria |
+| Junção entre entidades | `$lookup`, caro entre fatias | SQL quase completo em consulta de uma fatia; limites nas que cruzam fatias | SQL dentro da co-localização | Só dentro de um banco |
+| Onde roda gerenciado | Atlas, em três nuvens | Azure | AWS | Qualquer um |
+
+A tabela não tem vencedor, e é isso que ela ensina. O MongoDB ganha em reversibilidade e em maturidade de operação do fatiamento, porque faz isso há mais de uma década dentro do produto. O Citus ganha em SQL e integridade nas consultas que cabem numa fatia. O Limitless ganha em não operar nada, se você aceita a lista de exclusões. E fatiar na aplicação ganha em controle e portabilidade, pagando em engenharia. A pergunta que decide entre eles não é técnica: é qual desses custos o seu time paga melhor.
+
+## Transação com vários documentos, em produção
+
+A parte 1 deixou combinado: o MongoDB tem transação com vários documentos e o manual diz que ela custa mais e não substitui a modelagem. Em produção, o custo tem números, e eles estão na página de [considerações de produção](https://www.mongodb.com/docs/manual/core/transactions-production-consideration/).
+
+**Ela vive menos de um minuto.** Por padrão, a transação precisa terminar em menos de um minuto; passou disso, um processo de limpeza a aborta. O limite é o parâmetro `transactionLifetimeLimitSeconds`, ajustável, e em cluster fatiado o ajuste precisa ser feito em todos os membros de todas as fatias. Na prática, o padrão é uma decisão de desenho do MongoDB, não um detalhe: transação é para operações curtas.
+
+**Ela espera trava por 5 milissegundos.** Se não consegue as travas de que precisa nesse tempo, aborta. Uma criação de índice ou um `renameCollection` pendente na mesma coleção faz as transações novas esperarem atrás dele e abortarem.
+
+**Ela disputa o cache.** Uma transação que pressiona demais o cache do WiredTiger é abortada com conflito de escrita; uma que nunca caberia no cache recebe `TransactionTooLargeForCache`. O total de uma transação não tem limite de tamanho, mas ela é gravada em várias entradas de oplog, e cada uma precisa caber nos 16 MB de um documento.
+
+**Ela convive mal com o balanceador.** A migração de um intervalo pega travas exclusivas em algumas etapas e espera as transações que estão com a coleção; e, se uma migração termina no meio de uma transação que ainda não tinha tocado a coleção, a transação falha no commit. Em cluster fatiado, transação que escreve em mais de uma fatia não roda se alguma delas tiver um árbitro (o membro que vota mas não guarda dados).
+
+Junte as quatro e a orientação sai sozinha: **no MongoDB, a transação é a exceção que protege um caso raro, e o código precisa tratar o aborto como caminho normal**, repetindo a transação inteira quando o erro for transitório. Isso vale mais ainda em cluster fatiado, onde a transação entre fatias soma rede e coordenação.
+
+O Postgres tem o problema oposto. A transação com várias linhas é o caso comum, e o banco não impõe limite de vida: `statement_timeout`, `transaction_timeout` e `idle_in_transaction_session_timeout` vêm [desligados por padrão](https://www.postgresql.org/docs/current/runtime-config-client.html). A transação esquecida aberta por horas não é abortada; ela segura o horizonte do VACUUM, e a tabela incha (o mecanismo está em [Escalar o relacional](/blog/escalar-o-relacional/)). Onde o MongoDB erra por cortar cedo, o Postgres erra por nunca cortar. A recomendação do lado do Postgres é a mesma, invertida: ligue esses limites por papel de conexão (a aplicação com segundos, o job de relatório com mais) em vez de confiar no padrão.
+
+E, numa camada fatiada do Postgres, a transação entre fatias também existe e também custa: o roteador do Limitless [gerencia transações distribuídas](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/limitless-architecture.html) para manter a consistência, e o Citus só garante SQL completo e transação de forma simples na consulta que cai numa fatia. A regra que vale para os dois bancos: **a fronteira da transação barata é a fatia**, e a modelagem deve fazer a operação de negócio caber nela.
+
+## O que o padrão de fábrica promete
+
+Este ponto já tem dois artigos na casa, e não vou repetir: [O que um banco promete quando a energia cai](/blog/o-que-um-banco-promete-quando-a-energia-cai/) explica o write concern, o journal e o `synchronous_commit`; [Consistência por operação](/blog/consistencia-por-operacao/) conta o Jepsen de 2020 e por que o padrão de fábrica é a garantia que a maioria tem. O resumo para a decisão:
+
+- **Escrita no MongoDB:** o padrão implícito é `w: "majority"` com journal, segundo a [página de padrões](https://www.mongodb.com/docs/manual/reference/mongodb-defaults/), desde a [versão 5.0](https://www.mongodb.com/docs/v6.0/release-notes/5.0-compatibility/). A exceção é o replica set com árbitro em que os membros com dados não passam da maioria: aí o padrão cai para `w: 1`. Em cluster fatiado, o padrão vem dos config servers, que não aceitam árbitro, então é sempre majority. O Jepsen 4.2.6, de 2020, descreve o padrão antigo; não o use para falar do MongoDB de hoje, e saiba que não há análise Jepsen mais nova do MongoDB.
+- **Leitura no MongoDB:** o padrão é `local`, que, segundo a mesma página, pode devolver dado que depois será revertido e não garante consistência causal. Para ler só o que a maioria confirmou, peça `majority`, por operação.
+- **Postgres:** no primário, o commit espera o WAL no disco local por padrão; a réplica comum é assíncrona. No RDS, o Multi-AZ (uma cópia do banco mantida em outra zona de disponibilidade, um datacenter separado na mesma região) de uma instância replica o disco de forma síncrona para a espera (que não atende leitura); o [Multi-AZ com duas réplicas legíveis](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/multi-az-db-clusters-concepts.html) é semissíncrono: o commit espera a confirmação de pelo menos um dos dois leitores.
+
+A conclusão para a escala é curta: **os padrões de escrita convergiram, e a leitura padrão dos dois pode mentir**, de jeitos diferentes. No MongoDB, a leitura `local` no primário pode ver o que um failover (a troca automática do primário por uma réplica) vai desfazer; no Postgres, a leitura na réplica vê o passado. A decisão de onde cada leitura vai é a mesma lista de telas de [Escalar o relacional](/blog/escalar-o-relacional/), agora com mais uma coluna.
+
+## Oplog e WAL: a janela que decide a recuperação
+
+A parte 1 mostrou que o MongoDB manda ao oplog (o log de replicação, uma coleção especial que os secundários leem) uma entrada pequena por `$set`, e o Postgres manda ao WAL o valor inteiro do documento. Na operação, esses dois logs têm outra diferença, que pesa mais que o tamanho da entrada: **o que acontece quando alguém fica para trás**.
+
+O **oplog** tem tamanho fixo. O [padrão](https://www.mongodb.com/docs/manual/core/replica-set-oplog/) é 5% do disco livre, com mínimo de 990 MB e máximo padrão de 50 GB; não há retenção mínima por tempo, a menos que você configure `oplogMinRetentionHours`. O que importa é a **janela do oplog**: o tempo entre a entrada mais velha e a mais nova. Um secundário que perde a conexão só volta pela replicação se voltar dentro dessa janela; fora dela, precisa de uma sincronização inicial, que copia o banco inteiro. Se o oplog tem 50 GB e a carga escreve 10 GB de oplog por hora no pico, a janela é de cinco horas, e uma manutenção de seis horas num secundário vira uma cópia completa. O manual lista as cargas que pedem oplog maior, e duas delas conversam com a parte 1: updates de muitos documentos de uma vez, porque cada documento vira uma entrada separada, e updates no lugar que não aumentam o tamanho do banco, mas geram muitas operações. O resharding também enche o oplog, e o manual sugere aumentá-lo antes.
+
+O **WAL** do Postgres faz o contrário. Por padrão, `wal_keep_size` é zero, e a réplica sem slot que atrasa demais perde os segmentos de que precisava. Com um slot de replicação (o marcador que obriga o primário a guardar o WAL até a réplica ou o consumidor de CDC ler), o padrão de `max_slot_wal_keep_size` é -1: [retenção sem limite](https://www.postgresql.org/docs/current/runtime-config-replication.html). Um consumidor de CDC (a captura de mudanças, assunto de [Outbox e CDC](/blog/outbox-e-cdc/)) parado num fim de semana faz o primário guardar WAL até o disco encher. Versões recentes trouxeram `idle_replication_slot_timeout`, para invalidar slots ociosos, também desligado por padrão.
+
+Os dois falham em sentidos opostos, e isso decide o alarme que você precisa:
+
+| | Quem sofre quando alguém atrasa | O alarme |
+|---|---|---|
+| MongoDB, oplog | O secundário atrasado: cai fora da janela e precisa de cópia completa (antes disso, o primário é freado pelo flow control) | Janela do oplog (em horas) contra o maior atraso e a maior manutenção que você espera |
+| Postgres, slot | O primário: o disco enche com WAL retido | WAL retido por slot contra o disco livre; `max_slot_wal_keep_size` definido |
+
+Na minha leitura, o MongoDB tende a proteger o primário e sacrificar a réplica, com uma ressalva que o manual deixa clara: o [flow control](https://www.mongodb.com/docs/manual/replication/#replication-lag-and-flow-control), ligado por padrão, limita a taxa de escrita do primário para manter o atraso da maioria abaixo de um alvo (`flowControlTargetLagSeconds`), porque o atraso crescente pressiona o cache do próprio primário. Então um secundário muito lento cobra vazão do primário antes de cair da janela, sobretudo com o `w: "majority"` padrão. O Postgres com slot escolheu proteger a réplica e arriscar o disco do primário. Nenhum está errado; o erro é não saber qual dos dois você tem. No Atlas e no RDS, parte disso fica com o provedor, mas o dimensionamento da janela e a lista de slots continuam sendo seus.
+
+## Licença: a SSPL como porta de saída
+
+O MongoDB Community sai sob a SSPL (*Server Side Public License*, a licença criada pela própria MongoDB) desde 2018, e a licença costuma aparecer na reunião como "não pode usar". A [FAQ oficial](https://www.mongodb.com/legal/licensing/server-side-public-license/faq) é clara sobre quem é afetado, e quase nunca é quem está na reunião.
+
+A cláusula que importa é a seção 13: quem oferece a funcionalidade do MongoDB **como serviço a terceiros** precisa publicar, sob a mesma licença, o código do serviço inteiro, incluindo o software de gestão, a interface, a automação, o monitoramento, o backup e a hospedagem. A FAQ diz que uso interno (inclusive para subsidiárias) não conta como oferecer a terceiros, que aplicações SaaS que usam o MongoDB como banco não são afetadas, e que quem usa o Atlas nem é licenciado do software, porque não o roda. Os drivers saem em Apache 2.0. A SSPL não é aprovada pela OSI (*Open Source Initiative*, a entidade que mantém a definição de código aberto), então o MongoDB não é "código aberto" pela definição usual.
+
+Para a empresa de entregas, a licença não muda nada hoje: ela usa o banco para o próprio produto. O efeito real da SSPL é outro, e é sobre a saída. Como os provedores de nuvem não oferecem o MongoDB atual como serviço, o mercado se dividiu em três: o Atlas, da própria MongoDB; o MongoDB autogerenciado (Community ou Enterprise); e produtos que **imitam a API** sobre outro motor. A Infisical, cujo caso está na [parte 1](/blog/jsonb-ou-mongodb-parte-1/), citou exatamente isso: provedores oferecendo versões antigas ou compatíveis, difíceis de suportar. A moldura de [Redis, Valkey ou outro em 2026](/blog/redis-valkey-ou-outro-em-2026/) vale aqui: a licença quase nunca decide, mas às vezes fecha uma porta. No MongoDB, a porta que ela fecha é "trocar de provedor mantendo o mesmo motor".
+
+## "MongoDB sobre outro motor": DocumentDB e companhia
+
+Três produtos falam o protocolo do MongoDB sem serem o MongoDB, e os nomes confundem até quem trabalha com eles.
+
+**O Amazon DocumentDB** é um motor próprio da AWS, proprietário, que [emula as APIs](https://docs.aws.amazon.com/documentdb/latest/developerguide/functional-differences.html) das versões 3.6, 4.0, 5.0 e 8.0 do MongoDB sobre o armazenamento distribuído da AWS. A própria página de diferenças é o que o time deve ler antes: planos de consulta e `explain` diferentes, sem os bancos `admin` e `local`, escritas repetíveis (*retryable writes*, ligadas por padrão nos drivers atuais) só a partir do motor 8.0.2, `$lookup` correlacionado também só a partir do 8.0.2, ordem de resultado não garantida sem `sort`, varredura reversa (`$natural: -1`) não suportada. Para uma aplicação nova, que nasce testando contra ele, isso é aceitável. Para migrar uma aplicação madura, cada linha dessa lista é um teste a escrever.
+
+**O DocumentDB de código aberto** (o mesmo nome, outro produto) é uma extensão do Postgres mais um *gateway* (um tradutor) do protocolo do MongoDB. A Microsoft o abriu, ele foi para a Linux Foundation em 2025 e chegou à versão 1.0 em novembro de 2026, sob licença MIT, segundo a [InfoQ](https://infoq.com/news/2026/11/mongodb-compatible-documentdb). Roda sobre Postgres 15 a 18. O mesmo texto registra que a maior parte dos drivers e ferramentas funciona sem mudança e que há uma issue aberta relatando latência maior que a do MongoDB 9.0.4, não verificada de forma independente. O Azure DocumentDB, serviço gerenciado da Microsoft, é construído sobre ele, segundo a [documentação da Microsoft](https://learn.microsoft.com/azure/documentdb/oss). **O FerretDB**, outro projeto, usa as extensões do DocumentDB como base desde a versão 2.0; a última versão publicada é a [2.7.0](https://github.com/FerretDB/FerretDB/releases), de novembro de 2025.
+
+Na minha leitura, o valor desses produtos é de porta de saída, não de destino. Eles permitem que uma aplicação escrita para o driver do MongoDB rode sobre Postgres, com licença permissiva, em qualquer lugar que aceite a extensão. Mas a parte 1 deixa um aviso que vale aqui: **o protocolo muda de banco, o armazenamento também**. Se o documento passa a morar numa linha do Postgres, o custo de atualizar um campo passa a ser o do Postgres (o valor inteiro reescrito e mandado ao WAL), e não o do WiredTiger. Isso é inferência pelo desenho (o DocumentDB é uma extensão do Postgres); não há benchmark público independente que meça esse ponto. Quem migra pelo protocolo, mantendo documentos grandes que mudam campo a campo, leva a conta junto.
+
+## A fatura em configurações equivalentes
+
+Comparar fatura de banco é fácil de fazer errado: um lado com três nós, outro com um; um com backup contínuo, outro sem; um com 8 GB de memória, outro com 16. A tabela abaixo tenta comparar por classe (memória, vCPU e número de nós com dados), em us-east-1, sob demanda, 730 horas por mês. Preços do Atlas da [tabela oficial](https://www.mongodb.com/pricing.md) (tabela de dezembro de 2026: atualizada em 18 de dezembro, já com os reajustes de janeiro de 2027, consultada em 19 de dezembro); preços da AWS da [lista oficial do RDS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.csv) (publicada em 18 de dezembro de 2026, com vigência a partir de 1º de dezembro). Sem impostos e sem transferência de dados.
+
+A primeira tabela usa uma classe pequena de propósito, para isolar o que muda entre os produtos. Ela não é a fatura da empresa de entregas, que tem 3 TB; a conta nessa escala vem logo depois.
+
+| Configuração | O que vem | Por mês |
+|---|---|---|
+| Atlas M30 | Replica set de 3 nós com dados (o padrão do dedicado), cada um com 8 GB e 2 vCPUs, 40 GB de disco incluídos (o M30 aceita até 512 GB) | ~US$ 423 (0,58 × 730) |
+| RDS PostgreSQL, Multi-AZ com duas réplicas legíveis, `db.m6gd.large` | 3 instâncias de 8 GiB e 2 vCPUs, em três zonas, commit semissíncrono, + 40 GB gp3 (o disco SSD padrão da AWS) | ~US$ 395 (0,522 × 730 + 40 × 0,345) |
+| RDS PostgreSQL, Multi-AZ de uma instância, `db.m7g.large` | Primário + espera não legível, 8 GiB e 2 vCPUs, + 40 GB gp3 | ~US$ 255 (0,337 × 730 + 40 × 0,23) |
+| Aurora PostgreSQL Standard, `db.r7g.large` | Escritor + 1 leitor, 16 GiB e 2 vCPUs cada | ~US$ 403 de instâncias, + US$ 0,10 por GB-mês e US$ 0,20 por milhão de I/O |
+
+Uma nota sobre a segunda linha, porque a conclusão depende dela. A lista da AWS dá US$ 0,522 por "instance hour" para essa implantação, e a palavra engana: leio o valor como a hora do cluster inteiro, de três instâncias, por três indícios da própria AWS. Na mesma lista, o Multi-AZ comum, de uma espera, custa praticamente o dobro da instância avulsa (US$ 0,373 contra 2 × 0,187 = 0,374), com a mesma unidade; o disco do cluster custa exatamente três vezes o gp3 avulso (0,345 = 3 × 0,115); e a [página de preços do RDS](https://aws.amazon.com/rds/mysql/pricing/) diz que o equivalente reservado de uma `m6gd.large` em cluster Multi-AZ são três reservas de instância avulsa. Lido como preço por instância, o cluster custaria oito vezes uma instância sozinha, o que não fecha com nada disso. A AWS não escreve a regra com todas as letras; o simulador dela dá a palavra final. (O "d" de `m6gd` é o disco local NVMe, o SSD ligado direto à máquina, e, na lista de preços, o cluster com réplicas legíveis só aparece em classes com essa letra.)
+
+Na configuração que mais se parece com um replica set de três nós, **a computação fica na mesma ordem de grandeza**: uns US$ 423 contra uns US$ 395, o Atlas cerca de 7% mais caro depois do reajuste de 2027. Se o time aceita uma espera que não atende leitura, o RDS de duas instâncias sai por uns US$ 255, mas aí não é a mesma coisa: são dois nós, não três, e a espera não serve leitura. O Aurora tem o dobro de memória por instância na menor classe comparável, e cobra armazenamento e I/O à parte no modo Standard; a conta completa dele é assunto de "Banco gerenciado: RDS, Aurora, serverless e a conta", mais adiante na série.
+
+### Na escala dos 3 TB
+
+A empresa de entregas não cabe na tabela acima. O M30 aceita no máximo 512 GB de disco; para 3 TB, o Atlas começa no M50 (de 160 GB a 4 TB, 32 GB de memória), e um banco que já está perto do limite de escrita pede a classe de 64 GB. A mesma conta, com 3.000 GB de disco nos dois lados (usei o mesmo número para não inventar uma taxa de compressão do WiredTiger), mesmos critérios e mesmas tabelas:
+
+| Configuração | O que vem | Por mês |
+|---|---|---|
+| Atlas M60 | Replica set de 3 nós com dados, cada um com 64 GB e 16 vCPUs, 320 GB de disco incluídos | ~US$ 3.130 (4,29 × 730), mais o disco até 3 TB, a um preço por GB que a página não publica |
+| RDS PostgreSQL, Multi-AZ com duas réplicas legíveis, `db.m6gd.4xlarge` | 3 instâncias de 64 GiB e 16 vCPUs (a classe que casa o M60), + 3.000 GB gp3 | ~US$ 4.085 (4,176 × 730 + 3.000 × 0,345) |
+| Aurora PostgreSQL Standard, `db.r7g.2xlarge` (outra topologia, não equivalente) | Escritor + 1 leitor, 64 GiB e 8 vCPUs cada, armazenamento compartilhado de 3.000 GB | ~US$ 1.915 (1,106 × 2 × 730 + 3.000 × 0,10), mais US$ 0,20 por milhão de I/O |
+
+Nessa escala, o "mesma ordem de grandeza" da classe de entrada continua valendo para a computação. Casando a classe (16 vCPUs e 64 GB), o M60 custa uns US$ 3.130 e o cluster do RDS em `db.m6gd.4xlarge`, uns US$ 3.050: o mesmo patamar, o RDS uns 3% abaixo. O que desempata é o que a tabela não fecha. O Atlas inclui 320 GB de disco por nó e cobra o resto (uns 2.680 GB em cada um dos três nós) a um preço por GB que a página não publica; no RDS, os 3.000 GB em três cópias custam uns US$ 1.035. Se o disco extra do Atlas sair por mais que uns US$ 0,12 por GB-mês em cada nó (uns US$ 950 por mês no total), o RDS fecha mais barato; abaixo disso, o Atlas. Esse é o número para procurar no simulador do Atlas. O Aurora não é equivalência: são dois nós (e não três) de 8 vCPUs, com uma cópia só do armazenamento, e ele fica abaixo enquanto o I/O não pesa; com I/O alto, a conta muda (é para isso que existe o modo I/O-Optimized, assunto do artigo da fatura). As classes da tabela são da geração Graviton2 da AWS, as mais baratas com disco local; as de geração nova custam mais por hora. A conta honesta é a do seu dimensionamento, no simulador de cada provedor, com o disco do Atlas preenchido. A linha que não muda de lado é a do backup contínuo.
+
+### Fora da linha de computação
+
+O que mais separa as faturas está fora da linha de computação:
+
+**Backup contínuo.** No Atlas, o backup por snapshot custa de US$ 0,14 a 0,19 por GB-mês na AWS, e o backup contínuo (o que permite restaurar para um ponto no tempo, o PITR) é cobrado em [faixas](https://www.mongodb.com/docs/atlas/billing/cluster-configuration-costs/): os primeiros 5 GB grátis, de 5 a 100 GB de US$ 1,00 a 1,55 por GB, de 100 a 250 GB de US$ 0,75 a 1,20. No M30 da tabela, com os 40 GB incluídos, snapshot mais oplog de uns 40 GB custam de US$ 35 a 54 por mês; se o disco for ampliado e o backup chegar a 100 GB, uns US$ 95 na ponta baixa. No RDS, o backup automático com restauração para um ponto no tempo não é cobrado até o tamanho do disco provisionado, e o excedente sai a US$ 0,095 por GB-mês. Para um banco pequeno com PITR, essa linha vai de uns 8% da fatura do Atlas (US$ 35 sobre US$ 423) a mais de um quinto dela (US$ 95), e quase nada na AWS. Na escala dos 3 TB, entram as faixas seguintes: de 250 a 500 GB, de US$ 0,50 a 0,80 por GB; acima de 500 GB, de US$ 0,25 a 0,40. Se snapshot mais oplog somarem 3 TB, a conta vai a uns US$ 960 por mês na ponta baixa e uns US$ 1.530 na alta, entre um terço e metade da computação do M60; o tamanho cobrado depende de compressão e de incrementais, então leia como ordem de grandeza e confira no cálculo do Atlas. No RDS, a franquia gratuita tem o tamanho do disco provisionado (3.000 GB aqui), e só o que passar dela, como os incrementais de uma retenção longa, sai a US$ 0,095 por GB-mês (uns US$ 9,50 a cada 100 GB excedentes).
+
+**Fatiar.** No Atlas, um cluster fatiado cobra cada nó com dados (fator de replicação vezes número de fatias) e mais três config servers, a um preço separado que a página não publica. Duas fatias de M30 são uns US$ 847 por mês só de nós com dados (e cada uma comporta no máximo 512 GB por nó). No Limitless, a cobrança é por ACU-hora, US$ 0,16 na lista de dezembro de 2026: cada 16 ACUs consumidas em média ao longo do mês custam uns US$ 1.870, sem contar armazenamento e os serviços de monitoramento obrigatórios. O Citus autogerenciado custa as máquinas mais as pessoas que o operam.
+
+**Suporte.** O Atlas dedicado passa a incluir o plano Developer de suporte sem custo a partir de janeiro de 2027, segundo a página de preços; planos mais rápidos são pagos à parte. Na AWS, o suporte é um contrato da conta inteira, não do banco. Nas duas, o suporte que atende um incidente de madrugada é o que custa, e esse valor não está em nenhuma tabela pública.
+
+**Gente.** É a linha que não aparece em nenhuma fatura e que decidiu o caso do Guardian, contado em [SQL ou NoSQL](/blog/sql-ou-nosql-a-pergunta-errada/): o jornal saiu de um MongoDB autogerenciado pelo peso de operá-lo, não pelo preço da máquina. Um time que opera Postgres há anos paga menos para operar mais um Postgres do que para aprender um MongoDB fatiado, e vice-versa. Na minha leitura, essa linha costuma ser maior que a diferença entre qualquer par de linhas das duas tabelas.
+
+## Quando usar e quando evitar
+
+| Caminho | Quando cabe | Quando evitar |
+|---|---|---|
+| MongoDB num replica set (Atlas ou próprio) | O agregado é o documento (parte 1), cabe em 4 TB no Atlas, o time sabe modelar pelo acesso | Dado relacional com integridade entre entidades; time sem ninguém que conheça o MongoDB |
+| MongoDB fatiado | A consulta quente tem uma chave natural de alta cardinalidade; o volume passa do teto de um replica set; o time quer a troca de chave como rede de segurança | Painéis e relatórios sem a chave como carga principal; transação entre fatias frequente |
+| Postgres numa máquina, com réplica | Quase todo sistema até alguns terabytes, com os degraus de [Escalar o relacional](/blog/escalar-o-relacional/) feitos | A escrita do primário passou do maior degrau aceitável |
+| Citus | SaaS por cliente, tabelas co-localizáveis por um identificador; o time aceita operar a extensão ou rodar na Azure | Consultas que cruzam entidades por chaves diferentes; obrigação de rodar na AWS gerenciada |
+| Aurora Limitless | Já está na AWS, quer fatiar sem operar o fatiamento, aceita chave imutável e a lista de exclusões | Depende de serializable, de réplicas de leitura, de RDS Proxy ou de AWS Backup; a chave ainda não está clara |
+| Fatiar na aplicação | Corte natural por cliente ou região, time com capacidade de engenharia de banco, necessidade de portabilidade | Time pequeno sem dono para a camada de roteamento |
+| DocumentDB de código aberto, FerretDB, Amazon DocumentDB | Aplicação nova que quer a API do MongoDB sem a SSPL ou sem o Atlas, testada contra o produto desde o início | Migração de aplicação madura sem bateria de testes de compatibilidade; documento grande que muda campo a campo sobre Postgres |
+
+## Como falha em produção
+
+**A chave que cresce sempre.** Chave de fatia por data de criação ou por identificador sequencial. O [manual](https://www.mongodb.com/docs/manual/core/sharding-choose-a-shard-key/) descreve o efeito: todo insert vai para o intervalo do topo, e a fatia que o guarda vira o gargalo de escrita do cluster inteiro, por mais fatias que existam. O sintoma é uma fatia com CPU alta e as outras ociosas. A prevenção é a chave por hash ou uma chave composta que comece por algo bem distribuído; o preço do hash é que consultas por faixa da chave passam a ir a todas as fatias.
+
+**O painel que virou scatter/gather.** O cluster foi fatiado pela consulta do aplicativo, e o painel da operação, que filtra por outros campos, passou a ir a todas as fatias. Com três fatias ninguém percebe; com trinta, o p99 do painel é o da fatia mais lenta, e o painel trava em todo pico. Sinal: no MongoDB, operações com muitas fatias no `explain`; no Citus e no Limitless, planos com etapas em todas as fatias. Correção: tirar o painel do caminho (réplica, índice, um sistema analítico) ou aceitar o custo com número.
+
+**O intervalo que não se divide.** Uma chave de cardinalidade baixa (status, país, tipo) ou um cliente gigante numa chave por cliente. O intervalo daquele valor cresce sem poder ser dividido, o balanceador não consegue movê-lo, e a fatia dele enche. O MongoDB oferece o `refineCollectionShardKey` e o resharding; o Limitless, que não muda a chave, oferece recriar a tabela.
+
+**O balanceador no horário de pico.** Uma migração de intervalo disputa cache, disco e rede com a carga, e a remoção dos dados na origem pesa. Sem janela de balanceamento, a migração acontece quando o cluster está mais cheio, que é justo quando ele mais precisa. Configure a janela, e acompanhe se o desequilíbrio cabe nela.
+
+**Fatiar quando já é tarde.** O caso mais citado é antigo e vale como ilustração: em outubro de 2010, o Foursquare ficou cerca de [onze horas fora](https://www.infoq.com/news/2010/10/4square_mongodb_outage). Segundo o relato da época, os dados eram divididos por usuário em duas fatias, uma delas cresceu além dos 66 GB de memória da máquina sem que o monitoramento percebesse, e mover dados para uma terceira fatia não aliviou a primeira a tempo. O time moveu só 5% dos dados, para voltar rápido; como os documentos eram pequenos (uns 300 bytes) e dividiam páginas de 4 KB, tirar 5% deixou as páginas mais vazias em vez de liberá-las, e só uma compactação offline resolveu, em umas quatro horas. Os detalhes de motor daquela época não valem mais; a lição, na minha leitura, vale: mover dados para fora de uma fatia saturada usa exatamente o recurso que acabou. Fatiar, e rebalancear, se faz com folga.
+
+**O resharding sem espaço.** A troca de chave pede o dobro do tamanho da coleção mais índices, dividido entre as fatias, e I/O abaixo de 50%. O banco não confere; se faltar disco, o manual diz que ele pode parar. Faça a conta antes, com o número do manual, e não durante.
+
+**A transação que aborta em produção e nunca abortou no teste.** Uma transação que roda em 200 milissegundos no ambiente de teste passa de um minuto num lote de fim de mês, ou aborta porque uma criação de índice ficou pendente na mesma coleção, ou falha no commit porque o balanceador moveu um intervalo no meio. O sintoma é uma taxa de erro que aparece só em certos horários. O código precisa repetir a transação inteira em erro transitório, e o desenho precisa fazer a operação comum caber num documento.
+
+**A réplica que caiu da janela.** Um secundário em manutenção por mais tempo que a janela do oplog volta e precisa de cópia completa, com o replica set rodando com um membro a menos por horas. Sinal antecipado: a janela, em horas, menor que a maior manutenção prevista.
+
+**O slot esquecido.** Do lado do Postgres, o consumidor de CDC desligado para manutenção, o slot que ficou, o WAL que cresce até o disco do primário encher. Sinal: WAL retido por slot em `pg_replication_slots` subindo sem parar. Prevenção: `max_slot_wal_keep_size` definido e alarme.
+
+**A compatibilidade que só aparecia em produção.** A aplicação migra para um produto que imita a API do MongoDB, os testes de unidade passam, e em produção aparece a ordem de resultado que mudou sem `sort`, o `explain` diferente, a escrita repetível que o driver liga por padrão e a versão do motor não aceita. Sinal: erro de driver logo na primeira hora. Prevenção: rodar a suíte de integração inteira contra o produto de destino antes de decidir.
+
+## Um caso público de escala, e o viés dele
+
+**Stripe: o MongoDB que ficou, com a plataforma em volta.** O caso já apareceu em [SQL ou NoSQL](/blog/sql-ou-nosql-a-pergunta-errada/), e a parte que interessa aqui é o desenho. Segundo o [post de 2024](https://stripe.dev/blog/how-stripes-document-databases-supported-99.999-uptime-with-zero-downtime-data-migrations), a Stripe escolheu o MongoDB em 2011, quando o Atlas não existia, e construiu sobre o MongoDB Community o DocDB: proxies próprios em Go que roteiam cada consulta para uma ou mais fatias e juntam os resultados, um serviço próprio de metadados que diz em qual fatia mora cada intervalo, e cada fatia como um replica set. Para mover dados entre fatias, a Stripe construiu uma plataforma própria: registra a migração, faz uma carga em massa (dez vezes mais rápida inserindo na ordem do índice), replica as escritas a partir do oplog via Kafka, confere a correção comparando fotografias da origem e do destino e troca o tráfego em menos de dois segundos. Os números do post: mais de 5 milhões de consultas por segundo, mais de 2.000 fatias, mais de 5.000 coleções, petabytes de dados; em 2023, 1,5 PB foram movidos para reduzir o número de fatias em cerca de três quartos.
+
+O que o caso ensina, na minha leitura, é que **a escala grande nos dois bancos termina no mesmo lugar: uma plataforma própria de mover dados**. A Stripe não diz no post se usa o balanceador nativo; diz que construiu o roteamento e a movimentação que precisava. É o mesmo destino de Notion e Figma no Postgres, que "Sharding, parte 1" vai contar. O viés é o de sempre: só empresas que chegaram a esse tamanho escrevem esse post, e o tamanho delas não é o seu.
+
+## Do tamanho do seu problema
+
+**O número que decide: tamanho dos dados e escrita por segundo no primário, contra o teto do caminho atual.** No MongoDB no Atlas, o teto de disco de um cluster sem fatias (4 TB) e a CPU do primário; no Postgres, a escrita do primário e o tempo de manutenção da maior tabela, com os sinais de [Escalar o relacional](/blog/escalar-o-relacional/). E, para qualquer chave de fatia candidata, a fração das consultas quentes que a trazem no filtro. Se essa fração é baixa, a chave está errada antes de existir.
+
+**A opção mais simples e barata: um conjunto de três nós, sem fatias.** Para a empresa de entregas com 3 TB, isso ainda cabe nos dois caminhos, mas não na classe de entrada: o M30 aceita no máximo 512 GB de disco, e o mínimo do Atlas para 3 TB é o M50. Na classe de 64 GB, um replica set M60 no Atlas custa uns US$ 3.130 por mês de computação, mais o disco e uns US$ 960 de backup contínuo na ponta baixa; um Postgres de duas réplicas legíveis no RDS em `db.m6gd.4xlarge`, a classe que casa vCPUs e memória, custa uns US$ 4.085 com o disco, com o backup quase todo dentro da franquia. A computação quase empata; quem fecha mais barato depende do preço do disco do Atlas (o limiar fica perto de US$ 0,12 por GB-mês por nó), e o backup contínuo pesa no Atlas. A escolha entre os dois, nessa faixa, continua sendo a da parte 1 (qual é a unidade que muda junto) e a de quem opera; a fatura entra como conferência, feita no simulador com o seu dimensionamento.
+
+**A opção de escala: fatiar onde o time sabe operar.** Se o time já está no MongoDB, o fatiamento nativo, com a chave escolhida pela consulta principal e o resharding como rede de segurança; duas fatias numa classe que aceite 1,5 TB por nó, como o M50 (US$ 2,16 por hora, uns US$ 1.575 por fatia por mês), somam uns US$ 3.150 por mês de nós com dados, mais os config servers e o disco. Se está no Postgres e na AWS, o Limitless (a US$ 0,16 por ACU-hora, uns US$ 1.870 por mês para cada 16 ACUs de consumo médio, mais armazenamento e monitoramento) se aceitar a lista de exclusões, ou fatiar na aplicação se não aceitar. Se está no Postgres e pode ir para a Azure, o Citus gerenciado. Em todos, o custo grande é de gente: escolher a chave, reescrever as consultas que não a trazem e construir o caminho de mover dados.
+
+**Os sinais de troca** (os cortes são meus, não publicados; ajuste ao seu caso):
+
+- os dados passam de uns 70% do teto de disco do caminho atual (3 TB contra os 4 TB padrão de um Atlas sem fatias; o armazenamento estendido é temporário), com crescimento que chega ao teto em menos de um ano: hora de escolher a chave com calma, não de fatiar às pressas (a empresa do exemplo cruzou esse sinal, com uns sete meses de folga);
+- a escrita do primário passa de uns 60% da capacidade da maior classe aceitável, depois dos degraus de uma máquina: fatiar;
+- menos de uns 80% das consultas quentes trazem a chave candidata: a chave está errada, ou a carga restante precisa de outro lugar (réplica, analítico);
+- mais de 1% das transações do MongoDB abortam em produção, ou alguma passa de metade do limite de vida: rever o desenho, não subir o limite;
+- a janela do oplog fica abaixo do dobro da maior manutenção prevista: aumentar o oplog;
+- o backup contínuo passa de um quarto da fatura do Atlas: rever a janela de restauração e a retenção, ou comparar com o caminho da AWS.
+
+## Como decidir (visão staff)
+
+O sênior compara recursos: quem fatia, quem tem transação, quem tem `jsonb`. O staff garante que a decisão saia do custo de cada caminho para este time, com a chave de fatia escrita antes do banco.
+
+**Escolha a chave antes do banco.** Escreva a chave candidata, a lista das consultas quentes e quais trazem a chave. Esse documento vale para o MongoDB, para o Citus, para o Limitless e para fatiar na aplicação, e é ele que separa um fatiamento que funciona de um que espalha o problema. Se a chave não aparece, o problema ainda não é de fatiamento.
+
+**Pese a reversibilidade.** Uma chave errada no MongoDB custa um resharding planejado (o dobro de espaço, minutos a horas, dois segundos de escrita parada). No Limitless, custa recriar a tabela. Fatiando na aplicação, custa um projeto. Se a chave ainda é uma aposta, a reversibilidade vale dinheiro, e é o argumento mais forte a favor do fatiamento nativo do MongoDB.
+
+**Trate transação como exceção medida.** No MongoDB, peça o número de operações que precisam de transação e a duração delas no pior lote; código que repete a transação inteira em erro transitório; nada de subir `transactionLifetimeLimitSeconds` para esconder lote mal desenhado. No Postgres, ligue os limites de tempo que o padrão deixa desligados.
+
+**Ponha os padrões de fábrica e os logs no documento de desenho.** Write concern e read concern por operação no MongoDB; réplica síncrona ou não no Postgres; janela do oplog contra a maior manutenção; slots e `max_slot_wal_keep_size`. São quatro linhas que evitam os incidentes mais comuns da seção anterior.
+
+**Leia a licença pela porta de saída.** A SSPL não afeta quem usa o MongoDB nem quem usa o Atlas. Ela fecha a porta de "mesmo motor, outro provedor". Se essa porta importa (exigência de contrato, nuvem de um cliente, soberania de dados), o plano B é um produto que imita a API, e esse plano B precisa de uma bateria de testes de compatibilidade feita antes de ser necessária.
+
+**Compare a fatura completa, por classe.** Mesma memória, mesmo número de nós com dados, mesmo backup (com ou sem restauração para um ponto no tempo), mesma região. Na classe de entrada, Atlas e RDS ficam na mesma ordem de grandeza em computação; na escala de terabytes, a computação na classe equivalente é quase igual e quem sai mais barato depende do disco do Atlas, e o backup contínuo pesa mais no Atlas. E some a linha de gente, que é a maior.
+
+Voltando à reunião do começo: as três frases tinham um pedaço de verdade. O MongoDB fatia de fábrica, e isso vale pela troca de chave, não pelo "fatiar sozinho". O Postgres fatia por Citus, Limitless ou na aplicação, e cada um cobra em limites de SQL ou em engenharia. A transação do MongoDB morre em um minuto porque foi desenhada para ser curta. A licença não afeta a empresa de entregas. E a fatura fica perto na classe de entrada, mas não empata na escala dela: com 3 TB, a computação continua quase igual na classe equivalente, o total depende do preço do disco no Atlas, e o backup contínuo, na casa de US$ 1 mil por mês, pesa no Atlas. O que a empresa precisava levar para a próxima reunião era outra coisa: a chave de fatia escrita, com a lista das consultas que a trazem; o teto do caminho atual, com a data em que ele chega; e o nome de quem vai operar o que for escolhido.
+
+## Para aprofundar
+
+- MongoDB 9.0: [Choose a Shard Key](https://www.mongodb.com/docs/manual/core/sharding-choose-a-shard-key/), [Data Partitioning with Chunks](https://www.mongodb.com/docs/manual/core/sharding-data-partitioning/), [Sharded Cluster Balancer](https://www.mongodb.com/docs/manual/core/sharding-balancer-administration/), [Query Routing](https://www.mongodb.com/docs/manual/core/sharded-cluster-query-router/), [Reshard a Collection](https://www.mongodb.com/docs/manual/core/sharding-reshard-a-collection/), [Production Considerations para transações](https://www.mongodb.com/docs/manual/core/transactions-production-consideration/), [Replica Set Oplog](https://www.mongodb.com/docs/manual/core/replica-set-oplog/) e [Default Read and Write Concerns](https://www.mongodb.com/docs/manual/reference/mongodb-defaults/).
+- Citus: [Choosing the distribution column](https://docs.citusdata.com/en/stable/sharding/data_modeling.html) e [SQL support and workarounds](https://docs.citusdata.com/en/stable/develop/reference_workarounds.html).
+- Aurora PostgreSQL Limitless: [Architecture](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/limitless-architecture.html) e [Requirements and considerations](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/limitless-reqs-limits.html).
+- PostgreSQL 19: [Replication settings](https://www.postgresql.org/docs/current/runtime-config-replication.html) (slots e WAL retido) e [Client connection defaults](https://www.postgresql.org/docs/current/runtime-config-client.html) (limites de tempo).
+- [SSPL FAQ](https://www.mongodb.com/legal/licensing/server-side-public-license/faq), MongoDB.
+- [Functional differences: Amazon DocumentDB and MongoDB](https://docs.aws.amazon.com/documentdb/latest/developerguide/functional-differences.html), AWS, e [DocumentDB 1.0](https://infoq.com/news/2026/11/mongodb-compatible-documentdb), InfoQ, novembro de 2026.
+- Preços: [MongoDB Atlas](https://www.mongodb.com/pricing.md), [Atlas Cluster Configuration Costs](https://www.mongodb.com/docs/atlas/billing/cluster-configuration-costs/) e a [lista oficial do RDS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.csv), todos consultados em dezembro de 2026.
+- Casos: [How Stripe's document databases supported 99.999% uptime with zero-downtime data migrations](https://stripe.dev/blog/how-stripes-document-databases-supported-99.999-uptime-with-zero-downtime-data-migrations), Stripe, 2024; [resumo do incidente do Foursquare](https://www.infoq.com/news/2010/10/4square_mongodb_outage), InfoQ, 2010.
+- Nesta casa: [Postgres com JSONB ou MongoDB, parte 1](/blog/jsonb-ou-mongodb-parte-1/) (o documento numa máquina), [Escalar o relacional](/blog/escalar-o-relacional/) (os degraus antes de fatiar), [O que um banco promete quando a energia cai](/blog/o-que-um-banco-promete-quando-a-energia-cai/) (write concern e journal), [Consistência por operação](/blog/consistencia-por-operacao/) (Jepsen e leitura por operação), [Outbox e CDC](/blog/outbox-e-cdc/) (o consumidor que segura o slot), [Redis Cluster na prática](/blog/redis-cluster-na-pratica/) (a mesma conversa sobre chave e fatia, em outro banco) e [Redis, Valkey ou outro em 2026](/blog/redis-valkey-ou-outro-em-2026/) (a licença como porta).
