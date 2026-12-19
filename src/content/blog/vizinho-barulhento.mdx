@@ -1,0 +1,375 @@
+---
+title: 'O vizinho barulhento: cotas, filas justas e shuffle sharding'
+description: 'Um cliente deixa todos os outros lentos sem passar do limite de requisições, porque o que acaba é CPU do banco, conexão, vaga na fila e memória do cache. Limite que acompanha o custo, concorrência por tenant, fila que alterna entre clientes, o que o Postgres oferece e o que não oferece, e a conta do raio de impacto do shuffle sharding.'
+date: 2026-12-19
+tags: ['Arquitetura', 'Sistemas Distribuídos', 'Multi-tenancy']
+series: multi-tenancy-em-saas
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+O SaaS de notas fiscais que acompanha esta série terminou o [artigo sobre cache, fila, busca e arquivos](/blog/alem-do-banco-cache-fila-busca-e-arquivos/) com o dado de cada cliente protegido em todos os lugares onde mora. E com um aviso no último parágrafo: isolar o dado não isola o desempenho.
+
+Imagine a primeira segunda-feira do mês seguinte. A rede de farmácias, que continua no pool com os outros dois mil lojistas, colocou no ar na sexta uma versão nova da integração com o ERP dela (o sistema de gestão da empresa). Às 9h, três coisas acontecem ao mesmo tempo.
+
+A integração passa a consultar, a cada cinco minutos, as notas do dia de cada uma das trezentas lojas, com os itens. São 300 chamadas a cada 5 minutos, uma por segundo em média, e o limite de requisições do plano corporativo é de 600 por minuto. Ninguém está perto do limite. Só que as 300 chamadas saem juntas, no mesmo segundo, e cada consulta gasta, digamos, 1,5 segundo de CPU no Postgres. São 450 segundos de CPU a cada 5 minutos num banco de 2 vCPUs (processadores virtuais): o banco fica no teto por uns três minutos e quarenta e cinco segundos de cada cinco.
+
+No mesmo horário, a rede emite 120 mil notas de transferência entre lojas, o remanejamento de estoque do início do mês. Elas entram na fila de transmissão para as Secretarias da Fazenda, e essa fila tem um teto de vazão (as conexões que o serviço mantém com elas); suponha 50 notas por segundo. A nota da padaria de bairro que acabou de vender um bolo entra no fim da fila, atrás das 120 mil.
+
+E a integração, para conferir preços, lê o cadastro inteiro de produtos das trezentas lojas pelo mesmo caminho que usa o cache. O Redis, que guardava o cadastro mais consultado de todo mundo, passa a guardar o da rede de farmácias, e o resto vai embora.
+
+Às 9h20 o suporte tem quarenta chamados. Uma loja pequena não consegue emitir nota no balcão (a requisição espera uma conexão do banco e estoura o prazo). Outra emitiu às 9h05 e a nota ainda não foi autorizada. Uma terceira diz que o sistema "está lento" sem saber explicar. Nenhum dos quarenta é da rede de farmácias, e o painel do limitador de requisições mostra tudo verde.
+
+Este é o vizinho barulhento (*noisy neighbor*): um cliente cuja atividade degrada a dos outros que dividem os mesmos recursos. A tese do artigo cabe numa frase. **O limite por número de requisições protege o contador de requisições, não os vizinhos. O que acaba num sistema compartilhado é CPU do banco, conexão, vaga na fila e memória do cache, e cada um desses recursos precisa de três coisas: ser contado por tenant na unidade em que acaba (custo, não chamada), ser repartido por um mecanismo que alterna entre tenants em vez de atender por ordem de chegada, e ter um raio de impacto escolhido de propósito para quando as duas primeiras falharem.** O desenho é decidir, recurso por recurso, quem paga a conta do excesso: o próprio barulhento (recusado ou mais lento), alguns vizinhos ou todos.
+
+Duas observações de vocabulário, como nos artigos anteriores. **Isolamento** aqui é separação entre clientes, agora de desempenho, não o isolamento de transação do [artigo sobre isolamento e anomalias](/blog/isolamento-e-anomalias/). E os algoritmos de limite (balde de fichas, janela deslizante, GCRA) estão no [artigo sobre rate limiting com Redis](/blog/redis-rate-limiting/); onde o limite mora, o erro de decidir na instância e o contrato do `429` estão no [artigo sobre o rate limiter distribuído](/blog/rate-limiter-distribuido/). Aqui o assunto é o que muda quando a chave do limite é um tenant e o recurso protegido não é a API.
+
+## Onde o barulho aparece
+
+O primeiro erro é pensar no vizinho barulhento como "o cliente grande". A [página de antipadrões da Microsoft](https://learn.microsoft.com/en-us/azure/architecture/antipatterns/noisy-neighbor/noisy-neighbor) sobre o tema, atualizada em julho de 2025, registra o caso que pega times de surpresa: o problema também aparece quando cada tenant consome uma fatia pequena da capacidade, porque o uso somado de muitos com o mesmo padrão faz o pico. Na segunda-feira do exemplo, mil lojistas pequenos abrindo o painel às 8h têm o mesmo efeito que a rede de farmácias às 9h, e nenhum deles é "o barulhento".
+
+O segundo erro é procurar o barulho num lugar só. A tabela abaixo é o mapa que eu usaria para revisar um SaaS: cada linha é um recurso compartilhado, e a pergunta é se existe, para ele, uma contagem por tenant.
+
+| Recurso | Como o barulho aparece | Por que o limite de requisições não vê | Unidade que mede o gasto |
+|---|---|---|---|
+| CPU e disco do banco | Consulta cara repetida; todo mundo lento | Uma requisição de 2 ms e uma de 2 s contam igual | Tempo de banco por tenant (ms de execução, linhas lidas) |
+| Conexões do pool | Requisições esperando conexão e estourando o prazo | O excesso está na simultaneidade, não na taxa | Requisições em andamento por tenant |
+| Fila de trabalho | Mensagem de quem chegou depois espera o lote de quem chegou antes | A fila não tem requisição; tem mensagens | Mensagens em processamento e tempo de consumidor por tenant |
+| Cache compartilhado | Taxa de acerto despenca para os outros | Ler muito não é fazer muitas requisições | Memória ocupada e entradas expulsas por tenant |
+| Workers e CPU da aplicação | Uma exportação ou um PDF gigante ocupa a máquina | O custo está no tamanho do trabalho | Tempo de worker por tenant |
+| Dependência externa com teto | O teto de vazão contratado vai inteiro para um cliente | O teto é de quem chama, não de cada cliente | Chamadas em andamento à dependência por tenant |
+
+A coluna do meio é a que importa. O limitador de requisições mede o que é fácil de contar na porta de entrada. O recurso que acaba fica atrás dela, e quase sempre é medido em outra unidade.
+
+### Três casos públicos, três lições
+
+O caso mais didático dos últimos anos é do GitLab. A [revisão pública de dois incidentes](https://gitlab.com/gitlab-com/gl-infra/production/-/issues/20692) de 7 e 9 de outubro de 2025 conta que, no primeiro, um único usuário, por um pipeline agendado, fez cerca de 4.000 requisições por minuto durante dez minutos, consultando informações de membros de três projetos dentro de um namespace grande (o grupo de organização do GitLab). Cada consulta juntava 16 tabelas e gastava de 7 a 8 segundos de CPU. A sequência é a parte que ensina: as réplicas de leitura saturaram a CPU e passaram a disputar uma trava interna do gerenciador de buffers; o atraso de replicação subiu; o balanceamento de carga da aplicação, detectando respostas lentas das réplicas, mandou o tráfego para o primário; o primário saturou; e os pools do PgBouncer (o pooler de conexões) se esgotaram. A revisão registra 86% e 89% de todo o tráfego perdido, por 15 e 18 minutos de impacto. O segundo, dois dias depois, veio de um pipeline novo de CI e teve o mesmo desenho de impacto; a revisão conta que o time procurou o cliente depois do primeiro, teve dificuldade de obter resposta, e que essa demora permitiu o segundo. No primeiro, o problema acabou sozinho, quando o script terminou de paginar; no segundo, a mitigação foi bloquear o usuário que disparou o pipeline.
+
+A lição que a própria revisão escreveu é o assunto da próxima seção: os limites precisam considerar o custo computacional das operações, não só o volume de requisições. E há uma segunda, menos óbvia. Na minha leitura, **a réplica que devia proteger o primário virou o caminho pelo qual o barulho chegou nele**, porque o mecanismo de saúde (mandar para o primário quando a réplica responde devagar) não distinguia "a réplica está com defeito" de "a réplica está sendo martelada por um cliente".
+
+O segundo caso é da InfluxData, que publica análises dos incidentes do InfluxDB Cloud. Em [9 de janeiro de 2024](https://status.influxdata.com/incidents/0nv242ckc5s4), o incidente de um cluster na região eu-central-1 ficou aberto por cerca de quatro horas, com alta demora para os dados novos ficarem disponíveis à consulta. A causa, nas palavras da análise, foi um vizinho barulhento: uma organização pequena, com retenção infinita, rodando consultas pesadas. O detalhe técnico mais útil vem em seguida: consultas que estouravam o tempo limite na camada de consulta continuavam rodando na camada de armazenamento. O cliente recebia o erro; o banco seguia trabalhando para ninguém. Em [13 de junho de 2025](https://status.influxdata.com/incidents/6td078k435km), num cluster na Azure, o incidente ficou aberto por cerca de seis horas, com desempenho de consulta degradado, e a análise admite duas coisas que quase ninguém escreve: que um único cliente consegue estressar o cluster, e que os limites de taxa não são muito granulares. A mitigação, nos dois casos, foi acrescentar capacidade.
+
+O terceiro é a regra geral que a Amazon tirou disso. David Yanacek, na Builders' Library, escreveu em 2020 um texto que continua sendo a melhor descrição do problema, sobre [justiça em sistemas multi-tenant](https://builder.aws.com/content/3Eupj3d2bo4fEvlzYbICMZNhQ3B/fairness-in-multi-tenant-systems). A definição de justiça dele é a meta deste artigo: cada cliente de um sistema multi-tenant deve ter uma experiência de sistema exclusivo. E o argumento contra depender só do descarte de carga (recusar trabalho barato quando o servidor está cheio) é o que separa este assunto do [artigo sobre concorrência sem teto e backpressure](/blog/concorrencia-sem-teto-e-backpressure/): o descarte protege o servidor, mas, quando um tenant dispara, ele recusa requisições de todos os tenants, e a meta é evitar justamente isso. Daí as cotas aplicadas por tenant ou por tipo de carga.
+
+Os três casos dizem a mesma coisa de três jeitos. O barulho chega pelo recurso que ninguém contava por cliente; o prazo que corta na borda não corta no banco; e o limite grosso protege a plataforma do colapso, não os vizinhos da lentidão.
+
+## O limite que acompanha o custo
+
+Se a unidade do limite é a requisição, a integração da rede de farmácias é um cliente exemplar: 60 chamadas por minuto contra um limite de 600. Se a unidade é o tempo de banco, ela gasta 450 segundos de CPU a cada 5 minutos, 1,5 segundo de CPU por segundo de relógio, três quartos de um banco de 2 vCPUs. As duas descrições são do mesmo cliente, e só a segunda explica a segunda-feira.
+
+Medir custo tem três formas, e as APIs públicas usam as três.
+
+**Estimar antes de executar.** A API GraphQL do GitHub [calcula pontos](https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api) a partir da forma da consulta: soma quantas leituras internas cada lista aninhada da consulta exige, divide por 100 e arredonda. O exemplo da documentação soma 1 + 100 + 5.000 leituras, 5.101 no total, e custa 51 pontos, contra um orçamento de 5.000 pontos por hora para um usuário. A estimativa vem com um teto duro: uma consulta não pode pedir mais de 500 mil nós (os itens que ela devolve), e todo `first` ou `last` vai de 1 a 100. A Shopify faz o mesmo e recusa, antes de executar, qualquer consulta cujo custo pedido passe de [1.000 pontos](https://shopify.dev/docs/apps/build/apis/graphql-admin/rate-limits), seja qual for o plano. O teto por consulta é o que impede o "uma chamada só, enorme" de passar por baixo de um limite por hora.
+
+**Cobrar depois, pelo custo real.** A estimativa erra, e a correção (reservar o custo pedido e devolver a diferença, ou debitar o custo verdadeiro depois) está no [artigo sobre o rate limiter distribuído](/blog/rate-limiter-distribuido/). O GitHub tem uma regra pequena que vale copiar: requisição que passa de 10 segundos é encerrada, e **cada tempo esgotado desconta pontos extras do limite da hora seguinte**. A consulta que mais custa ao servidor, a que não termina, é a que mais custa ao cliente.
+
+**Limitar a simultaneidade.** A terceira forma não estima nada, e por isso é a mais robusta. Um limite de requisições em andamento por cliente mede custo sem saber dele, porque uma requisição cara fica mais tempo ocupando a vaga. Pela lei de Little (simultaneidade média = taxa × tempo de permanência), a integração da rede, com uma chamada por segundo de 1,5 segundo cada, ocupa em média 1,5 vaga; o problema dela é o pico, 300 chamadas no mesmo segundo. O N do limite precisa ser pensado na unidade que acaba, e aqui é CPU: cada consulta gasta 1,5 segundo de CPU, e num banco de 2 vCPUs dez em andamento já são cinco vezes a capacidade, então o banco continuaria no teto. Um limite de 1 em andamento (no máximo metade do banco) faz as 300 chamadas levarem 300 × 1,5 = 450 segundos, mais que os 5 minutos do ciclo da integração: os vizinhos ficam protegidos e a integração dela fica atrasada, que é o sinal certo para ela trocar de rota (a de alterações desde um cursor, logo adiante). A Stripe usa esse limitador desde o texto de 2017 já contado no [artigo sobre rate limiting com Redis](/blog/redis-rate-limiting/), e a [documentação atual](https://docs.stripe.com/rate-limits) diz duas coisas que confirmam a lógica: o limite padrão no modo de produção é de 50 requisições em andamento por conta, e esbarrar nele indica, em geral, requisições longas ou pesadas, como listagens e expansões. A mesma página mostra outra forma de cota que vale olhar: as leituras da API não devem passar de uma média de 500 por transação processada, numa janela móvel de 30 dias, com um piso de 10 mil por mês. É uma cota que cresce junto com o negócio do cliente, em vez de um número fixo por plano.
+
+### O caso de quem trocou de unidade em 2026
+
+A Atlassian fez em 2026 a mudança que este artigo defende, e documentou os motivos. O [anúncio](https://www.atlassian.com/blog/platform/evolving-api-rate-limits), de dezembro de 2025, diz que o tráfego intenso e sustentado pressiona recursos compartilhados da plataforma e que o novo modelo alinha os limites ao impacto real no sistema, não só à contagem de requisições. Desde 2 de março de 2026, em fases, os aplicativos que chamam as APIs REST do Jira e do Confluence pagam em pontos. A [documentação do Jira](https://developer.atlassian.com/cloud/jira/platform/rate-limiting), atualizada em dezembro de 2026, dá a tabela: toda requisição custa 1 ponto de base, mais 1 por objeto central devolvido (issue, projeto) e 2 por objeto de identidade (usuário, grupo); escrever custa só a base. Ler uma issue custa 2 pontos; listar os oito membros de um grupo, 17.
+
+O detalhe que mais ensina sobre tenants é a estrutura das cotas. No nível padrão, um aplicativo divide **uma cota de 65 mil pontos por hora entre todos os tenants** que o instalaram. Isso é um vizinho barulhento dentro do orçamento do próprio aplicativo: o cliente dele que mais consulta come a cota dos outros clientes dele. O segundo nível, concedido depois de uma revisão, dá a cada tenant uma cota própria, que cresce com o plano e com o número de usuários (no plano Standard, 100 mil pontos mais 10 por usuário, até 500 mil). E por cima das cotas por hora há limites de rajada por segundo, por tenant e por rota, para que estourar uma rota não afete as outras do mesmo cliente. As respostas trazem o motivo da recusa num cabeçalho (`RateLimit-Reason`), distinguindo cota global, cota do tenant e rajada.
+
+Na minha leitura, o desenho da Atlassian resume as três decisões que um SaaS precisa tomar: a unidade (pontos, não chamadas), a chave (o tenant, não a credencial que chama) e as camadas (orçamento por hora para o volume, limite por segundo para o pico).
+
+### O que isso vira no SaaS de notas
+
+Para a API pública do SaaS de notas, eu não começaria por um sistema de pontos. Começaria pelas duas peças baratas que cobrem a segunda-feira inteira do lado das requisições.
+
+**Concorrência por tenant, na aplicação, antes de pegar a conexão.** Um semáforo por tenant (no Redis, para valer entre as doze instâncias, ou local a cada instância com o limite dividido, as duas opções com o erro de cada uma no [artigo sobre o rate limiter distribuído](/blog/rate-limiter-distribuido/)): no máximo N requisições em andamento por tenant, com N dependendo do plano mas com teto na fatia do banco que o plano compra, e cada vaga com prazo de validade, para que uma instância que cai no meio da requisição não segure a vaga para sempre. Quem passa espera um pouco ou recebe `429` com `Retry-After`. Ele fica na aplicação, e não no banco nem no pooler, por um motivo que a próxima seção explica: no pool, só a aplicação sabe qual é o tenant.
+
+**Tempo de banco por tenant, medido, antes de virar limite.** A aplicação já abre uma transação por requisição com o tenant no contexto; registrar quanto tempo cada transação ficou no banco, por tenant e por rota, custa um relógio. Com uma semana desse dado, o time sabe quais rotas são caras e quem as usa, e pode transformar as caras em rotas com custo explícito (a listagem de notas com itens vale 20 unidades; a consulta de uma nota, 1). Enxergar esse consumo por cliente sem explodir o custo das métricas é assunto do artigo sobre observabilidade por tenant, mais adiante na série; aqui basta que o número exista.
+
+E um gesto de produto, que vale mais do que os dois: **a rota que a integração usava não deveria existir na forma síncrona.** "Todas as notas do dia, com itens, de cada loja, a cada cinco minutos" é uma exportação, não uma consulta. A página da Microsoft sugere exatamente isso: restringir operações caras com teto de registros devolvidos e de tempo, ou torná-las assíncronas e agendadas. Uma rota de alterações desde um cursor (as notas que mudaram depois da última leitura) custa uma fração e resolve o que o ERP queria. A conta do limite de concorrência mostra por que essa troca não é opcional: com a rota antiga, nenhum N protege os vizinhos e ainda deixa a integração em dia; com a nova, um N pequeno basta.
+
+## O banco: o que o Postgres oferece, e o que não oferece
+
+O banco é o recurso mais disputado de um SaaS no pool, e o Postgres tem uma lacuna que vale conhecer antes de procurar a configuração que não existe: **o Postgres do núcleo não tem cota de recursos por tenant**. Não há nele um equivalente ao [Resource Governor](https://learn.microsoft.com/en-us/sql/relational-databases/resource-governor/resource-governor) do SQL Server, que classifica cada sessão num grupo de carga e reserva ou limita CPU, memória e leitura de disco por grupo, e que a própria Microsoft apresenta como forma de dar isolamento de recursos a vários clientes numa instância.
+
+E, mesmo que existisse, no pool do SaaS de notas ela teria pouco onde se apoiar. A [parte 1 sobre isolar dados](/blog/isolar-dados-parte-1-rls/) pôs o tenant numa variável da transação (`SET LOCAL app.tenant_id`), e todas as conexões usam o mesmo usuário do banco. Para o Postgres e para o PgBouncer, a rede de farmácias e a padaria são a mesma identidade. O que o banco consegue separar é o que ele enxerga: o usuário (o papel, *role*), o banco e a sessão.
+
+Com isso, as ferramentas reais são quatro.
+
+**Um papel por tipo de carga, cada um com o seu teto.** O Postgres aceita configurar parâmetros por papel. A [documentação](https://www.postgresql.org/docs/current/runtime-config-client.html) desaconselha pôr o tempo limite no arquivo de configuração, porque afetaria todas as sessões; o `ALTER ROLE ... SET` é o jeito de dar um valor só a quem precisa. A separação útil não é por tenant, é por carga: a API interativa, os relatórios, as integrações, os jobs. Cada uma ganha um papel com limite de conexões e de tempo:
+
+```sql
+-- One role per workload, each with its own ceiling
+CREATE ROLE app_api LOGIN CONNECTION LIMIT 80;
+ALTER ROLE app_api SET statement_timeout = '3s';
+
+CREATE ROLE app_reports LOGIN CONNECTION LIMIT 10;
+ALTER ROLE app_reports SET statement_timeout = '60s';
+ALTER ROLE app_reports SET work_mem = '64MB';
+
+-- Per tenant (or per plan), inside the transaction that already carries the tenant
+BEGIN;
+SET LOCAL app.tenant_id = 'b7e1c2d0-0000-4000-8000-000000000001';
+SET LOCAL statement_timeout = '1s';
+-- ... the request's queries ...
+COMMIT;
+```
+
+No laboratório, num PostgreSQL 19, o `pg_sleep(4)` no papel da API foi cancelado pelo tempo limite de 3 segundos herdado do papel; o mesmo comando passou no papel de relatórios; o `SET LOCAL` de 1 segundo cancelou uma consulta de 1,5 segundo dentro da transação e, depois do `COMMIT`, a sessão voltou aos 3 segundos do papel. É a última linha do bloco que dá o tempo limite por tenant ou por plano que o banco não tem: a aplicação, que sabe o tenant, escolhe o teto ao abrir a transação. O `SET LOCAL` vale só dentro da transação, por isso convive com o pooler em modo *transaction* da parte 1.
+
+O limite de conexões por papel tem um comportamento que a Cloudflare registrou e que vale saber antes do incidente: **baixar o limite não derruba as conexões abertas**. No mesmo laboratório, com duas sessões abertas num papel de limite 2, um `ALTER ROLE ... CONNECTION LIMIT 1` deixou as duas rodando; só a terceira tentativa foi recusada, com `too many connections for role`. Em um incidente, mudar o limite não alivia nada até as conexões antigas saírem.
+
+**Um pool por papel no pooler.** O PgBouncer mantém [um pool para cada par de banco e usuário](https://www.pgbouncer.org/config.html), com 20 conexões reais por par por padrão, e aceita tetos por banco (`max_db_connections`) e por usuário (`max_user_connections`). Com os papéis acima, a integração tem um pool só dela, e esgotá-lo não tira conexão da API. A Cloudflare contou em 2022 como fez isso para os serviços internos que dividem os mesmos clusters de Postgres, num [texto sobre isolamento de desempenho](https://blog.cloudflare.com/performance-isolation-in-a-multi-tenant-database-environment/) escrito por Vignesh Ravichandran: antes, operadores achavam o tenant problemático e limitavam as conexões dele à mão, com `ALTER USER ... CONNECTION LIMIT`, um processo que o texto chama de horrivelmente manual. A empresa acrescentou ao PgBouncer limites por usuário e por pool alteráveis em tempo de execução e a capacidade de estrangular e matar as conexões existentes de um usuário, e mandou as mudanças para o projeto aberto. O trabalho futuro descrito é a parte mais interessante: um pool por tenant que cresce enquanto o tempo de ida e volta das transações fica estável e encolhe quando ele sobe, inspirado no TCP Vegas (um algoritmo de controle de congestionamento que reage à latência, e não à perda de pacotes), sem ninguém precisar escolher o número certo.
+
+É o mesmo remédio que o Confluence usou no outro modelo, limitando conexões por tenant, como contou o [artigo sobre silo, pool e ponte](/blog/silo-pool-ou-ponte/). Repare na palavra "tenant" do texto da Cloudflare: lá, cada tenant é um serviço interno com o seu usuário do banco. No pool de um SaaS, o tenant não é usuário do banco, e o pooler não consegue fazer por cliente o que faz por serviço. O pool por tenant só existe de graça no modelo em que cada tenant tem o seu banco, como a [parte 2](/blog/isolar-dados-parte-2-schema-banco-cluster/) mostrou, e lá ele tem o custo de conexões que aquele artigo contou.
+
+**Uma réplica para o que é pesado e pode esperar.** Relatórios e exportações numa réplica de leitura tiram do primário a carga que mais disputa CPU e cache. Dois cuidados, os dois vindos de casos. O primeiro é do GitLab: se a aplicação manda a leitura para o primário quando a réplica fica lenta, a réplica de relatórios vira um caminho de volta para o barulho. A carga que foi para a réplica por ser pesada deve esperar ou falhar, nunca subir para o primário. O segundo é do próprio Postgres: numa réplica, [consultas longas podem ser canceladas](https://www.postgresql.org/docs/current/hot-standby.html) por conflito com o que chega do primário, e a documentação sugere tolerar atrasos maiores numa réplica de relatórios do que numa de alta disponibilidade; por isso, não use a mesma réplica para os dois papéis.
+
+**Cancelar de verdade.** A lição de 2024 da InfluxData é que o tempo limite numa camada não para o trabalho na de baixo. No Postgres, o `statement_timeout` corta no próprio banco, e é por isso que ele precisa existir mesmo quando a aplicação já tem prazo; o caminho do cancelamento pela aplicação, do prazo da requisição até o driver, está no [artigo sobre concorrência sem teto](/blog/concorrencia-sem-teto-e-backpressure/).
+
+Nenhuma das quatro limita CPU por cliente. O que elas fazem é separar cargas, cortar o que demora e reservar capacidade para a API interativa. A contagem por cliente, no pool, continua sendo trabalho da aplicação: o semáforo por tenant antes de pegar a conexão e o tempo de banco medido por tenant. Quando isso não basta para um cliente, a saída é a ponte do [artigo sobre silo, pool e ponte](/blog/silo-pool-ou-ponte/): ele ganha banco ou instância próprios, e o problema de dividir a CPU com ele deixa de existir.
+
+## A fila: justa com as mensagens, injusta com os clientes
+
+A fila de transmissão do SaaS de notas é uma fila comum, com ordem de chegada. Ela é perfeitamente justa com as mensagens e completamente injusta com os clientes: as 120 mil notas da rede entraram primeiro, então saem primeiro.
+
+A conta, com os números da abertura, é fácil de fazer, e no laboratório uma simulação simples a confirma: consumidores que transmitem 50 notas por segundo, as 120 mil da rede às 9h e duzentos lojistas pequenos emitindo, cada um, uma nota por minuto. Com ordem de chegada, a nota da padaria emitida às 9h00 espera 40 minutos (120.000 ÷ 50 = 2.400 segundos); a emitida às 9h20 espera uns 21. Na mediana, a nota de um lojista pequeno emitida durante o acúmulo espera 21 minutos. Com os consumidores alternando entre clientes (uma nota de cada cliente que tem algo na fila, em rodízio), a nota da padaria espera a sua vez numa roda de poucas dezenas de clientes, o que, a 50 notas por segundo, é menos de um segundo. E a rede de farmácias termina as 120 mil em 43 minutos em vez de 40, porque cede uma vaga a cada vizinho que aparece.
+
+Esse número é o argumento inteiro para filas justas: **trocar a ordem de atendimento não muda a capacidade, muda quem espera**. Os 40 minutos de trabalho continuam existindo. Com ordem de chegada, quarenta chamados de clientes pequenos pagam por eles; com rodízio, a rede de farmácias paga três minutos a mais, por um volume que ela mesma criou.
+
+<StepDiagram
+  caption="A mesma fila, a mesma capacidade, duas ordens de atendimento. Com ordem de chegada, a nota da padaria espera o lote da rede inteiro; com rodízio entre clientes, ela espera a sua vez numa roda curta, e a rede termina pouco depois."
+  steps={[
+    { title: 'Um lote entra primeiro', text: 'Às 9h, a rede de farmácias põe 120 mil notas na fila de transmissão. Os consumidores transmitem 50 por segundo.' },
+    { title: 'Ordem de chegada', text: 'A padaria emite uma nota às 9h00. Ela entra atrás das 120 mil e só é transmitida 40 minutos depois. O cliente do balcão foi embora sem a nota.' },
+    { title: 'Uma fila por cliente', text: 'As mensagens ficam separadas por tenant (filas de verdade, filas virtuais numa tabela ou grupos dentro de uma fila gerenciada).' },
+    { title: 'Rodízio entre clientes', text: 'O consumidor pega uma nota de cada cliente que tem algo esperando. A nota da padaria sai na roda seguinte, em menos de um segundo.' },
+    { title: 'Quem paga a conta', text: 'A rede termina as 120 mil em 43 minutos, em vez de 40. O excesso que ela criou é esperado por ela, não pelos vizinhos.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 290" role="img" aria-label="Em cima, uma fila única com um bloco longo de notas da rede de farmácias e, no fim, uma nota da padaria; o consumidor atende pela ordem de chegada. Embaixo, três filas separadas, uma da rede, uma da padaria e uma de outra loja, e o consumidor alterna entre elas em rodízio, pegando uma nota de cada.">
+    <defs>
+      <marker id="dg-arrow-vizinho" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <g data-from="1" data-to="2">
+      <text class="dg-text dg-text--soft" x="10" y="30">fila única, ordem de chegada</text>
+      <rect class="dg-box dg-box--solid" x="10" y="45" width="380" height="44" rx="4" />
+      <text class="dg-text" x="200" y="72" text-anchor="middle">120 mil notas da rede</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <rect class="dg-box" x="400" y="45" width="80" height="44" rx="4" />
+      <text class="dg-text" x="440" y="72" text-anchor="middle">padaria</text>
+      <text class="dg-text dg-text--soft" x="440" y="110" text-anchor="middle">espera 40 min</text>
+    </g>
+    <g data-from="1" data-to="2">
+      <rect class="dg-box" x="530" y="45" width="100" height="44" rx="6" />
+      <text class="dg-text" x="580" y="72" text-anchor="middle">consumidor</text>
+      <text class="dg-text dg-text--soft" x="580" y="110" text-anchor="middle">50 por segundo</text>
+    </g>
+    <g data-from="1" data-to="1">
+      <path class="dg-line dg-line--thick" d="M390 67 L528 67" marker-end="url(#dg-arrow-vizinho)" />
+    </g>
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--thick" d="M480 67 L528 67" marker-end="url(#dg-arrow-vizinho)" />
+    </g>
+    <g data-from="3">
+      <text class="dg-text dg-text--soft" x="10" y="30">uma fila por cliente</text>
+      <rect class="dg-box dg-box--solid" x="10" y="45" width="300" height="40" rx="4" />
+      <text class="dg-text" x="160" y="70" text-anchor="middle">rede de farmácias</text>
+      <rect class="dg-box" x="250" y="105" width="60" height="40" rx="4" />
+      <text class="dg-text" x="280" y="130" text-anchor="middle">padaria</text>
+      <rect class="dg-box" x="250" y="165" width="60" height="40" rx="4" />
+      <text class="dg-text" x="280" y="190" text-anchor="middle">loja C</text>
+      <rect class="dg-box" x="500" y="105" width="120" height="44" rx="6" />
+      <text class="dg-text" x="560" y="132" text-anchor="middle">consumidor</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M310 65 L498 115" marker-end="url(#dg-arrow-vizinho)" />
+      <path class="dg-line" d="M310 125 L498 127" marker-end="url(#dg-arrow-vizinho)" />
+      <path class="dg-line" d="M310 185 L498 140" marker-end="url(#dg-arrow-vizinho)" />
+      <text class="dg-text dg-text--soft" x="560" y="175" text-anchor="middle">um de cada,</text>
+      <text class="dg-text dg-text--soft" x="560" y="193" text-anchor="middle">em rodízio</text>
+    </g>
+    <g data-from="1" data-to="1">
+      <text class="dg-text" x="10" y="270">o lote da rede entra primeiro na fila</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text" x="10" y="270">a nota da padaria sai 40 minutos depois</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text" x="10" y="270">as mensagens ficam separadas por tenant</text>
+    </g>
+    <g data-from="4" data-to="4">
+      <text class="dg-text" x="10" y="270">a padaria espera uma volta da roda, menos de 1 s</text>
+    </g>
+    <g data-from="5">
+      <text class="dg-text" x="10" y="270">a rede termina em 43 minutos em vez de 40</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### Três formas de construir a roda
+
+**Filas de verdade, uma por cliente.** É o desenho mais claro, e não escala com o número de clientes. A Segment descreveu o limite num texto de 2018, hoje arquivado pela Twilio e útil como marco: o [Centrifuge](https://www.twilio.com/en-us/blog/archive/2018/introducing-centrifuge/), o sistema que entrega eventos dos clientes a centenas de destinos (as integrações de terceiros). O texto, de Calvin French-Owen, diz que uma fila única cria contrapressão no fluxo inteiro: um destino lento trava tudo o que vem atrás. O desenho ideal seria uma fila para cada combinação de cliente e destino, umas 88 mil filas, e o único sistema de filas que o time achou capaz de aguentar essa quantidade, o SQS, tinha custo proibitivo. A saída foram filas virtuais: tabelas num MySQL gerenciado, em que reordenar o trabalho é uma instrução SQL, e não uma cópia entre filas. O resultado aparece no incidente que o texto conta: um destino popular passou a responder com alta latência e erros, caindo a uns 15% do volume normal de sucesso; durante a falha (o texto fala em 90 minutos, embora a janela que ele mesmo dá, das 16h45 às 18h30, tenha 105), o sistema absorveu cerca de 85 milhões de eventos, entregou o acúmulo em 30 minutos depois da volta e, segundo o texto, sem afetar as outras integrações. O texto não descreve o algoritmo de justiça entre clientes; o que ele mostra é que a fila por cliente, quando a quantidade de clientes é grande, vira uma tabela.
+
+**Filas virtuais numa tabela, com rodízio.** Para o SaaS de notas, que não tem 88 mil filas, mas tem dois mil clientes, uma tabela de trabalhos com o `tenant_id` serve, e o [artigo sobre fila no Postgres](/blog/fila-no-postgres/) mostra como consumi-la com `FOR UPDATE SKIP LOCKED`. A justiça entra na escolha do próximo trabalho: em vez de "o mais antigo", "o mais antigo do cliente atendido há mais tempo". O algoritmo clássico com peso é o *deficit round robin* (rodízio com déficit, vindo do roteamento de pacotes): cada cliente ganha, a cada volta, um crédito proporcional ao peso dele, e só é atendido enquanto tem crédito; um trabalho caro consome mais crédito que um barato. O peso é onde entra o plano: a rede de farmácias, que paga mais, pode ter peso 5, e continua sem conseguir parar a padaria. Peso não é prioridade absoluta, e essa diferença é o ponto: prioridade absoluta permite que o cliente de prioridade alta faça os outros esperarem para sempre.
+
+**Uma fila gerenciada que faz isso por você.** Desde julho de 2025, uma fila Standard do SQS vira uma [fila justa](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-fair-queues.html) (*fair queue*) quando o produtor põe o identificador do tenant no `MessageGroupId`. O consumidor não muda. A [página que descreve o funcionamento](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-fair-queues-detailed.html) dá as regras: um tenant é marcado como barulhento quando tem mais de 10% das mensagens em processamento na fila e pelo menos 30 dele em processamento, ou quando a sua parte recente do tempo total de processamento dos consumidores passa de 10%. A partir daí, quem pede mensagens recebe as dos tenants quietos sempre que houver alguma. O barulhento não é recusado nem limitado; a documentação diz explicitamente que a fila não limita a taxa de consumo por tenant, e as mensagens dele são entregues normalmente quando não há outras esperando. Com vários barulhentos ao mesmo tempo, vai primeiro o que tem menos em processamento. O tenant volta a ser tratado como quieto quando o acúmulo dele acaba ou quando fica 5 minutos sem nada em processamento.
+
+Três detalhes da fila justa do SQS entram no desenho. **A detecção precisa de volume em processamento**: com poucos consumidores, a regra dos 30 em processamento não dispara, e só a do tempo de processamento trabalha; a documentação recomenda dimensionar os consumidores para que a parte de um tenant possa se destacar (na transmissão do exemplo, com 50 notas por segundo e cerca de um segundo por nota, há umas 50 em processamento, e a rede seria detectada). **Não há peso por plano** descrito na documentação; a justiça é igual para todos. E **o `MessageGroupId` numa fila Standard não ordena nada**, ao contrário do que faz numa fila FIFO, como o [artigo sobre SQS, SNS e EventBridge](/blog/sqs-sns-e-eventbridge/) já explicou, junto com o preço. O [artigo sobre observar sistemas assíncronos](/blog/observar-sistemas-assincronos/) mostra a métrica que acompanha a fila justa: a idade da mensagem mais antiga só entre os grupos quietos, que separa "a fila está atrasada" de "um cliente está atrasado".
+
+### O que a fila justa não resolve
+
+A fila justa reparte a vez, não o custo de cada mensagem. Se cada nota da rede de farmácias leva dez vezes mais tempo para transmitir (um XML com milhares de itens), o rodízio por mensagem ainda dá a ela dez vezes mais tempo de consumidor. O SQS cobre isso com a regra do tempo de processamento; um rodízio feito em casa precisa do déficit medido em tempo, não em mensagens.
+
+Ela também não resolve a mensagem que derruba o consumidor. Uma nota com um XML que faz a biblioteca de assinatura estourar a memória mata o processo que a pegou; a mensagem volta para a fila, outro consumidor a pega e morre também, até ela esgotar as tentativas e ir para a DLQ (a fila de mensagens mortas, tratada no [artigo sobre falhas, retry e DLQ](/blog/falhas-retry-dlq-e-backpressure/)). Enquanto isso, todos os consumidores, de todos os clientes, estão morrendo um a um. Para esse barulho, o que limita o estrago não é a ordem de atendimento; é quantos consumidores uma mensagem consegue alcançar. É o assunto da próxima seção, depois de um desvio rápido pelo cache.
+
+## O cache que um cliente esvazia
+
+O Redis do SaaS de notas tem um limite de memória (`maxmemory`) e uma política de expulsão, e a [documentação de expulsão](https://redis.io/docs/latest/develop/reference/eviction/) deixa claro que os dois valem para a instância. Não há limite de memória por prefixo de chave. Quando a integração da rede de farmácias lê o cadastro inteiro das trezentas lojas e cada leitura passa pelo cache, a política que a própria documentação sugere como bom ponto de partida para cache, `allkeys-lru` (expulsar o que foi usado há mais tempo), faz o que lhe foi pedido: guarda o que acabou de ser lido, e o que acabou de ser lido é o cadastro de quem leu tudo. A taxa de acerto dos outros cai, e o banco, que já estava cheio, recebe as consultas que o cache absorvia.
+
+Três defesas, da mais barata à mais cara. **Leitura em massa não passa pelo cache**: a rota de exportação e as integrações leem direto, ou por uma réplica, e não gravam no cache o que leram; o cache é para o que é lido muitas vezes, e uma varredura lê cada coisa uma vez. **Uma política que conta frequência**: com `allkeys-lfu` (expulsar o que é menos usado, por um contador aproximado de acessos que decai com o tempo), uma chave lida uma única vez numa varredura tende a sair antes de uma chave que a padaria lê a cada venda; na minha leitura, é uma proteção parcial e barata, que vale testar com a carga real antes de adotar. **Cache próprio para o cliente grande**: a rede de farmácias ganha uma instância ou um banco lógico separado, a mesma ponte por camada que o [artigo anterior](/blog/alem-do-banco-cache-fila-busca-e-arquivos/) aplicou ao índice de busca, registrada no catálogo de tenants. O sinal para chegar à terceira é a taxa de acerto por tenant, que alguém precisa estar medindo.
+
+## Shuffle sharding: a conta do raio de impacto
+
+Até aqui, as defesas reduzem a chance de um cliente prejudicar os outros. Nenhuma zera, e a pergunta seguinte é a que separa um desenho maduro: **quando falhar, quantos clientes sentem?** Esse número é o raio de impacto (*blast radius*), e ele pode ser escolhido.
+
+O texto de referência é de Colm MacCárthaigh, de 2019, também na Builders' Library: [isolamento de carga com shuffle sharding](https://builder.aws.com/content/3F06NpJ8YeoIGP8VHTw4n81pFn8/workload-isolation-using-shuffle-sharding). Ele parte de oito servidores atendendo todos os clientes. Uma requisição venenosa (uma que derruba quem a processa) de um cliente qualquer derruba os oito, porque o cliente, ao repetir, passa por todos: impacto de 100%. Dividindo a frota em quatro grupos fixos de dois servidores, cada cliente num grupo, o veneno derruba um grupo: impacto de 25%. É o sharding comum.
+
+O shuffle sharding (fatiamento embaralhado) dá a cada cliente **uma combinação** de servidores, e não um grupo. Com oito servidores e dois por cliente, há 28 combinações possíveis, e o texto conclui que o impacto de um problema cai para 1/28, sete vezes melhor que os 25% do sharding comum. O motivo é que só os clientes com exatamente a mesma combinação perdem tudo; os que dividem um dos dois servidores com o cliente envenenado ainda têm o outro, desde que o cliente saiba tentar de novo no servidor que sobrou. Essa condição é a letra miúda do padrão: **o shuffle sharding só entrega o raio prometido se quem chama tolera falha e desvia**. Sem nova tentativa em outro servidor, dividir um servidor já é perder metade do serviço.
+
+O Route 53, o DNS da AWS, é o exemplo de escala que o texto dá: 2.048 servidores de nomes virtuais, quatro por domínio de cliente, o que resulta em cerca de 730 bilhões de combinações, e a garantia de que nenhum domínio divide mais de dois servidores com outro.
+
+### A conta para dois mil clientes
+
+O texto de 2019 mostra a fração. Para decidir, o número útil é outro: **quantos clientes, além do atingido, dividem todos os shards com ele**. Com distribuição aleatória, a conta é o número de outros clientes dividido pelo número de combinações. Para o SaaS de notas, com dois mil tenants:
+
+| Grupos (N) | Por cliente (k) | Combinações | Clientes com a mesma combinação | Clientes que dividem ao menos um grupo |
+|---|---|---|---|---|
+| 4 | 1 (sharding comum) | 4 | ≈ 500 (25%) | 25% |
+| 8 | 2 | 28 | ≈ 71 (3,6%) | 46% |
+| 16 | 2 | 120 | ≈ 17 (0,8%) | 24% |
+| 16 | 3 | 560 | ≈ 4 (0,2%) | 49% |
+| 32 | 3 | 4.960 | ≈ 0,4 (0,02%) | 26% |
+
+A tabela tem duas leituras, e a segunda é a que costuma faltar. A primeira é o ganho: com oito grupos e dois por cliente, o veneno da rede de farmácias tira do ar uns 71 clientes, contra 500 no sharding comum com a mesma quantidade de máquinas por cliente. A segunda é a coluna da direita: **quase metade dos clientes (46%) divide pelo menos um grupo com o atingido**; desses, os 3,6% que dividem os dois perdem tudo, e os outros 43% ficam com metade da capacidade durante o incidente. O shuffle sharding não reduz o número de clientes que sentem alguma coisa; reduz o número de clientes que perdem tudo. E aumentar k (mais grupos por cliente) diminui os que perdem tudo e aumenta os que dividem algum grupo; é uma troca, não um ganho de graça.
+
+A documentação do Grafana Mimir, um banco de métricas multi-tenant de código aberto, traz a mesma conta para o caso dele, e com um detalhe que conta para produtos: o [shuffle sharding por tenant](https://grafana.com/docs/mimir/latest/configure/configure-shuffle-sharding/) vem **desligado por padrão** (tamanho de shard 0, todo tenant usa todas as instâncias, e uma falha afeta todos), e é ligado componente a componente: escrita, consulta, regras e compactação. No exemplo da página, com 50 partições e 4 por tenant, há 230 mil combinações, e dois tenants escolhidos ao acaso dividem todas as quatro em 0,0004% das vezes. A mesma página registra o limite do padrão: uma "consulta da morte" que derruba os consultadores um depois do outro anula a contenção, e há configurações experimentais para atenuar isso.
+
+### Onde aplicar no SaaS de notas, e onde não adianta
+
+O lugar natural é a transmissão. Em vez de uma fila e um grupo de consumidores, oito filas com o seu grupo de consumidores cada; cada tenant tem dois grupos, calculados do identificador dele; o produtor publica na menos ocupada das duas. A escolha precisa ser estável (o mesmo tenant cai sempre nos mesmos grupos, em qualquer instância, sem tabela) e uniforme. Uma função curta resolve, com um hash do tenant guiando um embaralhamento parcial:
+
+```ts
+import { createHash } from 'node:crypto';
+
+// Picks k distinct shards out of n for a tenant. Deterministic: the same
+// tenant always lands on the same shards, on every instance, with no table.
+export function shuffleShard(tenantId: string, n: number, k: number): number[] {
+  if (!Number.isInteger(k) || k < 1 || k > n) throw new Error(`invalid k=${k} for n=${n}`);
+  const pool = Array.from({ length: n }, (_, i) => i);
+  for (let i = 0; i < k; i++) {
+    // Partial Fisher-Yates driven by a hash of (tenant, position).
+    const h = createHash('sha256').update(`${tenantId}:${i}`).digest();
+    const j = i + (h.readUInt32BE(0) % (n - i));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+  return pool.slice(0, k).sort((a, b) => a - b);
+}
+```
+
+No laboratório, com dois mil identificadores, as 28 combinações apareceram todas, com entre 56 e 88 clientes cada (a média esperada é 71); a versão com o erro clássico, sortear em todo o intervalo em vez de no que sobrou, repete grupos e falha no mesmo teste. Mudar N depois redistribui quase todos os tenants, então N é escolhido com folga e mudado com o mesmo cuidado de qualquer movimento de tenant. Na transmissão, um XML gigante cai em uma das duas filas da rede e derruba os consumidores daquele grupo até a mensagem esgotar as tentativas e ir para a DLQ; se a rede mandar vários, eles caem nas duas filas e derrubam os dois grupos. No pior caso, uns 71 lojistas, os que dividem os dois grupos, param de transmitir nesse intervalo; uns 860, que dividem um só, ficam com um grupo a menos, e o restante não sente.
+
+E onde não adianta? **Em qualquer ponto atrás de um recurso que todos os grupos compartilham.** Os oito grupos de consumidores gravam no mesmo Postgres e falam com as mesmas Secretarias da Fazenda. Se o barulho da rede está no banco, embaralhar os consumidores não muda nada; ele só move a fila de um lugar para outro. O shuffle sharding limita o raio de impacto do que acontece **dentro** dos shards (um processo que morre, um consumidor preso, um grupo saturado), e por isso ele combina com as outras defesas, em vez de substituí-las. A mesma ideia, aplicada a pilhas inteiras e a regiões, com o roteador que decide em que célula cada cliente mora, é o assunto da série sobre multi-região e recuperação de desastre; aqui o shard é um pedaço do produto, não uma cópia dele.
+
+## O raio de impacto de cada desenho
+
+Juntando as peças, cada desenho distribui a conta do barulho de um jeito. A tabela separa os dois tipos de barulho, porque eles pedem defesas diferentes: **volume** (o cliente pede mais do que a parte dele) e **veneno** (um pedido derruba quem o processa).
+
+| Desenho | Quem sente o volume | Quem sente o veneno | Custo principal |
+|---|---|---|---|
+| Pool sem limite por tenant | Todos | Todos | Nenhum, até o incidente |
+| Limite de requisições por tenant | Todos, se o caro passa pelo contador (GitLab) | Todos | Um contador |
+| Limite por custo ou concorrência por tenant | O barulhento (espera ou recebe `429`) | Todos, se o veneno cabe no limite | Medir o custo; escolher N |
+| Papel e pool por tipo de carga no banco | A carga do barulhento (relatório, integração), não a API | A carga dele | Configuração e disciplina |
+| Fila justa por tenant | O barulhento espera mais; os outros, quase nada | Todos os consumidores que pegarem a mensagem | Identificador no envelope; US$ 0,10 por milhão no SQS |
+| Sharding fixo em 4 grupos | Um quarto dos clientes | Um quarto dos clientes | Grupos menores, menos folga em cada um |
+| Shuffle sharding, 8 grupos, 2 por cliente | O barulhento; quem divide um grupo com ele (≈ 43%) desvia para o outro | ≈ 71 de 2.000 perdem tudo; ≈ 43% perdem metade | Cliente que desvia; grupos com folga |
+| Ponte para o cliente grande (banco, fila ou cache próprios) | Só ele | Só ele, no que é dele; os pequenos ainda se dividem | Uma pilha a mais para operar |
+| Silo para todos | Só quem fez | Só quem fez | O do [artigo sobre silo, pool e ponte](/blog/silo-pool-ou-ponte/) |
+
+Duas leituras. A primeira: **nenhuma linha resolve os dois tipos de barulho**. Limite e fila justa cuidam do volume; shard e ponte cuidam do veneno; o desenho maduro combina uma de cada grupo. A segunda: subir na tabela não é sempre melhor. O silo tem o menor raio de impacto e o maior custo por cliente, e um SaaS de dois mil lojistas pequenos que fosse para ele pagaria, segundo a conta daquele artigo, várias vezes a fatura do pool para proteger clientes que nunca reclamaram.
+
+## Quando usar e quando evitar
+
+**Use concorrência por tenant e tempo limite por papel desde o primeiro cliente pagante.** São configuração e um semáforo, e cobrem a forma mais comum do problema: o script do cliente que abre trezentas chamadas de uma vez.
+
+**Use custo, e não contagem, quando** as rotas variam em mais de uma ordem de grandeza de custo, como listagem com itens contra consulta por id, ou quando a API é pública e os clientes escrevem as próprias consultas (GraphQL, filtros livres). **Evite** um sistema de pontos completo antes de ter o tempo de banco medido por rota: pontos inventados no papel erram e viram contrato com o cliente.
+
+**Use fila justa quando** a fila tem muitos clientes e o tempo de espera faz parte do serviço (a nota que precisa sair no balcão). A própria documentação do SQS diz que, com pouco volume, o surto de um cliente raramente cria acúmulo que afete os outros. **Evite** prometer ordem por cliente numa fila Standard com grupo; para ordem, a FIFO.
+
+**Use shuffle sharding quando** existe um conjunto de unidades iguais e independentes (consumidores, processos, partições) e um veneno plausível, e quando o cliente pode desviar para a unidade que sobrou. **Evite** quando o gargalo está atrás de todas as unidades, e quando a quantidade de unidades é pequena demais para haver combinações (com quatro grupos e dois por cliente são só 6 combinações).
+
+**Use a ponte para o cliente grande quando** um tenant sozinho passa a ser uma fração relevante de um recurso (um quarto da CPU do banco, metade da fila) mesmo com limites. Aí ele não é vizinho, é coabitante, e o que ele precisa é de capacidade própria e de um contrato que a pague.
+
+## Como falha em produção
+
+**1. O limite que mede a coisa errada.** O limitador de requisições está verde e o banco está no teto. Sintoma: lentidão geral sem nenhum `429` registrado; o barulhento está dentro da cota. Prevenção: concorrência por tenant, tempo de banco por tenant e por rota, teto de custo por chamada.
+
+**2. A réplica que devolve o barulho ao primário.** A carga pesada foi para a réplica; a réplica fica lenta; a aplicação, por saúde, manda as leituras para o primário; o primário cai. É a sequência do GitLab. Prevenção: a carga que foi para a réplica por ser pesada espera ou falha quando a réplica fica lenta, e o desvio para o primário só vale para leituras leves que precisam de dado novo.
+
+**3. O prazo que corta em cima e não embaixo.** O cliente recebe tempo esgotado, repete, e as consultas abandonadas continuam rodando; cada nova tentativa soma uma. É a InfluxData de 2024. Prevenção: `statement_timeout` por papel e por transação, menor que o prazo da requisição, e o cancelamento propagado até o driver.
+
+**4. A cota que é do aplicativo, e não do tenant.** Uma integração de terceiros, ou o seu próprio job de sincronização, usa uma credencial para todos os clientes; o limite por credencial põe todos eles na mesma cota, e o maior come a dos outros. É o nível padrão da Atlassian. Prevenção: a chave do limite é o tenant do dado, não a credencial que chama.
+
+**5. A fila justa que não detecta.** A fila está configurada com `MessageGroupId`, mas os consumidores são poucos e lentos; ninguém tem 30 mensagens em processamento, e o barulhento passa. Prevenção: conferir no ensaio que a idade da mensagem mais antiga dos grupos quietos fica baixa com um tenant inundando a fila.
+
+**6. O veneno que percorre todos os consumidores.** Uma mensagem que derruba o processo, com muitas tentativas e uma fila só, derruba toda a frota de consumidores em sequência. Prevenção: poucas tentativas antes da DLQ, isolamento de quem processa conteúdo enviado pelo cliente (um processo separado para o XML) e, quando o veneno é plausível, shuffle sharding nos grupos de consumidores.
+
+**7. O limite mudado no meio do incidente que não muda nada.** O operador baixa o `CONNECTION LIMIT` do papel; as conexões abertas continuam. Prevenção: o procedimento de incidente inclui encerrar as sessões do papel (`pg_terminate_backend`), ou usar um pooler que estrangule e mate conexões de um usuário, e o procedimento foi ensaiado.
+
+**8. O limite secreto.** O cliente descobre o limite pelo erro, às 9h de uma segunda-feira, e a integração dele não sabe esperar. A página da Microsoft recomenda ser transparente sobre qualquer limite e cota. Prevenção: limites documentados, cabeçalhos com o consumo e o motivo da recusa (como fazem GitHub, Shopify, Stripe e Atlassian) e um aviso antes de chegar perto.
+
+## Do tamanho do seu problema
+
+Preços de lista da AWS em us-east-1: RDS pela lista de preços publicada em 18 de dezembro de 2026 e SQS pela publicada em 10 de dezembro de 2026, com 730 horas por mês. Na tabela, "numa zona" é a instância sem cópia de prontidão, Multi-AZ é a instância com uma cópia em outra zona de disponibilidade (outro datacenter da região), e gp3 é o disco SSD de uso geral. Tudo hipotético para o SaaS de notas.
+
+| Peça | Conta | Por mês |
+|---|---|---|
+| Concorrência por tenant e tempo de banco medido | Um semáforo no Redis que já existe e um relógio por transação | US$ 0; alguns dias de engenharia |
+| Papéis por carga, `statement_timeout` e pools separados no PgBouncer | Configuração | US$ 0 |
+| Réplica de leitura para relatórios e integrações | `db.r7g.large` numa zona a [US$ 0,239/h](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.csv) + 200 GB gp3 a US$ 0,115 | ≈ US$ 197 |
+| Fila justa no SQS | 3 milhões de notas por mês × 3 requisições (enviar, receber, apagar) = 9 milhões, a [US$ 0,10 por milhão](https://aws.amazon.com/sqs/pricing/) além da tarifa Standard | ≈ US$ 0,90 a mais |
+| Rodízio com déficit feito em casa, numa tabela no Postgres | Consulta de escolha do próximo trabalho e testes | US$ 0; uma a duas semanas de engenharia |
+| Shuffle sharding em 8 grupos de consumidores | Os mesmos consumidores, divididos; folga em cada grupo | Perto de zero, se a frota já tinha folga |
+| Ponte para o cliente grande (instância própria) | `db.r7g.large` Multi-AZ, a conta do [artigo sobre silo, pool e ponte](/blog/silo-pool-ou-ponte/) | ≈ US$ 372 por cliente |
+
+**A opção mais simples que resolve** a segunda-feira do começo custa quase nada na fatura: concorrência por tenant na aplicação, papéis com tempo limite no banco, a rota da integração trocada por uma consulta de alterações, a leitura em massa fora do cache e a fila de transmissão com o tenant no `MessageGroupId`. É uma semana de trabalho de uma pessoa, e cada peça tira um dos quarenta chamados.
+
+**A opção de escala**, quando os clientes passam de alguns milhares ou a API é pública: custo por rota como unidade do limite, com teto por chamada e débito do custo real; rodízio com peso por plano, se a fila gerenciada não bastar; shuffle sharding nas unidades que processam conteúdo do cliente; e a ponte para os poucos tenants que ocupam uma fração relevante de um recurso, paga pelo contrato deles.
+
+**Os sinais para subir um degrau:** o primeiro incidente em que o limitador estava verde; um tenant que, sozinho, passa de 20% a 25% da CPU do banco ou da vazão da fila num pico recorrente; a idade da mensagem mais antiga subindo para todos quando um cliente faz um lote; a taxa de acerto do cache de um cliente caindo sempre no mesmo horário em que outro roda uma integração; e o primeiro veneno que derrubou todos os consumidores de uma vez.
+
+## Como decidir (visão staff)
+
+Se eu estivesse naquela segunda-feira com o time, a primeira pergunta não seria "qual limite falta?", e sim **"qual recurso acabou, e alguém estava contando esse recurso por cliente?"**. Nas entrevistas de system design que conduzo, vejo candidatos experientes desenharem para uma instância só, como se o sistema tivesse um único usuário. O equivalente multi-tenant é desenhar para um cliente só: o sistema funciona para cada um isolado e ninguém pergunta o que acontece quando dois dividem o mesmo recurso, nem quem está gastando o quê. Sem resposta para essa última, todo o resto vira palpite.
+
+**Onde olhar primeiro num sistema que já existe.** Quatro números, que levam um dia para obter: o tempo de banco por tenant na última semana (quem são os cinco maiores e que fração eles somam); o pico de requisições simultâneas por tenant; a idade da mensagem mais antiga da fila nos horários de lote; e a taxa de acerto do cache nos horários de integração. Se um tenant aparece no topo de dois desses, é ele que vai protagonizar o próximo incidente.
+
+**A alavanca simples feita cedo.** Concorrência por tenant e tempo limite por papel. Custam um dia no começo e são muito mais difíceis de introduzir depois que clientes construíram integrações em cima de um sistema sem limite, porque cada limite novo quebra alguém. É o mesmo argumento do `tenant_id` no primeiro artigo da série: barato no começo, caro depois.
+
+**Como provar antes de apostar.** Um teste de carga com um vizinho barulhento sintético: um tenant de teste que faz o que a integração da rede fez (trezentas chamadas caras no mesmo segundo, um lote de 120 mil mensagens, uma varredura do cadastro), enquanto um tenant pequeno sintético mede o próprio p99 (o tempo que 99% das requisições não ultrapassam) e a espera da própria nota. O critério de aprovação não é "o sistema aguentou"; é "o p99 do pequeno não mudou". O [artigo sobre teste de carga](/blog/teste-de-carga-que-preve-alguma-coisa/) mostra como fazer um teste que prevê alguma coisa; aqui, o que se quer prever é o vizinho, não o total.
+
+E uma conversa que não é técnica: **contar ao cliente grande onde está o limite dele, antes do lote.** A rede de farmácias não queria derrubar ninguém; a integração nova foi escrita sem saber que trezentas chamadas simultâneas eram um problema. O limite documentado, com o consumo visível no painel e uma rota de exportação para o que ela de fato precisava, teria evitado a segunda-feira sem nenhum `429`.
+
+Falta separar duas coisas que este artigo tratou como uma só. O limite que protege os vizinhos pode ser aproximado: deixar passar 5% a mais por alguns segundos não machuca ninguém. A cota que o cliente comprou no plano (tantas notas por mês, tantas lojas) é outra coisa: ela vira fatura, e a fatura não pode errar. Medir uso com exatidão de cobrança é o próximo artigo da série.
+
+## Para aprofundar
+
+- GitLab, [revisão dos incidentes INC-4589 e INC-4641](https://gitlab.com/gitlab-com/gl-infra/production/-/issues/20692) (outubro de 2025): um usuário, uma consulta cara e a cascata réplica, primário, PgBouncer, com a lição sobre limite proporcional ao custo.
+- Atlassian, [Evolving API rate limits](https://www.atlassian.com/blog/platform/evolving-api-rate-limits) (dezembro de 2025, atualizado em outubro de 2026) e a [documentação de limites do Jira](https://developer.atlassian.com/cloud/jira/platform/rate-limiting): a troca de contagem por pontos e a cota por tenant contra a cota global do aplicativo.
+- AWS, [Amazon SQS fair queues](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-fair-queues.html) e [How Amazon SQS fair queues work](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-fair-queues-detailed.html): as regras de detecção e o que a fila justa não faz.
+- Grafana, [Configure shuffle sharding](https://grafana.com/docs/mimir/latest/configure/configure-shuffle-sharding/) no Mimir: o padrão aplicado por tenant num produto, com a conta de sobreposição e o limite da consulta da morte.
+- Colm MacCárthaigh, [Workload isolation using shuffle-sharding](https://builder.aws.com/content/3F06NpJ8YeoIGP8VHTw4n81pFn8/workload-isolation-using-shuffle-sharding), e David Yanacek, [Fairness in multi-tenant systems](https://builder.aws.com/content/3Eupj3d2bo4fEvlzYbICMZNhQ3B/fairness-in-multi-tenant-systems), Amazon Builders' Library (2019 e 2020): os dois textos de base, ainda sem substituto melhor.
+- Microsoft, [Noisy Neighbor antipattern](https://learn.microsoft.com/en-us/azure/architecture/antipatterns/noisy-neighbor/noisy-neighbor) (julho de 2025): o vizinho que nasce da soma de muitos pequenos, e a recomendação de transparência sobre limites.
+- InfluxData, análises de [janeiro de 2024](https://status.influxdata.com/incidents/0nv242ckc5s4) e [junho de 2025](https://status.influxdata.com/incidents/6td078k435km): uma organização pequena como vizinho barulhento, o prazo que não cancela embaixo e o limite grosso demais.
+- Vignesh Ravichandran, Cloudflare, [Performance isolation in a multi-tenant database environment](https://blog.cloudflare.com/performance-isolation-in-a-multi-tenant-database-environment/) (2022): limites por usuário no PgBouncer e a ideia de pool que se ajusta pela latência.
+- GitHub, [Rate limits and query limits for the GraphQL API](https://docs.github.com/en/graphql/overview/rate-limits-and-query-limits-for-the-graphql-api), e Shopify, [GraphQL Admin API rate limits](https://shopify.dev/docs/apps/build/apis/graphql-admin/rate-limits): custo estimado pela forma da consulta, teto por chamada e o custo real devolvido.

@@ -27,6 +27,7 @@ items:
   - title: 'O vizinho barulhento: cotas, filas justas e shuffle sharding'
     level: Staff
     summary: 'Um cliente derrubando os outros, limite que acompanha o custo da consulta, fila por cliente e o raio de impacto de cada desenho.'
+    slug: vizinho-barulhento
   - title: 'Medir para cobrar: uso, cotas do plano e a fatura que não pode errar'
     level: S+
     summary: 'Eventos de uso idempotentes, cota exata contra limite aproximado, modelos de preço e a conta que surpreende o cliente.'
