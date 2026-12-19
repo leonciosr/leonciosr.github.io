@@ -7,6 +7,7 @@ items:
   - title: 'Disponibilidade é decisão de produto: RPO e RTO por capacidade'
     level: S+
     summary: Quanto dado cada função pode perder, quanto tempo pode ficar fora e quem assina o número.
+    slug: rpo-e-rto-por-capacidade
   - title: O custo de cada nove
     level: Staff
     summary: A conta dos noves, a regra do nove extra das dependências e a redundância que custa mais do que dá.
