@@ -11,6 +11,7 @@ items:
   - title: O custo de cada nove
     level: Staff
     summary: A conta dos noves, a regra do nove extra das dependências e a redundância que custa mais do que dá.
+    slug: o-custo-de-cada-nove
   - title: Backup, replicação e recuperação de desastre não são a mesma coisa
     level: S+
     summary: Contra o que cada mecanismo protege e o desastre que passa por todos eles ao mesmo tempo.
