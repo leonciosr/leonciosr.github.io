@@ -75,6 +75,7 @@ items:
   - title: 'Um jeito de trabalhar, examinado: o que funciona, o que não e o que eu mudaria'
     level: Staff
     summary: Um conjunto real de regras de trabalho com IA e o processo deste site, avaliados com evidência; exemplo, não modelo.
+    slug: um-jeito-de-trabalhar-examinado
   - title: 'Política para times: contexto compartilhado como ativo'
     level: Staff
     summary: Padronizar regras e verificação sem matar a autonomia de cada time, medir o efeito da IA sem métrica de vaidade e pôr o custo de tokens na conta.

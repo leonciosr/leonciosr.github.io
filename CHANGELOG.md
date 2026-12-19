@@ -5,6 +5,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Artigo em rascunho com revisão crítica da série Trabalhando com IA: um jeito de trabalhar, examinado (treze regras de trabalho com IA de um engenheiro e o processo de produção deste site, avaliados pela régua da série, com o que a revisão pegou e o que o processo errou); o plano editorial deixa de dizer de quem são as regras examinadas.
 - Artigo em rascunho com revisão crítica da série Trabalhando com IA: com calma e atenção (o que a pesquisa de interrupção mediu, paralelizar a execução e não o julgamento, a pressão por produção e a alegação de "10x"); o artigo-mapa ganha a ressalva sobre o que o estudo ParallelPilot compara.
 - Artigo em rascunho com revisão crítica da série Trabalhando com IA: quando não usar IA (a conta entre conferir e fazer, as quatro situações em que ela não fecha e onde a IA rende para entender legado e incidente, com os riscos).
 - Artigo em rascunho com revisão crítica da série Trabalhando com IA: entender o que você entrega (dívida de compreensão; os estudos de Oertel et al. e Shen e Tamkin com os seus limites; explicar antes do merge, pedir explicação no núcleo crítico e fazer sem IA de vez em quando). O artigo-mapa corrige a descrição desses estudos e de Perry et al.
