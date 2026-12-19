@@ -1,0 +1,346 @@
+---
+title: 'Feed de notícias: a timeline materializada é um cache, não um dado'
+description: 'O desenho de curso para em "push ou pull". O que define um feed é tratar a lista pronta de cada pessoa como cache descartável de IDs: a conta que decide entre espalhar e montar, a celebridade, quem segue demais, o tamanho que cabe na memória, o post apagado que precisa sumir e como saber se o feed está saudável.'
+date: 2026-12-19
+tags: ['System Design', 'Sistemas Distribuídos', 'Performance', 'Produto']
+series: projetos-classicos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Em fevereiro de 2025, Jaz, do time de engenharia do Bluesky, publicou um texto com um título que resume bem este caso: [quando sistemas imperfeitos são bons](https://jazco.dev/2025/02/19/imperfection/). O Bluesky monta a lista de posts de quem você segue (a *timeline*) espalhando cada post novo na hora em que ele é escrito: uma referência ao post vai para a timeline de cada seguidor, guardada num ScyllaDB dividido em centenas de pedaços (*shards*) por usuário. Cada escrita leva em média uns 600 microssegundos, com p99 (o valor que 99% das escritas não ultrapassam; o p50 é a mediana, explicados em [Latência e vazão](/blog/latencia-e-vazao/)) de até 15 milissegundos. Para uma conta com 2 milhões de seguidores, escrever uma por uma levaria uns 20 minutos; em páginas de 10 mil seguidores escritas em paralelo, a cauda de latência ainda deixava o espalhamento de um post grande em até 5 minutos.
+
+O problema mais difícil, porém, vinha do lado oposto: contas que seguem centenas de milhares de outras. Cada post de qualquer uma dessas contas gera uma escrita na timeline dela, e como cada timeline divide o shard com dezenas de milhares de outras, essas poucas contas esquentavam o shard inteiro e deixavam lenta a timeline de todo mundo ao lado. A solução foi deliberadamente perder escritas. Para quem segue mais do que um limite razoável (o texto usa 2 mil como exemplo), cada escrita é mantida com probabilidade igual ao limite dividido pelo número de seguidos: quem segue 4 mil contas recebe metade dos posts na timeline; quem segue 8 mil, um quarto. O argumento é de produto: quem segue 100 mil contas nunca lê a timeline inteira. O p99 do espalhamento completo de um post caiu mais de 96%, e posts de contas grandes que levavam de 5 a 10 minutos passaram a chegar em menos de 10 segundos.
+
+Repare no que o Bluesky fez sem cerimônia: jogou fora, de propósito, linhas da timeline de algumas pessoas. Isso só é aceitável porque a timeline não é a verdade. A verdade são os posts e quem segue quem. A timeline é uma lista pronta, derivada dessas duas coisas, que existe para a leitura ser barata.
+
+A tese deste artigo:
+
+**A timeline materializada de cada pessoa é um cache de IDs, não um dado. Espalhar na escrita ou montar na leitura é uma conta que muda de conta para conta, não uma escolha de arquitetura para o sistema inteiro: materialize para quem lê muito e volta sempre, monte na leitura o que vem de contas grandes, não materialize para quem não volta. E, por ser cache, a timeline guarda só IDs, tem tamanho máximo, pode ser perdida e reconstruída, e nunca decide sozinha o que a pessoa pode ver: apagado, bloqueado e privado se resolvem na leitura.**
+
+## O problema de verdade
+
+Um exemplo hipotético para ter números na mão: um app de comunidade de corrida, em que as pessoas publicam treinos, fotos de prova e comentários, e seguem amigos, assessorias esportivas, atletas e marcas. Premissas, que vou usar em todas as contas do texto:
+
+- **3 milhões de contas**, das quais 900 mil abriram o app nos últimos 30 dias, 450 mil nos últimos 7 dias e 250 mil num dia típico.
+- **Cada conta ativa segue, em média, 120 outras.**
+- **150 mil posts por dia.** Quem publica tende a ter mais seguidores que a média, e as contas grandes puxam o número: em média, **300 seguidores por post publicado**, dos quais 40% abriram o app nos últimos 7 dias (a proporção é maior que a da base inteira porque quem segue quem publica costuma ser quem usa o app).
+- **Cada pessoa ativa no dia abre o feed (a lista de posts que aparece ao abrir o app) umas 6 vezes**, e cada abertura mostra uma página de 20 posts.
+- **O pico, no domingo de manhã depois das provas, é umas 5 vezes a média.**
+- **As contas grandes:** uma marca de tênis com 1,2 milhão de seguidores, que publica 3 vezes por dia, e algumas atletas e assessorias entre 100 mil e 500 mil.
+
+Antes de qualquer caixa no quadro branco, as perguntas que decidem o desenho:
+
+- **O feed é cronológico ou ranqueado?** Cronológico (o mais novo primeiro) torna a paginação e o "o que entrou desde a última vez" simples. Ranqueado muda quase tudo da metade do sistema para baixo.
+- **Quão rápido um post precisa aparecer para quem segue?** Segundos, como numa conversa, ou minutos, como numa revista? A resposta define quanto atraso de espalhamento é aceitável.
+- **O feed só mostra quem você segue, ou também posts de fora da sua rede?** Se mostra os de fora, o espalhamento deixa de ser o centro: vira uma das fontes de candidatos.
+- **O que precisa sumir, e em quanto tempo?** Post apagado, conta bloqueada, conta que virou privada, conta excluída a pedido do titular.
+- **Como saber se o feed está saudável?** Não "o servidor respondeu 200", e sim "o post chegou a quem segue, no prazo, sem repetir e sem mostrar o que não devia".
+
+Nas entrevistas técnicas que conduzo, o erro que mais vejo é ir direto para a solução sem entender o problema. O feed convida a esse atalho, porque a resposta de livro (espalhar na escrita, com Redis) já vem pronta, e ela costuma sair desenhada antes das perguntas sobre quantas pessoas seguem quantas, com que frequência abrem o app e quantos posts por dia uma conta grande publica. São exatamente esses três números que decidem o desenho, e eles mudam de conta para conta dentro do mesmo produto.
+
+## A conta: espalhar na escrita ou montar na leitura
+
+As duas estratégias clássicas têm nome em inglês, *fan-out* (espalhar um item para muitos destinos), que aqui significa:
+
+- **Espalhar na escrita (*push*, ou *fan-out on write*):** quando alguém publica, o sistema escreve o ID do post na timeline de cada seguidor. Abrir o feed vira ler uma lista pronta.
+- **Montar na leitura (*pull*, ou *fan-out on read*):** publicar é só gravar o post. Quando alguém abre o feed, o sistema busca os posts recentes de cada conta que ela segue e junta tudo na hora.
+
+O espalhamento de um grupo grande no [Chat](/blog/chat/) é outro problema, porque lá todo membro precisa de tudo; no feed, a pessoa vê uma seleção e nunca lê tudo, e é essa folga que abre as escolhas abaixo.
+
+A [conta de guardanapo](/blog/estimativa-de-guardanapo/) com as premissas do cenário:
+
+| | Espalhar na escrita | Montar na leitura |
+|---|---|---|
+| Custo de publicar | 1 gravação + 1 escrita por seguidor | 1 gravação |
+| Custo de abrir o feed | 1 leitura de uma lista de IDs | 1 busca por conta seguida, depois juntar e ordenar |
+| Volume diário no cenário | 150 mil posts × 300 seguidores = 45 milhões de escritas; só para quem abriu o app nos últimos 7 dias, 18 milhões | 250 mil pessoas × 6 aberturas = 1,5 milhão de aberturas × 120 contas seguidas = 180 milhões de buscas por conta |
+| Média e pico | 18 milhões por dia são uns 210 por segundo; no pico, uns 1.040 | 1,5 milhão de aberturas por dia são uns 17 por segundo; no pico, uns 87, cada uma com 120 buscas |
+| Quem paga o atraso | Quem segue: o post demora a aparecer enquanto o espalhamento anda | Quem abre: a montagem acontece enquanto a pessoa espera |
+
+A tabela parece dizer que espalhar na escrita sai mais barato (18 milhões contra 180 milhões), mas a comparação esconde a pergunta que importa. Olhe uma conta só. Se ela tem A seguidores ativos e publica P posts por dia, espalhar na escrita custa P × A escritas por dia. Se cada seguidor ativo abre o feed O vezes por dia, montar na leitura custa A × O buscas pelos posts dela. **O número de seguidores aparece dos dois lados e se cancela.** O que sobra é posts por dia contra aberturas por dia: no cenário, com 55% dos ativos da semana abrindo o app num dia típico (250 mil de 450 mil) e 6 aberturas cada, dá umas 3,3 aberturas por seguidor ativo por dia. Uma conta que publica menos de 3 vezes por dia é mais barata de espalhar; uma que publica 50 vezes por dia (um perfil de notícias, um robô de resultados de prova) é mais barata de buscar na leitura, mesmo com poucos seguidores. A conta trata uma escrita e uma busca como custos iguais; na prática, o limiar é P vezes o custo de uma escrita contra O vezes o custo de uma busca, e uma busca numa lista de posts que está em cache e é a mesma para todos custa muito menos que uma consulta ao banco. Leia o 3 como ordem de grandeza (alguns posts por dia), não como valor para configurar.
+
+Então por que todo mundo fala de celebridades, e não de contas que postam muito? Porque o custo total não é o que derruba o sistema. O que derruba é **a forma do custo no tempo**, e é aí que o número de seguidores volta.
+
+## Celebridades: a rajada, não o total
+
+Quando a marca de tênis publica, o espalhamento precisa escrever na timeline dos 480 mil seguidores dela ativos na semana (40% de 1,2 milhão). Suponha que o serviço de espalhamento sustente 5 mil escritas por segundo, umas cinco vezes o pico normal do cenário. Os 480 mil itens levam 96 segundos para escoar. Se a fila de espalhamento é uma só, todo post publicado nesse minuto e meio por qualquer outra pessoa espera atrás da marca. O total diário mal mexeu; o atraso de todo mundo, sim.
+
+O Twitter descreveu esse efeito em 2013, num caso que vale como marco histórico, de antes de o feed ser dominado por ranqueamento. No resumo da palestra "Timelines at Scale", de Raffi Krikorian, [publicado pelo High Scalability](https://highscalability.com/the-architecture-twitter-uses-to-deal-with-150m-active-users/), a meta era um tweet chegar a quem segue em no máximo 5 segundos; a entrega para 1 milhão de seguidores levava 3,5 segundos na mediana e podia levar até 5 minutos no p99. Uma conta com 31 milhões de seguidores tornava o espalhamento caro, e o efeito visível era estranho: respostas a celebridades apareciam antes do tweet original. A explicação, na minha leitura, é que o espalhamento da resposta, de uma conta pequena, terminava antes do da celebridade. É o tipo de incoerência que [Consistência eventual na experiência do usuário](/blog/consistencia-eventual-na-experiencia-do-usuario/) trata como "a tela que mente". A direção descrita era deixar de espalhar as maiores contas e juntar os posts delas na hora da leitura.
+
+Montar na leitura resolve a rajada porque transforma 480 mil escritas num item só, lido por muitos: a lista dos posts recentes da marca. Essa lista é a mesma para todos os seguidores, então cabe num cache e é lida da memória. O preço muda de lugar: em vez de uma rajada de escrita, uma chave quente de leitura, que precisa de réplicas de leitura ou de cópia local em cada servidor de aplicação, como [Redis Cluster na prática](/blog/redis-cluster-na-pratica/) descreve para a chave quente.
+
+O desenho que o Twitter já apontava em 2013, e que aparece nos sistemas que publicaram o seu desenho desde então, é o **híbrido**: espalha na escrita para as contas normais e monta na leitura para as grandes. Na abertura do feed, o sistema lê a timeline pronta (com os posts das contas normais) e busca os posts recentes das poucas contas grandes que a pessoa segue, e junta as duas listas. Três decisões vêm junto:
+
+- **O limiar.** Por seguidores ativos, não por seguidores totais: a marca com 1,2 milhão e 40% ativos gera a rajada de 480 mil; uma conta com 1,2 milhão de seguidores quase todos inativos gera pouca. No cenário, um limiar razoável fica na casa de 50 a 100 mil seguidores ativos, onde a rajada passa de 10 a 20 segundos de fila.
+- **Quem posta muito também sai do espalhamento**, pela conta da seção anterior, mesmo sem ser grande.
+- **A mudança de lado precisa de cuidado.** Quando uma conta cruza o limiar, os posts que ela já espalhou continuam nas timelines; os novos passam a vir pela leitura. Se a leitura não deduplicar por ID (descartar o que já apareceu na lista), o mesmo post aparece duas vezes na transição.
+
+## Quem segue demais: a celebridade ao contrário
+
+O caso do Bluesky da abertura é o espelho da celebridade, e costuma ficar fora do quadro branco. Quem segue 100 mil contas recebe escritas de todas elas. No espalhamento na escrita, a timeline dessa pessoa vira um ponto quente de escrita; na montagem na leitura, cada abertura do feed dela vira 100 mil buscas.
+
+As saídas são de produto antes de serem de infraestrutura. O Bluesky descartou escritas com probabilidade que cresce com o excesso, aceitando que essas timelines tenham buracos, e evitou uma armadilha no caminho: consultar o número de seguidos de cada destinatário antes de cada escrita custaria mais de um milhão de leituras por segundo no banco principal nos momentos de pico. Em vez disso, guardou as contas que seguem muito num sorted set do Redis (a estrutura ordenada descrita em [Estruturas do Redis como primitivas](/blog/redis-estruturas-como-primitivas/)), que cada instância do serviço de espalhamento recarrega na memória a cada 30 segundos. No código do feed "Para você" que o X publicou em 2026, que monta na leitura os posts de quem você segue, há um teto explícito: a lista de seguidos que entra na consulta tem no máximo 10 mil contas, e cada conta contribui com até 50 posts originais ([`config.rs` do Thunder](https://github.com/xai-org/x-algorithm/blob/main/thunder/config.rs)).
+
+Para o app de corrida, um limite de seguidos por conta (alguns milhares) resolve antes de virar problema. É uma regra que o produto aceita bem, porque quem segue 20 mil contas de corrida não está acompanhando ninguém; está colecionando.
+
+## O que guardar: IDs, não posts
+
+A timeline materializada guarda o mínimo para ordenar e filtrar: o ID do post, o ID do autor e alguns bits (é repostagem? é resposta?). O texto, a foto, o número de curtidas e o nome do autor ficam no armazenamento de posts e são buscados na hora de mostrar a página, num passo chamado *hidratar* (trocar cada ID pelo conteúdo atual, em lote). No resumo de 2013, cada item da timeline do Twitter tinha o ID do tweet, o ID do autor e 4 bytes de bits. O Bluesky guarda referências ao post e hidrata posts e autores em paralelo na leitura. Nos feeds personalizados do Bluesky, feitos por terceiros, a regra virou contrato: o [gerador de feed](https://github.com/bluesky-social/feed-generator) devolve só uma lista de endereços de posts, o "esqueleto", e quem hidrata é o servidor da pessoa.
+
+Guardar IDs tem três consequências que sustentam o resto do desenho:
+
+- **Editar o post não exige tocar em nenhuma timeline.** Nem a contagem de curtidas, nem a foto de perfil nova do autor.
+- **O tamanho fica pequeno e previsível**, o que permite manter tudo em memória (a próxima seção faz a conta).
+- **Nenhum dado pessoal é copiado para milhares de lugares.** Quando um post é apagado ou uma conta é excluída, o ID que sobrou numa timeline aponta para nada, e a hidratação o descarta. Com texto copiado em 450 mil timelines, cada exclusão seria uma caça ao tesouro, com prazo legal correndo.
+
+### Quanto ocupa, medido
+
+A estrutura natural para uma timeline em memória é um sorted set, com o ID do post como membro e o horário (ou o próprio ID, se ele já é ordenável no tempo, como o Snowflake descrito no [Encurtador de URL](/blog/encurtador-de-url/)) como nota. Num teste com Valkey 8.1 (o derivado aberto do Redis), com IDs de 19 dígitos como membro e o horário em milissegundos como nota, uma timeline de 800 itens ocupa uns 69 KB, perto de 86 bytes por item. Uma de 120 itens ocupa uns 2,6 KB, perto de 22 bytes por item.
+
+A diferença de umas quatro vezes por item não é acaso. Até 128 membros de até 64 bytes (os padrões de `zset-max-listpack-entries` e `zset-max-listpack-value`), o sorted set usa a codificação compacta listpack, uma sequência contígua de bytes; no teste, 128 itens ainda eram listpack e 129 já não. Acima disso, passa para a combinação de skip list (uma lista ordenada com atalhos em vários níveis) e tabela hash, que tem ponteiros e metadados por membro. Dá para subir esse limite, mas as operações no listpack percorrem a sequência inteira: você troca memória por CPU, e a troca só vale com medição. O número 800, que aparece no Twitter de 2013 e no [código do Mastodon](https://github.com/mastodon/mastodon/blob/main/app/lib/feed_manager.rb) (`MAX_ITEMS = 800`), fica do lado caro dessa fronteira.
+
+Para as 450 mil pessoas ativas na semana:
+
+| Tamanho da timeline | Memória total | Nó do ElastiCache com Valkey que comporta |
+|---|---|---|
+| 800 itens (skip list) | uns 31 GB (29 GiB), teto atingido só depois de uns 20 dias de uso | `cache.r7g.2xlarge` (52,82 GiB), uns US$ 510 por mês |
+| 120 itens (listpack) | uns 1,2 GB (1,1 GiB) | `cache.t4g.medium` (3,09 GiB), uns US$ 38 por mês |
+
+Os preços são da [lista do ElastiCache](https://aws.amazon.com/elasticache/pricing/) com vigência em dezembro de 2026, us-east-1, sob demanda (730 horas por mês), e os nós foram escolhidos deixando livre a [reserva de 25% da memória](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/redis-memory-management.html) que o ElastiCache usa por padrão. A medição vale para aquele teste; meça a sua com `OBJECT ENCODING` e `MEMORY USAGE` numa amostra, porque o formato do ID, o da nota e a versão mudam o número.
+
+**Truncar é decisão de produto, não detalhe.** Quantas páginas uma pessoa rola por sessão? Se a resposta medida é "quase nunca passa de três", 120 itens são seis páginas de 20, e a timeline cabe na codificação compacta. Quem rolar além disso cai na montagem na leitura (a próxima seção mostra a consulta), que é mais lenta. Não a trate como exceção: no cenário, cada pessoa recebe uns 40 posts por dia (18 milhões de escritas para 450 mil pessoas), então 120 itens cobrem uns 3 dias e 800, uns 20. Quem volta depois de quatro dias já encontra o buraco, e 200 mil das 450 mil pessoas ativas na semana não abrem o app num dia típico. Além de páginas por sessão, meça os dias entre uma visita e outra: é o que decide o tamanho. O Twitter de 2013 assumia o limite de 800 como parte do produto; o X de 2026, no código publicado, descarta da montagem os posts com mais de 48 horas.
+
+## A versão inicial, com pouco recurso
+
+Para o app de corrida, eu começaria sem timeline materializada nenhuma: montagem na leitura, no Postgres que o app já tem.
+
+1. **Uma tabela de posts com índice por autor e horário**, `(author_id, created_at DESC)`, e uma tabela de quem segue quem. [Índices de verdade e o plano de execução](/blog/indices-e-o-plano-de-execucao/) explica por que a ordem das colunas no índice é a que importa aqui.
+2. **A consulta do feed busca os posts recentes das contas seguidas**, com uma janela de tempo (os últimos 7 dias, por exemplo) e a página pedida pelo cursor:
+
+```sql
+SELECT id, author_id, created_at
+FROM posts
+WHERE author_id = ANY($1)             -- as 120 contas seguidas
+  AND created_at > now() - interval '7 days'
+  AND (created_at, id) < ($2, $3)     -- o cursor; na 1ª página, ('infinity', 9223372036854775807)
+  AND deleted_at IS NULL
+ORDER BY created_at DESC, id DESC
+LIMIT 20;
+```
+
+3. **A hidratação busca o conteúdo dos 20 posts e dos autores num lote só**, filtrando bloqueios e privacidade (a seção sobre apagar e bloquear detalha).
+4. **Um cache curto, de 30 a 60 segundos, só dos IDs da primeira página de cada pessoa.** Ele absorve quem abre e fecha o app várias vezes seguidas, que é o comportamento mais comum. O conteúdo não entra no cache: a hidratação e o filtro de bloqueios e privacidade rodam a cada abertura.
+
+Na primeira página não há item anterior, e um cursor nulo faria a comparação devolver zero linhas; por isso o cursor inicial é uma sentinela maior que qualquer item real. A conta da carga: no pico, uns 87 feeds por segundo. Num teste com Postgres 17, o plano foi o esperado para essa forma de consulta: o índice encontra os posts das 120 contas dentro da janela, o banco lê todos eles e ordena para ficar com os 20 mais novos (um *top-N heapsort*). O custo é proporcional aos posts da janela, não aos 20 devolvidos: no cenário, uns 280 por abertura (uns 40 por dia durante 7 dias), ou uns 24 mil posts lidos por segundo no pico, quase cada um numa página diferente da tabela, mas páginas que estão quase todas na memória, porque posts dos últimos dias são o pedaço mais quente da tabela. Por isso a janela curta e o teto de seguidos importam tanto quanto o índice. Confira no seu banco com `EXPLAIN (ANALYZE, BUFFERS)`: o número que decide é o p99 dessa consulta no pico, medido, e a posição dela na lista das consultas mais caras do banco.
+
+O custo de infraestrutura nova é zero, e o sistema tem uma propriedade valiosa: o único estado derivado é a lista curta de IDs da primeira página, e a hidratação a confere a cada abertura. Post apagado e bloqueio valem na próxima abertura; não há espalhamento atrasado nem timeline para reconstruir. [Postgres para quase tudo](/blog/postgres-para-quase-tudo/) defende essa escolha como ponto de partida, e aqui ela tem um prazo de validade claro, que está em "Do tamanho do seu problema".
+
+## Paginação estável: cursor, não offset
+
+O feed é uma lista que muda enquanto a pessoa a lê. Ela abre o app, vê os 20 posts mais recentes e rola. Nesse meio-tempo, 3 pessoas que ela segue publicam. Com paginação por deslocamento (`OFFSET 20 LIMIT 20`, "pule os 20 primeiros e me dê os próximos"), a segunda página é calculada sobre a lista nova: os 3 posts novos empurraram tudo para baixo, e os 3 últimos da primeira página aparecem de novo no começo da segunda. Se alguém apagou um post no meio, acontece o contrário: um item é pulado e ela nunca o vê.
+
+A paginação por cursor resolve as duas coisas: em vez de "pule N", o cliente diz "me dê os 20 anteriores a este item". O cursor é a posição do último item visto, `(created_at, id)` na consulta acima. O ID entra como desempate porque dois posts podem ter o mesmo horário. Posts novos no topo não deslocam nada abaixo do cursor, e posts apagados simplesmente não aparecem. Para o "o que entrou desde a última vez", o mesmo mecanismo vale para cima: "me dê o que é mais novo que o primeiro item que eu tenho". A [API do Mastodon](https://docs.joinmastodon.org/api/guidelines/) é um bom modelo público: `max_id` pagina para baixo, `since_id` e `min_id` buscam o que é mais novo, e o servidor devolve os links da próxima página prontos, porque alguns IDs usados para paginar nem aparecem na resposta. A documentação pede que o cliente trate IDs como texto opaco. Os feeds de terceiros do Bluesky seguem a mesma linha: o cursor é um valor opaco, que passa pelo servidor sem ser interpretado, e o README recomenda que ele seja único por item, por exemplo horário mais identificador.
+
+Três decisões de produto vêm com o cursor:
+
+- **Post novo não entra no meio da leitura.** O padrão que funciona é o aviso "12 posts novos" no topo, que a pessoa toca quando quiser. Inserir os novos enquanto ela lê faz a tela pular, e é o tipo de coisa que ninguém reclama por escrito e todo mundo percebe.
+- **O cursor é opaco para o cliente.** Codificado (em base64, por exemplo) e, se carregar algo sensível, assinado. Se o cliente monta o cursor, você nunca mais consegue mudar a ordenação sem quebrar aplicativos antigos.
+- **No feed ranqueado, o cursor não pode ser a nota.** A nota de um post muda a cada pedido (o modelo recalcula, as curtidas mudam), então "me dê os posts com nota menor que 0,83" não é estável. As duas saídas comuns: guardar no servidor, por alguns minutos, a lista ranqueada calculada na abertura, com o cursor sendo a sessão e a posição; ou recalcular a cada página e excluir o que já foi mostrado. O código do X faz a segunda, com filtros para posts já vistos e posts já servidos na sessão.
+
+## O caminho de um post até a tela
+
+Com as peças até aqui, o caminho completo do híbrido, já com ranqueamento, fica assim:
+
+<StepDiagram
+  caption="O caminho de escrita espalha IDs só para quem volta e só de contas normais; o de leitura junta três fontes de candidatos, filtra, hidrata e ranqueia, e devolve uma página com cursor. A timeline pronta é uma das fontes, não o feed."
+  steps={[
+    { title: 'Escrever: espalhar IDs', text: 'O post é gravado. O espalhamento escreve o ID dele na timeline de cada seguidor ativo na semana, e só se o autor não for uma conta grande nem alguém que publica demais. Cada timeline é truncada no tamanho máximo.' },
+    { title: 'Ler: juntar candidatos', text: 'Na abertura do feed, três fontes respondem em paralelo: a timeline pronta da pessoa, os posts recentes das contas grandes que ela segue (lidos de uma lista em cache, a mesma para todos os seguidores) e, se o produto quiser, posts de fora da rede dela.' },
+    { title: 'Filtrar e hidratar', text: 'Sai o que foi apagado, o que vem de conta bloqueada ou silenciada, o que ficou privado e o que a pessoa já viu. Os IDs que sobram viram conteúdo, num lote só. Se sobrou pouco, busca mais candidatos.' },
+    { title: 'Ranquear', text: 'Um modelo leve corta centenas de candidatos para dezenas, um pesado ordena as dezenas, e regras de negócio espaçam autores, misturam formatos e encaixam anúncios.' },
+    { title: 'Devolver a página', text: 'Vinte posts e um cursor opaco. O que foi servido é registrado para não voltar na próxima página.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 290" role="img" aria-label="Diagrama em três linhas. Na primeira, o caminho de escrita: Post publicado, seta para Espalhamento, que pula contas grandes e inativos, seta para Timeline de IDs. Na segunda, o caminho de leitura: da Timeline de IDs desce uma seta para Candidatos, que também recebem setas de Contas grandes, à esquerda, e de Fora da rede, à direita. Na terceira, Candidatos desce para Filtrar e hidratar, que segue para Ranquear e depois para Página e cursor.">
+    <defs>
+      <marker id="dg-arrow-feed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box dg-box--solid" x="10" y="20" width="150" height="44" rx="6" />
+    <text class="dg-text" x="85" y="47" text-anchor="middle">Post publicado</text>
+    <path class="dg-line" d="M160 42 L243 42" marker-end="url(#dg-arrow-feed)" />
+    <rect class="dg-box dg-box--solid" x="245" y="20" width="150" height="44" rx="6" />
+    <text class="dg-text" x="320" y="47" text-anchor="middle">Espalhamento</text>
+    <text class="dg-text dg-text--soft" x="320" y="84" text-anchor="middle">pula contas grandes e inativos</text>
+    <path class="dg-line" d="M395 42 L478 42" marker-end="url(#dg-arrow-feed)" />
+    <rect class="dg-box" x="480" y="20" width="150" height="44" rx="6" />
+    <text class="dg-text" x="555" y="47" text-anchor="middle">Timeline de IDs</text>
+    <g data-from="2">
+      <path class="dg-line dg-line--dashed" d="M555 64 L555 100 L320 100 L320 118" marker-end="url(#dg-arrow-feed)" />
+      <rect class="dg-box dg-box--solid" x="10" y="120" width="150" height="44" rx="6" />
+      <text class="dg-text" x="85" y="147" text-anchor="middle">Contas grandes</text>
+      <path class="dg-line" d="M160 142 L243 142" marker-end="url(#dg-arrow-feed)" />
+      <rect class="dg-box dg-box--solid" x="245" y="120" width="150" height="44" rx="6" />
+      <text class="dg-text" x="320" y="147" text-anchor="middle">Candidatos</text>
+      <rect class="dg-box dg-box--solid" x="480" y="120" width="150" height="44" rx="6" />
+      <text class="dg-text" x="555" y="147" text-anchor="middle">Fora da rede</text>
+      <path class="dg-line" d="M480 142 L397 142" marker-end="url(#dg-arrow-feed)" />
+    </g>
+    <g data-from="3">
+      <path class="dg-line" d="M320 164 L320 182 L85 182 L85 198" marker-end="url(#dg-arrow-feed)" />
+      <rect class="dg-box dg-box--solid" x="10" y="200" width="150" height="44" rx="6" />
+      <text class="dg-text" x="85" y="227" text-anchor="middle">Filtrar e hidratar</text>
+      <text class="dg-text dg-text--soft" x="85" y="264" text-anchor="middle">apagados, bloqueios,</text>
+      <text class="dg-text dg-text--soft" x="85" y="282" text-anchor="middle">já vistos</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M160 222 L243 222" marker-end="url(#dg-arrow-feed)" />
+      <rect class="dg-box dg-box--solid" x="245" y="200" width="150" height="44" rx="6" />
+      <text class="dg-text" x="320" y="227" text-anchor="middle">Ranquear</text>
+      <text class="dg-text dg-text--soft" x="320" y="264" text-anchor="middle">leve, pesado, regras</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line" d="M395 222 L478 222" marker-end="url(#dg-arrow-feed)" />
+      <rect class="dg-box dg-box--solid" x="480" y="200" width="150" height="44" rx="6" />
+      <text class="dg-text" x="555" y="227" text-anchor="middle">Página e cursor</text>
+      <text class="dg-text dg-text--soft" x="555" y="264" text-anchor="middle">20 posts</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O desenho mostra uma coisa que o "push contra pull" esconde: **num feed ranqueado, a timeline pronta deixou de ser o feed e virou uma das fontes de candidatos.** O código que o Twitter abriu em 2023 já descrevia o feed como uma junção de fontes: no [README de `the-algorithm`](https://github.com/twitter/the-algorithm), cerca de metade dos posts do feed "Para você" vinha de quem a pessoa segue, encontrados e pré-ranqueados num índice de busca (o Earlybird), e o resto de fontes de fora da rede, como um grafo de interações em memória.
+
+O código que o X publicou em 2026 vai mais longe. No [repositório `x-algorithm`](https://github.com/xai-org/x-algorithm), aberto em janeiro de 2026 e com atualizações até dezembro, o feed "Para você" é montado a cada pedido. Os posts de quem você segue vêm de um serviço chamado Thunder, que guarda em memória os posts recentes de cada autor à medida que são publicados (recebidos por um tópico do Kafka, um log de eventos em que cada publicação vira uma mensagem) e devolve os dos autores seguidos quando o feed é pedido. A retenção padrão no código é de 172.800 segundos, 48 horas, e cada lista por autor tem um teto de 5 mil posts. Ou seja, no caminho publicado, o feed "Para você" do X monta na leitura os posts de quem você segue, a partir de um índice por autor em memória e com janela curta. Os posts de fora da rede vêm de busca por vetores (a pessoa e cada post viram vetores, e os posts mais próximos da pessoa são os candidatos), de agrupamentos de contas e de uma lista de populares. O código publicado não é necessariamente a configuração de produção, e o repositório não traz números de carga, mas a forma é clara.
+
+A lição para quem desenha não é "copie o X". É que montar na leitura deixa de ser caro quando a janela é curta e o índice por autor está em memória, e que espalhar na escrita é uma otimização para o caso cronológico, em que a lista pronta é quase a resposta final.
+
+## Ranqueamento em estágios
+
+Ranquear é escolher, entre milhares de posts possíveis, os 20 que vale mostrar agora. Ninguém consegue rodar o modelo mais caro sobre milhares de posts a cada abertura do feed, então os sistemas que publicaram o seu desenho (X, Instagram, LinkedIn) descrevem um funil, em que cada estágio olha menos candidatos com mais cuidado:
+
+1. **Geração de candidatos.** Juntar tudo o que poderia entrar: a timeline pronta, as contas grandes, posts de fora da rede. É aqui que o espalhamento mora.
+2. **Ranqueamento leve.** Um modelo barato corta de milhares para centenas. Na [explicação do feed do Instagram](https://transparency.meta.com/features/explaining-ranking/ig-feed/), que a Meta mantém no seu centro de transparência (atualizada em dezembro de 2026), um modelo leve escolhe uns 500 posts de quem a pessoa segue antes do cálculo de relevância.
+3. **Ranqueamento pesado.** Um modelo caro estima, para cada candidato, a chance de várias ações. A mesma página lista dez previsões, como a chance de a pessoa gostar do post, compartilhar por mensagem, passar mais de 10 segundos no primeiro post ou pular o primeiro post do feed. O README do X descreve o mesmo formato: o modelo prevê a chance de cada ação, e a nota final é uma soma ponderada, com pesos negativos para ações negativas, como denunciar.
+4. **Regras de negócio e diversidade.** O que o modelo não decide: no código do X, cada post de um autor depois do primeiro é multiplicado por um fator decrescente, posts de fora da rede recebem um desconto e autores novos ganham um empurrão; a página do Instagram fala em equilibrar os tipos de conteúdo. Anúncios e sugestões de quem seguir entram aqui, intercalados.
+
+O LinkedIn é o caso mais recente entre as fontes de engenharia deste texto. Em [março de 2026](https://www.linkedin.com/blog/engineering/feed/engineering-the-next-generation-of-linkedins-feed), o time trocou várias fontes de candidatos separadas (um índice cronológico da atividade da rede, assuntos em alta por região, filtragem colaborativa, outros sistemas por vetores) por um único modelo de linguagem que transforma membros e posts em vetores, devolvendo os candidatos em menos de 50 milissegundos sobre um índice de milhões de posts. O ranqueamento passou a ler mais de mil interações passadas de cada membro como uma sequência. Um detalhe importa para quem desenha: os vetores dos posts novos são gerados por processos contínuos, perto do tempo real, e o texto diz que o processo completo leva minutos. O frescor do feed passou a depender de um pipeline de vetores, não de um espalhamento.
+
+Para o app de corrida, nada disso precisa existir no primeiro dia. A escada que eu usaria:
+
+- **Começar cronológico.** É previsível, fácil de paginar e fácil de explicar. O Bluesky mantém o feed de quem você segue em ordem cronológica e deixa o ranqueamento para feeds escolhidos pela pessoa.
+- **Depois, uma nota simples, escrita à mão:** recência com decaimento, mais um peso pela afinidade (quantas vezes a pessoa interagiu com aquele autor nos últimos 30 dias), mais as regras de diversidade (no máximo dois posts do mesmo autor na primeira página). Cabe na hidratação, sem serviço novo.
+- **Modelo aprendido só quando houver dados de interação suficientes, um jeito de medir o efeito (teste A/B: duas versões servidas a grupos diferentes de pessoas e comparadas) e alguém para cuidar dele.** Um modelo sem medição contínua piora em silêncio.
+
+A pergunta de produto que vem junto é "a pessoa pode escolher a ordem?". Ranqueamento sem opção cronológica é uma decisão que gera desconfiança; com a opção, o ranqueamento precisa ganhar a preferência todo dia.
+
+## Apagar, bloquear e tornar privado: o feed já materializado
+
+Esta é a parte que o desenho de curso quase sempre esquece, e onde o erro custa mais caro: o post que devia sumir continua à vista. Um post apagado, de alguém bloqueado ou de uma conta que virou privada já está em milhares de timelines prontas, em caches de primeira página e, num feed ranqueado, em listas de sessão guardadas por alguns minutos.
+
+Há dois jeitos de fazer sumir, e um sistema sério usa os dois:
+
+- **Limpar na escrita:** espalhar a remoção como se espalhou o post. O Mastodon faz isso: ao apagar um post, o [serviço de remoção](https://github.com/mastodon/mastodon/blob/main/app/services/remove_status_service.rb) tira o ID da timeline de cada seguidor; ao bloquear alguém, um [job em segundo plano](https://github.com/mastodon/mastodon/blob/main/app/services/after_block_service.rb) limpa da timeline de quem bloqueou os posts da conta bloqueada; ao deixar de seguir, outro job tira os posts daquela conta. O preço é que a limpeza custa o mesmo que o espalhamento e roda depois, numa fila: entre o clique e o fim do job, o post ainda está lá. Na leitura, o Mastodon também deixa de carregar posts apagados, mesmo que o ID continue na timeline; a limpeza serve para a timeline não acumular IDs mortos e, no caso do bloqueio, é o mecanismo principal.
+- **Filtrar na leitura:** a hidratação confere, para cada ID, se o post existe, se o autor não está bloqueado nem silenciado pela pessoa e se ela ainda pode ver aquele post. No código do X, os bloqueios e silenciamentos entram como filtros antes do ranqueamento, e um filtro de visibilidade, depois da seleção, decide se cada post é mostrado, descartado ou exibido com aviso. O Thunder mantém um registro de posts apagados, alimentado por eventos de remoção, e tira esses posts da memória.
+
+A regra que eu seguiria: **a garantia é a leitura; a limpeza é otimização.** Filtrar na leitura é o que impede o post apagado de aparecer, mesmo com o job de limpeza atrasado, o cache desatualizado ou a timeline reconstruída de uma cópia velha. Limpar na escrita existe para a timeline não ficar cheia de IDs mortos, que encolhem a página: se 6 dos 20 candidatos foram filtrados, a página vem com 14, e o sistema precisa buscar mais candidatos para completá-la. Medir quantos itens a hidratação descarta por página é como se percebe que a limpeza parou.
+
+Duas decisões dependem de você e não da tecnologia:
+
+- **O prazo.** Post apagado some na próxima página carregada? Em um minuto? Para bloqueio, a resposta precisa ser a próxima página, porque o bloqueio quase sempre vem de uma situação desagradável; é por isso que a leitura confere bloqueios com a lista atual, e não com uma cópia de horas atrás.
+- **A exclusão de conta a pedido do titular.** A LGPD dá ao titular o direito de pedir a eliminação dos seus dados, e [LGPD na arquitetura real, parte 2](/blog/lgpd-na-arquitetura-real-parte-2/) trata esse pedido como um fluxo com prazo. Num feed que guarda só IDs, a conta excluída deixa números órfãos espalhados, que a hidratação descarta e a limpeza remove com o tempo; num feed que copiou texto e foto para as timelines, a exclusão vira uma varredura em milhões de listas.
+
+## Quem não volta: não materialize
+
+Na premissa do cenário, 3 milhões de contas existem e 450 mil abriram o app na última semana. Espalhar para todas custaria 45 milhões de escritas por dia em vez de 18 milhões, duas vezes e meia mais. Na memória, a diferença é maior: 3 milhões de timelines de 800 itens são uns 207 GB (193 GiB), um cluster de uns cinco `cache.r7g.2xlarge` (uns US$ 2,5 mil por mês), contra os US$ 510 das 450 mil. E a maior parte desse custo seria para pessoas que não vão abrir o app nesta semana, talvez nunca mais.
+
+A solução é antiga e continua certa: **só materializar para quem voltou recentemente, e reconstruir para quem volta.** No resumo de 2013, o Twitter só mantinha em memória a timeline de quem tinha entrado nos últimos 30 dias; quem voltava depois disso tinha a timeline reconstruída a partir do grafo de seguidos e do disco. O Mastodon tem a mesma regra no código, com um comentário que explica o custo dos dois lados: a constante [`ACTIVE_DURATION`](https://github.com/mastodon/mastodon/blob/main/app/models/concerns/user/activity.rb), lida da variável `USER_ACTIVE_DAYS` com padrão de 7 dias, define por quanto tempo as timelines ficam guardadas e quem entra no espalhamento; diminuir melhora o desempenho quando muita gente se cadastra e não volta todo dia, e aumentar reduz o processamento em segundo plano quando as pessoas voltam. Quando alguém volta depois do prazo, o Mastodon dispara um job de regeneração da timeline.
+
+O que isso pede do desenho:
+
+- **A volta precisa ser rápida e barata.** Quem volta depois de três semanas abre o app esperando ver algo na hora. Reconstruir é montar na leitura (a consulta da versão inicial) e gravar o resultado. É por isso que a montagem na leitura nunca sai do sistema, mesmo na versão em escala: ela é o caminho de quem volta, de quem rola além do limite e de quando o cache se perde.
+- **Seguir alguém precisa preencher a timeline.** Ao seguir uma conta, os posts recentes dela devem aparecer; o Mastodon faz isso com um job que junta até 200 posts da conta seguida (um quarto do máximo da timeline). Ao deixar de seguir, o job contrário.
+- **O limiar de "ativo" é um botão de custo.** Sete dias, trinta dias: cada escolha troca memória e escritas por reconstruções. Meça quantas reconstruções acontecem por dia e quanto elas pesam no banco antes de mexer.
+
+## Como saber se o feed está saudável
+
+Nas entrevistas, muitos candidatos não chegam a se perguntar como saberiam se a operação está saudável. Num feed, a pergunta é como você sabe se isto está funcionando. Num feed, "o servidor respondeu" diz muito pouco. O que eu poria no painel desde o primeiro mês:
+
+- **Atraso de espalhamento:** o tempo entre a publicação e o post estar na timeline do seguidor, em p50 e p99, separado por tamanho de conta. A meta de 5 segundos do Twitter de 2013 é um bom ponto de partida para conversar com o produto. Junto, o tamanho e a idade do item mais antigo na fila de espalhamento.
+- **Latência da primeira página** no p99, com e sem cache, e a taxa de reconstruções (timelines montadas do zero porque não existiam).
+- **Itens descartados na hidratação por página:** apagados, bloqueados, privados. Se sobe, a limpeza parou ou a timeline está cheia de lixo.
+- **Páginas curtas:** quantas páginas saem com menos de 20 posts por falta de candidatos. A pessoa nova, que segue pouca gente, é quem mais sofre; o resumo do [artigo de outubro de 2025](https://arxiv.org/abs/2510.14223v1) do LinkedIn sobre o novo modelo de candidatos relata ganhos significativos entre membros novos, que costumam ter pouca rede.
+- **Repetição:** posts repetidos na mesma sessão. É o sintoma de paginação por deslocamento ou de troca de lado de uma conta grande sem deduplicação.
+- **Idade do post mais novo na abertura:** se a pessoa abre o app e o post mais recente tem horas, mesmo havendo publicações novas de quem ela segue, o espalhamento ou o cache estão atrasados.
+- **Uma sentinela:** contas de teste que publicam a cada poucos minutos e contas que as seguem, com um verificador que mede quanto tempo o post leva para aparecer e se um post apagado sumiu. É o único jeito de medir o caminho inteiro, e não cada peça.
+- **Do lado do produto:** quantas páginas as pessoas rolam por sessão (que é o número que define o tamanho da timeline), quantas chegam ao fim do feed e os sinais negativos (esconder post, silenciar, deixar de seguir).
+
+## Como falha em produção
+
+- **A rajada da conta grande.** Um post de quem tem centenas de milhares de seguidores ativos enche a fila de espalhamento, e todo mundo atrás dela sofre atraso. Defesa: montar na leitura acima de um limiar de seguidores ativos; filas separadas por tamanho de conta, para a rajada não bloquear as contas pequenas.
+- **Quem segue demais esquenta o armazenamento.** É o caso do Bluesky. Defesa: limite de seguidos por conta, ou escrita com perda para essas contas, e o teto de seguidos considerados na montagem na leitura.
+- **O espalhamento que morre no meio.** O worker cai depois de escrever 300 mil das 480 mil timelines, ou a fila entrega a tarefa duas vezes. Ninguém vê erro; parte dos seguidores simplesmente nunca recebe o post. Defesa: espalhar em páginas de seguidores com ponto de retomada registrado, e escrita idempotente (gravar duas vezes o mesmo ID no mesmo sorted set não duplica); a sentinela do painel mede a cobertura, não só o atraso.
+- **A resposta antes do original.** Espalhamentos de tamanhos diferentes terminam em ordens diferentes. Defesa: na hidratação, buscar o post original de cada resposta e mostrá-lo junto; ou segurar a resposta até o original estar visível.
+- **O cache que some e leva o banco junto.** O nó de timelines cai ou é reiniciado vazio, e cada abertura vira uma reconstrução, todas ao mesmo tempo. Defesa: a reconstrução tem limite de concorrência, e a montagem na leitura serve a página enquanto a timeline é refeita em segundo plano; [O que o Redis promete quando cai](/blog/redis-quando-cai/) mostra a armadilha do primário que volta vazio. Teste derrubando o cache num ambiente de teste antes de precisar.
+- **O post apagado que volta.** Uma timeline reconstruída de uma cópia velha, um cache de sessão de 10 minutos, um job de limpeza atrasado. Defesa: o filtro na leitura, sempre, com a lista atual de apagados e bloqueios.
+- **A página repetida ou com buraco.** Paginação por deslocamento numa lista que muda. Defesa: cursor.
+- **O limite que vira apagão silencioso.** A timeline truncada em 120 itens sem montagem na leitura atrás dela: a pessoa rola e o feed "acaba" sem motivo. Defesa: o fim da timeline pronta cai na montagem na leitura, e o "fim do feed" é uma métrica.
+- **A troca de lado sem deduplicar.** Conta que cruza o limiar de celebridade aparece duas vezes. Defesa: deduplicar por ID na junção dos candidatos, sempre.
+- **Lápides demais na limpeza.** Se as timelines moram num banco como Cassandra ou ScyllaDB, truncar e limpar é apagar, e apagar ali é escrever marcas de remoção que as leituras precisam atravessar; [Cassandra e ScyllaDB](/blog/cassandra-e-scylladb-escrita-em-massa/) conta o incidente típico. Defesa: truncar por tempo de vida das linhas, e não por remoções individuais, e medir as marcas lidas por consulta.
+
+## A versão em escala
+
+Quando o produto cresce uma ou duas ordens de grandeza, o desenho ganha peças, mas a forma é a do diagrama:
+
+**O espalhamento vira um serviço com fila própria**, alimentado pelo evento de "post publicado" (publicado com segurança, como em [Publicar sem perder](/blog/outbox-e-cdc/)), particionado por autor, com o limiar de contas grandes, a lista de quem segue demais em memória e a regra de só espalhar para quem voltou. As timelines vão para um cluster de memória com várias partes ou para um banco de escrita em massa, como o ScyllaDB do Bluesky, particionado por quem lê.
+
+**A montagem na leitura ganha um índice por autor em memória**, com janela curta, no formato do Thunder do X: os posts das últimas 48 horas de cada autor, alimentados pelo mesmo tópico de eventos. Com isso, buscar os posts recentes de 120 contas fica barato o bastante para servir tanto as contas grandes quanto quem volta.
+
+**Os candidatos de fora da rede entram por busca de vetores**, que é o caminho que LinkedIn e X descrevem. O frescor passa a depender do pipeline que gera vetores para os posts novos.
+
+**O ranqueamento vira um serviço com orçamento de latência por estágio.** A montagem do feed chama várias fontes em paralelo e espera pela mais lenta, e [Latência de cauda, fan-out e a Lei de Little](/blog/latencia-de-cauda-fan-out-e-lei-de-little/) mostra por que o p99 de cada fonte vira o problema da página inteira. A defesa que funciona é a mesma de lá: prazo por fonte, e uma página que aceita sair sem a fonte atrasada (sem os posts de fora da rede, por exemplo) em vez de esperar por ela.
+
+## Do tamanho do seu problema
+
+Preços da lista do ElastiCache com vigência em dezembro de 2026, consultada em 19 de dezembro de 2026, us-east-1, sob demanda. Trate como ordem de grandeza.
+
+**O mais simples, sem peça nova:** a versão inicial, montagem na leitura no Postgres que já existe, com índice por autor e horário, cursor e cache curto dos IDs da primeira página. Custo de infraestrutura: zero, mais algum aumento de carga no banco (no cenário, uns 87 feeds por segundo no pico). É o desenho certo enquanto o p99 da consulta do feed no pico couber no orçamento da tela.
+
+**O degrau seguinte: timelines de IDs em memória, só para quem voltou.** As 450 mil timelines de 120 itens cabem num `cache.t4g.medium` com Valkey, a US$ 0,052 por hora, uns US$ 38 por mês. Sem réplica, de propósito: a timeline é cache, e se o nó cair, a montagem na leitura serve enquanto as timelines são refeitas. Com timelines de 800 itens, o nó passa a ser um `cache.r7g.2xlarge`, a US$ 0,6984 por hora, uns US$ 510 por mês: o mesmo desenho custa umas 13 vezes mais por causa de um número que ninguém discutiu. Materializando para os 3 milhões de contas, uns US$ 2,5 mil. O espalhamento roda nos workers que o app já tem, com uma fila; [Assíncrono com pouco dinheiro, parte 2](/blog/assincrono-com-pouco-dinheiro-parte-2/) tem a escada de opções e preços para ela.
+
+**A versão em escala construída:** o custo maior é de engenharia. O piso de máquina já aparece nas contas acima: só a memória dos 3 milhões de timelines, sem réplica, dá uns US$ 2,5 mil por mês, e com uma réplica por nó, uns US$ 5 mil, antes da fila, do índice por autor e do ranqueamento. Serviço de espalhamento com limiar de contas grandes, índice por autor em memória, busca de vetores para fora da rede, serviço de ranqueamento com modelo e teste A/B, e um time que cuida do frescor e da qualidade do feed. Só se paga quando o feed é o produto e o volume é de dezenas de milhões de pessoas ativas.
+
+**Os sinais de troca:**
+
+- **Da montagem no Postgres para timelines em memória:** o p99 da consulta do feed no pico passa do orçamento da tela, ou a consulta aparece entre as mais caras do banco, ou pessoas que seguem muitas contas deixam o feed delas visivelmente lento.
+- **Do espalhamento para todos para o híbrido:** o atraso de espalhamento no p99 passa da meta combinada com o produto quando uma conta grande publica.
+- **Do cronológico para o ranqueado:** as pessoas seguem mais do que conseguem ler, e a métrica de "chegou ao fim do feed" cai; antes disso, ranquear é complexidade sem ganho.
+- **De regra escrita à mão para modelo aprendido:** há dados de interação suficientes, um teste A/B confiável e alguém para cuidar do modelo depois de lançado.
+- **O sinal para descer:** se a maioria das pessoas segue poucas contas e abre o app poucas vezes por semana, a timeline materializada é memória gasta com quem não vai ler; volte para a montagem na leitura.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de feed, eu começaria pelos três números que o quadro branco pula: quantas contas cada pessoa segue (a média e a cauda), quantas vezes por dia ela abre o feed, e quantos posts por dia as maiores contas publicam, junto com quantos seguidores ativos elas têm. Com eles, a escolha entre espalhar e montar deixa de ser preferência e vira conta, e a conta quase sempre diz "os dois, para contas diferentes".
+
+A segunda pergunta é o que acontece se a timeline pronta sumir agora. Se a resposta é "o feed fica vazio", a timeline virou dado sem ninguém decidir, e ela precisa de réplica, backup e todo o cuidado de um dado. Se a resposta é "o feed fica mais lento por alguns minutos enquanto ela se refaz", ela é cache, e pode ser barata, truncada e sem réplica. A segunda resposta é a que eu quero ouvir.
+
+A terceira é onde a regra de visibilidade é aplicada: "se eu bloquear alguém agora, a próxima página ainda pode mostrar um post dessa pessoa?". Se a resposta depende de um job ter rodado, falta o filtro na leitura.
+
+A quarta é quanto custa quem não volta: quantas timelines estão materializadas para pessoas que não abriram o app no último mês, e quanto de memória e de espalhamento elas consomem.
+
+A quinta é como saber que está funcionando: atraso de espalhamento por tamanho de conta, páginas curtas, repetidos, itens descartados na hidratação e uma sentinela que mede o caminho inteiro.
+
+Só então o banco, a fila e o modelo, e aí a conversa é mais curta do que parece. O que Twitter, Bluesky, Mastodon, X e LinkedIn mostram juntos é que, com o tempo, o feed deixou de ser uma lista pronta por pessoa e virou uma consulta montada a cada abertura, com listas prontas como atalho onde a conta compensa. Quem trata a timeline como cache desenha esse atalho com tamanho, prazo e saída de emergência. Quem a trata como dado descobre o custo no dia em que precisa apagar um post de 450 mil lugares.
+
+## Para aprofundar
+
+- [x-algorithm](https://github.com/xai-org/x-algorithm), X, 2026. O feed "Para você" montado a cada pedido: Thunder com os posts recentes por autor em memória, busca por vetores, ranqueamento por soma ponderada de previsões, filtros de visibilidade e diversidade de autores.
+- [Engineering the next generation of LinkedIn's Feed](https://www.linkedin.com/blog/engineering/feed/engineering-the-next-generation-of-linkedins-feed), LinkedIn, 2026. Várias fontes de candidatos trocadas por uma busca de vetores gerados por modelo de linguagem, e o frescor que passou a depender desse pipeline.
+- [Instagram Feed](https://transparency.meta.com/features/explaining-ranking/ig-feed/), Meta. O funil de ranqueamento explicado pela própria empresa: os uns 500 candidatos e as dez previsões.
+- [When Imperfect Systems are Good, Actually: Bluesky's Lossy Timelines](https://jazco.dev/2025/02/19/imperfection/), Jaz, 2025. Espalhamento na escrita em ScyllaDB, o shard quente de quem segue demais e a escrita com perda.
+- [Feed generator](https://github.com/bluesky-social/feed-generator), Bluesky. O feed como lista de IDs (o esqueleto) e o cursor opaco e único por item.
+- [`feed_manager.rb`](https://github.com/mastodon/mastodon/blob/main/app/lib/feed_manager.rb) e [`activity.rb`](https://github.com/mastodon/mastodon/blob/main/app/models/concerns/user/activity.rb), Mastodon. Um espalhamento na escrita completo e legível: timeline de 800 itens num sorted set, só para quem voltou na semana, com limpeza ao apagar, bloquear e deixar de seguir.
+- [The Architecture Twitter Uses To Deal With 150M Active Users](https://highscalability.com/the-architecture-twitter-uses-to-deal-with-150m-active-users/), High Scalability, 2013. Resumo da palestra "Timelines at Scale". Um marco histórico: o espalhamento na escrita no auge, e as primeiras exceções para contas grandes.
+- [Consistência eventual na experiência do usuário](/blog/consistencia-eventual-na-experiencia-do-usuario/) e [Latência de cauda, fan-out e a Lei de Little](/blog/latencia-de-cauda-fan-out-e-lei-de-little/), neste blog. A tela que mente e a página que espera pela fonte mais lenta.

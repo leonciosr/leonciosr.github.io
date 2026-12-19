@@ -23,6 +23,7 @@ items:
   - title: Feed de notícias
     level: S+
     summary: Fan-out na escrita ou na leitura, celebridades e ranqueamento.
+    slug: feed-de-noticias
   - title: Busca e autocompletar
     level: S+
     summary: Índice invertido, trie e latência de poucos milissegundos a cada tecla.
