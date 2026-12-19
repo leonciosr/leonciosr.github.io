@@ -1,0 +1,341 @@
+---
+title: 'Mover um tenant: do pool ao silo, entre shards e entre regiões'
+description: 'Mover um cliente vivo não é copiar um banco: é trocar, por um curto intervalo e só para ele, o dono de cada lugar onde ele mora, com prova de que nada foi escrito dos dois lados. O artigo mostra a cópia filtrada, o congelamento de um tenant só, a verificação por faixa, a volta que você paga ou não e o que muda quando a fronteira do próprio tenant muda.'
+date: 2026-12-19
+tags: ['Arquitetura', 'Bancos de Dados', 'Multi-tenancy']
+series: multi-tenancy-em-saas
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+A rede de farmácias renovou. O [artigo sobre o custo de cada cliente](/blog/quanto-custa-cada-cliente/) discutiu o comercial querendo oferecer a ela um banco dedicado como argumento de renovação; a conta foi feita, o preço subiu para cobrir a instância, e o contrato novo diz que, a partir do mês que vem, os dados das trezentas lojas moram num banco só dela. O SaaS de notas fiscais que acompanha esta série tem dois mil clientes no pool, distribuídos em quatro células, e nenhum deles jamais saiu de onde nasceu.
+
+Na reunião de planejamento, a frase "é só copiar o banco" dura uns dois minutos. Alguém lembra que não existe "o banco da rede": as notas dela estão na mesma tabela que as da padaria e as do bar, misturadas por `tenant_id`. Alguém lembra que várias das trezentas farmácias abrem 24 horas: não há madrugada sem venda. E a líder do suporte faz a pergunta que ninguém tinha na lista: e os XML que estão no bucket, as notas que estão na fila esperando a Secretaria da Fazenda responder, o cache, a busca, os jobs (as tarefas em segundo plano) da noite? Tudo isso também "mora" em algum lugar.
+
+Na mesma semana chegam mais dois pedidos. A célula 3 está quente, e três clientes do corporativo respondem por quase metade do tempo de banco dela: mover um deles resolveria. E a rede comprou outra, de quarenta lojas, que já era cliente do SaaS em outra célula. O diretor de TI da rede quer "tudo junto, numa conta só".
+
+A minha tese é que **mover um tenant não é copiar um banco: é trocar, por um intervalo curto (segundos, ou o prazo do cache do catálogo se não houver invalidação ativa) e só para aquele cliente, o dono de cada lugar onde ele mora, com prova de que nada foi escrito dos dois lados.** A cópia é a parte que as ferramentas resolvem bem. O que decide se a mudança dá certo é o resto: o inventário do que mora fora do banco, o congelamento de um tenant só (não do banco inteiro), a verificação que prova a cópia antes da troca, e a decisão de quanto caminho de volta você paga. E a fusão de duas redes não é uma mudança: é uma troca de identidade do dado, que se resolve muito mais barato se algumas escolhas foram feitas no primeiro dia.
+
+Como em toda a série, **tenant** é o cliente dono de um conjunto de dados (aqui, a empresa que contrata o SaaS), e **isolamento** é a separação entre clientes, não o isolamento de transação. **Corte** é o momento em que o lugar novo passa a ser o oficial (em inglês, *cutover*). E **CDC** (*change data capture*, captura de mudanças) é ler o registro de mudanças do banco para repetir cada escrita em outro lugar, tema do [artigo sobre outbox e CDC](/blog/outbox-e-cdc/).
+
+## Por que um tenant muda de lugar
+
+Os motivos costumam ser quatro, e cada um muda o que precisa mover e com que urgência.
+
+**O cliente cresceu e vai para o silo.** É o caso da rede: um plano que inclui banco dedicado, uma exigência de contrato, ou um cliente que passou a consumir tanto que os limites por tenant do [artigo do vizinho barulhento](/blog/vizinho-barulhento/) já não bastam. O guia da Microsoft sobre o [ciclo de vida do tenant](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/tenant-life-cycle) (atualizado em novembro de 2026) lista esse cenário: o cliente sobe de plano e vai para uma implantação dedicada. Muda o banco, e talvez a chave de criptografia; os arquivos podem ficar, se o contrato aceitar.
+
+**Rebalancear.** O hash espalha chaves, não carga. A Shopify mediu, num [post de 2021 sobre o balanceamento das fatias](https://shopify.engineering/mysql-database-shard-balancing-terabyte-scale), quase quatro vezes de diferença de uso entre a fatia mais usada e a menos usada; numa simulação, mover lojas entre elas aproximava a diferença de duas vezes. É o caso da célula 3, e aqui ninguém pediu nada: o cliente movido não ganha com a mudança, e qualquer parada visível é difícil de justificar.
+
+**Residência de dados.** O cliente precisa que os dados morem em outra região, porque um contrato exige ou porque você abriu uma região mais perto dele. A Atlassian [contou em 2021](https://www.atlassian.com/engineering/how-we-build-data-residency-for-atlassian-cloud) (um caso de antes de 2023, mantido porque separa copiar de apagar, o que o artigo compara adiante) como construiu isso para Jira e Confluence, com um ganho além da conformidade: os clientes europeus, movidos para a Europa, viram as páginas carregar uns 500 ms mais rápido no percentil 90. Aqui todo dado do cliente vai junto (banco, arquivos, busca), e a lista do que não vai pesa mais.
+
+**Célula.** Abrir uma célula nova, esvaziar uma com problema, isolar um cliente que derruba a própria. O [whitepaper da AWS sobre células](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/cell-migration.html) diz que arquiteturas de células com estado vão, quase com certeza, precisar migrar com o sistema no ar, e o [artigo sobre células e raio de impacto](/blog/celulas-e-raio-de-impacto/) deixou para este a mecânica. O caso público mais atual é o do GitLab, que precisa tirar organizações da célula original para células novas; o [documento de desenho da migração](https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/organization-data-migration/) registra que as grandes concentram a carga do banco. Os documentos do GitLab citados aqui estão em estado de proposta, sem resultado de produção publicado; o que vale neles são as alternativas descartadas e os motivos.
+
+A tabela resume o que cada motivo obriga a mover; é a primeira coisa a escrever num plano de mudança.
+
+| Motivo | O que precisa ir | O que pode ficar |
+|---|---|---|
+| Subir para o silo | Banco do cliente, chave de criptografia se for por tenant | Arquivos e índice de busca, se o contrato aceitar |
+| Rebalancear | O banco do cliente | Quase todo o resto, se a célula compartilha arquivos e busca |
+| Residência | Todo dado do cliente, inclusive arquivos, busca e backups futuros | O que o contrato declara fora do escopo (conta de usuário, telemetria) |
+| Célula | Tudo que é da célula: banco, fila, cache, jobs, segredos | O que é global (catálogo, identidade, cobrança) |
+
+## O padrão: copiar, acompanhar, congelar um, verificar, trocar
+
+A mecânica de levar dados de um banco a outro com o sistema no ar já tem artigo no site: a [parte 1 de sharding](/blog/sharding-parte-1-fatiar-o-seu-banco/) mostra o resharding online passo a passo, com os números do Notion, do Figma e do Instagram. Não vou repetir. O que muda quando a unidade que se move é um tenant, e não uma fatia inteira, são três coisas: a cópia é **filtrada** (só as linhas de um cliente saem de tabelas que continuam servindo os outros), o congelamento é **de um tenant só** (o banco de origem continua recebendo escrita de todos os outros), e o que se move **não é só o banco**.
+
+O diagrama mostra o ciclo com essas três diferenças.
+
+<StepDiagram
+  caption="Mover o tenant 42 de um pool para um banco dedicado. A origem continua servindo os outros tenants durante todo o processo; só o 42 fica congelado, por segundos, entre o passo 4 e o 5. O catálogo é a única fonte de verdade sobre onde o tenant mora."
+  steps={[
+    { title: 'Inventário', text: 'Antes de copiar um byte: a lista de todo lugar onde o tenant 42 mora (tabelas, arquivos, filas, cache, índice de busca, jobs, segredos, webhooks) e, para cada um, se vai, fica ou é reconstruído no destino.' },
+    { title: 'Cópia inicial filtrada', text: 'O destino recebe só as linhas do 42, tabela por tabela, enquanto a origem continua recebendo escrita de todos. A cópia pesa na origem e precisa de limite de vazão.' },
+    { title: 'Acompanhar as mudanças', text: 'O registro de mudanças da origem, filtrado pelo tenant, repete no destino cada escrita do 42 feita depois da cópia. O atraso precisa cair para segundos antes de seguir.' },
+    { title: 'Congelar o 42 e verificar', text: 'Só o 42 deixa de escrever na origem; os outros seguem normais. Espera-se o fim das transações em voo e da fila de mudanças, e um resumo por faixa de linhas compara origem e destino. Se não bater, descongela e a mudança é adiada.' },
+    { title: 'Trocar o catálogo e ligar a volta', text: 'Sequências acertadas, replicação reversa ligada (do destino para a origem), e o catálogo passa a dizer que o 42 mora no banco novo. A partir daqui a escrita do 42 vai para o destino.' },
+    { title: 'Limpar depois', text: 'Só depois de dias sem nenhuma requisição chegando ao lugar antigo, e com a volta desligada por decisão explícita, as linhas do 42 são apagadas da origem.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 720 400" role="img" aria-label="Diagrama da mudança de um tenant. No alto, o catálogo, que diz onde o tenant 42 mora. À esquerda, o banco do pool com os tenants 7, 13 e 42. À direita, o banco dedicado da rede, que aparece no passo 2. No passo 1, uma lista do inventário embaixo: banco, arquivos, fila, cache, busca, jobs, segredos. No passo 2, uma seta grossa de cópia inicial, só do 42. No passo 3, uma seta tracejada de mudanças filtradas. No passo 4, o tenant 42 aparece congelado na origem e o texto da verificação por faixa. No passo 5, o catálogo passa a dizer que o 42 mora no banco da rede, e uma seta tracejada de volta vai do destino para a origem. No passo 6, o 42 some da origem.">
+    <defs>
+      <marker id="dg-arrow-mover" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box dg-box--solid" x="220" y="16" width="280" height="66" rx="6" />
+    <text class="dg-text dg-text--on" x="360" y="42" text-anchor="middle">catálogo de tenants</text>
+    <g data-to="4">
+      <text class="dg-text dg-text--on" x="360" y="66" text-anchor="middle">42 mora no pool</text>
+    </g>
+    <g data-from="5">
+      <text class="dg-text dg-text--on" x="360" y="66" text-anchor="middle">42 mora no banco da rede</text>
+    </g>
+
+    <rect class="dg-box" x="30" y="130" width="250" height="180" rx="6" />
+    <text class="dg-text" x="155" y="156" text-anchor="middle">pool (célula 2)</text>
+    <rect class="dg-box" x="50" y="172" width="100" height="40" rx="6" />
+    <text class="dg-text dg-text--mono" x="100" y="197" text-anchor="middle">tenant 7</text>
+    <rect class="dg-box" x="160" y="172" width="100" height="40" rx="6" />
+    <text class="dg-text dg-text--mono" x="210" y="197" text-anchor="middle">tenant 13</text>
+    <g data-to="5">
+      <rect class="dg-box" x="50" y="226" width="210" height="40" rx="6" />
+      <text class="dg-text dg-text--mono" x="155" y="251" text-anchor="middle">tenant 42</text>
+    </g>
+    <g data-from="6">
+      <rect class="dg-box dg-box--ghost" x="50" y="226" width="210" height="40" rx="6" />
+      <text class="dg-text dg-text--soft" x="155" y="251" text-anchor="middle">42 apagado da origem</text>
+    </g>
+
+    <g data-from="1" data-to="1">
+      <text class="dg-text" x="360" y="350" text-anchor="middle">inventário: banco, arquivos, fila, cache, busca, jobs, segredos</text>
+    </g>
+
+    <g data-from="2">
+      <rect class="dg-box" x="440" y="130" width="250" height="180" rx="6" />
+      <text class="dg-text" x="565" y="156" text-anchor="middle">banco da rede (silo)</text>
+      <path class="dg-line dg-line--thick" d="M282 236 L438 236" marker-end="url(#dg-arrow-mover)" />
+      <text class="dg-text dg-text--soft" x="360" y="226" text-anchor="middle">cópia filtrada</text>
+    </g>
+
+    <g data-from="2" data-to="4">
+      <rect class="dg-box dg-box--ghost" x="460" y="226" width="210" height="40" rx="6" />
+    </g>
+    <g data-from="5">
+      <rect class="dg-box" x="460" y="226" width="210" height="40" rx="6" />
+    </g>
+    <g data-from="2">
+      <text class="dg-text dg-text--mono" x="565" y="251" text-anchor="middle">tenant 42</text>
+    </g>
+
+    <g data-from="3" data-to="4">
+      <path class="dg-line dg-line--dashed" d="M282 260 L438 260" marker-end="url(#dg-arrow-mover)" />
+      <text class="dg-text dg-text--soft" x="360" y="280" text-anchor="middle">mudanças do 42</text>
+    </g>
+
+    <g data-from="4" data-to="4">
+      <rect class="dg-box dg-box--solid" x="50" y="226" width="210" height="40" rx="6" />
+      <text class="dg-text dg-text--on" x="155" y="251" text-anchor="middle">42 congelado</text>
+      <text class="dg-text" x="360" y="350" text-anchor="middle">verificação: contagem e resumo por faixa nos dois lados</text>
+      <text class="dg-text dg-text--soft" x="360" y="376" text-anchor="middle">tenants 7 e 13 continuam escrevendo</text>
+    </g>
+
+    <g data-from="5">
+      <path class="dg-line" d="M440 82 L540 128" marker-end="url(#dg-arrow-mover)" />
+    </g>
+    <g data-from="5" data-to="5">
+      <path class="dg-line dg-line--dashed" d="M438 290 L282 290" marker-end="url(#dg-arrow-mover)" />
+      <text class="dg-text dg-text--soft" x="360" y="282" text-anchor="middle">volta</text>
+      <text class="dg-text" x="360" y="350" text-anchor="middle">sequências acertadas, volta ligada, catálogo trocado</text>
+    </g>
+    <g data-from="6">
+      <text class="dg-text dg-text--soft" x="360" y="350" text-anchor="middle">a origem só é apagada depois de dias sem tráfego</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### A cópia filtrada, e as três armadilhas do Postgres
+
+No Postgres, a ferramenta para copiar e acompanhar só as linhas de um tenant está no próprio banco desde a versão 15: a replicação lógica aceita um **filtro de linhas** por tabela na publicação (a lista do que a origem envia), e a [documentação](https://www.postgresql.org/docs/current/logical-replication-row-filter.html) garante que a cópia inicial também respeita o filtro. No SaaS de notas, a publicação da rede ficaria assim:
+
+```sql
+CREATE PUBLICATION mover_rede
+  FOR TABLE notas WHERE (tenant_id = 42), itens WHERE (tenant_id = 42)
+  WITH (publish = 'insert, update, delete');
+```
+
+Do lado do banco novo, uma assinatura (a conexão que puxa a publicação) faz o resto: copia as linhas existentes e passa a repetir as mudanças. No MySQL, o papel é do [Ghostferry](https://shopify.github.io/ghostferry/main/introduction.html), a biblioteca da Shopify que copia em lotes e acompanha o binlog (o registro de mudanças do MySQL) com um filtro escrito em código. Fora do banco, um conector de CDC como o Debezium (ferramenta de código aberto que lê o log do banco) faz o mesmo com filtro configurado nele.
+
+No laboratório, com o PostgreSQL 19 em dois contêineres (um pool com cinquenta tenants e um banco vazio para a rede), a cópia filtrada levou ao destino as 20 mil notas e 40 mil itens do tenant 42 e nenhuma linha dos outros 49, e as escritas seguintes do 42 chegaram em segundos. Três detalhes só aparecem quando se roda, e qualquer um deles derruba a mudança.
+
+**O filtro precisa estar dentro da identidade da linha, ou a origem passa a recusar UPDATE e DELETE.** Para repetir um `UPDATE` ou um `DELETE`, a replicação precisa identificar a linha no destino, e a documentação exige que as colunas do filtro façam parte dessa identidade (em geral, a chave primária). Na prática, isso quer dizer que uma tabela com chave primária só em `id`, sem outro ajuste, não pode ser filtrada por `tenant_id`. O que surpreende é onde o erro aparece. No laboratório, a publicação foi criada sem reclamar numa tabela de eventos com chave só em `id`; a partir dali, todo `UPDATE` e todo `DELETE` nessa tabela, **de qualquer tenant**, passou a falhar na origem com a mensagem de que a coluna usada no filtro da publicação não faz parte da identidade de réplica. Os `INSERT` continuaram funcionando, o que torna o defeito traiçoeiro: parte do produto segue normal, parte quebra para os dois mil clientes. A chave composta `(tenant_id, id)`, que o [primeiro artigo da série](/blog/tenant-nao-e-usuario/) defendeu por outros motivos, é também o que permite mover um tenant por replicação filtrada. Para quem não a tem, há uma saída mais barata que converter a chave: criar um índice único em `(tenant_id, id)`, com as duas colunas `NOT NULL`, e declarar `REPLICA IDENTITY USING INDEX` com ele. No laboratório, a mesma tabela de eventos, com a chave ainda só em `id`, voltou a aceitar `UPDATE` e `DELETE` com a publicação filtrada. A última opção é `REPLICA IDENTITY FULL`, que manda a linha inteira a cada alteração e pesa no log.
+
+**O `TRUNCATE` ignora o filtro.** A mesma página avisa que filtros de linha não têm efeito sobre `TRUNCATE`. No laboratório, um `TRUNCATE` numa tabela do pool esvaziou a tabela correspondente no banco da rede, que só tinha linhas do 42; com a publicação criada com `publish = 'insert, update, delete'`, como no exemplo acima, a tabela do destino ficou intacta. No pool, um `TRUNCATE` de tabela de negócio é raro, mas não é impossível (uma tabela de trabalho, uma limpeza de rotina), e o efeito do outro lado é apagar o cliente inteiro.
+
+**Uma linha que muda de tenant vira exclusão.** Quando um `UPDATE` faz a linha deixar de passar no filtro, a replicação o transforma em `DELETE` no destino; quando passa a passar, em `INSERT`. No laboratório, uma nota cujo `tenant_id` mudou de 42 para 43 sumiu do banco da rede. É o comportamento certo para uma cópia filtrada, e é também o motivo pelo qual nenhuma fusão ou cisão de tenant pode acontecer durante uma mudança, assunto da última parte.
+
+O resto da lista de restrições da replicação lógica vale aqui como em qualquer migração: ela [não leva mudanças de esquema](https://www.postgresql.org/docs/current/logical-replication-restrictions.html) (o esquema congela durante a mudança, ou cada `ALTER TABLE` é aplicado nos dois lados), nem objetos grandes. E as sequências têm um parágrafo próprio, mais adiante.
+
+### Congelar um tenant, não o banco
+
+No resharding, a troca pausa a escrita de uma fatia inteira. Aqui, a origem é o pool, e os outros 1.999 clientes não podem perceber nada. O congelamento precisa ser **por tenant**, e ele tem duas metades: impedir escrita nova do 42 e esperar a escrita em voo terminar.
+
+A Shopify resolve as duas com uma trava de leitores e escritor por loja, guardada no Redis, descrita no [post de 2021](https://shopify.engineering/mysql-database-shard-balancing-terabyte-scale) (um caso de antes de 2023, mantido porque é o desenho que o resto do artigo compara). Todo trabalho que escreve em nome de uma loja (requisição web ou job) segura a trava compartilhada; o mecanismo de mudança espera todos soltarem e pega a exclusiva, e, se não consegue a tempo, a mudança falha. Com a trava na mão, o restante do binlog é aplicado no destino, a tabela de roteamento (num banco à parte, não fatiado) passa a apontar o pod novo (a Shopify chama de pod uma instância isolada da plataforma, com a sua fatia do MySQL e os seus Redis e Memcached, que atende um grupo de lojas), e a trava é solta. O post não dá a duração dessa troca; a documentação do Ghostferry fala em segundos e avisa que a [ferramenta sozinha não faz mudança sem parada](https://shopify.github.io/ghostferry/main/copydbinprod.html): parar a escrita da aplicação é trabalho de quem a usa.
+
+O GitLab propõe uma regra mais dura, registrada em abril de 2026 no [modo de manutenção por organização](https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/organization/decisions/010_organization_maintenance_mode/). O congelamento bloqueia **todas** as requisições da organização, inclusive leitura, porque o método HTTP não é um indicador confiável de "não escreve": há `GET` que grava (o evento de auditoria do login, o preenchimento preguiçoso de um campo) ou enfileira job. O documento também lista onde o bloqueio precisa valer (telas, APIs, acesso Git, registro de contêineres, jobs), porque cada porta de entrada aberta é uma escrita que pode cair do lado errado.
+
+No laboratório, o congelamento foi a trava da Shopify feita no Postgres: um gatilho que, a cada escrita, pega uma trava compartilhada do tenant e recusa a escrita se ele estiver numa tabela de congelados; congelar é inserir o 42 nessa tabela e pegar, e soltar, a trava exclusiva dele, o que faz esperar as transações que começaram antes. Com dois geradores de carga gravando notas sem parar, um para o tenant 42 e outro para o tenant 7, o corte inteiro (congelar, esperar a replicação, verificar, acertar as sequências, ligar a volta e trocar o catálogo) levou 7,5 segundos, boa parte em abrir uma conexão nova a cada comando, e o tenant 7 gravou 174 notas sem nenhum erro. É medida de bancada e não promete nada sobre produção; mostra a forma: o congelamento por tenant é barato para os vizinhos, e o tempo do corte é dominado pelo que você faz dentro dele.
+
+Numa aplicação real, o congelamento mora na camada que resolve o tenant de cada requisição (a mesma que impõe o filtro de tenant, do [artigo sobre RLS](/blog/isolar-dados-parte-1-rls/)), lendo o estado do tenant no catálogo. A resposta durante o congelamento precisa ser uma que o cliente saiba repetir: um 503 com o cabeçalho `Retry-After` (o tempo sugerido para tentar de novo), e não um erro de validação. Se o programa do caixa repete sozinho diante de um 503 e respeita o `Retry-After`, alguns segundos de nova tentativa passam despercebidos (o tempo que o cliente vê é o do congelamento, que não é menor que o prazo do cache do catálogo); se ele mostra o erro ao operador, cada congelamento vira uma venda parada, e isso precisa ser conferido antes da primeira mudança. Existe a tentação de contar com a contingência da NFC-e (a nota fiscal de consumidor eletrônica, a do balcão), o modo em que o caixa emite sem a Secretaria da Fazenda e transmite depois; a Secretaria da Fazenda de Pernambuco, na [página sobre contingência da NFC-e](https://www.sefaz.pe.gov.br/Servicos/Nota-Fiscal-de-Consumidor-Eletronica/Paginas/contingencia.aspx), diz que esse modo deve se restringir aos casos de real impossibilidade; na minha leitura, uma mudança planejada do seu SaaS não é uma.
+
+Dois cuidados completam o congelamento. Se a camada que resolve o tenant guarda o estado em cache, o 42 marcado como "em mudança" só está de fato congelado depois que esse cache expira em todas as instâncias; a verificação começa depois desse prazo, não antes. E vale manter também uma trava no banco (um gatilho ou uma política, como a do laboratório) como última defesa, porque a camada da aplicação não vê o job que já estava rodando, o script do suporte nem a porta de entrada que ninguém lembrou.
+
+### Verificar antes de trocar, não depois
+
+A pergunta que separa uma mudança séria de uma aposta é: **o que, exatamente, prova que o destino tem o mesmo que a origem, antes de o catálogo virar?**
+
+Contagem de linhas não prova. No laboratório, a verificação compara, para o tenant 42, uma linha por faixa de 10 mil identificadores: quantas notas há na faixa e um resumo criptográfico (MD5) do conteúdo de todas elas, em ordem. A consulta é a mesma nos dois bancos, e um script compara as saídas:
+
+```sql
+SELECT id / 10000 AS faixa,
+       count(*) AS linhas,
+       md5(string_agg(concat_ws('|', id, numero, valor, status), ',' ORDER BY id)) AS resumo
+FROM notas
+WHERE tenant_id = 42
+GROUP BY faixa
+ORDER BY faixa;
+```
+
+Com origem e destino iguais, as quatro faixas bateram. Depois, numa cópia de propósito adulterada (um centavo a mais no valor de uma única nota, gravado direto no destino), a verificação falhou, e apontou só a faixa 9, onde a contagem era 10 mil dos dois lados. Uma verificação por contagem teria aprovado. A mesma consulta, adaptada, roda para cada tabela do tenant (itens, pagamentos e o resto); e, como `concat_ws` simplesmente pula valores nulos, uma coluna que pode ser nula entra como `coalesce(coluna::text, '<nulo>')`, senão um nulo no meio da linha desloca os campos e duas linhas diferentes podem gerar o mesmo texto. A faixa serve para localizar a diferença sem comparar milhões de linhas uma a uma: quando uma faixa diverge, você compara só ela, linha a linha. E a verificação precisa rodar **com o tenant congelado**, ou contra uma posição fixa do log, porque, com a escrita correndo, origem e destino diferem pelo atraso da replicação e o resultado vira ruído.
+
+O desenho do GitLab põe essa verificação na porta. O [ADR-002](https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/organization-data-migration/decisions/002_rollback_strategy/) (registro de decisão de arquitetura, de março de 2026) define um portão: a troca de roteamento só acontece se os dados no destino estiverem verificados como completos, por resumos, contagens e amostras, no banco, nos repositórios, nos arquivos e no registro de contêineres. Se algo não bate, a organização fica onde está. O [ADR-004](https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/organization-data-migration/decisions/004_org_mover_two_tier_architecture/), de outubro de 2026, desce ao detalhe: resumos por linha nas duas células, uma diferença segura a mudança até alguém registrar por que a ignora, e a decisão final é de uma pessoa.
+
+Dois cuidados a mais. No Notion, conta o [artigo sobre sharding](/blog/sharding-parte-1-fatiar-o-seu-banco/), quem escreveu a verificação não foi quem escreveu a migração, para que o mesmo engano não aparecesse dos dois lados. E as colunas do resumo precisam da mesma representação nos dois bancos (fuso, precisão), ou a verificação acusa diferença que não existe e acaba desligada.
+
+### A troca e o caminho de volta
+
+O catálogo de tenants é a peça que decide onde o tenant mora, e a [parte 2 de isolar dados](/blog/isolar-dados-parte-2-schema-banco-cluster/) já fixou as obrigações dele: durável, disponível, atualizado de forma atômica junto com a mudança, e com cache de prazo curto e invalidação nas instâncias da aplicação. O detalhe que importa aqui é que o congelamento só termina **depois** que nenhuma instância pode mais ler o endereço antigo. Se o cache do catálogo vive 60 segundos, o congelamento dura no mínimo 60 segundos, ou o catálogo precisa de invalidação ativa. Na Shopify, a tabela de roteamento muda e só então a trava é solta; no desenho do GitLab, a troca passa pelo serviço de topologia, dono do roteamento, numa atualização em duas fases que o [ADR-003](https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/organization-data-migration/decisions/003_org_mover_architecture/) chama de ponto sem retorno.
+
+A volta é onde as empresas mais divergem, e a divergência ensina. Há três posturas possíveis.
+
+**Volta completa por replicação reversa.** No momento do corte, liga-se a replicação do destino para a origem, para que voltar seja trocar o catálogo de novo, depois de acertar as sequências e os contadores no sentido contrário. No laboratório, isso exigiu três cuidados. As duas assinaturas precisaram de `origin = none` (repetir só as mudanças feitas localmente), senão cada linha ficaria indo e voltando entre os bancos; a reversa foi criada sem cópia inicial. Uma nota emitida no banco da rede apareceu no pool em segundos, e o gatilho de congelamento não a barrou, porque gatilhos comuns não disparam quando a escrita vem da replicação. O terceiro cuidado apareceu ao ensaiar a volta: depois do corte, o banco novo gerou identificadores para o 42 e o pool continuou gerando para os outros tenants, os dois a partir do mesmo ponto. O primeiro `INSERT` do 42 de volta no pool falhou com chave duplicada, e cinco identificadores já existiam nos dois bancos para tenants diferentes: o identificador tinha deixado de ser global, e acertar a sequência depois não desfaz isso. O que resolveu, num segundo ensaio, foi dar ao destino, no próprio corte, uma faixa que o pool nunca vai alcançar (no laboratório, começar em um trilhão); a volta passou e nenhum identificador se repetiu. O custo é manter as duas pontas compatíveis enquanto a volta existir: esquema, sequências, e a disciplina de não deixar ninguém escrever no pool em nome do 42.
+
+**Volta só antes de confirmar.** O ADR-002 do GitLab (ainda em proposta) define **não** ter volta de dados: depois que o cliente escreve no destino, voltar exige reconciliar e passar por outro portão, com horas a dias de parada, enquanto consertar no destino uma organização 95% funcional custa uma fração disso. Há só uma volta de roteamento curta, logo depois da troca, e o documento diz o preço: o que for escrito no destino nessa janela se perde.
+
+**Nenhuma volta, mas origem preservada.** A Atlassian separa copiar de apagar: a [exclusão só roda depois que toda a cópia terminou](https://www.atlassian.com/engineering/how-we-build-data-residency-for-atlassian-cloud), e, se a cópia falha, o tenant volta a funcionar na origem; em qualquer falha, resume o post, o trabalho nunca é maior que pôr o tenant de volta no ar. A Shopify só apaga os dados velhos depois de confirmar que nenhuma consulta chega ao pod antigo por um tempo.
+
+Na minha leitura, a escolha depende de quem sofre se a mudança der errado e de quem pediu. Para rebalancear, onde o cliente não pediu nada, eu pagaria pela volta completa nas primeiras mudanças. Para o silo da rede, com data marcada e cliente avisado, o portão rigoroso com volta curta, no estilo do GitLab, é mais barato e mais honesto: a volta completa é a peça menos testada, porque raramente é exercitada, e o [artigo de sharding](/blog/sharding-parte-1-fatiar-o-seu-banco/) conta o caso da Shopify em que a replicação reversa deu erro cerca de uma hora depois da troca. Em qualquer das três, a origem não é apagada no dia.
+
+## O que mora fora do banco
+
+A pergunta da líder do suporte é a seção mais importante deste artigo. O banco é onde as ferramentas são boas; o resto é onde as mudanças falham sem erro visível. O [artigo sobre cache, fila, busca e arquivos](/blog/alem-do-banco-cache-fila-busca-e-arquivos/) fez o inventário de onde o dado do cliente mora para isolá-lo; aqui o mesmo inventário vira a lista do que precisa ir junto.
+
+O ADR-004 do GitLab transforma essa lista em regra de engenharia: cada serviço publica um manifesto que declara quais tabelas se movem, como cada linha pertence a uma organização, e quais colunas apontam para arquivos e repositórios; antes de começar, a ferramenta compara os manifestos e os esquemas da origem e do destino, e **o que nenhum manifesto declara não se move**. É uma forma de tornar o esquecimento visível: um tipo novo de dado sem manifesto não some na mudança; ele impede a mudança de começar.
+
+A tabela abaixo é a do SaaS de notas. As linhas mais perigosas são as que não dão erro quando esquecidas.
+
+| Lugar | O que acontece se esquecer | O que fazer |
+|---|---|---|
+| Arquivos (XML e PDF das notas) | O banco novo aponta para objetos que não existem no lugar novo, ou que ficaram onde o contrato não permite | Decidir se vão; se vão, copiar antes, marcar pendências e conferir contagem por prefixo |
+| Fila de emissão e consulta à Secretaria da Fazenda | Uma nota enviada antes do congelamento recebe a resposta depois e o worker grava "autorizada" no lugar velho | Drenar a fila do tenant antes do corte, ou checar no consumo onde o tenant mora |
+| Jobs agendados | O job da noite, que percorre "os tenants deste banco", processa o 42 nos dois lugares, ou em nenhum | Jobs iteram pelo catálogo, não pelo banco; tenant em mudança é pulado |
+| Cache | O cache da célula antiga serve dado velho se o tenant voltar; o da célula nova começa frio | Invalidar por tenant no corte; esperar latência maior nos primeiros minutos |
+| Índice de busca | O cliente procura uma nota e não acha | Reconstruir no destino a partir do banco, com a busca avisando que está incompleta |
+| Sequências e contadores | O primeiro `INSERT` no destino colide com uma chave que já existe | Acertar antes de liberar a escrita e conferir o valor |
+| Chaves de idempotência (a chave que faz uma nova tentativa não repetir a operação) | Uma nova tentativa do caixa, depois do corte, emite a mesma nota duas vezes | Guardá-las no banco do tenant, para que se movam com ele |
+| Segredos (certificado digital do emitente, chave por tenant) | A primeira emissão no lugar novo falha por falta do certificado | Copiar ou reemitir antes, e testar uma assinatura no destino |
+| Webhooks de saída | Entregas pendentes ao ERP da rede (o sistema de gestão dela) saem duas vezes ou nenhuma | Tratar como fila: drenar ou transferir com identificador de entrega |
+| Métricas e custo | O painel continua somando o 42 na célula 2 | O tenant muda de rótulo de célula no catálogo, e a telemetria lê de lá |
+
+Algumas linhas pedem mais que uma frase.
+
+**A fila em voo.** Toda fila é um lugar onde uma escrita do tenant está esperando para acontecer, fora do alcance do congelamento. A Atlassian tratou isso no consumo: mensagens enfileiradas são conferidas na leitura, e, se o tenant mudou de região, o consumidor descarta a mensagem ou a encaminha para o lugar novo, conforme o que ela faz. O desenho do GitLab trata na fonte: como o Redis é de cada célula e não se move, todo job que ficar na fila da origem no corte se perde, então o corte só prossegue quando não há, para aquela organização, nenhum job pendente, agendado, em nova tentativa ou rodando. Dois detalhes do documento valem para qualquer fila: o bloqueio de entradas novas vale em todas as portas antes de começar a contar, e a contagem precisa dar zero duas vezes seguidas, porque um zero isolado pode correr contra um job a ponto de ser pego por um worker. Se não converge no tempo combinado, uma pessoa decide entre esperar, matar ou abortar.
+
+No SaaS de notas, a fila mais delicada é a da conversa com a Secretaria da Fazenda. Uma nota enviada antes do congelamento pode ser autorizada lá e ter a resposta processada depois, quando o tenant já mora em outro lugar. Se o worker da origem descarta a resposta porque o tenant está congelado, a nota fica "em processamento" no banco novo, autorizada no fisco. A nova tentativa no banco novo reenvia, e a Secretaria responde que a nota já existe. É o tipo de defeito que tende a escapar do teste, porque o teste raramente deixa uma nota em voo na hora do corte.
+
+**O número da nota.** A sequência do banco é um caso conhecido: a replicação lógica leva as linhas, mas, até a versão 18, não levava o avanço das sequências, e o [artigo sobre cortar o banco compartilhado](/blog/cortar-o-banco-compartilhado/) conta a falha clássica do primeiro `INSERT` depois da virada. O PostgreSQL 19 passou a [sincronizar sequências](https://www.postgresql.org/docs/current/logical-replication-restrictions.html) com o comando `ALTER SUBSCRIPTION ... REFRESH SEQUENCES`, desde que a origem também seja 19 e as sequências estejam numa publicação de todas as sequências do banco. No laboratório, a sequência do destino ficou parada no valor da cópia inicial enquanto o pool avançava, até o comando ser executado. E apareceu uma armadilha que a documentação não destaca: o comando volta na hora, mas a sincronização roda depois, num processo de fundo. Logo depois do comando, a sequência ainda tinha o valor velho, e o estado dela na assinatura era "inicial"; de uma fração de segundo a cerca de um segundo depois, conforme a carga, mudou. No primeiro ensaio do corte, a assinatura foi desligada logo depois do comando, a sincronização nunca rodou, e o primeiro `INSERT` do 42 no banco novo falhou com chave duplicada. O corte precisa esperar o estado da sequência ficar "pronto" e conferir o valor, não confiar no comando. Duas ressalvas: a publicação de todas as sequências exige superusuário, que um banco gerenciado nem sempre oferece; e, da versão 15 à 18, a receita é manual: com o tenant congelado, ler o último valor de cada sequência na origem, aplicar `setval` no destino com uma margem e conferir antes de liberar a escrita.
+
+Mais importante que a sequência técnica é o contador de negócio. A numeração da nota fiscal é por emitente e série, e a Secretaria da Fazenda rejeita uma nota com o mesmo emitente, modelo, série e número de outra já autorizada com chave diferente (a [rejeição 539](https://ajuda.omie.com.br/pt-BR/articles/6172569-539-rejeicao-duplicidade-de-nf-e-com-diferenca-na-chave-de-acesso), descrita na ajuda de um emissor de NF-e, a nota fiscal eletrônica comum, modelo 55), e a Receita do Rio Grande do Sul, para a NF-e, manda [comunicar o número pulado como inutilizado](https://atendimento.receita.rs.gov.br/o-que-e-a-inutilizacao-de-numero-de-nf-e) até o décimo dia do mês seguinte; confira a regra do seu estado para a NFC-e. Se esse contador for uma linha numa tabela do tenant, ele se move com as notas e a verificação o cobre. Se for uma sequência do banco, ou um contador no Redis da célula, ele não se move por nenhum dos caminhos acima, e a primeira nota do banco novo repete um número ou pula um intervalo. **Todo contador que o negócio enxerga deveria ser dado do tenant, não estado da infraestrutura.**
+
+**Os arquivos.** O SaaS de notas guarda o XML e o PDF de cada nota no armazenamento de objetos, com o tenant no começo do caminho. Para o silo da rede, eles podem ficar onde estão; para uma mudança de região, precisam ir. Imagine que o SaaS roda em us-east-1, na Virgínia, como nas contas da série, e que a rede passa a exigir os dados no Brasil. Com os números hipotéticos do [artigo de custo](/blog/quanto-custa-cada-cliente/), a rede emite umas 45 mil notas por mês e ocupa uns 400 GB. Quantos objetos isso dá depende do tamanho médio: a 105 KB cada (PDF e exportações pesam), uns 4 milhões; na média de 31 KB do SaaS inteiro, uns 13 milhões. Levar tudo da Virgínia para São Paulo custa uns US$ 8 de transferência, a [US$ 0,02 por GB](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSDataTransfer/current/us-east-1/index.csv) (lista da AWS de 16 de dezembro de 2026, a mesma do [artigo sobre onde o dado pode morar](/blog/brasil-onde-o-dado-pode-morar/)), mais de US$ 27 a US$ 91 de gravações no destino, a [US$ 0,007 por mil](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonS3/current/sa-east-1/index.csv) requisições em São Paulo (lista de 14 de dezembro de 2026). Entre US$ 35 e US$ 100, uma vez: o dinheiro é irrelevante. O que pesa são os milhões de operações e a garantia de que nenhum objeto criado durante a mudança fica para trás. O desenho do GitLab resolve isso com uma marca: cada linha do banco que aponta para um arquivo chega ao destino marcada como pendente, e a marca só sai quando o arquivo é copiado; como as linhas novas chegam pelo CDC com a mesma marca, o arquivo criado durante a mudança é copiado também, e "pendentes igual a zero" vira um número exato no portão. A alternativa anterior, a replicação do Geo (o recurso de replicação do próprio GitLab), nunca chegava a 100% para uma organização ativa, e o portão não fechava.
+
+**O que fica para trás de propósito.** A mudança de região tem uma lista do que não vai, e ela precisa estar escrita antes de o cliente perguntar. A [documentação de residência da Atlassian](https://support.atlassian.com/security-and-access-policies/docs/understand-data-residency/) é um bom modelo: os dados da conta do usuário (nome, e-mail, avatar) ficam fora do escopo; os backups existentes não se movem e continuam na região anterior; dados em trânsito da própria migração ficam guardados por 14 dias; conteúdo em cache pode ficar até 30 dias em região não especificada; e a busca pode ficar desligada até 3 dias. A mesma página avisa até 24 horas de parada, enquanto o post de engenharia conta que o serviço de issues movia os maiores tenants em menos de 60 minutos: o serviço mais rápido não define a parada do cliente; o produto inteiro define.
+
+## Dupla escrita ou CDC
+
+Há dois jeitos de manter o destino em dia enquanto a origem continua viva. Na **dupla escrita**, a aplicação grava em dois lugares; no **CDC**, a aplicação grava só na origem e um processo repete cada mudança no destino, lendo o registro de mudanças do banco. O [artigo sobre escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/) mostra as corridas silenciosas da dupla escrita; para mover um tenant, a escolha é mais simples.
+
+Quando **a forma do dado não muda** (a mesma tabela, com o mesmo esquema, em outro lugar), CDC ganha quase sempre. É o caso de subir para o silo, rebalancear, mudar de região ou de célula. O [ADR-003](https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/organization-data-migration/decisions/003_org_mover_architecture/) do GitLab (substituído pelo ADR-004, com as alternativas descartadas ainda valendo) rejeitou a dupla escrita exatamente por isso: ela exigiria mudar o caminho de escrita de cada lugar onde uma organização guarda dado (Postgres, Git, arquivos, contêineres, segredos), enquanto o CDC fica fora da aplicação. A Shopify e a Atlassian também copiam e acompanham em vez de escrever duas vezes.
+
+Quando **a forma do dado muda**, a conta inverte. O Slack, ao trocar a chave de fatiamento das mensagens de espaço de trabalho para canal, num programa que começou em 2017, contou no [post de 2020 sobre a migração para o Vitess](https://slack.engineering/scaling-datastores-at-slack-with-vitess/) (a camada que fatia MySQL) que usou um preenchimento que clonava as tabelas, dupla escrita a partir da aplicação e leitura dupla que comparava as respostas dos dois bancos. Ali mudava-se a unidade de fatiamento, e nenhum filtro de replicação expressa isso. A regra prática: **mesma forma, CDC; forma nova, dupla escrita ou um consumidor de CDC que transforma, sempre com batimento** (a comparação contínua entre os dois lados). E a seção seguinte é o caso em que a forma muda sem ninguém perceber.
+
+Um aviso sobre o CDC, que o GitLab registrou no ADR-004: cada mudança em andamento cria um slot de replicação (o marcador que obriga o banco a guardar o log até o leitor confirmar) na origem, e cada slot lê todo o log de escrita do banco e o retém enquanto a captura estiver atrasada ou parada (o [artigo sobre outbox e CDC](/blog/outbox-e-cdc/) chama o slot de a peça que enche o disco). A consequência aqui é de capacidade: cada banco de origem aguenta um número limitado de mudanças simultâneas, e uma mudança esquecida pela metade derruba todos os clientes do pool.
+
+## Quando a fronteira do tenant muda
+
+Até aqui, o tenant mudou de lugar e continuou o mesmo. A compra da rede menor é outro problema: duas fronteiras viram uma. E o contrário também vai acontecer: a rede vende quarenta lojas, e o comprador quer o histórico delas. A [página da Microsoft](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/tenant-life-cycle) trata as duas como parte do ciclo de vida: empresas se fundem e se dividem, e o sistema precisa decidir se oferece fusão e separação, e a quem pertence cada dado.
+
+No SaaS de notas, a pergunta "a quem pertence" tem uma resposta que ajuda. A nota fiscal pertence ao **emitente**, o CNPJ de cada loja, e o tenant é quem contrata. Depois da compra, os quarenta CNPJs continuam com as mesmas notas, séries e números; muda quem paga, quem administra e quem vê. Isso sugere separar duas coisas que muitos modelos confundem: **o tenant, que é a fronteira de dono e de cobrança, e a unidade que se move**, que pode ser menor.
+
+Com isso, a fusão tem três formas, da mais barata à mais cara.
+
+**Fusão de acesso.** Os quarenta emitentes continuam no tenant de origem, e o tenant da rede compradora ganha acesso a eles, como o escritório de contabilidade que vê as notas de vários clientes. Nenhum dado se move. Para o pedido "tudo numa conta só", muitas vezes basta. O preço é que o produto passa a ter dado visto por dois tenants, o caso que o [primeiro artigo da série](/blog/tenant-nao-e-usuario/) chamou de "o que dá trabalho".
+
+**Fusão por re-chaveamento.** As linhas dos quarenta emitentes trocam de `tenant_id`. Se o identificador de cada linha é globalmente único (uma sequência única para o pool, ou um UUID), trocar o `tenant_id` não colide com nada, e a operação é uma troca de `tenant_id` em lotes, no mesmo banco. Se os identificadores são numerados por tenant (a nota 1, 2, 3 de cada cliente), a fusão colide e exige renumerar, e renumerar quebra toda referência externa: a URL que o cliente guardou, o identificador no ERP da rede, o webhook já entregue. Entre os motivos com que o desenho do GitLab descartou as próprias ferramentas de importação e exportação para mover organizações está este: elas reescrevem os identificadores dos registros, o que quebra referências e, segundo o ADR-003, bastaria sozinho para descartá-las.
+
+Mesmo com identificador global, o `UPDATE` tem dois tropeços que o laboratório mostrou. Com a chave estrangeira composta que a série defende (o item aponta para `(tenant_id, nota_id)`), trocar o `tenant_id` da nota só passa se as chaves forem `ON UPDATE CASCADE` ou adiáveis: sem isso, o banco recusa, porque o item ainda aponta para a chave antiga; com cascade, lotes de 200 notas mudaram de tenant levando os itens junto, sem nenhum órfão. E, como o tenant faz parte da chave primária, cada linha é reescrita junto com os índices: lotes pequenos, fora do pico. O segundo tropeço é o que é único por tenant sem ser identificador: o código do produto. As duas redes vendem dipirona, e as duas cadastraram `DIPIRONA-500`; no laboratório, o re-chaveamento dos produtos parou na primeira colisão. Isso não se resolve com cascade; é uma decisão de cadastro (qual dos dois fica, ou o código ganha o emitente). Vale para toda restrição de unicidade por tenant: liste-as antes da fusão, porque cada uma é uma colisão em potencial. **Identificador global, decidido no primeiro dia, é o que torna a fusão uma troca em lotes em vez de um projeto.**
+
+**Fusão com mudança de lugar.** A rede compradora mora no silo novo; a comprada, no pool da célula 4. A replicação filtrada não reescreve valores no caminho (a linha sai com `tenant_id = 77` e chega com 77), então ou se move primeiro e se re-chaveia depois, no destino, ou se usa um consumidor de CDC que transforma, com batimento. Eu faria as duas operações simples, em sequência. E nunca re-chavearia durante uma mudança em andamento: como o laboratório mostrou, um `UPDATE` que tira a linha do filtro chega ao destino como exclusão.
+
+Os arquivos são a parte cara do re-chaveamento. Se o caminho do objeto começa pelo tenant, trocar de tenant é copiar cada objeto e apagar o velho, porque o armazenamento de objetos não renomeia; com o emitente no caminho, a fusão não toca nos arquivos. A busca precisa ser reindexada para os emitentes que mudaram. E falta a parte que ninguém gosta: quem da rede comprada continua vendo o quê, a partir de quando.
+
+A **cisão** é o mesmo problema ao contrário, com uma pergunta a mais, que não é técnica: o histórico anterior à venda vai com as lojas? As notas são dos CNPJs vendidos, mas os relatórios consolidados são da rede. A decisão é do contrato e do jurídico, e o sistema só consegue cumprir qualquer uma delas se o dado souber a que emitente pertence, linha por linha. Do lado técnico, a cisão herda o problema da volta: se as quarenta lojas vão para outro banco e os dois lados continuam gerando identificadores da mesma sequência, o identificador deixa de ser global no primeiro dia; o destino precisa nascer com uma faixa própria, ou com UUID.
+
+O Slack, citado na seção anterior, é o caso público do custo de errar a fronteira: com o Enterprise Grid (várias empresas num mesmo conjunto de espaços de trabalho) e o Slack Connect (canais compartilhados entre empresas), caiu a suposição de que todos os dados de um espaço moram na mesma fatia, e daí veio a troca da chave para canal. Para um SaaS de dois mil clientes, a lição não é "fatie por canal"; é que **a fronteira do tenant é uma decisão de produto que muda quando o produto muda**, e o produto de hoje já dá sinais (o contador que atende várias lojas, a rede que compra outra) de como ela vai mudar.
+
+## Quando usar e quando evitar
+
+**Mova um tenant** quando o motivo for durável: um contrato que pede outro lugar, um cliente que vai continuar grande, uma célula que precisa de folga permanente. A mudança é cara de preparar e barata de repetir.
+
+**Prefira não mover** quando o problema é de pico ou de comportamento. Um cliente que fica barulhento uma vez por mês, no fechamento, se resolve com os limites do [artigo do vizinho barulhento](/blog/vizinho-barulhento/), não com uma mudança. Um cliente que derruba a célula leva o problema junto: o [artigo sobre células](/blog/celulas-e-raio-de-impacto/) recomenda para ele a quarentena, não a redistribuição. E, antes de mover para isolar, vale ver se isolar no lugar resolve (o Citus, a extensão que fatia o Postgres, por exemplo, [isola um tenant numa fatia própria](/blog/sharding-parte-1-fatiar-o-seu-banco/)).
+
+**Prefira uma janela de manutenção** quando o tenant é pequeno e tem horário de folga. O ADR-003 do GitLab escreve que muitas organizações pequenas têm tão pouco dado que poderiam ser transferidas em minutos, por meios simples, e que muitas ficam inativas à noite ou nos fins de semana. A padaria que fecha às 20h pode ser exportada e importada às 3h, com o tenant congelado por alguns minutos e uma verificação no fim. No SaaS de notas, em que quase todos os clientes são do plano Básico, esse caminho simples serve para quase todos, e o complexo, para poucos.
+
+**Evite começar pelo maior cliente.** O plano do GitLab separa as organizações em levas (testes, gratuitas inativas, voluntárias ativas, as maiores e a cauda longa) e só impõe uma ordem: a leva de teste precisa terminar com sucesso antes de qualquer outra. A ordem das demais fica a critério de quem executa, e eu deixaria as maiores por último: são as que aliviam de fato a célula original, e também as que mais custam se a mudança falhar. A rede de farmácias não deveria ser a primeira mudança de verdade do SaaS de notas; ela deveria ser a vigésima.
+
+## Como falha em produção
+
+As falhas da publicação fora da identidade da linha, da fila em voo, da sequência que fica para trás e do cache do catálogo já apareceram no corpo, cada uma com a sua prevenção. Restam as que não apareceram, ou apareceram só de passagem.
+
+**1. O congelamento que só bloqueia escrita declarada.** Passa o `GET` que grava auditoria, o job que já estava na fila, o webhook de entrada, e a escrita cai na origem depois da verificação. Prevenção: bloquear tudo do tenant, listar as portas de entrada e manter a trava no banco.
+
+**2. O slot esquecido.** Uma mudança abortada deixa o slot de replicação na origem, o log se acumula, e o disco do pool enche numa sexta à noite. Prevenção: o fim de toda mudança, com sucesso ou não, apaga o slot; alerta sobre o log retido por slot.
+
+**3. A volta que ninguém testou.** No dia de voltar, a replicação reversa falhou há horas, entra em laço ou colide nas sequências. Prevenção: exercitar a volta em todo ensaio, com escrita e verificação, ou não tê-la e confiar no portão.
+
+**4. A origem apagada cedo.** Um job mensal que ainda lia do lugar velho processa um tenant vazio. Prevenção: apagar só depois de um período medido sem requisição ao lugar antigo, com o cuidado de qualquer exclusão de tenant, tema do [artigo sobre o ciclo de vida do tenant](/blog/entrar-e-sair-ciclo-de-vida-do-tenant/).
+
+**5. A promessa de residência maior que a mudança.** O backup de ontem, os logs e a telemetria continuam na região anterior, e ninguém avisou o cliente. Prevenção: a lista do que não vai, por escrito, antes.
+
+## Do tamanho do seu problema
+
+Os números abaixo são hipotéticos para o SaaS de notas, com os preços já usados na série: RDS (o Postgres gerenciado da AWS) pela lista de us-east-1 publicada em 18 de dezembro de 2026 (a conta do [artigo sobre silo, pool e ponte](/blog/silo-pool-ou-ponte/)), transferência entre regiões pela lista de us-east-1 de 16 de dezembro de 2026, e requisições do S3 pela lista de São Paulo de 14 de dezembro de 2026.
+
+| Peça | Conta | Custo |
+|---|---|---|
+| Banco dedicado da rede | `db.r7g.large` Multi-AZ (com réplica em outra zona) com 100 GB, como no artigo do silo | ≈ US$ 372 por mês, permanente |
+| Origem preservada por duas semanas depois do corte | As linhas da rede continuam no pool, ocupando o disco que já existe | Perto de zero |
+| Arquivos, se forem da Virgínia para São Paulo | 400 GB × US$ 0,02 + de 4 a 13 milhões de gravações × US$ 0,007 por mil | ≈ US$ 35 a 100, uma vez |
+| Janela de manutenção para tenants pequenos | Exportação e importação filtradas por tenant, congelamento, verificação | Alguns dias de engenharia; minutos de parada por cliente, combinados |
+| Mudança online com replicação filtrada | Catálogo com estado de mudança, congelamento por tenant, verificação, roteiro de corte e ensaios | Semanas de engenharia na primeira vez |
+| Orquestrador de mudanças (estilo GitLab) | Passos salvos e retomáveis, manifestos por serviço, portão de verificação | Um time, por meses; só faz sentido com mudanças toda semana |
+
+A leitura que importa: a infraestrutura de uma mudança custa quase nada. O que custa é a engenharia que torna a mudança segura e o tempo de parada que ela impõe ao cliente.
+
+**A opção mais simples que resolve** é a janela de manutenção com tudo no catálogo: um estado "em mudança" por tenant que a aplicação respeita, a exportação e a importação das tabelas filtradas por tenant, o inventário da tabela acima feito à mão, a verificação por faixa e a troca no catálogo. Para tenants pequenos com horário de folga, é tudo que você precisa, e as peças são as mesmas que a opção de escala vai reusar.
+
+**A opção de escala** é a mudança online: replicação lógica filtrada (ou CDC com Debezium, se a origem não for Postgres 15 ou mais novo), congelamento por tenant na camada que resolve o tenant, verificação automática no portão, sequências e contadores acertados no corte, e o roteiro de corte escrito como código. Para a rede de farmácias, com lojas 24 horas, é o caminho.
+
+**Os sinais para subir de opção:** o primeiro cliente cuja cópia não cabe na janela que ele aceita (ou que não tem janela, como a farmácia 24 horas); mudanças mais de uma vez por mês, quando a janela manual vira trabalho de bastidores recorrente de alguém; e uma célula cujo alívio depende de mover clientes grandes, que não têm madrugada.
+
+## Como decidir (visão staff)
+
+Se eu estivesse na reunião do começo, separaria os três pedidos antes de discutir ferramenta. O silo da rede é uma mudança com data marcada, cliente avisado e motivo durável: vale a mudança online, com portão rigoroso e volta curta. A célula 3 quente é rebalanceamento: antes de mover alguém, eu confirmaria que os limites por tenant e o isolamento no lugar não resolvem, e, se não resolverem, moveria primeiro o cliente menor dos três (o que alivia o suficiente com o menor risco), não o maior. E a fusão das redes não é uma mudança: é uma decisão de produto sobre o que é o tenant, que começa com "fusão de acesso" e só vira re-chaveamento se o cliente precisar de fato de uma conta só no dado.
+
+**Num sistema que já existe, comece por três perguntas.** Toda tabela de tenant tem o tenant na chave primária, e os identificadores são globais? (Se não, a replicação filtrada pede um índice a mais em cada tabela e a fusão vira renumeração.) Onde, fora do banco, uma escrita do tenant pode estar esperando para acontecer (filas, jobs agendados, webhooks, respostas de terceiros)? E existe algum contador que o negócio enxerga, como o número da nota, guardado em sequência ou em cache em vez de numa linha do tenant?
+
+**O que fazer antes de precisar mover alguém.** O estado do tenant no catálogo, com "em mudança" como um dos valores, respeitado por toda porta de entrada; a chave composta com o tenant e o identificador global em toda tabela de tenant; contadores de negócio como dado; e jobs que percorrem o catálogo, não "os tenants deste banco". Nenhuma dessas peças é sobre mover; todas tornam a primeira mudança uma operação, e não um projeto. O [whitepaper da AWS](https://docs.aws.amazon.com/pdfs/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/reducing-scope-of-impact-with-cell-based-architecture.pdf) faz a mesma recomendação para células: ter o mecanismo de migração desde o primeiro dia.
+
+**Como ensaiar sem arriscar um cliente.** Faça a primeira mudança com um tenant interno, sob carga de um gerador, e a segunda com o cliente pequeno mais tolerante, numa janela combinada. Meça em cada ensaio o congelamento visto pelo cliente (não o do roteiro), as diferenças que a verificação achou e o tempo até a fila do tenant zerar. Adultere de propósito uma cópia de ensaio e confira que o portão segura. E, se houver volta, volte de verdade num ensaio, com escrita no destino. O plano do GitLab prevê até 100 organizações de teste, que precisam terminar com sucesso antes de qualquer cliente de verdade; o SaaS de notas pode começar com uma.
+
+A rede de farmácias, no fim, é a mudança mais fácil das três: um cliente, um destino, um motivo que não muda. O que a torna arriscada é ser a primeira. Feita depois de vinte mudanças pequenas, com o inventário, o congelamento e a verificação já testados, e com um caixa que repete sozinho, ela vira uns segundos de nova tentativa (ou o prazo do cache do catálogo, se não houver invalidação ativa) em trezentas farmácias. Feita como primeira, ela é o ensaio, em produção, do cliente que mais paga. E, quando ela estiver no banco dela, vai chegar a pergunta seguinte do questionário de segurança: se a norma exige mesmo isso, ou se é só o contrato. Esse é o assunto do próximo artigo da série.
+
+## Para aprofundar
+
+- GitLab, [Organization data migration](https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/organization-data-migration/) (proposta de 2024, atualizada até 2026) e as decisões [ADR-002, estratégia de volta](https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/organization-data-migration/decisions/002_rollback_strategy/) (março de 2026), [ADR-003, primeira arquitetura do Org Mover](https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/organization-data-migration/decisions/003_org_mover_architecture/) (substituída pelo ADR-004, mas com as alternativas descartadas), [ADR-004, arquitetura do Org Mover](https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/organization-data-migration/decisions/004_org_mover_two_tier_architecture/) (outubro de 2026) e [ADR-010, modo de manutenção por organização](https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/organization/decisions/010_organization_maintenance_mode/) (abril de 2026). O material público mais completo sobre mover um tenant, com alternativas descartadas e o porquê. São propostas de desenho, ainda sem resultados publicados.
+- PostgreSQL, [Row filters](https://www.postgresql.org/docs/current/logical-replication-row-filter.html) e [Restrictions](https://www.postgresql.org/docs/current/logical-replication-restrictions.html) da replicação lógica (versão 19): o filtro por tenant, a identidade de réplica, o `TRUNCATE` e a sincronização de sequências.
+- Microsoft, [Tenant life cycle considerations](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/tenant-life-cycle) (novembro de 2026): os motivos para mover, e fusão e cisão como parte do ciclo de vida.
+- Shopify, [Shard balancing: moving shops confidently with zero-downtime at terabyte-scale](https://shopify.engineering/mysql-database-shard-balancing-terabyte-scale) (2021) e a documentação do [Ghostferry em produção](https://shopify.github.io/ghostferry/main/copydbinprod.html): a trava por loja e o que a ferramenta não faz sozinha. O post é anterior a 2023, mantido como o desenho de referência do congelamento por tenant.
+- Atlassian, [How we build data residency for Atlassian Cloud](https://www.atlassian.com/engineering/how-we-build-data-residency-for-atlassian-cloud) (2021) e [Understand data residency](https://support.atlassian.com/security-and-access-policies/docs/understand-data-residency/): copiar separado de apagar, a fila conferida na leitura e a lista do que não muda de região. O post é anterior a 2023, mantido pelo desenho de copiar antes de apagar; a página de ajuda é documentação viva.
+- AWS, [Cell migration](https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/cell-migration.html), do whitepaper sobre arquitetura de células: as quatro fases (clonar, tornar oficial, redirecionar, esquecer).
+- Slack, [Scaling datastores at Slack with Vitess](https://slack.engineering/scaling-datastores-at-slack-with-vitess/) (2020): um caso anterior a 2023, mantido como marco de quando a fronteira do tenant deixou de servir.

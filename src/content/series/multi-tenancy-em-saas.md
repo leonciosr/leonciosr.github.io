@@ -47,6 +47,7 @@ items:
   - title: 'Mover um tenant: do pool ao silo, entre shards e entre regiões'
     level: Staff
     summary: 'Cópia, sincronização e corte com segundos de parada, e o que fazer quando a fronteira do tenant muda.'
+    slug: mover-um-tenant
   - title: 'Isolamento por conformidade: o que a norma pede de verdade'
     level: Staff
     summary: 'LGPD, PCI, BACEN e residência de dados: o que exige separação, o que só exige controle e o que é pedido de contrato.'
