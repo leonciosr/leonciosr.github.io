@@ -43,6 +43,7 @@ items:
   - title: 'Entrar e sair: o ciclo de vida do tenant'
     level: Staff
     summary: 'Onboarding automático, suspensão, exclusão de verdade, backup com vários clientes dentro e a lição do apagão da Atlassian.'
+    slug: entrar-e-sair-ciclo-de-vida-do-tenant
   - title: 'Mover um tenant: do pool ao silo, entre shards e entre regiões'
     level: Staff
     summary: 'Cópia, sincronização e corte com segundos de parada, e o que fazer quando a fronteira do tenant muda.'

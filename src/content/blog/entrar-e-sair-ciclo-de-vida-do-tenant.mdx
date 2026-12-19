@@ -1,0 +1,388 @@
+---
+title: 'Entrar e sair: o ciclo de vida do tenant'
+description: 'Entrar no SaaS precisa ser uma receita que se repete sem medo; sair precisa ser lento de propósito. Os estados do tenant e o que cada um bloqueia, a nota fiscal que alguém precisa guardar, o inventário que prova a exclusão e o que a Atlassian e o Google viram quando a exclusão saiu do controle.'
+date: 2026-12-19
+tags: ['Arquitetura', 'Segurança', 'Multi-tenancy']
+series: multi-tenancy-em-saas
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+O SaaS de notas fiscais que acompanha esta série tem dois mil clientes, fatura uns R$ 300 mil por mês e, imagine uma semana qualquer, recebe três pedidos que não têm nada a ver com emitir nota.
+
+Na segunda-feira, a rede de farmácias assina o contrato corporativo, de uns R$ 6.000 por mês, e o comercial promete que ela emite na quinta. Alguém precisa criar o tenant, carregar o certificado digital de cada CNPJ, configurar a série e o próximo número das notas que ela traz do sistema anterior, ligar a integração com o ERP e, porque o contrato pede, separar os dados dela num banco próprio. A lista desses passos mora num documento e é executada à mão. Na quarta, o passo do banco falha pela metade, alguém roda a lista de novo, e a rede termina com dois bancos, um deles vazio, e o catálogo apontando para o errado.
+
+Na terça, uma padaria do plano Básico (R$ 79 por mês, 500 notas) está com o cartão recusado há vinte dias, e a regra diz que ela deve ser suspensa. Ninguém sabe dizer o que "suspensa" bloqueia: o login, a emissão, o download dos XML que ela já emitiu? Se bloquear a emissão numa sexta à noite, a padaria não vende com nota no sábado.
+
+Na quinta, um bar que fechou as portas pede que o SaaS "apague tudo". Um engenheiro escreve um script que recebe uma lista de identificadores e apaga as linhas do bar de todas as tabelas. Duas semanas depois, o contador do bar pergunta onde estão os XML de 2025, que a lei manda guardar, e o time descobre que os arquivos continuam no S3, o cadastro continua no índice de busca, e uma restauração do banco, feita por causa de outro cliente, trouxe o bar de volta.
+
+Os três pedidos são o mesmo assunto: o ciclo de vida do tenant, do cadastro até o dia em que dele sobra só o que a lei e o contrato mandam guardar. A tese deste artigo é que esse ciclo é uma máquina de estados do plano de controle (a parte do sistema que cadastra, configura e opera os clientes, separada do produto que eles usam, como o [primeiro artigo da série](/blog/tenant-nao-e-usuario/) definiu), em que **entrar precisa ser uma receita que se pode repetir sem medo, e sair precisa ser lento de propósito**. A exclusão de verdade, a que a lei exige, é a operação mais perigosa de um SaaS, porque age sobre um cliente inteiro e não tem desfazer. Ela merece o caminho mais estreito e mais provado do sistema, e nunca um script.
+
+## Dois relógios: o estado comercial e o estado do tenant
+
+A primeira confusão a desfazer é achar que existe um estado só. Existem dois, e eles andam em relógios diferentes. O **estado comercial** é o da assinatura: está paga, está atrasada, foi cancelada. Quem manda nele é o sistema de cobrança. O **estado do tenant** é o técnico: os recursos existem, o cliente pode emitir, o dado ainda está lá. Quem manda nele é o plano de controle.
+
+O guia de multi-tenancy da Microsoft, na página sobre o [ciclo de vida do tenant](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/tenant-life-cycle) (atualizada em novembro de 2026), separa os dois com todas as letras, numa tabela que põe cada estado comercial ao lado de um estado técnico. A frase que eu sublinharia vem logo depois: não apague o dado do tenant imediatamente quando a assinatura é suspensa ou cancelada, a menos que o contrato ou a lei exijam, e use um estado desativado distinto quando precisar preservar o dado para reativação, exportação, disputa ou prazo de retenção.
+
+Um sistema de cobrança muito usado por SaaS mostra por que os dois relógios não podem ser um só. Na [Stripe](https://docs.stripe.com/billing/subscriptions/overview), uma assinatura passa por `trialing`, `active`, `past_due` (a última fatura falhou e a Stripe ainda pode tentar de novo), `unpaid` (as tentativas acabaram e a assinatura continua existindo, sem cobrança automática), `canceled` (estado terminal), entre outros. O que acontece quando as tentativas acabam é configuração do painel: a assinatura pode ficar em `past_due`, ir para `unpaid` ou ser cancelada. Nenhum desses estados diz se a padaria pode emitir nota. Essa decisão é do produto, e se ela morar implícita no código que lê o `status` da Stripe, ela muda no dia em que alguém mexer numa opção do painel de cobrança.
+
+Para o SaaS de notas, a máquina do tenant que eu desenharia tem sete estados. O diagrama mostra o caminho em quatro passos.
+
+<StepDiagram
+  caption="Os estados do tenant no SaaS de notas. A entrada é uma sequência curta; a inadimplência é um desvio com volta; a saída passa obrigatoriamente por uma carência em que tudo ainda pode ser desfeito; só o expurgo é definitivo."
+  steps={[
+    {
+      title: '1. Entrar',
+      text: 'O tenant nasce em provisionando, enquanto os recursos são criados. Quem pede teste vai para em teste; quem assina direto vai para ativo. Nenhum tenant recebe tráfego antes de todos os passos do provisionamento estarem confirmados.',
+    },
+    {
+      title: '2. Inadimplência',
+      text: 'Pagamento falhou: inadimplente, com aviso e sem bloqueio. Acabou a carência: suspenso, que bloqueia emitir mas preserva o dado e a exportação. Pagou: volta a ativo, sem perder nada.',
+    },
+    {
+      title: '3. Pedido de saída',
+      text: 'Cancelamento (de quem está ativo, inadimplente ou suspenso), fim de teste sem compra ou suspensão longa levam a em exclusão. É uma exclusão lógica: o cliente não usa mais o produto, mas tudo continua lá e a reativação ainda é uma mudança de estado, não uma restauração de backup.',
+    },
+    {
+      title: '4. Expurgo',
+      text: 'Só quando a carência vence, o job de expurgo percorre o inventário, apaga cada cópia e prova que não sobrou nada. Excluído é terminal: dali em diante restam os registros comerciais do próprio SaaS e o recibo da exclusão.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 340"
+    role="img"
+    aria-label="Máquina de estados do tenant: provisionando leva a em teste e, na compra direta, a ativo; em teste leva a ativo; ativo vai e volta de inadimplente; inadimplente vai para suspenso, que volta para ativo; ativo, em teste, inadimplente e suspenso levam a em exclusão, que pode voltar para ativo; em exclusão leva a excluído quando a carência vence"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-ciclo"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <rect class="dg-box" x="20" y="40" width="130" height="44" rx="6" />
+      <text class="dg-text" x="85" y="67" text-anchor="middle">provisionando</text>
+      <path class="dg-line" d="M150 62 L186 62" marker-end="url(#dg-arrow-ciclo)" />
+      <rect class="dg-box" x="190" y="40" width="130" height="44" rx="6" />
+      <text class="dg-text" x="255" y="67" text-anchor="middle">em teste</text>
+      <path class="dg-line" d="M320 62 L356 62" marker-end="url(#dg-arrow-ciclo)" />
+      <path class="dg-line dg-line--dashed" d="M85 40 L85 14 L425 14 L425 36" marker-end="url(#dg-arrow-ciclo)" />
+      <text class="dg-text dg-text--soft" x="255" y="31" text-anchor="middle">compra direta</text>
+      <rect class="dg-box dg-box--solid" x="360" y="40" width="130" height="44" rx="6" />
+      <text class="dg-text dg-text--on" x="425" y="67" text-anchor="middle">ativo</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line" d="M490 54 L526 54" marker-end="url(#dg-arrow-ciclo)" />
+      <path class="dg-line" d="M530 72 L494 72" marker-end="url(#dg-arrow-ciclo)" />
+      <rect class="dg-box" x="530" y="40" width="130" height="44" rx="6" />
+      <text class="dg-text" x="595" y="67" text-anchor="middle">inadimplente</text>
+      <path class="dg-line" d="M595 84 L595 156" marker-end="url(#dg-arrow-ciclo)" />
+      <text class="dg-text dg-text--soft" x="603" y="125">carência</text>
+      <rect class="dg-box" x="530" y="160" width="130" height="44" rx="6" />
+      <text class="dg-text" x="595" y="187" text-anchor="middle">suspenso</text>
+      <path class="dg-line dg-line--dashed" d="M555 160 L482 86" marker-end="url(#dg-arrow-ciclo)" />
+      <text class="dg-text dg-text--soft" x="556" y="140">pagou</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M410 84 L410 156" marker-end="url(#dg-arrow-ciclo)" />
+      <text class="dg-text dg-text--soft" x="400" y="125" text-anchor="end">pedido de saída</text>
+      <path class="dg-line dg-line--dashed" d="M440 156 L440 88" marker-end="url(#dg-arrow-ciclo)" />
+      <path class="dg-line" d="M545 84 L545 112 L470 112 L470 156" marker-end="url(#dg-arrow-ciclo)" />
+      <path class="dg-line" d="M530 182 L494 182" marker-end="url(#dg-arrow-ciclo)" />
+      <path class="dg-line" d="M255 84 L255 182 L356 182" marker-end="url(#dg-arrow-ciclo)" />
+      <rect class="dg-box" x="360" y="160" width="130" height="44" rx="6" />
+      <text class="dg-text" x="425" y="187" text-anchor="middle">em exclusão</text>
+      <text class="dg-text dg-text--soft" x="150" y="235">tudo ainda existe:</text>
+      <text class="dg-text dg-text--soft" x="150" y="255">voltar é mudar de estado</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M425 204 L425 276" marker-end="url(#dg-arrow-ciclo)" />
+      <text class="dg-text dg-text--soft" x="437" y="245">carência vencida</text>
+      <rect class="dg-box dg-box--ghost" x="360" y="280" width="130" height="44" rx="6" />
+      <text class="dg-text" x="425" y="307" text-anchor="middle">excluído</text>
+      <text class="dg-text dg-text--soft" x="505" y="300">expurgo provado</text>
+      <text class="dg-text dg-text--soft" x="505" y="320">pelo inventário</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Um estado só é útil se disser o que bloqueia. É aqui que a maior parte dos SaaS tem uma lacuna: o estado existe numa coluna, e cada parte do sistema interpreta a coluna do seu jeito. A tabela abaixo é a do SaaS de notas, e cada célula dela é uma decisão de produto, não de infraestrutura.
+
+| Estado | Emitir nota | Cancelar nota recente | Entrar e consultar | Exportar XML e cadastro | API e integrações | Dado |
+|---|---|---|---|---|---|---|
+| Provisionando | Não | Não | Não | Não | Não | Sendo criado |
+| Em teste | Só no ambiente de homologação da Secretaria da Fazenda, sem valor fiscal, com limite de volume | Em homologação | Sim | Sim | Com limite | De teste |
+| Ativo | Sim | Sim | Sim | Sim | Sim | Intacto |
+| Inadimplente | Sim, com aviso em toda tela | Sim | Sim | Sim | Sim | Intacto |
+| Suspenso | Não | Sim, dentro do prazo legal | Só leitura | Sim | Escrita recusada com motivo; avisos de saída pausados (os webhooks, chamadas que o SaaS faz ao sistema do cliente) | Intacto |
+| Em exclusão | Não | Não | Só o administrador, para exportar ou reativar | Sim | Não | Intacto, invisível ao produto |
+| Excluído | Não | Não | Não | Não | Não | Expurgado; restam registros comerciais do SaaS |
+
+Três células dessa tabela merecem defesa.
+
+**Suspenso continua exportando.** O XML da nota é do cliente, e guardá-lo é obrigação dele, como a seção sobre a saída mostra adiante. Segurar o arquivo como forma de cobrança transforma um problema de inadimplência num problema fiscal do cliente, e, na minha leitura, num argumento péssimo para a reputação do SaaS. O que a suspensão bloqueia é o que gera custo e valor novos: emitir.
+
+**Suspenso ainda cancela a nota de ontem.** O cancelamento de uma NF-e tem prazo curto contado da autorização, como o [artigo sobre coreografia e orquestração](/blog/coreografia-ou-orquestracao/) mostrou com o texto do Ajuste SINIEF 07/05. Se a suspensão cai uma hora depois de uma nota emitida por engano, bloquear o cancelamento deixa o cliente com uma nota que ele não consegue mais desfazer pelo caminho simples.
+
+**Inadimplente não bloqueia nada.** A carência existe porque cartão recusado é, na maior parte das vezes, cartão vencido, não calote. Um SaaS de nota fiscal tem uma particularidade: bloquear a emissão de uma padaria é tirar dela o direito de vender com nota. A Stripe recomenda revogar o acesso quando a assinatura chega a `unpaid`, e para software em geral faz sentido; para nota fiscal, o custo de bloquear é outro, e a carência com avisos (na tela, por e-mail, para o contador) vale mais que alguns dias de receita.
+
+A tabela tem um custo que não aparece nela: **cada parte do sistema precisa ler o estado.** A API lê no começo da requisição; o consumidor da fila de emissão lê antes de transmitir, porque uma nota pode ter entrado na fila um segundo antes da suspensão; os jobs agendados leem antes de cada execução. O cache do estado é a pegadinha: se a API guarda o estado por cinco minutos, a suspensão demora cinco minutos para valer. Para inadimplência, tanto faz. Para a suspensão por segurança (uma conta comprometida, um certificado digital vazado), não serve: essa é outra transição, com invalidação ativa do cache e revogação de sessões e tokens, que o [artigo sobre sessão, token e revogação](/blog/sessao-token-e-revogacao-de-acesso/) detalha.
+
+## Entrar: uma receita que se pode repetir
+
+A rede de farmácias terminou com dois bancos porque a lista foi executada duas vezes. Esse é o defeito central do provisionamento manual, e ele não se resolve com mais cuidado: se resolve com uma receita em que **cada passo diz "garanta que isto existe" em vez de "crie isto"**, e em que o tenant só recebe tráfego quando todos os passos foram conferidos.
+
+A Microsoft descreve, na página sobre [planos de controle](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/control-planes) (novembro de 2026), um fluxo de ativação típico: receber o evento de compra, validar plano e identificadores, criar o tenant, provisionar os recursos, ativar os direitos do plano e confirmar ao sistema externo, que pode mandar eventos duplicados, atrasados ou fora de ordem e ficar indisponível no meio do fluxo. O guia de ciclo de vida acrescenta a pergunta que quase ninguém responde por escrito: o que acontece com o cliente que pagou quando o provisionamento falha no meio?
+
+Três regras tornam a receita repetível.
+
+**O identificador do tenant nasce antes de qualquer recurso**, a partir da chave do pedido (o identificador da compra ou do cadastro), e vai para o catálogo no estado provisionando. Todo recurso criado depois leva esse identificador no nome ou numa etiqueta. A segunda execução da receita encontra o que a primeira criou, em vez de criar outro, e qualquer recurso órfão tem dono. É a ideia do [artigo sobre idempotência](/blog/idempotencia-e-deduplicacao/), aplicada a infraestrutura.
+
+**Cada passo é "garanta", e cada passo é conferido.** Isso é idempotência (repetir a operação não muda o resultado): `CREATE SCHEMA IF NOT EXISTS` em vez de `CREATE SCHEMA`; criar o banco só se não existir um com o nome derivado do identificador; gravar o segredo no cofre no caminho do tenant, sobrescrevendo. Depois de cada passo, uma verificação que olha o mundo, não o retorno da chamada: o banco responde, o schema está na versão de migração corrente, o certificado digital abre com a senha informada.
+
+**O catálogo de roteamento é o último passo.** O tenant só aparece para o roteamento (o catálogo que a [parte 2 do isolamento de dados](/blog/isolar-dados-parte-2-schema-banco-cluster/) trata como peça crítica) quando todo o resto foi confirmado. Um tenant meio provisionado que recebe tráfego produz os erros mais difíceis de entender do primeiro dia de um cliente.
+
+O que a receita faz depende do modelo de isolamento, e o tempo de entrada também.
+
+| Modelo | O que o provisionamento cria | Tempo típico (estimativa) | O que costuma falhar no meio |
+|---|---|---|---|
+| Pool (tabela compartilhada) | Linha no catálogo, plano e cotas, configuração, segredos do tenant (o certificado digital), usuários iniciais | Segundos | Quase nada; o risco é esquecer um passo fora do banco, como o prefixo no armazenamento de objetos |
+| Schema por tenant | O que o pool cria, mais o schema e todas as migrações até a versão corrente | Segundos a minutos, crescendo com o número de migrações | Migração que falha no meio e deixa o schema numa versão intermediária |
+| Banco por tenant | O que o pool cria, mais o banco, os papéis, a entrada no pooler (o intermediário que reaproveita conexões com o banco) e as migrações | Minutos | O banco criado sem a entrada no pooler, ou o contrário |
+| Instância ou pilha por tenant (silo) | Infraestrutura inteira por código (rede, instância de banco, chaves, filas), mais tudo acima | Minutos a horas | Cota da conta de nuvem, limite de serviço, um recurso que demora mais que o tempo limite do fluxo |
+
+No silo, criar uma instância de banco gerenciada não é instantâneo (a própria Microsoft lembra que implantar um banco novo pode levar vários minutos), e o fluxo precisa ser de longa duração, com estado persistido e retomada, como as sagas do [artigo sobre coreografia e orquestração](/blog/coreografia-ou-orquestracao/). Manter instâncias vazias já criadas encurta a entrada, troca tempo por dinheiro parado e só se paga quando entrada rápida é argumento de venda.
+
+E a tabela esconde o principal: **no SaaS de notas, o passo mais demorado da entrada é do cliente, não do sistema.** O certificado digital de cada CNPJ, a série e o próximo número que a rede usava antes, o credenciamento na Secretaria da Fazenda de cada estado, a integração com o ERP. A receita precisa modelar esses passos como pendências visíveis ao cliente (aguardando certificado, aguardando credenciamento), em vez de um formulário único que falha no fim.
+
+O teste gratuito roda sempre no pool, emitindo no ambiente de homologação da Secretaria da Fazenda, e virar cliente é uma mudança de estado, não uma cópia; se o cliente corporativo precisa de banco próprio, isso é um movimento de tenant, assunto do próximo artigo da série.
+
+Por fim, a falha pela metade. Nada de script de limpeza com uma lista de identificadores, o tipo de coisa que apagou 883 sites da Atlassian: o provisionamento que falhou fica em provisionando, com o passo registrado, e é retomado; se for abandonado, sai por em exclusão como qualquer tenant. **Não existe atalho de limpeza.**
+
+## As transições: o evento é um aviso, o estado vem da fonte
+
+Os estados mudam por eventos que chegam de fora: a cobrança avisa que o pagamento falhou, que foi pago, que a assinatura foi cancelada. A documentação da Stripe é explícita sobre duas propriedades desses avisos, e ambas valem para qualquer sistema de cobrança. A [entrega de webhooks](https://docs.stripe.com/webhooks) (os avisos HTTP que a cobrança envia ao SaaS) não garante a ordem em que os eventos foram gerados, e a Stripe pede para não usar o carimbo de tempo `created` para decidir a ordem, porque eventos distintos podem ter o mesmo segundo. E o mesmo evento pode chegar mais de uma vez; a orientação é registrar os identificadores de evento já processados.
+
+Duplicado se resolve com o registro do identificador. A ordem é mais sutil. Imagine a padaria: a Stripe gera "pagamento falhou" às 9h00 e, depois que a dona troca o cartão, "fatura paga" às 9h05. Se o segundo aviso chega antes do primeiro, um tratamento ingênuo aplica inadimplente por cima de ativo, e a padaria, que pagou, recebe uma cobrança e, dias depois, uma suspensão.
+
+As mudanças têm três origens: o aviso da cobrança, o relógio (o fim de uma carência) e uma pessoa (cancelar, reativar). O padrão que resolve é tratar cada uma como aviso de que algo mudou, não como a verdade sobre o que mudou: quem trata o aviso consulta o estado atual da assinatura na fonte e aplica esse estado. Sobra um caso: dois avisos tratados em paralelo, cada um consultando a fonte num momento, podem gravar na ordem inversa das consultas. A defesa é numerar as consultas (um número de uma sequência do próprio banco, tirado antes de chamar a fonte) e aceitar a gravação só se ela vier de uma consulta mais nova que a última aplicada, e só por uma transição permitida:
+
+```sql
+-- dentro da função apply_snapshot(p_tenant, p_read_seq, p_to, p_now)
+update tenants t
+   set state = p_to,
+       last_read_seq = p_read_seq,
+       delete_after = case when p_to = 'pending_deletion'
+                            then p_now + interval '30 days' end
+ where t.id = p_tenant
+   and t.last_read_seq < p_read_seq    -- só uma leitura mais nova grava
+   and (t.state = p_to or exists (     -- e só por uma transição permitida
+         select 1 from allowed_transitions a
+          where a.from_state = t.state and a.to_state = p_to));
+```
+
+No laboratório, num PostgreSQL 19 em contêiner, um teste simula as duas leituras concorrentes da padaria: a mais nova (ativo) grava primeiro, a mais antiga (inadimplente) chega depois e é recusada. O mesmo teste confere que ativo não vai direto para excluído. Numa cópia da função sem a condição da sequência, o teste falha na leitura velha, que passa a vencer. O custo honesto da regra: uma consulta antiga que, por demorar, enxergou um estado ainda mais novo é descartada, e o tenant fica um pouco atrasado até o próximo aviso ou a reconciliação. Por isso a Microsoft recomenda também uma trilha de auditoria e a reconciliação periódica do estado do tenant, dos direitos e da assinatura: um job diário que compara os dois relógios dos dois mil clientes e alerta cada divergência.
+
+A tabela `allowed_transitions` vai além de recusar erros: é a documentação executável da máquina, e também mostra o que se esqueceu. Na Stripe, a configuração de falhas pode cancelar uma assinatura direto do atraso; sem a linha de inadimplente para em exclusão, a tabela recusaria a transição e o cliente ficaria inadimplente para sempre. No laboratório, um teste cobre esse caminho e falha numa cópia da tabela sem a linha.
+
+## Sair: exportar antes de apagar
+
+O bar que fechou pediu para apagar tudo. Antes de discutir como apagar, vale a pergunta que o pedido esconde: **apagar o quê, e quem decide?**
+
+Para os dados que o bar guarda sobre os clientes dele (o CPF na nota, o cadastro de quem compra fiado), o bar é o controlador na LGPD (quem decide o que se faz com o dado), e o SaaS costuma ser o operador (quem trata o dado em nome dele), [segundo as instruções do controlador](https://www.planalto.gov.br/ccivil_03/_ato2015-2018/2018/lei/l13709.htm) (art. 39). O regulamento europeu é mais direto: ao fim do serviço, o operador [apaga ou devolve](https://gdpr-info.eu/art-28-gdpr/) os dados pessoais, à escolha do controlador (art. 28, 3, g). A LGPD não tem artigo com essas palavras, mas a lógica do art. 39 leva ao mesmo lugar: a saída precisa estar no contrato, com o que é devolvido, em que formato e prazo, e o que é apagado depois.
+
+E **devolver vem antes de apagar.** A exportação tem duas peças: os XML exatamente como foram autorizados (não regerados a partir do banco, porque o arquivo autorizado, com a assinatura, é o documento fiscal) e o cadastro num formato aberto. Para a padaria, cabe num arquivo. Para a rede de farmácias, é um job de horas, que gera arquivos por CNPJ e por mês num prefixo do tenant e entrega um link com validade curta. O link é uma credencial para quem tiver a URL ([artigo sobre cache, fila, busca e arquivos](/blog/alem-do-banco-cache-fila-busca-e-arquivos/)): só o administrador do tenant pede, com confirmação forte, e o pedido fica registrado.
+
+Há um detalhe que transforma a exportação num item do inventário de exclusão: **o arquivo exportado é mais uma cópia.** Um job que gere os ZIP da rede de farmácias pode deixar alguns gigabytes num prefixo do armazenamento. Se ninguém puser prazo nesse prefixo, ele sobrevive à exclusão do tenant.
+
+### A nota fiscal que a lei manda guardar
+
+Agora o conflito de verdade. O bar pediu para apagar tudo, e as notas fiscais que ele emitiu são documentos que a lei manda guardar. Quem manda guardar, e por quanto tempo?
+
+O [Ajuste SINIEF 07/05](https://www.confaz.fazenda.gov.br/legislacao/ajustes/2005/AJ_007_05), que institui a NF-e, diz na cláusula décima que **o emitente** deve manter a NF-e em arquivo digital, sob sua guarda e responsabilidade, pelo prazo estabelecido na legislação tributária, mesmo que fora da empresa; o destinatário tem dever semelhante. A nota de balcão que a padaria e o bar emitem, a NFC-e, tem ajuste próprio, o [Ajuste SINIEF 19/16](https://www.confaz.fazenda.gov.br/legislacao/ajustes/2016/AJ_019_16), com a mesma remissão na cláusula nona. Nenhum dos dois fixa anos. O [Código Tributário Nacional](https://www.planalto.gov.br/ccivil_03/leis/l5172compilado.htm) dá a regra geral: cinco anos para a Fazenda constituir o crédito, contados do primeiro dia do exercício seguinte (art. 173, I), e os comprovantes conservados até a prescrição dos créditos (art. 195, parágrafo único). Em 2025 entrou um número novo na conversa: o [Ajuste SINIEF 2/25](https://www.legisweb.com.br/legislacao/?id=476857), publicado em 16 de abril de 2025, em que os estados, o Distrito Federal e a Receita Federal padronizam em 132 meses (onze anos, contados da autorização) o prazo mínimo de guarda e expurgo dos XML dos documentos fiscais eletrônicos. Quem ele obriga é disputado: a Secretaria da Fazenda de São Paulo respondeu, na [Resposta à Consulta 31.869/2025](https://legislacao.fazenda.sp.gov.br/Paginas/RC31869_2025.aspx), que o ajuste se aplica só às administrações tributárias e não muda o prazo do contribuinte; parte da imprensa contábil, como a [Contábeis](https://www.contabeis.com.br/artigos/70492/novo-ajuste-sinief-exige-guarda-de-documentos-fiscais-por-11-anos/), leu como obrigação do contribuinte. Para o desenho, o que importa: o prazo de guarda de cada cliente fica entre cinco e onze anos conforme a leitura, e quem decide é o cliente com o contador e o jurídico, não o SaaS.
+
+A consequência de desenho: **a obrigação de guardar é do cliente, não do SaaS.** A exceção do art. 16, I da LGPD, que autoriza conservar dados para cumprir obrigação legal ou regulatória, fala da obrigação **do controlador**; o SaaS guardando o dado porque o cliente tem uma obrigação precisa de instrução do cliente, normalmente escrita no contrato ou nos termos de uso. E a LGPD só alcança a parte do XML que é dado de pessoa natural (o CPF do consumidor, o empresário individual); o resto, a nota de uma empresa para outra, é questão de contrato: o arquivo é do cliente. Isto não é parecer jurídico; para o desenho, sobram três caminhos honestos.
+
+**Devolver e apagar**, o padrão: o contrato diz que, ao sair, o cliente recebe os XML e o cadastro e tem um prazo para baixar; vencido o prazo, tudo é expurgado. A guarda passa a ser do cliente, como a lei já diz que é.
+
+**Guardar como serviço**, com contrato e preço: um estado "arquivado", só leitura, em que o cliente não emite mais, paga um valor pequeno e mantém o acesso às notas pelo prazo que ele escolher. Transforma o conflito num item do catálogo; no diagrama, seria um oitavo estado entre em exclusão e excluído.
+
+**Guardar sem contrato**, o pior dos três: o dado fica porque ninguém decidiu nada, sem finalidade, sem prazo e sem dono. É o que acontece por padrão quando o SaaS não desenha a saída.
+
+Há uma segunda camada que costuma ser confundida com essa: **o que o próprio SaaS precisa guardar.** O contrato com o bar, as faturas, os pagamentos, a trilha de auditoria: aqui o SaaS é o controlador e o art. 16, I se aplica diretamente, e a Microsoft põe esses registros na lista do que se retém na saída. O job que apaga o tenant não pode apagar a fatura que o SaaS emitiu para ele.
+
+## Apagar de verdade: o inventário, o prazo e a prova
+
+Com o que fica decidido, resta apagar o que sai. A **exclusão lógica** marca o tenant como em exclusão: o produto deixa de enxergá-lo, o dado continua todo lá, e desfazer é mudar o estado de volta. A **exclusão física**, o expurgo, remove o dado de cada lugar onde ele está. A distância entre as duas é a carência, a defesa mais barata que existe contra o erro de quem pediu, de quem executou e do próprio sistema.
+
+Os provedores de nuvem tratam a própria saída assim: uma [chave do KMS](https://docs.aws.amazon.com/kms/latest/developerguide/deleting-keys.html), o serviço de chaves da AWS, só pode ser apagada com espera obrigatória de 7 a 30 dias (30 por padrão), porque apagá-la é, nas palavras da documentação, destrutivo e potencialmente perigoso. Para o SaaS de notas, 30 dias de carência depois do pedido de saída, somados ao prazo de exportação do contrato, é um bom ponto de partida.
+
+### O inventário
+
+O expurgo começa pela pergunta que o [artigo sobre cache, fila, busca e arquivos](/blog/alem-do-banco-cache-fila-busca-e-arquivos/) respondeu para outro fim: onde mora o dado de um tenant. O inventário que o time montou para o questionário de segurança vira o inventário de exclusão, com três colunas novas: como se apaga, quando some de fato e como se prova.
+
+| Onde | Como se apaga um tenant | Quando some de fato | Como provar |
+|---|---|---|---|
+| Banco (pool) | `DELETE` por `tenant_id`, em lotes, tabela a tabela na ordem das chaves estrangeiras | Na hora para o produto; o espaço só se reaproveita depois do `VACUUM` | Contagem zero em cada tabela que tem `tenant_id`, e nenhuma tabela sem ele com dado do cliente |
+| Banco (schema ou banco por tenant) | `DROP SCHEMA ... CASCADE` ou `DROP DATABASE` | Na hora | O schema ou o banco não existe no catálogo |
+| Réplicas de leitura | Replicação | Segundos | A mesma contagem na réplica |
+| Cache (Redis) | Apagar por prefixo do tenant, ou trocar a versão da chave do tenant e deixar o TTL vencer | No TTL (o prazo de validade de cada chave), se nenhum processo repovoar | Nenhuma chave com o prefixo; nenhum processo do tenant rodando |
+| Fila e fila de mensagens mortas (DLQ) | Consumidores descartam mensagens de tenant em exclusão; a DLQ é varrida pelo atributo de tenant | Na retenção da fila | Nenhuma mensagem com o tenant na fila e na DLQ |
+| Busca (OpenSearch) | Apagar o índice do tenant, ou apagar por consulta no índice compartilhado | Na hora para a consulta | Busca pelo tenant devolve zero |
+| Objetos (XML, PDF, importações, exportações) | Regra de ciclo de vida que expira o prefixo do tenant, incluindo versões antigas | Assíncrono, com atraso que a AWS não garante | Listagem de versões do prefixo vazia |
+| Segredos | Certificado digital e senha, tokens de integração, chaves de API apagados do cofre | Na retenção do cofre | O caminho do tenant não existe no cofre |
+| Logs, traces e analytics | Retenção curta; no warehouse, exclusão mais a janela de recuperação do fornecedor | Retenção mais a janela | A data de corte passou |
+| Backups | Não se apaga; expira | No prazo de retenção do backup | O backup mais novo que contém o tenant expirou |
+| Domínio próprio | Remover o domínio do cliente da CDN (a rede que serve o conteúdo perto do usuário) e do roteamento | Na hora | Nenhuma entrada de roteamento para o domínio |
+| Terceiros (cobrança, CRM, suporte, e-mail) | API de exclusão de cada um, ou o que o contrato com eles disser | O que o contrato disser | Resposta da API guardada no recibo |
+
+Quatro linhas dessa tabela têm pegadinhas que custam caro.
+
+**O armazenamento de objetos com versionamento.** No S3 com versionamento ligado, a regra de expiração não apaga o objeto: [cria um marcador de exclusão](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html) e transforma a versão atual numa versão antiga, que continua lá. Para sumir de fato, a regra precisa também da ação de expiração de versões antigas (`NoncurrentVersionExpiration`), e objetos sob bloqueio de objeto (Object Lock) não são tocados. O XML que você acha que apagou pode estar ali, numa versão antiga, por anos.
+
+**O domínio próprio.** Se a rede de farmácias usa um subdomínio próprio apontando para o SaaS, a saída precisa remover a configuração dele da CDN e do roteamento. A Microsoft cita o motivo no guia de planos de controle: evitar ataques de [tomada de subdomínio](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/control-planes), em que alguém registra o recurso abandonado para o qual o DNS do cliente ainda aponta e passa a servir conteúdo no endereço dele.
+
+**O certificado digital.** É o segredo mais sensível que o SaaS de notas guarda de cada cliente: com ele e com a senha, alguém emite nota em nome do CNPJ. Ele precisa sair do cofre no expurgo, e das cópias do cofre também, e o mesmo vale para qualquer arquivo de importação em que o cliente o tenha mandado.
+
+**Os terceiros.** A cobrança, a ferramenta de suporte com os chamados do bar, o CRM. Parte é registro comercial do SaaS (fica), parte é dado do cliente que foi parar na ferramenta (sai). Sem uma linha por terceiro, o expurgo para na fronteira do que o time controla.
+
+### O que custa apagar no pool, e o que custa apagar um schema
+
+No pool, o expurgo é um `DELETE`, e um `DELETE` grande não é gratuito. No laboratório (PostgreSQL 19 em contêiner, configuração padrão), uma tabela de notas é compartilhada por duzentos tenants: 199 pequenos com mil notas e uma rede com 300 mil, cada nota com um XML de 1 KB e três itens. Apagar a rede, numa transação, levou entre 30 e 40 segundos em duas execuções (uns 3 para os 900 mil itens, de 30 a 37 para as 300 mil notas) e gerou 442 MB de WAL, o registro de alterações que vai para as réplicas e para o arquivo do PITR. As tabelas ficaram do mesmo tamanho, com 1,2 milhão de linhas mortas esperando o `VACUUM` (a limpeza que recicla linhas mortas). O mesmo volume num schema próprio saiu com `DROP SCHEMA ... CASCADE` numa fração de segundo e 43 kB de WAL; num banco próprio, de 409 MB, o `DROP DATABASE` levou de meio segundo a uns vinte, conforme o volume de dado ainda não gravado que o checkpoint forçado por ele tinha de escrever. Os tempos mudam com a máquina; vale a ordem de grandeza.
+
+Dois detalhes ensinam mais que o número. Parte daqueles 442 MB são páginas inteiras: com `full_page_writes` ligado (o padrão), o Postgres [grava no WAL o conteúdo inteiro de cada página](https://www.postgresql.org/docs/current/runtime-config-wal.html) na primeira alteração depois de um checkpoint (o momento em que o banco grava em disco o que estava só na memória), e o `DELETE` alterou todas as páginas da rede. **O ato de apagar o cliente regrava o dado dele no arquivo do PITR.** Não é vazamento novo, o dado já estava lá desde a inserção, mas é mais uma cópia com o prazo do backup. E o espaço: depois do `VACUUM`, as tabelas encolheram, mas só porque as linhas da rede tinham sido inseridas por último e ocupavam o fim do arquivo. No caso geral, o `VACUUM` comum [não devolve espaço ao sistema operacional](https://www.postgresql.org/docs/current/routine-vacuuming.html), exceto quando páginas inteiras no fim da tabela ficam livres; num pool, com as linhas do cliente espalhadas entre as dos outros, o espaço fica livre por dentro e só é reaproveitado por linhas novas.
+
+Na prática, o expurgo no pool vai em lotes pequenos, fora do pico, com pausa para as réplicas acompanharem, como qualquer carga em massa que o [artigo sobre o vizinho barulhento](/blog/vizinho-barulhento/) mandaria controlar. Para a padaria, são segundos; para a rede, um job de horas, o que é um argumento a mais (não o principal) para o banco próprio de quem tem contrato corporativo.
+
+### O job de expurgo
+
+O expurgo, então, não é um script. É um job do plano de controle com quatro propriedades.
+
+**Recusa tudo que não seja um tenant em exclusão com a carência vencida.** O identificador é tipado (um id de tenant tem um formato que um id de site, de aplicativo ou de usuário não tem) e a condição é conferida no banco, não na memória de quem chamou. No laboratório, a função que libera o expurgo recusa um tenant ativo com uma data de exclusão antiga esquecida numa coluna, um identificador de outro tipo e um tenant em exclusão antes do fim da carência; numa cópia sem a condição de estado, o teste do tenant ativo falha.
+
+**Percorre o inventário guardando o progresso.** Se cair no meio (um tempo limite da busca, uma API de terceiro fora do ar), a próxima execução retoma do passo que falhou, sem refazer os confirmados. Apagar o que já não existe é sucesso, não erro.
+
+**Prova cada passo olhando o mundo.** "A chamada de exclusão retornou 200" não é prova; "a contagem de chaves com o prefixo do tenant é zero" é. A diferença aparece quando um processo repovoa o que foi apagado, como um worker de relatório do bar que escreve no cache depois do expurgo. No laboratório, um teste em Node simula isso: o passo do cache diz que apagou, a verificação encontra duas chaves, e o expurgo termina incompleto, com o passo pendente; numa cópia em que o job confia no retorno da chamada, o teste falha e o tenant sai como excluído com dado no cache.
+
+**Termina num recibo.** O que foi apagado, quando e por qual pedido; o que ficou e até quando (os backups expiram em tal data, os registros comerciais do SaaS ficam pelo prazo legal deles). O recibo vai para o cliente e para o livro de exclusões, um registro pequeno e só de inclusão, que a [parte 1 de LGPD na arquitetura real](/blog/lgpd-na-arquitetura-real-parte-1/) chama de livro de eliminações quando a unidade é o titular. No ciclo de vida do tenant, ele tem uma função a mais.
+
+## Backup com dois mil clientes dentro
+
+O bar voltou depois da restauração porque o backup do banco compartilhado tem os dois mil clientes dentro. A parte 1 de LGPD trata a mecânica e não vale repetir: o backup não se edita, expira num prazo escrito e curto o bastante, e **toda restauração termina reaplicando o livro de exclusões antes de o banco voltar a atender**. A LGPD define eliminação como a exclusão de dado armazenado em banco de dados, independentemente do procedimento (art. 5º, XIV), e não menciona cópia de segurança; o gancho mais próximo é o art. 16, que manda eliminar "no âmbito e nos limites técnicos das atividades", expressão que ajuda a defender um prazo escrito de expiração, mas que nenhuma orientação da ANPD confirma; a ANPD, em dezembro de 2026, não tem orientação específica sobre o tema, e o regulamento de direitos dos titulares segue [em andamento na agenda regulatória](https://www.gov.br/anpd/pt-br/assuntos/regulacao/agenda-regulatoria-1), sem consulta pública (tabela atualizada em 26/11/2026). Para o operador, o contrato com cada cliente deveria dizer quanto tempo os backups guardam o dado dele depois da saída: é a pergunta que o questionário do cliente corporativo vai fazer.
+
+O que muda quando a unidade é o tenant é a frequência. Com dois mil clientes, algumas dezenas saem todo mês, e o banco compartilhado é restaurado, inteiro ou em parte, por motivos que não têm nada a ver com eles: o estado de ontem de outro cliente, um ensaio, uma cópia para homologação. **Cada restauração traz de volta todos os tenants que saíram dentro da janela de retenção.** O livro resolve se morar fora do banco que pode ser restaurado, se todo procedimento de restauração (inclusive o de um cliente só, da [parte 2 do isolamento de dados](/blog/isolar-dados-parte-2-schema-banco-cluster/)) tiver o passo de reaplicá-lo, e se o ensaio conferir que um tenant sentinela, excluído depois do ponto restaurado, continua excluído.
+
+### Uma chave por tenant: o que o apagamento criptográfico alcança
+
+A outra ferramenta é o apagamento criptográfico (*crypto-shredding*): cifrar o dado de cada tenant com uma chave só dele e, no expurgo, destruir a chave, tornando ilegível toda cópia que sobrou, inclusive a do backup. A parte 1 de LGPD trata os limites para o titular (cache, cofre de chaves, chave derivada); para o tenant, a conta e os limites são outros.
+
+**A conta cabe.** No KMS, cada chave custa [US$ 1 por mês](https://aws.amazon.com/kms/pricing/) (preço conferido em 19 de dezembro de 2026), e chaves agendadas para exclusão não são cobradas. Dois mil tenants dão US$ 2.000 por mês, caro para o plano Básico inteiro, barato para os vinte de contrato corporativo. Com criptografia em envelope (uma chave mestra no KMS cifra chaves de dados por tenant, guardadas no plano de controle), o custo em dinheiro cai para perto de zero e o de operação sobe.
+
+**O que ela não alcança é o maior limite.** O banco gerenciado cifra a instância inteira com uma chave só: no pool, a padaria e a rede de farmácias estão no mesmo disco, sob a mesma chave. A chave do tenant só apaga o que a aplicação cifrou com ela: objetos (XML, PDF, exportações), campos cifrados antes de gravar, cargas de eventos. Para o banco do pool, exige cifrar na aplicação, coluna por coluna, perdendo consulta e índice nesses campos. Na instância por tenant, a chave é por tenant, e o RDS exige que o [snapshot de uma instância cifrada use a mesma chave](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Overview.Encryption.html), então destruí-la alcança os snapshots. Mas a mesma página lembra que a cópia de um snapshot pode usar outra chave, e a cópia imutável em outra conta, que o [artigo sobre backup e PITR](/blog/backup-pitr-e-o-rpo-que-voce-promete/) recomenda, normalmente é feita assim: fora do alcance da chave do tenant, de propósito.
+
+**O efeito não é imediato.** Quando uma chave do KMS fica inutilizável, o efeito sobre as [chaves de dados já decifradas](https://docs.aws.amazon.com/kms/latest/developerguide/unusable-kms-keys.html) fica adiado até o próximo uso da chave: um processo com a chave de dados em memória continua lendo. E a espera de 7 a 30 dias da exclusão entra no prazo do recibo.
+
+**A chave do tenant apaga o que a lei manda guardar.** Se os XML do bar estão sob a mesma chave do cadastro, destruí-la destrói as notas que o contrato de guarda prometeu manter. A chave precisa ser por tenant e por finalidade.
+
+E um bônus pouco lembrado: **durante a espera da exclusão da chave, qualquer tentativa de usá-la é um alarme.** O KMS permite [configurar um alarme](https://docs.aws.amazon.com/kms/latest/developerguide/deleting-keys.html) para uso de chave pendente de exclusão. Se, dias depois do expurgo do bar, algum processo tenta decifrar com a chave dele, o inventário esqueceu um lugar, e você descobre enquanto ainda dá para cancelar a exclusão.
+
+## O apagão da Atlassian, e o do Google
+
+O mecanismo do apagão da Atlassian está no [primeiro artigo da série](/blog/tenant-nao-e-usuario/): um script que deveria remover um aplicativo antigo recebeu os identificadores dos sites inteiros, e entre 07h38 e 08h01 UTC de 5 de abril de 2022, 883 sites de 775 clientes foram apagados. Aqui interessa o resto, que a [revisão pós-incidente](https://www.atlassian.com/engineering/post-incident-review-april-2022-outage) (Sri Viswanath, 29 de abril de 2022) conta com números.
+
+Um detalhe está numa [atualização anterior](https://www.atlassian.com/engineering/april-2022-outage-update), de 13 de abril: o script foi executado com o modo de execução errado e a lista errada de identificadores. O script tinha dois modos, a marcação para exclusão usada na operação do dia a dia, em que a recuperação é desejável, e a exclusão permanente, necessária para remover dados de vez quando exigido por razões de conformidade. **A ferramenta que apagou os sites era a ferramenta de exclusão de verdade, a que a conformidade exige.** É o ponto central deste artigo visto de fora: o expurgo é necessário, e por isso mesmo ele precisa ser o caminho mais estreito do sistema, não um modo de um script de manutenção.
+
+A recuperação mostra o preço de não ter desfazer, e o motivo está numa frase da revisão: no ambiente de nuvem deles, cada repositório de dados contém dados de vários clientes, e restaurar um cliente exigiu extrair e restaurar manualmente pedaços dos backups. A primeira abordagem, com uns 70 passos, levava cerca de 48 horas por lote e devolveu 112 sites; a segunda, com pouco mais de 30, cerca de 12 horas por site, devolveu 771. Os primeiros voltaram em 8 de abril, os últimos em 18. E o script apagou também os contatos dos clientes, inclusive os administradores, que o time reconstruiu a partir de outras fontes.
+
+As correções anunciadas começam por exclusão de dados só como exclusão lógica, com prevenção global de apagar o que não passou por ela, e seguem com restauração automatizada de muitos sites, exercícios regulares e contatos guardados fora do produto.
+
+Duas lições ficam implícitas e eu as tornaria explícitas. **Com exclusão lógica, desfazer o erro é uma mudança de estado, não uma restauração**: se os 883 sites tivessem ido para em exclusão, voltar seria uma transição por site, em minutos. A restauração de um cliente só continua necessária (corrupção, o estado de ontem), mas deixa de ser o caminho de desfazer uma exclusão. **E exclusão em lote precisa de limite de raio**: um job que encontra 883 tenants para apagar, quando a média é algumas dezenas por mês, para e chama uma pessoa. É uma regra de uma linha.
+
+O segundo caso, de 2024, é o tenant apagado pela própria automação do ciclo de vida. O Google Cloud [publicou em maio de 2024](https://cloud.google.com/blog/products/infrastructure/details-of-google-cloud-gcve-incident) os detalhes de um incidente com um cliente, a UniSuper, fundo de pensão australiano, já identificada num comunicado conjunto. Na criação de uma nuvem privada do cliente no Google Cloud VMware Engine, um parâmetro ficou em branco numa ferramenta interna; o sistema atribuiu um valor padrão, então desconhecido, de prazo fixo de um ano, e ao fim do ano a nuvem privada foi apagada. Nenhuma notificação foi enviada, segundo o Google, porque a exclusão não veio de um pedido do cliente. Os backups do cliente no Cloud Storage, na mesma região, não foram afetados e, com software de backup de terceiros, foram decisivos para a restauração, que levou vários dias de trabalho contínuo.
+
+Três lições de ciclo de vida. **Um valor padrão que leva à exclusão é um defeito**: o caminho para em exclusão exige decisão explícita, nunca um campo vazio. **Toda transição em direção à exclusão notifica o cliente**, seja quem for que a disparou; "só avisa se foi o cliente que pediu" é a regra que deixou a UniSuper sem aviso. E **a cópia que ficou fora da nuvem privada apagada tornou a recuperação possível** (o Google fala de backups no Cloud Storage, na mesma região, e de software de backup de terceiros), um bom argumento para a exportação periódica como funcionalidade, não só como item da saída.
+
+## Quando usar e quando evitar
+
+**Máquina de estados explícita, com tabela de transições e a tabela do que cada estado bloqueia:** sempre, a partir do primeiro cliente pagante. É uma tabela e uma consulta. O custo de não ter é cada parte do sistema interpretando a coluna `status` do seu jeito.
+
+**Provisionamento automatizado e idempotente:** a Microsoft aceita processo manual documentado com menos de dez tenants, mas autoatendimento (o padrão de um SaaS de R$ 79) pede plano de controle cedo. Evite construir a orquestração de silo antes do primeiro contrato que pede silo.
+
+**Carência de exclusão:** sempre. Se o contrato ou a lei exigirem prazo curto, a carência pode ser de horas, mas existe.
+
+**Job de expurgo com inventário e prova:** assim que o dado do tenant mora em mais de um lugar, ou seja, quase sempre. No começo, pode ser uma ferramenta que uma pessoa executa e que confere cinco passos; não um script com uma lista de identificadores.
+
+**Apagamento criptográfico por tenant:** para o que a aplicação cifra (objetos, exportações, campos sensíveis) e para os tenants em silo. Evite vender como "exclusão garantida do banco do pool": não é.
+
+**Guardar como serviço (estado arquivado):** quando o público é de pequenos negócios sem estrutura para guardar os próprios XML, que é o caso do SaaS de notas. Evite se não houver preço nem contrato: vira o terceiro caminho, o pior.
+
+## Como falha em produção
+
+**1. O script de limpeza.** Exclusão em lote escrita para um fim pontual, com identificadores ambíguos e sem carência: a Atlassian, e também o script que limpa provisionamentos falhos. Prevenção: um caminho único de exclusão, com carência, identificador tipado e limite de raio.
+
+**2. O valor padrão que apaga.** Um prazo ou uma data de expiração que leva à exclusão quando ninguém preenche nada: a UniSuper. Prevenção: a transição para em exclusão exige motivo registrado e sempre notifica o cliente.
+
+**3. O estado errado, o XML preso, o lugar esquecido.** O aviso fora de ordem que suspende quem pagou, a suspensão que tira do cliente as notas que a lei manda guardar, a versão antiga no S3 que sobrevive ao expurgo. As prevenções estão nas seções acima: estado lido da fonte, exportação até o expurgo, inventário com prova por contagem.
+
+**4. A restauração que ressuscita.** O backup do pool, restaurado por outro motivo, traz de volta quem saiu. Prevenção: livro de exclusões fora do banco, reaplicado em toda restauração, com tenant sentinela no ensaio.
+
+**5. O contato que morre com o cliente.** E-mail do administrador e URL só existiam dentro do tenant. Prevenção: contatos no plano de controle, como a Atlassian passou a fazer.
+
+**6. A chave que apaga demais.** A chave do tenant leva junto as notas que ele contratou para guardar. Prevenção: chave por tenant e por finalidade.
+
+## Do tamanho do seu problema
+
+Preços conferidos em 19 de dezembro de 2026 na [página do KMS](https://aws.amazon.com/kms/pricing/) (us-east-1). Volumes hipotéticos do SaaS de notas: dois mil clientes, algumas dezenas de saídas por mês, vinte clientes de contrato corporativo.
+
+| Peça | O que é | Custo (esforço é estimativa) |
+|---|---|---|
+| Coluna de estado, tabela de transições e tabela do que cada estado bloqueia | Uma migração e uma consulta em cada ponto de entrada | Dias de engenharia; zero de infraestrutura |
+| Provisionamento idempotente no pool | Receita com "garanta" e verificação por passo, no próprio backend | Uma ou duas semanas |
+| Provisionamento de silo | Fluxo de longa duração com infraestrutura como código | Semanas a meses, mais a instância de cada cliente (a conta está no [artigo sobre silo, pool e ponte](/blog/silo-pool-ou-ponte/)) |
+| Carência e job de expurgo com inventário | Estado em exclusão, job com retomada e prova, recibo | Duas a quatro semanas; o custo contínuo é manter o inventário |
+| Chave KMS por tenant para todos | 2.000 chaves | US$ 2.000 por mês |
+| Chave KMS só para os vinte de contrato | 20 chaves | US$ 20 por mês |
+| Envelope (uma chave mestra, chaves de dados por tenant no plano de controle) | 1 chave mais chamadas | US$ 1 por mês mais centavos de chamadas, e a operação do cofre |
+| Armazenamento dos tenants suspensos e em carência | O dado parado durante a carência | Proporcional ao tamanho; entra no custo de servir |
+
+**A opção mais simples que resolve** os três pedidos da abertura: a máquina de estados com a tabela do que cada estado bloqueia, uma receita de provisionamento idempotente para o pool, a exportação disponível até o expurgo, 30 dias de carência e um job de expurgo que percorre um inventário de dez linhas e prova cada uma. É um trimestre de um engenheiro, espalhado. Nenhuma peça exige infraestrutura nova.
+
+**A opção de escala**, com centenas de clientes corporativos em silo e exigências contratuais de exclusão: orquestração de provisionamento e expurgo como produto interno, chave por tenant e por finalidade, recibo de exclusão assinado, ensaios periódicos de restauração em lote de muitos tenants e a reconciliação contínua dos dois relógios.
+
+**Os sinais para subir um degrau:** o primeiro provisionamento que deixou recurso duplicado ou órfão; o primeiro cliente ou questionário de segurança que perguntou "o que vocês guardam depois que eu sair, e até quando"; e a primeira vez que alguém apagou o tenant errado, mesmo que a carência tenha salvo.
+
+## Como decidir (visão staff)
+
+O ciclo de vida do tenant é a parte do sistema que ninguém demonstra numa venda e que mais gera incidente de alto impacto. Se eu chegasse num SaaS com o time e uma tarde, faria três coisas, nesta ordem.
+
+**Primeiro, olhe.** Peça a alguém que escreva, sem abrir o código, o que acontece com um cliente em cada estado (o que ele pode fazer, o que os jobs fazem com ele, o que o suporte vê) e compare com o código: as divergências são a lista de trabalho. Pergunte quantos caminhos existem para apagar um tenant; se for mais de um, ou se um deles for "o script que o fulano tem", é a primeira correção. E pergunte se, na última restauração do banco compartilhado, alguém conferiu os clientes que tinham saído.
+
+**O que fazer cedo.** O estado em exclusão com carência, antes de qualquer expurgo existir, para que ele já nasça atrás dela; os contatos do cliente no plano de controle; e o inventário de onde mora o dado de um tenant, como uma lista que um job percorre e que todo componente novo precisa atualizar, regra de revisão de código do tipo que a máquina confere.
+
+**Antes de apostar, ensaie.** Com tenants sintéticos: provisione um duas vezes e confira que existe um só; leve outro de provisionando a excluído e confira pelo inventário que não sobrou nada; restaure o backup do pool a um ponto anterior à exclusão e confira que ele continua excluído; peça ao job para apagar cem tenants de uma vez e veja se ele para. O critério não é "o job terminou"; é "o inventário prova que nada sobrou, e o limite de raio disparou".
+
+A conversa que fecha é com o comercial e o jurídico: o que o contrato promete na saída (formato, prazo de exportação, prazo de backup, o que fica guardado e por quê) e se existe um produto de guarda. Um SaaS que responde isso em uma página vende melhor e apaga o cliente certo. O próximo artigo da série trata da transição mais delicada depois da saída: mover um tenant vivo do pool para o silo, entre shards ou entre regiões.
+
+## Para aprofundar
+
+- Microsoft, [Tenant life cycle considerations](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/tenant-life-cycle) e [Considerations for multitenant control planes](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/control-planes) (John Downs e outros, atualizados em novembro de 2026): os estados comercial e técnico, eventos duplicados e fora de ordem, não apagar na hora, o fluxo de ativação e a tomada de subdomínio na saída.
+- Atlassian, [Post-Incident Review on the April 2022 outage](https://www.atlassian.com/engineering/post-incident-review-april-2022-outage) e [atualização de 13 de abril](https://www.atlassian.com/engineering/april-2022-outage-update) (Sri Viswanath, 2022, um marco sem substituto mais recente): os dois modos do script, as duas abordagens de restauração e as correções.
+- Google Cloud, [Sharing details on a recent incident impacting one of our customers](https://cloud.google.com/blog/products/infrastructure/details-of-google-cloud-gcve-incident) (maio de 2024): o parâmetro em branco que virou exclusão automática sem aviso.
+- Stripe, [Como funcionam as assinaturas](https://docs.stripe.com/billing/subscriptions/overview) e [webhooks](https://docs.stripe.com/webhooks) (vivos): os estados da assinatura, o que acontece quando as tentativas acabam, a ordem não garantida e os duplicados.
+- AWS, [Delete an AWS KMS key](https://docs.aws.amazon.com/kms/latest/developerguide/deleting-keys.html) e [How unusable KMS keys affect data keys](https://docs.aws.amazon.com/kms/latest/developerguide/unusable-kms-keys.html) (vivos): a espera obrigatória, o alarme de uso durante a espera e o efeito adiado.
+- CONFAZ, [Ajuste SINIEF 07/05](https://www.confaz.fazenda.gov.br/legislacao/ajustes/2005/AJ_007_05) (cláusula décima), [Ajuste SINIEF 19/16](https://www.confaz.fazenda.gov.br/legislacao/ajustes/2016/AJ_019_16) (cláusula nona) e [Ajuste SINIEF 2/25](https://www.legisweb.com.br/legislacao/?id=476857); [Código Tributário Nacional](https://www.planalto.gov.br/ccivil_03/leis/l5172compilado.htm), arts. 173 e 195; SEFAZ-SP, [Resposta à Consulta 31.869/2025](https://legislacao.fazenda.sp.gov.br/Paginas/RC31869_2025.aspx): quem guarda a nota e por quanto tempo, e a disputa sobre os onze anos.
+- Nesta coleção: [Tenant não é usuário](/blog/tenant-nao-e-usuario/) (plano de controle e o mecanismo do caso Atlassian), [Isolar dados, parte 2](/blog/isolar-dados-parte-2-schema-banco-cluster/) (restaurar um cliente só), [LGPD na arquitetura real, parte 1](/blog/lgpd-na-arquitetura-real-parte-1/) (livro de eliminações e apagamento criptográfico para o titular) e [Backup, PITR e o RPO que você promete](/blog/backup-pitr-e-o-rpo-que-voce-promete/).
