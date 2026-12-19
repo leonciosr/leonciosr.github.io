@@ -26,7 +26,8 @@ items:
     slug: feed-de-noticias
   - title: Busca e autocompletar
     level: S+
-    summary: Índice invertido, trie e latência de poucos milissegundos a cada tecla.
+    summary: Índice invertido, trie e o orçamento de latência de cada tecla.
+    slug: busca-e-autocompletar
   - title: Streaming de vídeo
     level: S+
     summary: Transcodificação, CDN, bitrate adaptativo e o custo de banda.

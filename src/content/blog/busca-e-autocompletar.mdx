@@ -1,0 +1,364 @@
+---
+title: 'Busca e autocompletar: a sugestão não é uma busca a cada tecla'
+description: 'O desenho de curso põe uma trie na frente de um Elasticsearch e para aí. O que decide uma busca é o analisador que entende (ou estraga) o português, o autocompletar como índice pequeno servido perto de quem digita, e a relevância medida com consultas julgadas e zero resultados.'
+date: 2026-12-19
+tags: ['System Design', 'Performance', 'Bancos de Dados', 'Produto']
+series: projetos-classicos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine alguém procurando cerâmica numa loja de material de construção, digitando devagar no celular. Num teste com um Postgres 17 configurado com a receita comum (busca textual em português, sem acento, com o radical da palavra e o operador de prefixo para o que ainda está sendo digitado), as sugestões aparecem em "cerâmi", **somem em "cerâmic"** e voltam em "cerâmica". O motivo é que o algoritmo que reduz palavras ao radical, o *stemmer*, foi aplicado a uma palavra pela metade: "cerâmica" vira o radical `ceram`, "cerâmi" também, mas "cerâmic" vira `ceramic`, que não é começo de `ceram`. Com "lâmpad" e "telhad" acontece o mesmo. E quem começa a digitar "porcelanato" vê a caixa de sugestões **vazia** na terceira letra, porque "por" é uma palavra vazia do português (as *stopwords*, que o analisador descarta) e a consulta inteira é jogada fora.
+
+Nenhum desses defeitos aparece num teste com a palavra inteira, nenhum gera erro no log e nenhum se resolve trocando o banco por um motor de busca: o OpenSearch tem os mesmos riscos, com outros nomes. Eles vêm de tratar o autocompletar como a busca rodando a cada tecla. Não é.
+
+A tese deste artigo:
+
+**Busca e autocompletar são dois produtos sobre a mesma cópia derivada dos dados. O autocompletar não é a busca rodando a cada tecla: é um índice pequeno, de consultas e nomes já conhecidos, pré-ordenado, sem radical na palavra incompleta, servido do lugar mais perto de quem digita; e o tempo dele se perde na espera do *debounce* (a pausa antes de enviar a requisição, para ver se a pessoa ainda está digitando) e na rede, não no índice. A busca, por sua vez, só melhora quando é medida: um conjunto de consultas com julgamento de relevância e a taxa de zero resultados decidem o que muda, não o analisador da moda nem a impressão de quem testou três palavras.**
+
+## O problema de verdade
+
+Um exemplo hipotético, com números para as contas. Uma loja online de material de construção, com estas premissas, usadas em todo o texto:
+
+- **400 mil produtos ativos**, de uns 1.500 fornecedores. Título curto ("Porcelanato acetinado 60x60 cinza"), descrição longa, marca, categoria, atributos.
+- **2 milhões de atualizações de preço e estoque por dia**, a maior parte na carga dos fornecedores, de manhã cedo.
+- **600 mil buscas por dia** (a pessoa apertou Enter ou tocou numa sugestão), com pico de umas 4 vezes a média, no começo da noite.
+- **Cada busca é precedida, em média, por 14 teclas** digitadas na caixa, contando correções.
+- **70% do tráfego vem do celular.**
+
+Antes de qualquer caixa no quadro branco, as perguntas que decidem o desenho:
+
+- **A busca é ferramenta ou é o produto?** Numa loja com 400 mil itens, quem não acha não compra. Isso muda o quanto vale investir em relevância.
+- **O que pode aparecer na sugestão?** Consultas que outras pessoas já fizeram, nomes de produtos, categorias, marcas? Cada fonte tem outro risco: consulta de outra pessoa pode conter dado pessoal ou ofensa; nome de produto pode ser enorme.
+- **Quão rápido uma mudança no catálogo precisa aparecer na busca?** Um produto novo em minutos é aceitável; um produto esgotado aparecendo por horas, provavelmente não.
+- **O que acontece quando não há resultado?** Uma tela vazia, uma sugestão de correção, uma busca mais frouxa?
+- **Como saber se a busca está boa?** Não "o servidor respondeu", e sim "a pessoa achou o que procurava".
+
+Nas entrevistas técnicas que conduzo, muitos candidatos, inclusive sêniores e staff, desenham a solução e não se perguntam como saberiam se a operação está saudável. Na busca, essa pergunta não é de observabilidade; é de produto, e é a que decide o que fazer na semana seguinte.
+
+## O índice invertido, em cinco minutos
+
+Toda busca textual, do Postgres ao OpenSearch, se apoia no **índice invertido**: para cada termo, a lista ordenada dos documentos que o contêm. Buscar "porcelanato cinza" é intersectar duas listas. Daí saem as duas propriedades que explicam quase todo comportamento de uma busca:
+
+- **O custo cresce com quantos documentos casam, não com quantos existem.** Termo raro é barato; termo comum é caro, porque a lista é longa e cada documento dela precisa de uma nota de relevância antes de cortar os 20 primeiros. [Postgres para quase tudo](/blog/postgres-para-quase-tudo/) mede esse teto no `ts_rank` do Postgres; o mesmo vale, com constantes menores, para qualquer motor.
+- **Só casa o que virou o mesmo termo.** O índice não sabe que "Telhas" e "telha" são a mesma coisa, nem que "área" e "area" também. Quem decide é o **analisador**, a sequência de etapas que transforma texto em termos, aplicada na hora de indexar e na hora de buscar. Se as duas pontas não produzem o mesmo termo, o documento não existe para aquela consulta.
+
+No Postgres, o índice invertido é o GIN, descrito em [Índices de verdade e o plano de execução](/blog/indices-e-o-plano-de-execucao/), e o analisador é a configuração de busca textual. No OpenSearch e no Elasticsearch, ambos montados sobre o Lucene (a biblioteca de busca em Java que faz o trabalho por baixo dos dois), cada campo de texto tem o seu analisador declarado no mapeamento.
+
+## Analisadores: o português decide o que casa
+
+Um analisador típico faz quatro coisas, em ordem: quebra o texto em palavras (o *tokenizer*), põe tudo em minúscula, tira as palavras vazias (artigos, preposições) e reduz cada palavra a um radical, para que plural e singular casem. Em português, falta uma quinta etapa fácil de esquecer: **tirar o acento**.
+
+Num teste com o OpenSearch 3, a frase "Telhas cerâmicas para área externa, areia média lavada, lâmpadas LED e torneiras" passou pelos dois analisadores prontos para a língua, o `brazilian` e o `portuguese`. O resultado mostra que a escolha não é detalhe:
+
+| Palavra | Analisador `brazilian` | Analisador `portuguese` |
+|---|---|---|
+| Telhas | `telh` | `telh` |
+| cerâmicas | `ceram` | `ceramic` |
+| área | `are` | `area` |
+| areia | `are` | `arei` |
+| lâmpadas | `lamp` | `lampad` |
+| para | `par` (mantida) | removida |
+| pá (em "pá de bico") | `pá` | `pá` |
+
+Três leituras dessa tabela.
+
+**O radical agressivo junta palavras que a pessoa separa.** O `brazilian` reduz "área" e "areia" ao mesmo `are`: quem busca areia para a obra recebe piso para área externa misturado. O analisador `portuguese` usa um stemmer mais leve (o `light_portuguese`, que a [documentação do Elasticsearch](https://www.elastic.co/docs/reference/text-analysis/analysis-stemmer-tokenfilter) marca como o recomendado para português; para o português do Brasil, a recomendada é a variante `brazilian`) e separa as duas. No Postgres, a configuração `pt_br` de [Postgres para quase tudo](/blog/postgres-para-quase-tudo/) também levou as duas a `are`. E o `portuguese_rslp`, outra opção do OpenSearch, reduziu "torneiras" a `torn`, o mesmo radical de "torno de bancada". Nenhum stemmer é certo para todo vocabulário; o seu catálogo é o teste.
+
+**O acento só some quando o stemmer mexe na palavra.** Os dois stemmers do OpenSearch tiraram o acento de "cerâmicas" e "área", mas "pá" continuou `pá`, e quem digita "pa de bico" não acha a pá. É o mesmo comportamento que [Postgres para quase tudo](/blog/postgres-para-quase-tudo/) mostra com "sofá": um teste com a palavra errada passa. A [documentação dos analisadores por língua](https://www.elastic.co/docs/reference/text-analysis/analysis-lang-analyzer) mostra como remontar o analisador com filtros separados, e é aí que entra a dobra de acentos (`asciifolding`, que troca "á" por "a"), o equivalente ao `unaccent` do Postgres.
+
+**A lista de palavras vazias também é uma escolha.** O `brazilian` mantém "para"; o `portuguese` a descarta, o que ajuda a busca ("tinta para parede" e "tinta parede" viram a mesma consulta) e, como a abertura mostrou, atrapalha o autocompletar.
+
+O que eu montaria para esse catálogo: minúscula, dobra de acentos, palavras vazias do português, stemmer leve e uma lista de exceções do domínio (o filtro `keyword_marker` protege palavras que o stemmer não deve tocar, como nomes de marca), mais **sinônimos do ramo**: "cano" e "tubo", "massa corrida" e "massa PVA", "fio" e "cabo" para quem não é eletricista. A lista de sinônimos é trabalho de produto, alimentado pelas buscas sem resultado.
+
+Um cuidado de operação: **o analisador está gravado no índice.** Mudar o stemmer, as palavras vazias ou os sinônimos aplicados na indexação exige reindexar tudo (no Postgres, reescrever a coluna `tsvector` guardada). Escolha com um teste de vocabulário, e tenha a reindexação sem parada pronta.
+
+## A versão inicial, com pouco recurso
+
+Para a loja, eu começaria sem motor de busca nenhum, no Postgres que o produto já tem, com duas peças separadas desde o primeiro dia: a busca e as sugestões.
+
+**A busca** é a coluna `tsvector` com a configuração `pt_br` sem acento, peso maior para o título que para a descrição, índice GIN e `websearch_to_tsquery` para o que a pessoa digitou, exatamente como [Postgres para quase tudo](/blog/postgres-para-quase-tudo/) monta e testa, com o `pg_trgm` como segunda tentativa quando a primeira volta vazia. Não vou repetir o SQL. Dois acréscimos para este catálogo: filtrar por categoria e por disponibilidade **antes** de ranquear, para que "cimento" não pontue 9 mil linhas a cada consulta, e uma lista de sinônimos aplicada na consulta, que o Postgres aceita como dicionário de sinônimos na configuração de busca.
+
+**As sugestões** são outra tabela, não outra consulta na tabela de produtos. Cada linha é um texto que pode ser sugerido (uma consulta que muita gente fez e que trouxe resultado, um nome de categoria, uma marca), com uma chave normalizada (minúscula, sem acento) e uma contagem de uso. A consulta de prefixo usa um índice B-tree comum com `text_pattern_ops`, a classe de operadores que permite ao Postgres usar o índice num `LIKE 'prefixo%'` quando a ordenação do banco não é a do C:
+
+```sql
+CREATE INDEX ON sugestoes (chave text_pattern_ops);
+
+SELECT texto
+FROM sugestoes
+WHERE chave LIKE $1 || '%'      -- normalizado, com % e _ escapados
+ORDER BY buscas DESC
+LIMIT 8;
+```
+
+Escape `%` e `_` do que a pessoa digitou: sem isso, "cimento 50%" vira um curinga e casa mais do que ela quis. Num teste com Postgres 17 e 360 mil sugestões sintéticas, com a tabela inteira em memória, o prefixo "cimento br" casou 300 linhas e respondeu em 0,2 ms. O prefixo "ci" casou 9 mil linhas e levou uns 3 ms. O prefixo "c" casou 72 mil linhas, o planejador preferiu ler a tabela inteira em paralelo, e a consulta levou uns 50 ms com tudo em cache (125 ms na primeira execução). A forma do problema está aí: **o prefixo curto é o caro**, porque casa com uma fração grande da lista e todas as linhas precisam ser ordenadas por contagem antes de cortar as 8 primeiras. E o prefixo curto é justamente o mais frequente, porque toda pessoa passa por ele.
+
+A saída é pré-calcular o que é caro e pequeno: para os prefixos de uma a quatro letras, uma tabela com as 8 melhores sugestões já ordenadas, recalculada de hora em hora.
+
+```sql
+CREATE TABLE prefixos AS
+SELECT p, (array_agg(texto ORDER BY buscas DESC))[1:8] AS top
+FROM (SELECT texto, buscas, left(chave, n) AS p
+      FROM sugestoes, generate_series(1, 4) AS n
+      WHERE length(chave) >= n) s     -- sem isso, "led" entra 3 vezes
+GROUP BY p;
+
+ALTER TABLE prefixos ADD PRIMARY KEY (p);
+```
+
+No mesmo teste, ler a lista pronta de "c" levou 0,07 ms. Repare que isso é uma **trie com o resultado guardado em cada nó**, a estrutura que o material típico de entrevista desenha para o autocompletar (uma árvore em que cada nó é uma letra e cada caminho da raiz é um prefixo), só que materializada numa tabela do banco e só para os níveis em que ela compensa. Para prefixos longos, que casam com poucas linhas, o índice B-tree resolve sem nada pré-calculado.
+
+Falta a busca de palavras fora de ordem: quem digita "branco cim" quer o "cimento branco". Para isso, uma configuração de busca textual **sem stemmer**, só com minúscula e `unaccent` (uma cópia da `simple` com o `unaccent` antes), e o prefixo só na última palavra: `to_tsquery('pt_simples', 'branco & cim:*')`. No teste, essa configuração casou "cerâmic", "por" e "para" com os textos certos, porque nada foi reduzido a radical nem descartado. Na sugestão, o radical e a palavra vazia atrapalham mais do que ajudam: quem está digitando ainda não terminou a palavra.
+
+O custo de infraestrutura é zero, e as propriedades são boas: uma fonte da verdade, nenhuma sincronia para operar, a sugestão e a busca vendo o mesmo catálogo no mesmo instante. O prazo de validade está em "Do tamanho do seu problema".
+
+## O autocompletar é outro índice
+
+A primeira decisão do autocompletar não é a estrutura de dados; é **o que pode ser sugerido**. Há duas fontes, e quase todo sistema maduro usa as duas:
+
+- **Consultas que outras pessoas já fizeram.** Costumam ser uma boa previsão do que a próxima pessoa quer, porque foram escritas por gente, com o vocabulário de quem compra ("cimento cola", não "argamassa colante AC-II"). A Instacart descreveu em [agosto de 2022](https://company.instacart.com/tech-innovation/how-instacart-uses-machine-learning-driven-autocomplete-to-help-people-fill-their-carts) que monta as sugestões a partir de buscas anteriores, por varejista, e filtra antes de oferecer: termos bloqueados ou ofensivos, palavras fora de um vocabulário de compras (57 mil palavras, tiradas de 11,3 milhões de produtos e marcas), sugestões longas demais e duplicatas de plural, ficando com a forma mais popular.
+- **O próprio catálogo:** nomes de produtos, categorias, marcas. Resolve o começo, quando ainda não há histórico. No mesmo texto, a Instacart usa o catálogo compartilhado para suprir varejistas novos e pequenos, e relata, com essa mudança, 0,8% a mais de uso do autocompletar entre pessoas novas e cestas 0,7% maiores.
+
+Usar consultas de outras pessoas tem um preço que o curso de entrevista não cobra: **elas podem conter dado pessoal e podem ser manipuladas.** Alguém busca pelo próprio CPF, pelo nome de um vizinho, por um texto ofensivo, e se a contagem for o único critério, basta um robô repetir uma frase mil vezes para ela virar sugestão para todo mundo. O [Google descreve](https://support.google.com/websearch/answer/7368877?hl=en) as previsões do seu autocompletar como vindas de buscas reais, ajustadas por língua, local e interesse do momento, e mantém sistemas automáticos e equipes para remover previsões violentas, de ódio, depreciativas, perigosas e de outras categorias. Para uma loja, o mínimo é: contar pessoas distintas, não requisições; exigir um mínimo de pessoas e de resultados para a consulta virar sugestão; uma lista de bloqueio; e nunca sugerir algo que parece documento ou nome de pessoa. O log de consultas, aliás, é dado pessoal com prazo de retenção, como qualquer outro ([LGPD na arquitetura real, parte 1](/blog/lgpd-na-arquitetura-real-parte-1/) trata desse tipo de dado que ninguém lembra de apagar).
+
+### Três estruturas, medidas
+
+Decidido o que entra, a estrutura. No OpenSearch e no Elasticsearch, há três caminhos prontos, e cada um responde a uma pergunta diferente:
+
+- **N-gramas de borda (*edge n-gram*).** Na indexação, cada palavra é quebrada em todos os seus começos: "cimento" vira "ci", "cim", "cime", até "cimento". Na busca, o que a pessoa digitou é comparado com esses pedaços sem ser quebrado de novo; a [documentação do tokenizer](https://www.elastic.co/docs/reference/text-analysis/analysis-edgengram-tokenizer) avisa que ele só faz sentido na indexação e que termos maiores que o tamanho máximo configurado podem não casar. Casa no começo de qualquer palavra e em qualquer ordem.
+- **O campo `search_as_you_type`.** O motor cria sozinho subcampos com pares e trios de palavras consecutivas e um com n-gramas de borda, e a [documentação](https://www.elastic.co/docs/reference/elasticsearch/mapping-reference/search-as-you-type) recomenda consultá-los com um `multi_match` do tipo `bool_prefix`, que trata a última palavra como prefixo e pontua mais quando a ordem bate.
+- **O completion suggester.** Uma estrutura separada, construída por segmento do índice e guardada em memória, otimizada para achar prefixos. A [documentação](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/search-suggesters) diz que ela é rápida para consultar, cara para construir e fica inteira na memória da JVM (a máquina virtual Java onde o motor roda); cada sugestão tem um peso, que define a ordem, e documentos apagados nunca são mostrados. Num texto de [agosto de 2013](https://www.elastic.co/blog/you-complete-me), um marco de quando ele foi lançado, a Elastic descrevia a estrutura como um FST (um autômato finito que compartilha prefixos e sufixos, parente compacto da trie) e media 0,72 ms contra 4,41 ms de uma consulta de prefixo comum (2,1 milhões de títulos da Wikipédia, num notebook, pela interface local), ao custo de memória.
+
+Num teste com OpenSearch 3, um nó, as mesmas 360 mil sugestões sintéticas do teste do Postgres foram carregadas em quatro índices: texto comum com o analisador português, n-grama de borda de 2 a 15 letras, `search_as_you_type` e completion. Os tamanhos depois de compactar cada índice num segmento só, incluindo o documento original guardado em todos:
+
+| Estrutura | Tamanho no disco | "c" | "cimento b" | "branco cim" |
+|---|---|---|---|---|
+| Texto comum (sem autocompletar) | uns 12 MB | não se aplica | não se aplica | não se aplica |
+| N-grama de borda, 2 a 15 | uns 14 MB | nada (menor que 2 letras) | **nada** | acha |
+| `search_as_you_type` | uns 39 MB | acha | acha | acha |
+| Completion suggester | uns 28 MB | acha | acha | **nada** |
+
+As três responderam em poucos milissegundos no próprio servidor (o tempo que o OpenSearch relata em cada resposta, sem a rede): 1 a 3 ms na mediana, com casos isolados acima de 10 ms. **Nessa escala, a estrutura não decide a velocidade; decide o que casa.** O n-grama de borda com mínimo de 2 letras devolveu zero para "cimento b": a letra solta depois do espaço é menor que o menor pedaço indexado, e a consulta, com todas as palavras obrigatórias, falha inteira. É exatamente o momento em que a pessoa terminou a primeira palavra e começou a segunda. O completion suggester devolveu zero para "branco cim": no vocabulário do teste os textos eram do tipo "cimento branco", e ele casa o começo do texto inteiro, não o começo de cada palavra; para casar no meio, cada sugestão precisa ser indexada com várias entradas ("cimento branco", "branco cimento"). O `search_as_you_type` acertou tudo e ocupou mais que o triplo do índice comum.
+
+Dois cuidados com esses números. O vocabulário sintético tem só 70 palavras distintas; num catálogo real, com dezenas de milhares de palavras, o n-grama de borda cresce bem mais, porque cada palavra nova gera até 14 termos novos. E os poucos milissegundos são de um nó ocioso, sem carga concorrente; o que importa no seu é o p99 no pico (o tempo que 99 de cada 100 pedidos cumprem), medido do lado de quem chama. A recomendação que sai do teste: para sugerir **consultas** (frases curtas, ordenadas por popularidade, com peso), o completion suggester, alimentado com as variações de ordem que você quer aceitar; para sugerir **produtos** no meio da digitação, o `search_as_you_type`, com o custo de índice que ele traz. E, em qualquer um, teste o espaço depois da primeira palavra.
+
+A Instacart, no texto de 2022, escolheu casar no começo de qualquer palavra ("ice c" acha "ice cream" e "vanilla ice cream"), e um modelo de ranqueamento que combina a chance de a pessoa tocar na sugestão com a de pôr o item no carrinho rendeu 2,7% a mais de uso do autocompletar: a sugestão é um produto de ajuste contínuo, não uma estrutura que se escolhe uma vez.
+
+## O orçamento de latência de uma tecla
+
+O número clássico é de 1993: Jakob Nielsen escreveu que [0,1 segundo](https://www.nngroup.com/articles/response-times-3-important-limits/) é mais ou menos o limite para a pessoa sentir que o sistema reage na hora. O Facebook, num texto de [maio de 2010](https://engineering.fb.com/2010/05/17/web/the-life-of-a-typeahead-query/) (um caso de antes de o celular ser o canal principal), dizia que gastar mais de 100 ms para buscar um resultado faz o autocompletar "engasgar".
+
+Agora a conta que o quadro branco pula. A pessoa digita no celular. Um [estudo de 2019 com mais de 37 mil voluntários](https://userinterfaces.aalto.fi/typing37k), apresentado na conferência MobileHCI, encontrou uma média de 36 palavras por minuto digitando no celular. Na convenção da pesquisa em digitação (a página do estudo não a repete), uma palavra são 5 caracteres, então são uns 3 caracteres por segundo, uma tecla a cada 330 ms, em média. A documentação do Algolia, um serviço de busca hospedado, [recomenda](https://www.algolia.com/doc/ui-libraries/autocomplete/guides/debouncing-sources.md) um debounce de 200 ms, avisa que acima de 300 ms a experiência começa a piorar e sugere calibrar pela velocidade do público, que ela estima em uns 30 palavras por minuto no celular.
+
+Juntando: depois da última tecla, a pessoa espera o debounce (200 ms), a ida e volta pela rede do celular e o tempo do servidor. **O debounce sozinho já passou dos 100 ms.** O servidor, com poucos milissegundos no teste acima, é a menor parcela. Isso muda onde vale gastar esforço:
+
+1. **O debounce é um botão de custo contra sensação de velocidade, não um detalhe de front-end.** Com uma tecla a cada 330 ms em média, um debounce de 200 ms dispara em boa parte das teclas; ele economiza nas rajadas, quando a pessoa digita rápido, e não no ritmo médio. Meça a distribuição dos intervalos entre teclas no seu público antes de escolher o número.
+2. **O mínimo de caracteres corta o prefixo mais caro.** Sugerir a partir da segunda letra elimina a requisição de "c", que é a que mais casa. No Postgres, é o prefixo que levou 50 ms.
+3. **O cache por prefixo no próprio navegador resolve o apagar.** Quem digita "cimento bra", apaga e digita de novo já viu aquelas sugestões. O Facebook de 2010 ia além: ao focar a caixa, o navegador já carregava as conexões da pessoa e respondia o que podia sem ir ao servidor.
+4. **A CDN guarda os prefixos curtos, que são poucos e iguais para todo mundo.** Uma CDN (rede de entrega de conteúdo, os servidores espalhados perto das pessoas) pode guardar por alguns minutos a resposta de "ci" ou "por", desde que a resposta não dependa de quem pergunta. A personalização mata esse cache; a saída comum é a parte geral vir do cache e a pessoal (as últimas buscas da pessoa) vir do próprio aparelho.
+5. **A resposta velha não pode sobrescrever a nova.** Com várias requisições em voo, a de "cim" pode chegar depois da de "cime", e a tela mostra sugestões de uma palavra que a pessoa já passou. Cancele a requisição anterior quando sai uma nova e, por garantia, descarte qualquer resposta que não seja da última requisição enviada (um número de sequência no cliente resolve). Cancelar no navegador não para o servidor, que segue trabalhando para uma tela que já mudou; [Latência de cauda, fan-out e a Lei de Little](/blog/latencia-de-cauda-fan-out-e-lei-de-little/) mostra como fazer o cancelamento atravessar a rede.
+
+<StepDiagram
+  caption="O caminho de uma tecla: a maior parte das teclas nunca chega ao servidor de sugestões, e o tempo que a pessoa sente se perde no debounce e na rede, não no índice."
+  steps={[
+    { title: 'A tecla', text: 'A pessoa digita uma letra. Abaixo de 2 caracteres, nada sai. Se a última requisição ainda está em voo, ela é cancelada e a resposta dela será descartada.' },
+    { title: 'Debounce e cache local', text: 'O cliente espera uns 200 ms sem nova tecla. Se o prefixo já foi respondido nesta sessão (a pessoa apagou e voltou), a resposta sai do cache do aparelho, sem rede.' },
+    { title: 'A CDN', text: 'Prefixos curtos e iguais para todos (até 3 letras, por exemplo) são respondidos pela CDN, que guarda a resposta por alguns minutos. Sugestão personalizada não passa por aqui.' },
+    { title: 'O serviço de sugestões', text: 'Só o que sobrou chega ao serviço, que consulta um índice pequeno de sugestões pré-ordenadas (a tabela de prefixos, o completion suggester), nunca o índice inteiro de produtos.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 250" role="img" aria-label="Diagrama da esquerda para a direita: Tecla, seta para Debounce e cache local, seta para CDN, seta para Serviço de sugestões, que lê o Índice de sugestões abaixo dele. Sob cada caixa, o que ela filtra: menos de 2 letras, 200 ms e prefixo já visto, prefixo curto e igual para todos, e só o que sobrou.">
+    <defs>
+      <marker id="dg-arrow-busca" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box dg-box--solid" x="10" y="40" width="120" height="48" rx="6" />
+    <text class="dg-text" x="70" y="69" text-anchor="middle">Tecla</text>
+    <text class="dg-text dg-text--soft" x="70" y="112" text-anchor="middle">menos de 2 letras:</text>
+    <text class="dg-text dg-text--soft" x="70" y="130" text-anchor="middle">nada sai</text>
+    <g data-from="2">
+      <path class="dg-line" d="M130 64 L163 64" marker-end="url(#dg-arrow-busca)" />
+      <rect class="dg-box dg-box--solid" x="165" y="40" width="140" height="48" rx="6" />
+      <text class="dg-text" x="235" y="61" text-anchor="middle">Debounce e</text>
+      <text class="dg-text" x="235" y="79" text-anchor="middle">cache local</text>
+      <text class="dg-text dg-text--soft" x="235" y="112" text-anchor="middle">200 ms; prefixo</text>
+      <text class="dg-text dg-text--soft" x="235" y="130" text-anchor="middle">já visto</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line" d="M305 64 L338 64" marker-end="url(#dg-arrow-busca)" />
+      <rect class="dg-box dg-box--solid" x="340" y="40" width="110" height="48" rx="6" />
+      <text class="dg-text" x="395" y="69" text-anchor="middle">CDN</text>
+      <text class="dg-text dg-text--soft" x="395" y="112" text-anchor="middle">prefixo curto,</text>
+      <text class="dg-text dg-text--soft" x="395" y="130" text-anchor="middle">igual para todos</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M450 64 L483 64" marker-end="url(#dg-arrow-busca)" />
+      <rect class="dg-box dg-box--solid" x="485" y="40" width="145" height="48" rx="6" />
+      <text class="dg-text" x="557" y="61" text-anchor="middle">Serviço de</text>
+      <text class="dg-text" x="557" y="79" text-anchor="middle">sugestões</text>
+      <path class="dg-line" d="M557 88 L557 168" marker-end="url(#dg-arrow-busca)" />
+      <rect class="dg-box" x="485" y="170" width="145" height="48" rx="6" />
+      <text class="dg-text" x="557" y="191" text-anchor="middle">Índice de</text>
+      <text class="dg-text" x="557" y="209" text-anchor="middle">sugestões</text>
+      <text class="dg-text dg-text--soft" x="300" y="200" text-anchor="middle">só o que sobrou chega aqui</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### Quantas requisições por tecla
+
+A conta com as premissas do cenário. Cada linha acrescenta uma camada; a redução do debounce é uma **premissa** (que ele absorva 40% das teclas), para ser trocada pelo número medido no seu público:
+
+| Camada | Requisições por busca | Por dia (600 mil buscas) | No pico (4× a média) |
+|---|---|---|---|
+| Uma por tecla | 14 | 8,4 milhões | uns 390 por segundo |
+| A partir da 2ª letra | 13 | 7,8 milhões | uns 360 por segundo |
+| Mais debounce de 200 ms | uns 8 | 4,8 milhões | uns 220 por segundo |
+| Mais CDN para prefixos de até 3 letras (2 por busca) | uns 6 na origem | 3,6 milhões | uns 170 por segundo |
+
+Mesmo sem nenhuma camada, 390 requisições por segundo é pouco para um índice de sugestões em memória; as camadas existem para a experiência e para a fatura, se ela é por requisição. No Algolia, por exemplo, [cada tecla enviada a um índice conta como uma requisição de busca](https://www.algolia.com/doc/guides/building-search-ui/going-further/optimize-search-request-usage/js) para cobrança,. A CDN também cobra por requisição. Na [lista de preços do CloudFront](https://aws.amazon.com/cloudfront/pricing/) com vigência em dezembro de 2026, cada 10 mil requisições HTTPS servidas na América do Sul custam US$ 0,022. Os prefixos curtos do cenário (2 por busca, sem descontar o debounce, 36 milhões por mês) saem por uns US$ 80 por mês; mandar todo o tráfego de sugestão pela CDN (4,8 milhões por dia, 144 milhões por mês) sai por uns US$ 320 só em requisições (a transferência de respostas de 1 a 2 KB soma pouco, mas confira na fatura), uns três quartos do cluster de produção da tabela adiante. Cache é decisão por prefixo, não por rota.
+
+## Erro de digitação: o fuzzy cobra em relevância
+
+Quem digita no celular erra. A resposta padrão dos motores de busca é a **busca aproximada** (*fuzzy*): aceitar termos a uma pequena **distância de edição** do digitado, que é o número de mudanças de uma letra (trocar, apagar, inserir ou inverter duas vizinhas) para transformar uma palavra na outra. "porcelanto" está a uma edição de "porcelanato"; "cimneto" está a uma inversão de "cimento".
+
+No Elasticsearch e no OpenSearch, a distância máxima é 2, e o modo `AUTO` ([documentação](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/common-options)) exige casamento exato até 2 letras, aceita uma edição de 3 a 5 e duas acima disso. A [consulta fuzzy](https://www.elastic.co/docs/reference/query-languages/query-dsl/query-dsl-fuzzy-query) gera até 50 variações por termo e não fixa nenhuma letra do começo por padrão; a documentação avisa que muitas variações sem prefixo fixo custam desempenho.
+
+O custo de desempenho é o menor dos dois. O maior é de **relevância**. Num teste com o OpenSearch 3, um índice de sete produtos e o analisador português:
+
+- "areia" com fuzzy `AUTO` trouxe a areia (nota 0,68) e também "Piso para área externa antiderrapante" (nota 0,51), porque o radical `arei` está a uma edição de `area`.
+- "tinta" trouxe a tinta (0,78) e também "Tina plástica 60 litros" (0,51).
+- "porcelanto" e "poreclanato" acharam o porcelanato, como esperado.
+- Fixar a primeira letra (`prefix_length` 1) não mudou nada: "tina" e "tinta" começam igual.
+
+A palavra certa ganha a nota maior, então num catálogo de sete itens o efeito é discreto. Num catálogo de 400 mil, "tinta" com fuzzy ligado puxa todas as tinas, tintas e talvez "pinta" para a mesma lista, e quem filtra por preço ou ordena por mais vendidos vê a tina no topo. O desenho que funciona é **o fuzzy como segunda tentativa**: busca exata primeiro; se voltou pouco (zero, ou menos de um punhado), refaz com fuzzy e mostra "mostrando resultados para porcelanato". O mesmo vale no Postgres com o `pg_trgm`, cujo limite real (o trigrama perdoa letra faltando em palavra longa, não inversão em palavra curta) está medido em [Postgres para quase tudo](/blog/postgres-para-quase-tudo/).
+
+No autocompletar, o fuzzy é mais tolerável, porque a pessoa escolhe entre as sugestões e a palavra certa vem primeiro. A Instacart relatou, no texto de 2022, que a correspondência aproximada nas sugestões, com um desconto para que a grafia certa fique acima, aumentou em 1% o uso do autocompletar e em 0,5% a fração de buscas que viraram compra.
+
+## Do banco ao índice: o pipeline e o atraso
+
+Quando a busca sai do Postgres, o índice vira uma **cópia derivada**: o banco continua sendo a fonte da verdade, e o índice é reconstruível a partir dele. Isso tem três consequências de desenho que valem para qualquer motor.
+
+**A mudança precisa sair do banco sem se perder:** por outbox ou CDC, com fila durável, como em [Publicar sem perder](/blog/outbox-e-cdc/). A regra de ouro do consumidor: ao receber "o produto 42 mudou", **buscar o estado atual do produto no banco** e reescrever o documento inteiro, em vez de aplicar o pedaço que veio no evento. A Figma aprendeu isso do jeito difícil, com o embedding que sumia numa atualização parcial, caso contado em [Séries temporais, busca e grafo](/blog/series-temporais-busca-e-grafo/).
+
+**Há um atraso, e ele precisa de número.** No Elasticsearch, o documento novo só fica visível depois de um *refresh*, que acontece a cada [1 segundo por padrão](https://www.elastic.co/docs/reference/elasticsearch/index-settings/index-modules). Somado à fila e ao consumidor, o atraso de ponta a ponta fica em segundos num dia bom e em horas num dia ruim. A métrica é o **atraso de indexação**: o tempo entre o commit no banco e o documento visível na busca, medido por amostra, em p50 e p99, com alerta. E a tela precisa conviver com ele, como discute [Consistência eventual na experiência do usuário](/blog/consistencia-eventual-na-experiencia-do-usuario/).
+
+**O que muda muito não deveria reescrever o que muda pouco.** No cenário, são 2 milhões de atualizações de preço e estoque por dia contra algumas centenas de produtos novos. Num índice do Lucene, os documentos são imutáveis: atualizar um campo marca a versão antiga como apagada e indexa o documento inteiro de novo, com título, descrição e todos os n-gramas. Três alavancas, da mais simples para a mais trabalhosa: mandar ao índice só as mudanças que alteram a busca (o produto passou de "em estoque" para "esgotado", não de 17 para 16 unidades); agrupar as atualizações do mesmo produto numa janela de alguns segundos antes de reindexar; e deixar o preço exato fora do índice, buscado na hora de montar a página, já que ele muda mais rápido que qualquer índice acompanha.
+
+### Reindexar sem parar
+
+Reindexar tudo é rotina, não incidente: muda o analisador, entra um sinônimo aplicado na indexação, muda o mapeamento de um campo, ou o índice simplesmente divergiu do banco. O padrão é um **alias**, um nome estável que a aplicação consulta e que aponta para o índice da vez, trocado de forma [atômica](https://www.elastic.co/docs/manage-data/data-store/aliases) depois que o índice novo foi preenchido e conferido. O roteiro completo em passos, com as armadilhas que a Ironclad e o Discord publicaram, está em [Séries temporais, busca e grafo](/blog/series-temporais-busca-e-grafo/).
+
+O que eu acrescento é um número para pôr no documento de decisão: **quanto tempo leva uma reindexação completa.** Esse é o seu tempo de recuperação quando o índice se corrompe, e o tempo de cada mudança de analisador. O GitHub, ao reconstruir a busca de código em [fevereiro de 2023](https://blog.github.com/engineering/architecture-optimization/the-technology-behind-githubs-new-code-search/), contou que, quando colocou o Elasticsearch para a busca de código, indexar todo o código levou meses. O motor próprio que construíram (Blackbird, em Rust, com índice de n-gramas) publicava uns 120 mil documentos por segundo para indexação, o que dá umas 36 horas para os 15,5 bilhões de documentos. Indexar só a diferença entre repositórios parecidos cortou em mais de 50% o que precisava ser lido e levou a reindexação do acervo inteiro a umas 18 horas. O índice final tinha 25 TB, para 115 TB de código original. A lição para quem não é o GitHub não é construir um motor: é que **a velocidade de reindexar é requisito de desenho**, porque ela limita quantas vezes por ano você consegue mudar de ideia sobre a relevância. Para os 400 mil produtos da loja, a reindexação completa deveria caber numa tarde; se leva dois dias, o analisador ruim vai ficar.
+
+## Relevância: BM25 é o começo, não o fim
+
+Casar é a primeira metade. A segunda é ordenar. O padrão dos motores de busca é o **BM25**, uma fórmula que dá mais peso a um termo quanto mais raro ele é no acervo e quanto mais vezes aparece no documento, com retorno decrescente para repetição e um desconto para documento longo; é a similaridade padrão do Elasticsearch, com dois parâmetros que [a documentação descreve](https://www.elastic.co/docs/reference/elasticsearch/index-settings/similarity): a saturação da frequência (1,2 por padrão) e o peso do tamanho do documento (0,75).
+
+O BM25 sabe de texto e de nada mais. Para uma loja, o texto é a menor parte da relevância: entre dez porcelanatos 60x60 que casam igualmente bem, a pessoa quer primeiro o que está em estoque, que entrega na cidade dela, que vende mais e que tem boa avaliação. São os **sinais de negócio**, combinados com a nota de texto por uma função (no OpenSearch, o `function_score`; no Postgres, uma expressão no `ORDER BY`). E é aqui que a busca costuma estragar em silêncio: alguém sobe o peso de "mais vendidos" para resolver uma reclamação sobre uma consulta, e outras cem consultas pioram sem que ninguém veja.
+
+### O teste que mede: consultas com julgamento
+
+A defesa é a mesma de qualquer código: um teste que fica vermelho. Na busca, ele tem três peças:
+
+1. **Um conjunto de consultas reais**, amostradas do log com peso pelo volume (as cem mais buscadas e uma amostra da cauda longa, as consultas raras que somadas pesam bastante; meça a fatia no seu log).
+2. **Julgamentos de relevância:** para cada consulta, uma nota para os documentos que aparecem no topo ("relevante", "mais ou menos", "irrelevante"), dada por pessoas que conhecem o catálogo, por cliques ou por um modelo de linguagem calibrado contra pessoas.
+3. **Uma métrica que compara duas configurações** sobre o mesmo conjunto. Uma das mais usadas é o NDCG (ganho cumulativo descontado e normalizado), que premia documentos relevantes no topo e vai de 0 a 1; a precisão nos primeiros k resultados é mais simples de explicar.
+
+O LinkedIn publicou em [dezembro de 2024](https://www.linkedin.com/blog/engineering/ai/automated-genai-driven-search-quality-evaluation) como mede a qualidade das sugestões da caixa de busca. O conjunto de teste são pares de consulta e membro, porque a sugestão é personalizada, com 200 consultas de cada uma de sete intenções (pessoas, empresas, produtos, vagas, habilidades, assuntos em alta e perguntas), mais 200 de sessões em que a pessoa apertou Enter sem escolher sugestão e de sessões aleatórias (o título da seção fala em sessões abandonadas; o texto não é consistente). Um modelo GPT (o texto cita o GPT-3.5 Turbo), servido pelo Azure, classifica cada sugestão como boa ou ruim, e a qualidade é a média das notas das 1, 3, 5 e 10 primeiras sugestões, com o texto dizendo que as primeiras posições importam mais. A avaliação manual levava dias ou semanas; a automática, algumas horas. O texto não publica a taxa de concordância com avaliadores humanos. Num experimento que ampliou as sugestões de texto, a nota dos 10 primeiros subiu de 66,7% para 73,5%, o que o texto traduz como 20% menos sugestões ruins.
+
+Repare na fonte de consulta que vai além da amostra comum: **a sessão em que a pessoa ignorou as sugestões.** São consultas em que o sistema falhou, e uma amostra só das mais populares nunca as vê.
+
+Para quem está começando, as ferramentas já existem. O OpenSearch ganhou, a partir da versão 3.1, o Search Relevance Workbench, que guarda conjuntos de consultas, listas de julgamentos (importadas, geradas por modelo ou derivadas de cliques) e compara duas configurações de busca com NDCG, precisão e MAP (a precisão média ao longo da lista); um [texto do projeto, atualizado em outubro de 2026,](https://opensearch.org/blog/measuring-and-improving-search-quality-metrics/) mostra o roteiro e lembra de medir a cobertura dos julgamentos, a fração dos resultados que tem nota, porque uma métrica calculada sobre resultados sem julgamento mente. A Shopify, ao descrever a sua busca de produtos em [novembro de 2025](https://shopify.engineering/world-class-product-search), conta que os modelos passam por validação fora de produção com precisão e revocação e por teste A/B em produção, e que cada pull request traz uma comparação lado a lado de resultados para pegar regressão de qualidade antes de produção.
+
+A versão mínima para a loja cabe numa planilha: 200 consultas, as 10 primeiras respostas de cada uma julgadas por duas pessoas do time comercial num dia de trabalho, e um script que roda as 200 consultas contra a configuração atual e a candidata e calcula a precisão nos 5 primeiros. Nenhuma mudança de analisador, sinônimo ou peso entra sem rodar o script. O julgamento fora de produção diz se a mudança é segura; o teste A/B diz se ela vende. Os dois juntos substituem a frase que mais estraga busca: "testei aqui e ficou melhor".
+
+## Zero resultados é a métrica que mais ensina
+
+De todas as métricas de busca, a que eu poria no painel no primeiro dia é a **taxa de buscas sem resultado**: a fração das buscas que devolveu zero documentos. O Algolia a [define assim](https://www.algolia.com/doc/guides/search-analytics/concepts/metrics) e sugere ampliar o catálogo quando o buraco é real, e sinônimos ou palavras no cadastro quando o produto existe.
+
+O valor dela está na lista, não no número. Cada consulta sem resultado cai numa de cinco gavetas, e cada gaveta tem um dono diferente:
+
+- **Buraco do catálogo** ("telha shingle", e a loja não vende): é do time comercial, e é uma das informações mais valiosas que a busca produz de graça.
+- **Vocabulário** ("cano", e o cadastro só diz "tubo"): sinônimo, do time de busca.
+- **Analisador** ("pa de bico" sem acento, "lâmpad" no meio da palavra): engenharia, e é o defeito que a abertura deste artigo mostrou.
+- **Erro de digitação** ("porcelanto"): o fuzzy como segunda tentativa resolve.
+- **Filtro** (a pessoa está na categoria errada, ou o filtro de cidade zerou tudo): produto e interface.
+
+A Instacart deu a medida de quanto essa métrica mexe: quando levou a busca para o Postgres com um modelo de dados normalizado, as buscas sem resultado caíram 6% num teste A/B, como conta [Postgres para quase tudo](/blog/postgres-para-quase-tudo/).
+
+Três cuidados para a métrica não mentir. **Conte buscas, não teclas:** o Algolia agrega as consultas digitadas em sequência num intervalo de 30 segundos como uma busca só; sem isso, cada prefixo intermediário sem resultado ("porcelanat") infla a taxa. **Separe zero resultado de resultado ruim:** uma busca frouxa demais nunca devolve zero, e a taxa cai enquanto a relevância piora; por isso a taxa anda junto com o conjunto julgado, nunca sozinha. **Olhe o que veio depois:** a pessoa reformulou e achou, ou foi embora? A consulta reformulada que deu certo é o sinônimo pronto, de graça, escrito pelo próprio cliente.
+
+## Consultas populares e frescor
+
+As sugestões vêm de contagens, e contagens têm janela. Contar desde sempre faz o autocompletar ficar preso no passado: a promoção de ar-condicionado de janeiro segue sugerida em julho. Contar só o último dia o torna instável e fácil de manipular. O meio-termo comum é uma contagem com decaimento (cada dia antigo vale um pouco menos que o seguinte), recalculada em lote de hora em hora ou uma vez por dia, a partir do log de buscas.
+
+O lote não vê o que acontece agora (a chuva forte que fez todo mundo buscar "manta asfáltica"). O desenho que se repete nos sistemas que publicaram os seus (o LinkedIn já descrevia, [em 2014](https://www.linkedin.com/blog/engineering/search/did-you-mean-galene), um índice base reconstruído toda semana mais uma camada de atualização em memória) é uma **base em lote mais uma camada ao vivo**: um contador de curto prazo (um sorted set do Redis com a contagem da última hora, como em [Estruturas do Redis como primitivas](/blog/redis-estruturas-como-primitivas/)) que só pode **acrescentar** sugestões à lista da base quando passam de um mínimo de pessoas distintas, e que passa pelo mesmo filtro de bloqueio. A camada ao vivo é a porta por onde a manipulação entra, então ela é a que mais precisa de limite. O produto novo, que ninguém buscou ainda, entra pelo nome do catálogo, pelo mesmo pipeline da busca.
+
+## Como falha em produção
+
+Seis modos já apareceram, com a defesa ao lado: a sugestão que pisca (o teste que digita letra por letra as cem consultas mais comuns e falha se uma letra intermediária zera), o analisador que junta o que a pessoa separa (a lista de pares do domínio que não podem virar o mesmo termo, como "areia" e "área", ou "torneira" e "torno" no stemmer rslp), a resposta velha por cima da nova, o fuzzy que traz a tina, o peso de negócio que estraga cem consultas para consertar uma (o conjunto julgado) e o atraso que cresce sem alarme. Os outros cinco:
+
+- **O índice que deixou de ver uma linha.** O consumidor pulou uma mudança, a fila descartou mensagem sob carga (o caso do Discord), uma atualização parcial apagou um campo (o caso da Figma). Ninguém vê erro; o produto simplesmente não aparece. Defesa: reconciliação diária, contando documentos por categoria no banco e no índice, e reindexação de amostras aleatórias comparando campo a campo.
+- **A carga de fornecedor que derruba a busca.** Dois milhões de atualizações chegando de uma vez reindexam o catálogo inteiro e disputam CPU com as consultas. Defesa: mandar só as mudanças que alteram a busca, agrupar por produto, limitar a vazão do consumidor e, na escala, nós dedicados à ingestão.
+- **A sugestão que constrange.** Uma consulta ofensiva, um nome de pessoa, um número de documento virando sugestão para todo mundo. Defesa: contar pessoas distintas, mínimo de pessoas e de resultados, lista de bloqueio, e uma forma rápida de remover uma sugestão em produção sem reindexar.
+- **A reindexação que ninguém ensaiou.** O índice corrompe ou o analisador precisa mudar, e o procedimento nunca rodou inteiro. Defesa: reindexar do zero num ambiente de teste a cada trimestre, com o tempo anotado, que é o seu tempo de recuperação.
+- **O painel que mede o lugar errado.** A latência média por pedaço do índice parece ótima enquanto a aplicação vê um p99 de 1 segundo (a Figma, de novo, em [Séries temporais, busca e grafo](/blog/series-temporais-busca-e-grafo/)). Defesa: medir a latência do lado de quem consulta, e no autocompletar, do lado do aparelho, da tecla à tela.
+
+## A versão em escala
+
+Quando a loja cresce uma ou duas ordens de grandeza, ou a busca vira o centro do produto, o desenho ganha peças, mas a forma é a mesma. **A busca vai para um cluster do OpenSearch gerenciado**, alimentado por CDC ou outbox, com fila durável, consumidor que busca o estado atual no banco, alias para reindexar sem parada e reconciliação diária; o Postgres continua sendo a fonte da verdade. **As sugestões ganham um índice próprio**, pequeno o bastante para ser reconstruído em minutos: completion suggester com pesos para as consultas populares, `search_as_you_type` para nomes de produto, a camada ao vivo filtrada e os prefixos curtos na CDN. **O ranqueamento ganha sinais e, depois, um modelo** aprendido com cliques (*learning to rank*), quando houver dados, conjunto julgado e teste A/B. E a busca por significado, por proximidade de vetores, entra como uma segunda fonte de candidatos para quem escreve "algo para tapar goteira" em vez de "manta asfáltica"; é assunto do artigo sobre aplicações com LLM desta série, e soma-se ao índice invertido em vez de substituí-lo.
+
+## Do tamanho do seu problema
+
+Preços de lista em dólar, us-east-1, sob demanda, mês de 730 horas, do [arquivo de preços do OpenSearch Service](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonES/current/us-east-1/index.csv) com vigência em dezembro de 2026, publicado em 10 de dezembro de 2026, e da lista do CloudFront publicada em 18 de dezembro de 2026; o Postgres vem da tabela de [Postgres para quase tudo](/blog/postgres-para-quase-tudo/). Ordens de grandeza; em São Paulo a conta sobe.
+
+| Peça | Opção | Por mês (aprox.) |
+|---|---|---|
+| Postgres que já existe | RDS `db.r7g.large` Multi-AZ (com réplica em outra zona para troca automática) + 100 GB, sem custo novo para busca e sugestões | US$ 0 a mais |
+| Réplica de leitura para a busca | mais um `db.r7g.large` Single-AZ + 100 GB | US$ 186 |
+| Busca dedicada, mínima | OpenSearch `t3.small.search` (US$ 0,036 por hora), um nó, mais disco | US$ 26 + disco |
+| Busca dedicada, produção | 3 × `r7g.large.search` (US$ 0,178 por hora) + 3 × 100 GB gp3 (US$ 0,122 por GB) | US$ 426 |
+| CDN para prefixos curtos | 36 milhões de requisições HTTPS na América do Sul, a US$ 0,022 por 10 mil | uns US$ 80 |
+
+As contas: 0,178 × 730 × 3 = 390, mais 300 × 0,122 = 37, dá 426; 0,036 × 730 = 26; 3.600 × 0,022 = 79. O catálogo inteiro (400 mil documentos de uns 2 KB) ocupa menos de 1 GB antes dos n-gramas, então o disco não é a variável; a memória e a operação são.
+
+**O mais simples, sem peça nova:** a versão inicial. Busca com `tsvector` e `pg_trgm` como segunda tentativa, tabela de sugestões com prefixos curtos pré-calculados, configuração sem stemmer para a sugestão, cache no navegador e debounce. Custo de infraestrutura perto de zero; o trabalho é o conjunto de 200 consultas julgadas e o painel de zero resultados, que valem em qualquer degrau.
+
+**O degrau seguinte, ainda sem sistema novo:** a réplica de leitura, por uns US$ 186, quando a busca começa a disputar CPU com os pedidos; e a CDN para os prefixos curtos, se a latência percebida no celular é o problema.
+
+**A versão em escala:** OpenSearch de produção, uns US$ 426 por mês em três nós, mais o pipeline de sincronia, a reconciliação e alguém no plantão que entende o cluster quando ele fica amarelo. A fatura do cluster é a parte pequena. Para um time enxuto, o custo real é a segunda cópia dos dados.
+
+**Os sinais de troca, com número** (limiares meus, para calibrar com os seus):
+
+- **Do Postgres para um motor de busca:** o p95 (o tempo que 95 de cada 100 consultas cumprem) dos 20 primeiros resultados para os termos mais buscados passa de 300 ms por uma semana, mesmo com réplica dedicada (o mesmo limiar de [Postgres para quase tudo](/blog/postgres-para-quase-tudo/)); ou o conjunto julgado parou de melhorar por falta de BM25, sinônimos em escala ou facetas, e o seu provedor não oferece extensão de BM25.
+- **Da tabela de prefixos para um índice de sugestões dedicado:** a sugestão precisa casar no meio da frase, com erro de digitação e com peso de popularidade ao mesmo tempo, e a soma de consultas e índices no Postgres para isso passou a ser a parte mais complicada do banco.
+- **Para a CDN e a camada ao vivo:** a latência da tecla à tela, medida no aparelho, passa de uns 300 ms no p75 (o tempo que 75 de cada 100 teclas cumprem), ou a fatura por requisição do serviço de busca hospedado começa a pesar.
+- **Para ranqueamento aprendido:** há cliques suficientes, um conjunto julgado confiável, teste A/B e alguém para cuidar do modelo depois do lançamento. Antes disso, a função escrita à mão ganha.
+- **O sinal para voltar:** a busca dedicada que ninguém sabe reconstruir em menos de um dia, ou que diverge do banco sem que ninguém perceba por semanas. A Instacart e outros casos em [Persistência poliglota](/blog/persistencia-poliglota/) mostram que consolidar também é uma saída.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de busca, eu começaria por três listas, antes de qualquer motor: as 200 consultas mais importantes do produto, com o que deveria aparecer para cada uma; as 50 consultas sem resultado mais frequentes do último mês; e os pares de palavras do domínio que não podem se confundir. Com elas, a escolha do analisador, dos sinônimos e do fuzzy deixa de ser preferência e vira teste. Sem elas, qualquer mudança é opinião, inclusive a minha.
+
+A segunda pergunta é **qual a fonte da verdade e quanto tempo leva para reconstruir o índice a partir dela.** Se a resposta é "nunca reconstruímos", o índice virou dado sem ninguém decidir. Se é "uma tarde, e ensaiamos no trimestre passado", ele é cópia, e pode ser trocado e corrigido sem medo.
+
+Depois, duas perguntas curtas: onde se perde o tempo da tecla, medido no aparelho e separado em debounce, rede e servidor (quase sempre o servidor é a fatia menor, e a discussão sobre trie, FST ou n-grama é a que menos mexe no que a pessoa sente); e como uma mudança de relevância é aprovada (se a resposta é "o gerente testou e gostou", falta o conjunto julgado).
+
+A última é **quem é dono da lista de zero resultados.** Ela é do produto e do comercial, que vão achar ali o catálogo que falta e o vocabulário do cliente; a engenharia é dona das gavetas do analisador e do erro de digitação.
+
+Só então o motor, e a conversa é mais curta do que parece: para catálogos de centenas de milhares de itens, o Postgres com as duas configurações certas e uma tabela de prefixos resolve por muito tempo; o OpenSearch entra quando a relevância medida parar de subir, não quando a busca "parecer lenta". O que GitHub, LinkedIn, Instacart e Shopify mostram juntos é que o diferencial não estava no motor: estava em medir, reconstruir rápido e tratar a sugestão como um produto à parte.
+
+## Para aprofundar
+
+- [Automated GenAI-driven search quality evaluation](https://www.linkedin.com/blog/engineering/ai/automated-genai-driven-search-quality-evaluation), LinkedIn, 2024. O conjunto de consultas do autocompletar, as sessões abandonadas e a avaliação automática calibrada contra humanos.
+- [Measuring and improving search quality metrics](https://opensearch.org/blog/measuring-and-improving-search-quality-metrics/), OpenSearch, atualizado em 2026. Conjunto de consultas, julgamentos, NDCG e cobertura no Search Relevance Workbench.
+- [Building world-class product search](https://shopify.engineering/world-class-product-search), Shopify, 2025. Validação fora de produção e A/B no fluxo de modelos, e comparação de resultados em cada pull request.
+- [The technology behind GitHub's new code search](https://blog.github.com/engineering/architecture-optimization/the-technology-behind-githubs-new-code-search/), GitHub, 2023. Índice de n-gramas, ingestão por Kafka e a velocidade de reindexar como requisito.
+- [How Instacart Uses Machine Learning-Driven Autocomplete](https://company.instacart.com/tech-innovation/how-instacart-uses-machine-learning-driven-autocomplete-to-help-people-fill-their-carts), Instacart, 2022. De onde vêm as sugestões, o que é filtrado, o fuzzy com desconto e o ranqueamento por modelo.
+- Documentação do Elasticsearch: [analisadores por língua](https://www.elastic.co/docs/reference/text-analysis/analysis-lang-analyzer), [edge n-gram](https://www.elastic.co/docs/reference/text-analysis/analysis-edgengram-tokenizer), [search_as_you_type](https://www.elastic.co/docs/reference/elasticsearch/mapping-reference/search-as-you-type), [suggesters](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/search-suggesters) e [fuzziness](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/common-options).
+- [Debouncing sources](https://www.algolia.com/doc/ui-libraries/autocomplete/guides/debouncing-sources.md), Algolia. O debounce calibrado pela velocidade de digitação do público.
+- [The Life of a Typeahead Query](https://engineering.fb.com/2010/05/17/web/the-life-of-a-typeahead-query/), Facebook, 2010. Marco histórico: os 100 ms e o navegador como parte da arquitetura.
+- [Postgres para quase tudo](/blog/postgres-para-quase-tudo/), [Séries temporais, busca e grafo](/blog/series-temporais-busca-e-grafo/) e [Publicar sem perder](/blog/outbox-e-cdc/), neste blog. A busca em português no Postgres, a saída para o motor de busca com reindexação sem parada, e a sincronia entre banco e índice.
