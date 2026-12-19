@@ -19,6 +19,7 @@ items:
   - title: 'Confiança zero entre serviços: identidade, segredos e cadeia de suprimentos'
     level: S+
     summary: 'Sair da rede interna confiável, girar credenciais sem queda e conter dependências maliciosas no pipeline.'
+    slug: confianca-zero-entre-servicos
   - title: 'LGPD na arquitetura real: o dado pessoal no evento, no log, no backup e no prompt'
     level: Staff
     summary: 'Como excluir ou isolar dados pessoais onde tudo foi feito para não apagar, do log imutável ao apagamento criptográfico.'

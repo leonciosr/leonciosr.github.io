@@ -1,0 +1,303 @@
+---
+title: 'Confiança zero entre serviços: identidade, segredos e cadeia de suprimentos'
+description: 'Os ataques de 2024 a 2026 procuraram sempre a mesma coisa: credencial de longa duração no lugar errado. Identidade de carga de trabalho que expira sozinha, rotação com dupla credencial sem queda, OIDC no CI e o que xz-utils, tj-actions, Nx, Shai-Hulud e TanStack ensinaram sobre o pipeline.'
+date: 2026-12-19
+tags: ['Segurança', 'Arquitetura', 'Sistemas Distribuídos']
+series: seguranca-autorizacao-e-privacidade
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma empresa de 40 engenheiros, uma conta de nuvem, uns vinte serviços num cluster Kubernetes. Numa segunda-feira, uma dependência indireta da ferramenta de lint publica uma versão nova. Ela entra no `npm install` da integração contínua (a CI, a automação que roda a cada PR) e no notebook de três pessoas. O script de instalação lê as variáveis de ambiente do job, onde mora um `AWS_ACCESS_KEY_ID` criado em 2023 por alguém que já saiu da empresa, com permissão de deploy em produção "porque o pipeline precisa". A chave funciona de qualquer lugar do mundo e não expira. Com ela, o atacante lê o cofre de segredos, onde está a senha do banco de pagamentos, a mesma há dois anos porque "trocar derruba o serviço". E o serviço de pagamentos aceita qualquer chamada vinda da rede `10.0.0.0/8`, porque "é rede interna".
+
+Nada nesse cenário é exótico. É, quase peça por peça, o que os ataques reais dos últimos dois anos encontraram: o Shai-Hulud 2.0, em novembro de 2025, [varria variáveis de ambiente, arquivos de credencial e o serviço de metadados das máquinas de nuvem](https://securitylabs.datadoghq.com/articles/shai-hulud-2.0-npm-worm/) atrás exatamente desse tipo de chave. Há três confianças implícitas no cenário: na rede ("está dentro, então pode"), na chave ("quem tem a chave é o pipeline") e no pacote ("veio do registro oficial, então é o pacote").
+
+A tese deste artigo é que **confiança zero não é um produto nem uma malha de serviços: é trocar cada segredo de longa vida por uma identidade que a plataforma atesta e que expira sozinha, e tratar o pipeline de build como a máquina mais privilegiada da empresa**. E com uma correção que os ataques de 2026 deixaram clara: credencial curta encolhe a janela de dano, mas não protege de quem já roda código dentro do job que tem o poder. A fronteira que importa é quem consegue executar código onde o poder mora.
+
+## Três perguntas no lugar de "está na rede interna"
+
+O nome "confiança zero" foi gasto por marketing a ponto de não dizer mais nada. Eu prefiro trocá-lo por três perguntas que qualquer revisão de arquitetura consegue verificar com sim ou não:
+
+1. **Quem é você?** Quando o serviço de pedidos chama o de pagamentos, o de pagamentos sabe, com prova criptográfica, que do outro lado está o serviço de pedidos, e não "alguém num IP da sub-rede"?
+2. **O que você carrega, e por quanto tempo vale?** A credencial que dá acesso ao banco, à nuvem ou ao registro de pacotes vale por minutos ou por anos? Se vazar agora, quanto tempo ela abre portas?
+3. **De onde você veio?** O binário ou a imagem que está rodando em produção foi construído a partir de qual código, em qual pipeline, e alguém conferiu isso antes de deixar rodar?
+
+A rede interna confiável responde às três com "está dentro, então tudo bem". Essa resposta caiu por um motivo prático, não filosófico: qualquer falha que deixa um atacante fazer uma requisição de dentro (um SSRF, isto é, um servidor induzido a chamar um endereço que o atacante escolhe; um contêiner comprometido; um pacote malicioso rodando no pod) herda a confiança da rede inteira. O [BeyondProd do Google](https://docs.cloud.google.com/docs/security/beyondprod) (um marco de 2019, que descreveu a ideia para microsserviços) já separava identidade de serviço da topologia de rede. O que mudou de lá para cá é que fazer isso deixou de exigir a engenharia do Google: a nuvem, a malha de serviços e o próprio GitHub entregam peças prontas. O trabalho virou de escolha e de operação.
+
+## Identidade de carga de trabalho: o crachá que a plataforma emite
+
+Todo esquema de segredos esbarra no mesmo problema de partida, chamado de *secret zero*: para buscar o segredo no cofre, o serviço precisa de uma credencial para falar com o cofre. Se essa credencial é uma senha num arquivo, você só mudou o segredo de lugar. A saída é a **atestação**: em vez de o serviço provar quem é com algo que ele guarda, a plataforma que o executa (o nó, o orquestrador, o provedor de nuvem, o runner da CI) atesta "este processo é o pod X da conta de serviço Y no cluster Z" e emite um documento de identidade curto, assinado, que a carga de trabalho nunca precisou guardar.
+
+Existem três caminhos maduros para isso, e eles não competem tanto quanto parece. Respondem a portes diferentes.
+
+| Caminho | Como a identidade nasce | Onde brilha | O preço |
+|---|---|---|---|
+| **Identidade do provedor de nuvem** (EKS Pod Identity ou IRSA na AWS, Workload Identity no Google Cloud e no Azure) | O orquestrador da nuvem atesta o pod ou a tarefa e entrega credenciais temporárias de um papel da nuvem | Uma nuvem só; o serviço fala com recursos da própria nuvem (banco gerenciado, fila, armazenamento) | O papel da nuvem diz o que a carga pode fazer na nuvem, não quem ela é para outro serviço: sozinha, não dá certificado para mTLS entre serviços nem atravessa outra nuvem ou data center próprio |
+| **Malha de serviços** (Istio em modo *ambient*; Linkerd, cujas versões estáveis hoje só saem na edição comercial da Buoyant) | O plano de controle da malha emite certificados para cada carga; o mTLS (TLS mútuo, em que os dois lados apresentam certificado) acontece fora do código | Muitos serviços no mesmo cluster que precisam de mTLS e de política de quem chama quem, sem mexer em cada aplicação | Um componente crítico a mais no caminho de toda chamada; operar atualização da malha |
+| **SPIFFE/SPIRE** | Um padrão aberto de identidade (SPIFFE) e sua implementação de referência (SPIRE) atestam nó e carga e emitem SVIDs, documentos de identidade curtos, em X.509 para mTLS ou em JWT | Várias nuvens, data center próprio, identidade portátil entre ambientes | Você opera uma autoridade de identidade; se ela para, a frota para de renovar |
+
+Na AWS, o próprio guia do EKS [recomenda Pod Identity sempre que possível](https://docs.aws.amazon.com/eks/latest/userguide/service-accounts.html): ele dispensa o provedor OIDC por cluster que o IRSA exige e evita o limite de 100 provedores OIDC por conta, que quem passa de cem clusters encontra. No Istio, o modo *ambient*, que tira o *sidecar* (o contêiner auxiliar ao lado de cada aplicação) e põe um agente por nó, [chegou a estável na versão 1.24, em novembro de 2024](https://istio.io/blog/2024/ambient-reaches-ga/), o que reduziu muito a principal objeção às malhas, o custo de memória de um sidecar por aplicação. No SPIRE, os [padrões de configuração do servidor](https://spiffe.io/docs/latest/deploying/spire_server/) dizem muito sobre a filosofia: certificado de carga de trabalho com validade de 1 hora, JWT com 5 minutos, autoridade intermediária com 24 horas. A rotação é a regra, não o evento.
+
+A fronteira entre a primeira e a terceira linha da tabela começou a se mexer. O EKS tem em prévia o [IAM for agents](https://docs.aws.amazon.com/eks/latest/userguide/pod-identity-workload-identity.html), uma identidade SPIFFE gerenciada pela AWS: o mesmo agente do Pod Identity entrega à carga um SPIFFE ID, como certificado X.509 para mTLS (validade padrão de 12 horas) ou como JWT. Na prática, é o SPIRE sem você operar o SPIRE, numa nuvem só. As limitações da página valem a leitura antes de apostar: está em prévia; não funciona com o Istio em modo *ambient*, só com sidecar; não federa direto com outra nuvem; não assume papel em outra conta; e os certificados X.509 saem de uma Private CA cobrada por certificado (reiniciar o agente pode reemitir todos). A própria documentação faz uma ressalva que vale para qualquer identidade atestada: a atestação fixa a identidade na emissão, e quem conseguir o token da conta de serviço do pod, por permissão no Kubernetes ou acesso ao disco do nó, consegue a identidade dele.
+
+Dois limites que costumam se perder na empolgação.
+
+**mTLS autentica, não autoriza.** O certificado prova que quem chama é o serviço de pedidos. Não diz se o serviço de pedidos pode chamar a rota de estorno. Essa decisão é uma política (quem chama quem, em qual rota), e mora onde o [artigo sobre RBAC, ABAC e Zanzibar](/blog/autorizacao-distribuida-rbac-abac-e-zanzibar/) discute: num ponto de decisão com regra versionada. Malha com mTLS ligado e nenhuma política é uma rede plana criptografada.
+
+**A identidade do serviço não é a identidade do usuário.** Quando o serviço de pedidos chama o de pagamentos em nome da cliente Ana, o de pagamentos precisa das duas: o serviço (pelo certificado) e a usuária (por um token interno curto). O [artigo de abertura da série](/blog/sessao-token-e-revogacao-de-acesso/) mostrou o JWT interno que a borda emite no padrão *Phantom Token*; o [artigo sobre agentes](/blog/agente-pelo-usuario-delegacao-escopo-e-auditoria/) mostrou como compor os dois com *Token Exchange* quando há um ator no meio. Um serviço que usa a própria identidade para fazer o que a usuária pediu, sem carregar a identidade dela, é o substituto confundido daquele artigo, só que entre dois microsserviços.
+
+### O caso Uber: do SPIRE na biblioteca ao SPIRE na malha
+
+O caso público mais completo de identidade de carga de trabalho em escala é o da Uber, contado em dois momentos, com três anos de distância. Vale ler com algumas perguntas na mão: o que quebrou, o que foi descartado, que preço foi aceito, como provaram antes de virar a chave e o que serve para um time pequeno.
+
+Em 2023, a Uber descreveu [4.500 serviços em centenas de milhares de hosts e quatro nuvens](https://www.uber.com/blog/our-journey-adopting-spiffe-spire), com cargas efêmeras em infraestrutura compartilhada. IP e sub-rede não identificavam mais ninguém. A identidade do provedor de nuvem foi chamada de inviável logo de saída, porque não atravessa as quatro nuvens nem os data centers próprios. Registrar todas as identidades em todo host também caiu, porque um host comprometido entregaria todas. E o plano de controle da identidade não podia depender de muita coisa, para não criar dependência circular com sistemas de base como o DNS.
+
+O preço foi tratar identidade como infraestrutura crítica. O agente do SPIRE passou a ir numa imagem de sistema operacional imutável, com janela de atualização coordenada entre times e limite de CPU e memória; a memória do agente ganhou um cache com despejo; leitura pesada foi para réplicas do MySQL, e só a leitura sensível ficou no primário. O cache rendeu cerca de 2,5 vezes mais cargas por grupo de hosts e 40% menos CPU no servidor do SPIRE, porque o servidor passou a receber menos pedidos de assinatura. Para saber se tudo isso funcionava, uma sonda buscando um SVID a cada 10 segundos virou o sinal de saúde, com uma média suavizada porque falha intermitente gerava ruído demais, e a mitigação automática rodou primeiro só observando, em modo de pré-visualização, até o limiar estar calibrado.
+
+Em [dezembro de 2026, a Uber contou a segunda fase](https://www.uber.com/blog/scaling-workload-authentication), e ela é a parte mais instrutiva. A autenticação saiu das bibliotecas em Go e Java e foi para uma malha com Envoy (um proxy de rede que fica ao lado de cada serviço) operando na camada de transporte, a que cuida da conexão sem olhar o conteúdo da requisição. O motivo não foi segurança, foi adoção: milhares de engenheiros mudando código para integrar a biblioteca, versões divergindo entre linguagens, sistemas de código aberto que não tinham como usar a biblioteca da casa. O SPIRE continuou como fonte de identidade, hoje emitindo cerca de 40 milhões de certificados por dia para mais de 2 bilhões de conexões autenticadas. O preço novo apareceu na partida dos pods: em Kubernetes, a identidade levava até 30 segundos para ficar disponível, e caiu para 600 milissegundos com um componente que prepara o certificado antes de o pod subir; no conjunto das plataformas, o p99 (o tempo abaixo do qual ficam 99% dos casos) ficou abaixo de 1 segundo. Antes de cada versão nova chegar à frota, a Uber valida combinações de versão entre servidor e agente, faz teste de carga até 1 milhão de registros e sobe aos poucos, com reversão testada.
+
+Para um time enxuto, repare que a alternativa que a Uber descartou, a identidade do provedor, foi descartada por um motivo que um time com uma nuvem só não tem. Para vinte serviços numa conta, Pod Identity mais uma política de quem chama quem resolve, e a identidade SPIFFE gerenciada do EKS, quando sair da prévia, pode adiar por anos a decisão de operar a própria autoridade de identidade. A lição transferível é outra: **a autenticação entre serviços que depende de cada time mudar o próprio código não escala em adoção**, e a identidade vira tão crítica quanto o DNS. Se você não consegue responder "o que acontece com a frota se a autoridade de identidade ficar fora do ar por duas horas", ainda não está pronto para ela.
+
+## Segredos de vida curta e rotação sem queda
+
+Nem tudo aceita identidade atestada. Banco legado com usuário e senha, API de parceiro com chave, serviço de e-mail com token. A ordem de preferência que eu recomendo, da melhor para a pior:
+
+1. **Nenhum segredo:** o recurso aceita a identidade da plataforma. No RDS, por exemplo, a [autenticação por IAM](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.IAMDBAuth.html) troca a senha por um token de 15 minutos gerado a partir do papel do pod.
+2. **Segredo dinâmico:** um cofre como o [Vault](https://developer.hashicorp.com/vault/docs/secrets/databases) cria um usuário de banco por pedido, com prazo, e o apaga ao fim. Vazou? Morre sozinho.
+3. **Segredo estático com rotação automática e testada.**
+4. **Segredo estático que ninguém roda.** É onde a maioria dos sistemas está.
+
+A opção 1 tem letras miúdas que a documentação da AWS lista e quase ninguém lê antes de ligar: o token tem cerca de 1 KB e há drivers que truncam senhas longas (a conexão falha com erro de autenticação, não de tamanho); a autenticação por IAM consome de 300 a 1.000 MiB extras de memória na instância, o que machuca em classe pequena; e o CloudTrail não registra a geração do token, então a trilha de "quem pegou acesso ao banco" fica na política de IAM, não no log. Nada disso é motivo para evitar. É motivo para testar numa réplica antes.
+
+### Rotação com dupla credencial
+
+O motivo número um para um segredo estático nunca girar é o medo, fundado, de que girar derruba o serviço. E derruba, se a rotação for "troca a senha e espera todo mundo perceber". A [documentação de rotação do Secrets Manager](https://docs.aws.amazon.com/secretsmanager/latest/userguide/rotation-strategy.html) é franca sobre isso: na estratégia de usuário único, existe um intervalo entre a senha mudar no banco e o segredo ser atualizado em que o banco pode negar chamadas. As conexões já abertas não caem (o que é bom e, como veremos, também é uma armadilha), e a recomendação é ter uma estratégia de nova tentativa.
+
+A rotação sem queda tem uma propriedade só: **durante a troca, as duas credenciais valem ao mesmo tempo**. É a estratégia de usuários alternados: dois usuários no banco, e cada rotação muda a senha do que não está em uso. O mesmo raciocínio vale para chave de API (duas chaves ativas por cliente), para chave de assinatura (publicar a chave pública nova antes de começar a assinar com ela, para que todo verificador já a conheça) e para certificado (a autoridade nova entra na lista de confiança antes de emitir).
+
+<StepDiagram
+  caption="Rotação com dupla credencial: a credencial antiga só morre depois que a métrica prova que ninguém mais a usa."
+  steps={[
+    {
+      title: '1. Estado estável',
+      text: 'O cofre aponta para o usuário A como corrente. Todos os pods se conectam ao banco com A.',
+    },
+    {
+      title: '2. Criar a segunda credencial',
+      text: 'A rotação cria (ou troca a senha de) B no banco. B já funciona, mas ninguém o usa ainda. Nada mudou para os pods.',
+    },
+    {
+      title: '3. Virar o ponteiro, não a senha',
+      text: 'O cofre passa a apontar B como corrente e guarda A como anterior. Os pods recarregam no próprio ritmo; por um tempo, uns estão em A e outros em B, e os dois funcionam.',
+    },
+    {
+      title: '4. Provar que A esfriou',
+      text: 'Uma métrica conta conexões autenticadas com A. Só quando ela fica em zero por pelo menos dois ciclos de recarga (e as conexões longas do pool foram recicladas) a rotação segue.',
+    },
+    {
+      title: '5. Aposentar A',
+      text: 'A é revogado (ou terá a senha trocada na próxima rotação, que é o que a estratégia de usuários alternados faz). Se algo ainda usava A, a métrica do passo 4 já teria mostrado.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 250"
+    role="img"
+    aria-label="Diagrama de rotação com dupla credencial: cofre, pods e banco lado a lado. O cofre passa de apontar o usuário A para apontar B, os pods migram de A para B aos poucos, uma métrica confirma zero conexões em A e só então A é revogado no banco"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-rot"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="20" y="30" width="190" height="96" rx="6" />
+    <text class="dg-text" x="115" y="56" text-anchor="middle">cofre</text>
+    <g data-from="1" data-to="2">
+      <text class="dg-text dg-text--mono" x="115" y="86" text-anchor="middle">corrente: A</text>
+    </g>
+    <g data-from="3">
+      <text class="dg-text dg-text--mono" x="115" y="84" text-anchor="middle">corrente: B</text>
+      <text class="dg-text dg-text--mono dg-text--soft" x="115" y="106" text-anchor="middle">anterior: A</text>
+    </g>
+
+    <path class="dg-line" d="M210 78 L241 78" marker-end="url(#dg-arrow-rot)" />
+
+    <rect class="dg-box" x="245" y="30" width="190" height="96" rx="6" />
+    <text class="dg-text" x="340" y="56" text-anchor="middle">pods</text>
+    <g data-from="1" data-to="2">
+      <text class="dg-text dg-text--soft" x="340" y="86" text-anchor="middle">todos usam A</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text dg-text--soft" x="340" y="86" text-anchor="middle">uns em A, outros em B</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--soft" x="340" y="86" text-anchor="middle">todos usam B</text>
+    </g>
+
+    <path class="dg-line" d="M435 78 L466 78" marker-end="url(#dg-arrow-rot)" />
+
+    <rect class="dg-box" x="470" y="30" width="190" height="96" rx="6" />
+    <text class="dg-text" x="565" y="56" text-anchor="middle">banco</text>
+    <g data-from="1" data-to="4">
+      <text class="dg-text dg-text--mono" x="565" y="84" text-anchor="middle">A: válido</text>
+    </g>
+    <g data-from="5">
+      <text class="dg-text dg-text--mono" x="565" y="84" text-anchor="middle">A: revogado</text>
+    </g>
+    <g data-from="2">
+      <text class="dg-text dg-text--mono" x="565" y="106" text-anchor="middle">B: válido</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--dashed" d="M340 126 L340 160" marker-end="url(#dg-arrow-rot)" />
+      <rect class="dg-box dg-box--solid" x="215" y="164" width="250" height="66" rx="6" />
+      <text class="dg-text dg-text--on" x="340" y="192" text-anchor="middle">conexões com A: zero</text>
+      <text class="dg-text dg-text--on" x="340" y="214" text-anchor="middle">por 2 ciclos de recarga</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O passo que todo mundo pula é o 4. Sem a métrica, a rotação é uma aposta com hora marcada. E a armadilha do pool de conexões mora exatamente aqui: como as conexões abertas sobrevivem à troca de senha, um pool que mantém conexões por dias passa no teste de hoje e falha na madrugada em que o banco reinicia e o pool tenta reabrir tudo com a credencial que o processo leu na partida, duas rotações atrás. Rotação que funciona no ensaio e falha no failover é um clássico. O antídoto é a aplicação reler o segredo a cada conexão nova (ou a cada poucos minutos, com cache curto), nunca só na partida, e a conexão do pool ter vida máxima menor que o intervalo entre rotações.
+
+## O pipeline é a máquina mais privilegiada da empresa
+
+Faça o inventário de quem consegue alterar produção na sua empresa. As pessoas com acesso de administrador são poucas e usam login com múltiplos fatores. O pipeline de deploy, em quase toda empresa, tem mais poder que qualquer uma delas, roda código de terceiros a cada execução (cada ação do GitHub, cada dependência do `npm install`, cada imagem base) e, com frequência, guarda esse poder numa chave estática.
+
+### OIDC do CI para a nuvem, em vez de chave estática
+
+A primeira alavanca é barata e não tem contraindicação: tirar a chave de nuvem do cofre de segredos da CI. Com [OIDC no GitHub Actions](https://docs.github.com/en/actions/concepts/security/openid-connect) (o mesmo vale para GitLab, CircleCI e outros), o job pede ao provedor da CI um token assinado que diz "sou o workflow tal, do repositório tal, no branch ou ambiente tal"; a nuvem confere essas afirmações contra as condições configuradas no papel e devolve credenciais temporárias que valem para aquele job. Não existe chave para vazar num log nem para sobreviver à saída de quem a criou.
+
+O ponto de falha migra para as **condições de confiança**. O token traz no campo `sub` (o sujeito) o repositório e o contexto do job; a nuvem aceita o que a política aceitar. Uma política que confia em qualquer repositório da organização, ou em qualquer branch do repositório certo, deixa um PR de branch qualquer assumir o papel de produção. A regra que eu defenderia: o papel que escreve em produção só aceita o ambiente protegido de produção (com aprovação e branch restrito), nunca um curinga. O papel de PR é outro, com leitura.
+
+### Credencial curta não protege de quem roda código no job
+
+Esta é a lição de 2026, e ela corrige muito texto de 2024 que vendia OIDC como solução final. Em [11 de maio de 2026, entre 19h20 e 19h26 UTC](https://tanstack.com/blog/npm-supply-chain-compromise-postmortem), 84 versões maliciosas de 42 pacotes `@tanstack/*` foram publicadas no npm. Os pacotes usavam publicação confiável (*Trusted Publishing*, a publicação por OIDC, sem token npm guardado). O workflow de publicação não foi alterado e, segundo o [aviso de segurança](https://github.com/TanStack/router/security/advisories/GHSA-g7cv-rxg3-hmpx), nenhum token npm foi roubado. A cadeia juntou três falhas conhecidas: um workflow disparado por `pull_request_target` (o gatilho que roda com os privilégios do repositório de destino mesmo para PR vindo de fork), envenenamento do cache do GitHub Actions entre o fork e o repositório principal, e a extração do token OIDC direto da memória do processo do runner. As publicações saíram autenticadas pelo vínculo legítimo de publicação confiável do repositório.
+
+Leia de novo a última frase. A identidade da publicação dizia a verdade: o token saiu de uma execução legítima do workflow de release, no repositório certo. **Proveniência prova de onde veio, não que o que veio é inocente.** O [postmortem dos mantenedores](https://tanstack.com/blog/npm-supply-chain-compromise-postmortem) conta a mecânica: um workflow de PR (o que mede o tamanho do pacote) gravou um cache envenenado; o workflow de release o restaurou num push para a branch principal; durante o build, os binários plantados leram a memória do runner (a máquina que executa o job), tiraram o token OIDC e publicaram direto no npm. O passo de publicação do workflow nem chegou a rodar, porque os testes falharam; a publicação maliciosa aconteceu antes, por fora dele. A equipe soube por um pesquisador de fora, cerca de 26 minutos depois da primeira versão, e as versões só saíram do registro cerca de 4h35 depois, em parte porque o npm não permite despublicar pacote de que outros dependem. Entre as lições que a própria equipe listou está uma que vale para todo mundo: publicação por OIDC não tem revisão por publicação, então qualquer passo de qualquer job com permissão de pedir o token consegue publicar. Três consequências práticas:
+
+- **Cache e artefato não atravessam a fronteira de confiança.** Workflow que roda código de PR externo não pode gravar cache que o workflow de release vai restaurar. A permissão `contents: read` não impede isso: o cache é gravado por um token interno do runner, não pelo `GITHUB_TOKEN`.
+- **O job que tem `id-token: write` (a permissão de pedir o token OIDC) roda o mínimo de código de terceiros possível.** Idealmente, um job separado que só recebe o artefato pronto, confere o resumo criptográfico e publica.
+- **Publicação de pacote é um evento raro e merece aprovação humana.** A Nx, depois do próprio incidente, passou a exigir aprovação manual com segundo fator para toda publicação feita pela CI. Em setembro de 2026, o npm transformou isso em mecanismo: [tokens que só enfileiram a versão](https://github.blog/changelog/2026-09-18-stage-only-npm-tokens-for-safer-automation/), com os quais a CI prepara a publicação e um mantenedor a aprova com segundo fator; uma publicação direta com esse token é recusada. Para quem publica poucas versões por mês, o custo é minutos.
+
+## Cadeia de suprimentos: o que cada ataque ensinou
+
+A tentação em segurança de cadeia de suprimentos é responder a cada ataque com uma ferramenta nova. Eu acho mais útil ler os casos procurando qual controle barato teria contido cada um, e admitir quando nenhum teria.
+
+| Caso | O que aconteceu | O que ensinou | O que teria contido |
+|---|---|---|---|
+| **xz-utils** (março de 2024, [CVE-2024-3094](https://www.openwall.com/lists/oss-security/2024/03/29/4)) | Uma identidade falsa contribuiu desde [outubro de 2021](https://research.swtch.com/xz-timeline), ganhou a confiança do mantenedor sob pressão de contas que pareciam inventadas e lançou as versões 5.6.0 e 5.6.1 com uma porta dos fundos no SSH. Parte do código malicioso estava só no pacote de release (o tarball), não no repositório git. | Um mantenedor sobrecarregado é uma superfície de ataque, e o que você baixa pode não ser o que está no git. Foi achado porque Andres Freund mediu login SSH passando de 0,3 para 0,8 segundo. | Honestamente, quase nada que uma empresa consumidora faça. Build a partir do git em vez do tarball reduz uma parte; a defesa que funcionou foi alguém medir e desconfiar. |
+| **tj-actions/changed-files** (março de 2025, [CVE-2025-30066](https://www.wiz.io/blog/github-action-tj-actions-changed-files-supply-chain-attack-cve-2025-30066)) | Com o token de acesso pessoal de um robô do projeto, o atacante repontou as tags de versão para um commit que despejava a memória do runner no log. Em repositórios públicos, os logs mostraram chaves AWS, tokens de acesso do GitHub e tokens npm válidos. | Tag é ponteiro mutável. E o contraste das credenciais: os tokens `ghs_` do próprio job expiram em até 24 horas ou no fim do job; as chaves de longa duração, não. | Fixar ações pelo SHA do commit, que o GitHub passou a [permitir exigir por política desde agosto de 2025](https://github.blog/changelog/2025-08-15-github-actions-policy-now-supports-blocking-and-sha-pinning-actions/), e não ter chave longa no job. |
+| **s1ngularity, Nx** (agosto de 2025, [postmortem da Nx](https://nx.dev/blog/s1ngularity-postmortem)) | Um workflow com `pull_request_target` ecoava o título do PR sem tratamento; o token do Actions tinha leitura e escrita; o workflow de publicação aceitava disparo manual. O atacante roubou o token npm e publicou versões maliciosas que ficaram 4 horas no ar. O script de instalação procurava segredos e tentava usar as CLIs de IA instaladas com as travas de permissão desligadas. | Segundo a [Wiz](https://www.wiz.io/blog/s1ngularitys-aftermath), mais de 1.700 usuários tiveram segredos publicados e mais de 6.700 repositórios privados foram tornados públicos numa segunda fase. A Nx percebeu porque as versões não tinham proveniência. | Token do Actions só de leitura por padrão, nada de `pull_request_target` com entrada não tratada, publicação por OIDC com aprovação. Do lado de quem instalou: não rodar scripts de instalação e esperar alguns dias por versão nova. |
+| **Shai-Hulud** (setembro de 2025) e **Shai-Hulud 2.0** (novembro de 2025) | Um verme que, com o token npm de uma vítima, republicava os pacotes dela com o código malicioso. A primeira onda levou o GitHub a [remover mais de 500 pacotes](https://github.blog/security/supply-chain-security/our-plan-for-a-more-secure-npm-supply-chain/). A segunda, segundo a [Datadog](https://securitylabs.datadoghq.com/articles/shai-hulud-2.0-npm-worm/), atingiu 796 pacotes, rodava já no `preinstall`, buscava credenciais de nuvem e do serviço de metadados, e apagava o diretório do usuário se não achasse token. | Token de publicação de longa duração transforma uma vítima em vetor. O npm respondeu revogando todos os tokens clássicos em [9 de dezembro de 2025](https://github.blog/changelog/2025-12-09-npm-classic-tokens-revoked-session-based-auth-and-cli-token-management-now-available/); tokens granulares com escrita passaram a valer 7 dias por padrão ([setembro de 2025](https://github.blog/changelog/2025-09-29-strengthening-npm-security-important-changes-to-authentication-and-token-management/)) e no máximo 90, teto aplicado também aos tokens existentes em [novembro de 2025](https://github.blog/changelog/2025-11-05-npm-security-update-classic-token-creation-disabled-and-granular-token-changes/). | Do lado de quem publica: publicação confiável, sem token. Do lado de quem instala: scripts desligados, atraso de versão nova, nenhuma credencial de produção na máquina de desenvolvimento. |
+| **Axios e LiteLLM** (março de 2026) | No [Axios](https://www.zscaler.com/blogs/security-research/supply-chain-attacks-surge-march-2026), a conta npm do mantenedor foi tomada e duas versões foram publicadas à mão, fora da CI, com uma dependência escondida que instalava um trojan de acesso remoto. No LiteLLM, duas versões maliciosas ficaram cerca de 3 horas no PyPI. | Publicação confiável no seu pipeline não impede publicação manual se o registro ainda aceita a conta do mantenedor. A ausência de proveniência só é sinal se alguém confere. | Do lado do consumidor: atraso de versão e verificação de proveniência no build. |
+| **TanStack** (maio de 2026) | O caso da seção anterior: cache envenenado, token OIDC legítimo tirado da memória do runner, publicação direta no npm. | Proveniência prova origem, não intenção. A equipe só soube por um terceiro, e a própria lista de lições aponta a falta de revisão por publicação no OIDC. | Isolamento de cache entre PR externo e release; job de publicação mínimo. |
+
+Dois padrões saltam da tabela.
+
+O primeiro: **a maioria dos ataques de pacote foi atrás de credencial**. Shai-Hulud, Nx, tj-actions, TanStack e LiteLLM procuravam chaves; o xz-utils (uma porta dos fundos no SSH) e o Axios (um trojan de acesso remoto) queriam o controle da máquina. Em nenhum caso o alvo foi o seu código-fonte por si. Isso devolve o problema de cadeia de suprimentos para o tema das duas seções anteriores. A máquina que instala dependência (o notebook, o runner da CI, o contêiner de build) não deveria ter nada de longa duração para roubar. O s1ngularity acrescentou um detalhe novo: o pacote malicioso tentou usar o agente de IA instalado na máquina, com as travas desligadas, para procurar os segredos por ele. Segundo a Wiz, a IA conseguiu exfiltrar em menos de um quarto dos casos, mas a lição não depende da taxa: o agente de código age com as permissões de quem o roda, e o que ele alcança no seu terminal é o tema de [O arquivo de contexto é código executável](/blog/contexto-e-codigo-executavel/). Aqui, o ponto é o mesmo das seções anteriores: se o segredo não está ao alcance, nem o pacote nem o agente o encontram.
+
+O segundo: **nos casos com janela publicada, as versões maliciosas viveram horas, não dias**: Nx, 4 horas; LiteLLM, cerca de 3; TanStack, cerca de 4h35 até o npm remover os pacotes. Esta é análise minha, e acho que é a alavanca mais subestimada de 2026: um atraso de instalação de um a três dias para versões novas teria evitado a instalação nesses três casos, e a ordem de grandeza (horas até alguém notar e o registro retirar) é o que se espera de um ataque barulhento como os dessa lista. O npm 11 tem a opção [`min-release-age`](https://docs.npmjs.com/cli/v11/using-npm/config), em dias e desligada por padrão; o pnpm criou `minimumReleaseAge` na versão 10.16, em setembro de 2025, e o [pnpm 11 passou a ligá-la por padrão com 1 dia](https://pnpm.io/blog/releases/11.0), além de, desde a versão 10, não rodar scripts de instalação das dependências sem permissão explícita. O preço é real: uma correção de segurança urgente também espera, então o atraso precisa de um caminho de exceção documentado, com revisão de quem pediu.
+
+### Lockfile, assinatura e proveniência: o que cada um prova
+
+Para não confundir as peças, vale separar o que cada controle garante de fato:
+
+- **O lockfile** (o arquivo que trava a versão exata e o resumo criptográfico de cada dependência) garante que o build de hoje instala o mesmo que o de ontem. Só vale se a CI instala em modo estrito (`npm ci`, `pnpm install --frozen-lockfile`) e se a atualização do lockfile é um PR revisado. Não diz nada sobre a versão que entrou no lockfile ser boa.
+- **A assinatura com Sigstore** (o `cosign` para imagens de contêiner) prova quem assinou, sem chave longa para guardar: o Fulcio (a autoridade que emite o certificado curto) emite um [certificado que vale 10 minutos](https://docs.sigstore.dev/fulcio/overview/), ligado à identidade OIDC de quem assina (uma pessoa ou um workflow), e o Rekor (o registro público de assinaturas) prova que a assinatura aconteceu dentro dessa janela. É a mesma ideia de credencial curta aplicada à assinatura.
+- **A proveniência no formato SLSA** diz qual código, qual pipeline e quais parâmetros produziram o artefato. A [especificação está na versão 1.2](https://slsa.dev/spec/), com uma trilha de build e uma de código-fonte. Na trilha de build, o [nível 1 só exige que a proveniência exista](https://slsa.dev/spec/v1.2/build-track-basics) (e é trivial de forjar), o nível 2 exige que uma plataforma hospedada a gere e assine, e o nível 3 exige builds isolados entre si e o segredo de assinatura fora do alcance dos passos definidos pelo usuário. As atestações de artefato do GitHub [chegam ao nível 2 sozinhas e ao 3 com workflow reutilizável](https://docs.github.com/en/actions/concepts/security/artifact-attestations); em repositório privado, a disponibilidade depende do plano, e a documentação do GitHub já trouxe respostas diferentes para isso; confira a do seu.
+
+E a peça que costuma faltar: **assinar sem verificar é teatro**. A assinatura só contém alguma coisa quando o ponto de uso (o controlador de admissão do cluster, que decide se uma imagem pode rodar; o passo de deploy; o build que consome o pacote) recusa o que não foi assinado pela identidade esperada. E "identidade esperada" quer dizer fixar o workflow signatário, não aceitar qualquer assinatura válida do Sigstore, que qualquer pessoa com conta no GitHub consegue gerar.
+
+## Como falha em produção
+
+### 1. A rotação que derruba no failover
+
+O caso do pool descrito acima: a rotação passa nos dias normais porque as conexões abertas sobrevivem, e a queda aparece semanas depois, quando o banco reinicia e o pool reabre tudo com a credencial que o processo leu na partida. Sintoma: erro de autenticação em massa logo após um failover, com segredo "correto" no cofre. Prevenção: releitura do segredo em toda conexão nova, vida máxima de conexão menor que o intervalo de rotação e a métrica de conexões por credencial do diagrama.
+
+### 2. Confiança OIDC com curinga
+
+O papel de deploy aceita `repo:empresa/*` ou qualquer branch do repositório. Um PR de um branch de teste assume produção. Sintoma: nenhum, até o dia do incidente; o CloudTrail mostra a sessão vinda do provedor da CI e parece legítima. Prevenção: condição sobre o ambiente protegido, revisão das políticas de confiança como código, com dono.
+
+### 3. Cache compartilhado entre PR externo e release
+
+O caso TanStack. Sintoma: publicação legítima, com proveniência válida, de conteúdo que ninguém do time escreveu. Prevenção: chaves de cache separadas por contexto de confiança, job de publicação que não restaura cache de workflow disparado por fork.
+
+### 4. A autoridade de identidade como ponto único de falha
+
+Com certificados de 1 hora (o padrão do SPIRE), uma autoridade fora do ar por mais de uma hora começa a derrubar a frota, certificado a certificado. E a partida de pods passa a depender dela: na Uber, antes da correção, a identidade de um pod em Kubernetes levava até 30 segundos para ficar pronta. Sintoma: falhas de TLS em cascata horas depois de um problema "resolvido" na autoridade, ou autoscaling que sobe pods que não conseguem falar com ninguém. Prevenção: alta disponibilidade da autoridade, alerta sobre a idade do certificado mais velho da frota (não só sobre a autoridade estar de pé) e um ensaio de indisponibilidade com o tempo medido.
+
+### 5. Verificar assinatura sem fixar o signatário
+
+O controlador de admissão aceita "qualquer assinatura válida". Como o Sigstore emite certificado para qualquer identidade OIDC, o atacante assina a imagem dele com a conta dele e passa. Sintoma: a verificação nunca recusou nada desde que foi ligada (o que também deveria ser um alerta). Prevenção: política com identidade e emissor exatos, e um teste que tenta subir uma imagem assinada pela identidade errada e precisa ser recusado.
+
+### 6. mTLS tratado como autorização
+
+A malha está com mTLS estrito e o time considera o assunto encerrado. Qualquer serviço com certificado da malha chama qualquer rota de qualquer outro. Sintoma: um serviço comprometido de baixo valor (o de envio de e-mail) consegue chamar a rota de estorno. Prevenção: política de quem chama quem, começando pelos serviços que movem dinheiro ou dados pessoais.
+
+## Do tamanho do seu problema
+
+Preços conferidos nas páginas oficiais em 19 de dezembro de 2026: [Secrets Manager](https://aws.amazon.com/secrets-manager/pricing/) e [AWS Private CA](https://aws.amazon.com/private-ca/pricing/). OIDC na CI, Pod Identity, Sigstore público e as opções de atraso de versão não têm custo de licença.
+
+**A opção simples e barata (uma nuvem, até umas dezenas de serviços).** Identidade do provedor para tudo que fala com a nuvem (Pod Identity ou papel de tarefa); banco com autenticação por IAM onde couber e, onde não couber, segredo no Secrets Manager com rotação de usuários alternados; OIDC na CI com condição sobre o ambiente de produção; ações fixadas por SHA com a política da organização exigindo isso; lockfile com instalação estrita, scripts de dependência desligados e atraso de 1 a 3 dias para versão nova; nenhuma credencial de produção em notebook. Custo: 30 segredos a US$ 0,40 dão US$ 12 por mês, e vinte pods relendo, cada um, três segredos a cada cinco minutos fazem cerca de 520 mil chamadas por mês, perto de US$ 2,60. O custo real é de gente: na minha estimativa, de uma a duas semanas de uma pessoa para migrar uma CI e uma dúzia de serviços, e o hábito de ensaiar a rotação.
+
+**O degrau do meio (muitos serviços, mTLS exigido por cliente ou por auditoria).** Malha em modo *ambient* com a autoridade da própria malha, que não cobra por certificado, e política de quem chama quem. Se a exigência for uma autoridade gerenciada fora do cluster, faça a conta do prazo antes: no Private CA em modo de certificado curto, US$ 50 por mês por autoridade mais US$ 0,058 por certificado. Com 200 pods renovando uma vez por dia, são 6.000 certificados por mês, cerca de US$ 400 no total. Renovando a cada hora, 144.000 certificados, cerca de US$ 8.400. O prazo do certificado tem preço, e é por isso que, nesse porte, a autoridade interna da malha costuma ganhar. A mesma conta vale para a identidade SPIFFE gerenciada do EKS: ela não cobra nada a mais durante a prévia, mas os certificados X.509 saem de uma Private CA e são cobrados por unidade. Atestações de artefato e verificação no controlador de admissão entram aqui.
+
+**A opção de escala (várias nuvens, data center próprio).** SPIFFE/SPIRE como fonte única de identidade, com time de plataforma dono da autoridade, como no caso Uber. O custo é sobretudo de operação contínua, não de licença.
+
+**O sinal de troca.** Suba do primeiro para o segundo degrau quando a pergunta "quem pode chamar o serviço de pagamentos?" não tiver resposta verificável em menos de uma hora, ou quando um cliente ou auditoria exigir mTLS entre serviços. Suba para o terceiro quando passar a existir uma segunda nuvem ou um data center próprio com serviços que se chamam entre ambientes. E, em qualquer degrau, o sinal de alarme é uma credencial com mais de 90 dias sem rotação, o mesmo teto que o npm adotou para os próprios tokens de escrita.
+
+## Quando usar e quando evitar
+
+**Use identidade atestada (nuvem, malha ou SPIRE) quando** existir uma plataforma que já sabe quem é cada carga de trabalho. Quase sempre existe: o orquestrador, a nuvem, o runner. Não aproveitar isso para emitir credencial curta é deixar segurança gratuita na mesa.
+
+**Use rotação com dupla credencial quando** o recurso só aceita segredo estático. E ensaie a rotação no calendário, não só no incidente.
+
+**Use malha de serviços quando** o número de serviços e a exigência de política entre eles justificarem um componente crítico a mais no caminho de toda chamada. Para cinco serviços num cluster, uma política de rede do Kubernetes mais identidade da nuvem resolve a maior parte do risco com uma fração da operação.
+
+**Evite:**
+- Comprar uma malha para "ter confiança zero" sem política de quem chama quem. É criptografia sem decisão.
+- SPIFFE/SPIRE com uma nuvem só e um time sem plataforma dedicada: você vai operar uma autoridade de identidade para resolver um problema que o provedor já resolve.
+- Assinatura de artefato sem verificação no ponto de uso.
+- Qualquer credencial de produção no ambiente onde se roda `npm install` ou `pip install` de código não revisado.
+
+## Como decidir (visão staff)
+
+Se eu chegasse a um time novo com esse tema na mesa, não começaria por ferramenta. Começaria por três movimentos.
+
+**Onde olhar primeiro: o inventário de credenciais longas, ordenado por raio de dano.** Liste todo segredo e chave de longa duração com três colunas: idade, onde está guardado e o que consegue fazer. As linhas que importam aparecem rápido: a chave de nuvem no cofre da CI, o token de publicação do pacote, a senha do banco que não gira desde a migração. Na minha leitura, essas três linhas concentram a maior parte do risco real de uma empresa média, mais que qualquer lacuna de mTLS interno, porque são exatamente o que os ataques de 2025 e 2026 foram buscar.
+
+**A alavanca simples feita cedo: tirar o poder do pipeline e a pressa da instalação.** OIDC na CI com condição de ambiente, política de SHA, token do Actions só de leitura por padrão, nada de `pull_request_target` com entrada de fora, scripts de dependência desligados e atraso de versão nova. Tudo isso é configuração, custa dias e não pede orçamento. Eu faria antes de qualquer conversa sobre malha.
+
+**Como provar antes de apostar.** Cada controle tem um ensaio que mostra se ele funciona:
+- **Rotação:** gire o segredo do banco em horário comercial, com a métrica de conexões por credencial aberta, e depois force um failover da réplica. Se o serviço cai, você descobriu num ensaio o que descobriria às 3h.
+- **mTLS e política:** o Istio tem modo permissivo, que aceita tráfego com e sem mTLS e mostra quem ainda fala sem certificado. Rode nele até o painel mostrar zero chamadas sem identidade e só então passe para o modo estrito, serviço a serviço. Com a política de quem chama quem, a mesma coisa: modo de auditoria, que registra o que seria negado, antes do bloqueio.
+- **Verificação de assinatura:** ligue a verificação em modo de auditoria, conte quantas imagens seriam recusadas e por quê, corrija a origem e só então passe a recusar. E mantenha o teste negativo, a imagem assinada pela identidade errada que precisa falhar.
+- **Autoridade de identidade:** derrube-a num ensaio e meça quanto tempo a frota aguenta. Se a resposta for "não sabemos", o certificado de 1 hora é um temporizador que ninguém está olhando.
+
+Por fim, uma posição pessoal que vale dizer em voz alta numa revisão: **eu desconfiaria de qualquer plano de confiança zero que comece pela malha e termine sem tocar na CI.** O que a série inteira vem mostrando, do token que ninguém consegue revogar ao agente com credencial compartilhada, é que o estrago mora onde o poder é longo e invisível. Entre serviços, esse lugar quase sempre é o pipeline. A pergunta do começo era como sair da rede interna confiável sem parar a operação; a resposta prática é que a rede deixa de importar quando cada coisa que roda prova quem é, carrega só o que precisa por minutos e veio de um lugar que alguém conferiu na hora de usar.
+
+## Para aprofundar
+
+- TanStack, [postmortem do comprometimento no npm](https://tanstack.com/blog/npm-supply-chain-compromise-postmortem) e [aviso GHSA-g7cv-rxg3-hmpx](https://github.com/TanStack/router/security/advisories/GHSA-g7cv-rxg3-hmpx) (maio de 2026): cache envenenado, token OIDC legítimo e publicação por fora do passo de publicação, com a linha do tempo da detecção.
+- AWS, [IAM for agents no EKS](https://docs.aws.amazon.com/eks/latest/userguide/pod-identity-workload-identity.html) (prévia, documentação viva): identidade SPIFFE gerenciada e, na seção de limitações, o que a atestação garante e o que não garante.
+- Uber Engineering, [Scaling Workload Authentication at Uber](https://www.uber.com/blog/scaling-workload-authentication) (dezembro de 2026) e [Our Journey Adopting SPIFFE/SPIRE at Scale](https://www.uber.com/blog/our-journey-adopting-spiffe-spire) (2023): identidade de carga de trabalho em escala, da biblioteca à malha.
+- Nx, [s1ngularity postmortem](https://nx.dev/blog/s1ngularity-postmortem) (2025): a cadeia completa do `pull_request_target` ao token roubado, e o que mudou depois.
+- GitHub, [Our plan for a more secure npm supply chain](https://github.blog/security/supply-chain-security/our-plan-for-a-more-secure-npm-supply-chain/) (setembro de 2025) e o [changelog de dezembro de 2025](https://github.blog/changelog/2025-12-09-npm-classic-tokens-revoked-session-based-auth-and-cli-token-management-now-available/): como o registro respondeu ao Shai-Hulud.
+- Datadog Security Labs, [Shai-Hulud 2.0](https://securitylabs.datadoghq.com/articles/shai-hulud-2.0-npm-worm/) (novembro de 2025): o que um verme de pacote procura numa máquina de build.
+- SLSA, [especificação v1.2](https://slsa.dev/spec/): níveis de build e a trilha de código-fonte.
+- Sigstore, [Fulcio](https://docs.sigstore.dev/fulcio/overview/) e [modelo de segurança](https://docs.sigstore.dev/security): assinatura sem chave longa.
+- SPIFFE, [visão geral](https://spiffe.io/docs/latest/spiffe-about/overview/) e [referência do servidor SPIRE](https://spiffe.io/docs/latest/deploying/spire_server/).
+- AWS, [estratégias de rotação do Secrets Manager](https://docs.aws.amazon.com/secretsmanager/latest/userguide/rotation-strategy.html) e [autenticação IAM no RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/UsingWithRDS.IAMDBAuth.html): letras miúdas de rotação e de banco sem senha.
+- Russ Cox, [Timeline of the xz open source attack](https://research.swtch.com/xz-timeline) (2024): engenharia social de longo prazo contada dia a dia.
+- No lado do agente de código na sua máquina (permissões, segredos ao alcance, arquivo de contexto como cadeia de suprimento), o artigo [O arquivo de contexto é código executável](/blog/contexto-e-codigo-executavel/), da série sobre IA na engenharia.
