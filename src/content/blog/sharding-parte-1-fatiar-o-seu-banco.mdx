@@ -1,0 +1,383 @@
+---
+title: 'Sharding, parte 1: fatiar o seu Postgres ou MySQL'
+description: 'Como escolher a chave de shard, o que deixa de funcionar quando o banco vira vários (join, transação, unicidade, IDs, consultas em leque, o cliente gigante), como refazer o fatiamento com o sistema no ar e o que Citus, Vitess, Figma, Notion, Shopify e Instagram ensinam, com preços de dezembro de 2026.'
+date: 2026-12-19
+tags: ['Bancos de Dados', 'Arquitetura', 'Sistemas Distribuídos', 'Custo']
+series: bancos-de-dados
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um exemplo hipotético. Uma plataforma de cobrança recorrente atende 40 mil empresas, de academias de bairro a uma rede de franquias com 900 unidades. Tudo mora num Postgres gerenciado, um `db.r7g.4xlarge` (16 vCPUs e 128 GiB) com réplica de espera em outra zona. O time já subiu a escada inteira de [Escalar o relacional](/blog/escalar-o-relacional/): consultas revisadas, pooler, duas réplicas de leitura, a tabela de eventos particionada por mês. Mesmo assim, no dia 5 de cada mês, quando as cobranças vencem, a CPU do primário passa de 70% e quase todo esse tempo é escrita. A tabela `cobrancas` tem 3 TB, o VACUUM dela (a faxina com que o Postgres reaproveita o espaço de linhas apagadas e atualizadas) roda o dia inteiro e a última migração de esquema levou onze dias.
+
+Na reunião, aparecem três propostas. A primeira: subir para a instância 4 vezes maior e esquecer o assunto por um ano. A segunda: instalar o Citus e "deixar a extensão fatiar". A terceira, de quem leu os posts do Figma e do Notion: fatiar na mão, por empresa cliente, com uma camada de roteamento própria. Ninguém pergunta o que a rede de franquias, sozinha, faz com cada uma das três.
+
+Este artigo é sobre essa decisão. A tese:
+
+**Fatiar um banco relacional é escolher uma chave e aceitar a lista de coisas que o banco deixa de fazer por você: junção e transação entre fatias, unicidade global, sequência de IDs, consulta que não sabe onde procurar. A ferramenta (sua aplicação, o Citus, o Vitess) pesa menos do que parece. O que decide se o fatiamento envelhece bem são três escolhas feitas cedo: a chave certa, carregada em toda tabela; muito mais fatias lógicas do que máquinas; e um caminho único de acesso aos dados, por onde se faz o resharding (refazer a divisão) com o sistema no ar. A fatura de máquina quase não muda entre os caminhos. O que muda é quem paga em engenharia.**
+
+Este é o décimo primeiro artigo da série "Bancos de Dados para Quem Decide", e a primeira de duas partes. Esta parte trata de fatiar você mesmo, na aplicação ou com uma camada como o Citus ou o Vitess. A [parte 2](/blog/sharding-parte-2-sql-distribuido/) trata do banco que fatia por você (Spanner, CockroachDB, Aurora DSQL e companhia). Os degraus antes de fatiar estão em [Escalar o relacional](/blog/escalar-o-relacional/); o desenho da consulta sem a chave indo a todas as fatias está em [Postgres com JSONB ou MongoDB, parte 2](/blog/jsonb-ou-mongodb-parte-2/). A convenção da série vale: o que tem link vem da fonte citada; o que não tem é análise minha.
+
+## O que fatiar compra, e o que não compra
+
+Fatiar (*sharding*) é dividir as linhas de uma tabela entre vários bancos independentes, cada um com seu primário, suas réplicas e seu disco. Cada fatia (*shard*) guarda uma parte das linhas, e uma camada de roteamento sabe qual parte mora onde. Não é o particionamento de [Escalar o relacional](/blog/escalar-o-relacional/): lá as partições moram na mesma máquina e dividem a mesma CPU; aqui cada fatia é outra máquina.
+
+O que isso compra é o único recurso que nenhum degrau anterior compra: **escrita além de um primário**. Com quatro fatias, há quatro primários, quatro WALs (o log em que o banco anota cada mudança), quatro VACUUMs trabalhando em tabelas quatro vezes menores, quatro restaurações em paralelo. A migração de esquema que levava onze dias numa tabela de 3 TB passa a rodar em quatro tabelas de 750 GB ao mesmo tempo. O Shopify resume o efeito no post de [janeiro de 2024](https://shopify.engineering/horizontally-scaling-the-rails-backend-of-shop-app-with-vitess) sobre o aplicativo Shop: as migrações de esquema passaram a levar horas em vez de semanas.
+
+O que não compra é qualquer coisa que dependia de os dados estarem juntos. A pergunta útil não é "o banco aguenta?", e sim "quais das minhas operações tocam dados que vão ficar em fatias diferentes?".
+
+## A chave de shard: a decisão que fica
+
+A chave de shard é a coluna (ou combinação) cujo valor decide em que fatia uma linha mora. Duas propriedades fazem dela a decisão mais cara do projeto. Primeira: **ela fica**. No Vitess, a documentação diz que o valor da coluna do [vindex primário](https://vitess.io/docs/reference/features/vindexes/) (o mapeamento que decide a fatia) não pode ser alterado depois da inserção; no Aurora Limitless, a chave não muda nem por `UPDATE`. Trocar a chave é um projeto de migração, não um comando. Segunda: **ela decide quais operações continuam baratas**. Tudo que toca um só valor da chave acontece numa fatia, com SQL, transação e restrições normais. Tudo que cruza valores vira problema seu.
+
+### Escolha pela unidade que anda junta
+
+A regra que os casos repetem é escolher a entidade que agrupa a maior parte das escritas e das consultas, a "raiz" de que todo o resto pendura. Quatro exemplos públicos, com a mesma lógica e resultados diferentes:
+
+| Caso | Chave | Por quê |
+|---|---|---|
+| Notion, [2021](https://www.notion.com/blog/sharding-postgres-at-notion) | workspace (o espaço de trabalho) | Cada bloco pertence a exatamente um workspace, então quase toda consulta fica numa fatia |
+| Shopify, pods ([2018](https://shopify.engineering/a-pods-architecture-to-allow-shopify-to-scale) e [2021](https://shopify.engineering/mysql-database-shard-balancing-terabyte-scale)) | loja (`shop_id`, nomeada no post de 2021) | Uma requisição de loja só precisa dos dados daquela loja |
+| Shopify, [aplicativo Shop](https://shopify.engineering/horizontally-scaling-the-rails-backend-of-shop-app-with-vitess) | usuário | Milhões de usuários pequenos; o impacto de um usuário é pequeno perto do de um lojista grande |
+| Figma, [2024](https://www.figma.com/blog/how-figmas-databases-team-lived-to-tell-the-scale/) | usuário, arquivo ou organização, conforme o grupo de tabelas | Não havia uma raiz só; quase toda tabela cabia em uma das três |
+
+O Figma é o caso para quem não tem um SaaS limpo. Eles não forçaram uma chave única: agruparam tabelas relacionadas em **colos** (de *co-location*, tabelas que dividem a mesma chave e o mesmo arranjo físico), e dentro de cada colo junções e transações funcionam, desde que restritas a um valor da chave. Na prática, o sistema tem três "bancos fatiados" com chaves diferentes, e a fronteira entre colos é tratada como fronteira entre serviços.
+
+No exemplo da cobrança, a chave natural é a empresa cliente (`empresa_id`). Uma cobrança, os itens dela, os pagamentos, as tentativas e o cliente final que paga pertencem a uma empresa. A pergunta que a lista de consultas precisa responder é quem fica de fora: o painel interno de risco, que procura pagamentos suspeitos em todas as empresas; a conciliação com o adquirente (a empresa que processa os cartões), que chega por lote com milhares de empresas misturadas; e o cliente final que paga duas empresas diferentes com o mesmo cartão. Cada um desses vira uma decisão explícita mais adiante.
+
+### Hash ou faixa
+
+Escolhida a chave, falta decidir como o valor vira uma fatia. São duas famílias:
+
+- **Por faixa** (*range*): valores vizinhos moram juntos (empresas 1 a 10.000 na fatia A, 10.001 a 20.000 na B). Bom para varrer intervalos. Ruim quando os valores novos são sempre os maiores: com ID crescente, toda empresa nova cai na última fatia, que recebe todo o crescimento sozinha.
+- **Por hash**: uma função espalha os valores de forma uniforme. Acaba com o problema da última fatia e destrói a localidade: duas empresas de IDs vizinhos podem estar em qualquer lugar.
+
+O Figma escolheu hash e diz por quê no post de 2024: IDs autoincrementais ou no estilo Snowflake (o formato de ID do Twitter, com o tempo nos bits mais altos) criariam pontos quentes se a faixa fosse usada direto. O preço que eles registram é que varreduras por intervalo da chave ficam menos eficientes. O Notion chegou ao mesmo lugar dividindo em blocos o espaço de UUIDs aleatórios do workspace; o Citus e os vindexes funcionais do Vitess também usam hash.
+
+Na minha leitura, para chave de tenant ou de usuário, hash é o padrão sensato. Fatiar por tempo quase sempre é a decisão errada para escrita, porque toda escrita de agora vai para a mesma fatia; particionar por tempo dentro de cada fatia, como em [Escalar o relacional](/blog/escalar-o-relacional/), continua valendo.
+
+### Carregue a chave em toda tabela, antes de precisar
+
+A lição que o Notion põe em primeiro lugar no post de 2021 é "fatie mais cedo", e o motivo concreto é menos óbvio do que a frase: o identificador do workspace não estava preenchido em todas as tabelas do banco antigo, e preenchê-lo na hora da migração teria posto mais carga no banco que já estava no limite.Na mesma linha, eles dizem que teriam ganhado com uma chave composta (o id antigo mais o `space_id`) desde o começo, para não precisar passar o `space_id` por toda a aplicação.
+
+O Shopify, no post de 2024, deixa a mesma recomendação entre as lições: configurar desde o início um *linter* (uma checagem automática no código) que exija a coluna de chave, não nula, em toda tabela nova. O OpenAI, que ainda não fatiou, aplica a versão radical da ideia: [nenhuma tabela nova](https://openai.com/index/scaling-postgresql/) no banco atual.
+
+Esse é o trabalho de fatiamento que custa quase nada e pode ser feito hoje, mesmo que você nunca fatie: `empresa_id` em toda tabela de dados de cliente, inclusive nas filhas que hoje "herdam" pela chave estrangeira; chave primária composta que comece por ele onde fizer sentido; e um teste que falha quando alguém cria tabela sem a coluna.
+
+### Fatias lógicas, não máquinas
+
+A segunda decisão que barateia o futuro é separar a fatia lógica (a unidade de dados que se move inteira) da máquina física (onde ela mora agora). Os casos convergem:
+
+- O Instagram, nos slides de [abril de 2012](https://media.postgresql.org/sfpug/instagram_sfpug.pdf), descreve milhares de fatias lógicas, cada uma um *schema* (o namespace do Postgres que agrupa tabelas) mapeado para poucos servidores: `user_id` módulo o número de fatias lógicas dá a fatia, e um mapa diz em que máquina ela está.
+- O Notion, em 2021, criou 480 fatias lógicas em 32 bancos, 15 por banco, também como schemas (`schema001.block`, `schema002.block`). E explica o número: 480 tem muitos divisores, então dá para crescer de 32 para 40 ou 48 máquinas sem desequilíbrio; com 512, o único passo limpo seria dobrar para 64.
+- O Citus cria, por padrão, [32 fatias](https://docs.citusdata.com/en/stable/develop/api_guc.html) por tabela distribuída (o parâmetro `citus.shard_count`), e o rebalanceador move fatias inteiras entre nós.
+
+O efeito aparece no segundo fatiamento do Notion, em [julho de 2023](https://www.notion.com/blog/the-great-re-shard): para triplicar as máquinas (32 para 96), eles não mudaram chave nem mapa de hash. Moveram schemas: cada banco passou de 15 para 5. Com uma fatia lógica por máquina, a mesma expansão exigiria dividir cada fatia ao meio, reescrever o mapa de hash e copiar metade de cada tabela.
+
+A regra prática: escolha um número de fatias lógicas bem maior que o de máquinas que você imagina ter em cinco anos, com muitos divisores, e nunca deixe o código saber em que máquina uma fatia mora. O custo é pequeno (mais schemas ou mais tabelas por banco, um mapa a mais); o ganho é que expandir vira mover, não dividir.
+
+## O que quebra quando o banco vira vários
+
+Cinco coisas que o banco fazia de graça passam a ser problema seu. A saída barata quase sempre é desenhar para não precisar.
+
+### Junção e transação entre fatias
+
+Dentro de uma fatia, `JOIN`, `FOREIGN KEY` e transação continuam. Entre fatias, o Figma lista o que ficou de fora: transação atômica, junção, chave estrangeira e índice único. Sobre a transação, eles contam que preferiram trabalhar em volta das falhas de commit parcial a construir um protocolo atômico. O Notion dá o exemplo concreto do que isso significa: sem transação entre bancos, a exclusão de um bloco pode dar certo enquanto a atualização de um comentário falha. O Shopify, no aplicativo Shop, escolheu o caminho mais radical: removeu todas as transações entre fatias antes de fatiar.
+
+Na minha leitura, a postura do Shopify é a certa como ponto de partida. Atomicidade entre duas empresas é rara; quando existe (uma transferência entre empresas), ela já é um processo em etapas, e se modela como tal: intenção numa fatia, passo na outra, compensação se falhar. É o desenho de [Coreografia ou orquestração](/blog/coreografia-ou-orquestracao/), com o [Outbox](/blog/outbox-e-cdc/) garantindo que o evento sai junto com a escrita e a [idempotência](/blog/idempotencia-e-deduplicacao/) garantindo que o passo repetido não cobra duas vezes. O banco que mantém transação serializável entre fatias é o assunto da parte 2.
+
+### Unicidade global
+
+`UNIQUE (email)` numa tabela fatiada por empresa garante unicidade dentro de cada fatia, não no sistema. Se o e-mail do usuário do painel precisa ser único entre todas as empresas, o banco deixou de garantir isso.
+
+Há três saídas, em ordem de custo:
+
+1. **Fazer a unicidade caber na chave.** Muitas vezes a regra real é "único por empresa", e aí `UNIQUE (empresa_id, email)` resolve dentro da fatia. Vale reler o requisito antes de construir qualquer coisa.
+2. **Uma tabela de reivindicação num banco não fatiado.** Antes de criar o usuário, a aplicação insere o e-mail numa tabela global pequena, com `UNIQUE`, e só depois escreve na fatia. É uma escrita a mais, um banco central a mais e o problema clássico das duas escritas (se a segunda falhar, sobra uma reivindicação órfã, que um processo de limpeza resolve). Para dados pequenos e de baixa escrita, como logins, funciona bem.
+3. **Um índice de busca mantido pela camada de fatiamento.** É o que o Vitess chama de *lookup vindex*: uma tabela que mapeia o valor para a fatia, mantida pelo próprio Vitess a cada escrita. O Shopify usou o `consistent_lookup_unique` para garantir unicidade global no aplicativo Shop. A [documentação](https://vitess.io/docs/reference/features/vindexes/) avisa o preço: o roteamento por um lookup custa 10 (20 se não for único) contra 1 de um vindex funcional, e a variante consistente evita o commit em duas fases ao custo de trava de linha e ordem rígida de commits.
+
+O Figma, em 2024, listava "índices únicos distribuídos" entre os trabalhos futuros. Na minha leitura, quem fatia na mão resolve a unicidade global caso a caso, pela opção 1 ou 2, e quase ninguém constrói o mecanismo geral.
+
+### IDs
+
+A sequência do Postgres (`bigserial`) é local a um banco. Com várias fatias, cada uma geraria os mesmos números. Três famílias de solução:
+
+- **UUID.** Único sem coordenação. O UUID versão 4 é aleatório e espalha as inserções pela B-tree, o que custa escrita e cache, como mostrou [o artigo de B-tree e LSM](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/). O `uuidv7()`, nativo desde o Postgres 18, põe o tempo nos bits altos e devolve a ordem de inserção. Com fatiamento por hash da chave da entidade, o UUIDv7 dentro da fatia não cria ponto quente entre fatias, porque o que decide a fatia é a chave, não o ID.
+- **ID com a fatia embutida.** O desenho do Instagram, nos mesmos slides de 2012: 64 bits, sendo 41 de tempo em milissegundos desde uma época própria, 13 de fatia lógica (até 8.192 fatias) e 10 de uma sequência local (até 1.024 IDs por fatia por milissegundo), gerados por uma função PL/pgSQL em cada schema. O ganho que mais importa para fatiamento: qualquer ID diz em que fatia lógica o objeto mora, sem consultar mapa nenhum. O contra que eles registram: IDs grandes desde o primeiro dia.
+- **Sequência central com lotes.** Um serviço entrega faixas de IDs a cada nó, que as consome localmente. O Vitess tem isso pronto, as *sequences*, que o Shopify usou com lotes de 1.000. O desenho de um buffer de IDs consumido por muitos processos, com a conta de quando recarregar, está em [O buffer de IDs no Redis](/blog/redis-buffer-de-ids/).
+
+Para um sistema novo em 2026, eu começaria pelo UUIDv7 e só iria ao ID com fatia embutida se o roteamento por ID, sem a chave, for uma consulta frequente (o link compartilhado que só tem o ID do objeto, por exemplo). No exemplo da cobrança, o link de pagamento enviado ao cliente final só carrega o ID da cobrança: ou ele também carrega a empresa, ou o ID precisa dizer onde a cobrança mora.
+
+### Consulta que não sabe onde procurar
+
+A consulta que traz a chave vai a uma fatia; a que não traz vai a todas, e a resposta demora o tempo da fatia mais lenta. O desenho está em [JSONB ou MongoDB, parte 2](/blog/jsonb-ou-mongodb-parte-2/). Aqui interessa o que os casos fizeram com isso.
+
+O Figma construiu o suporte a consultas em leque (*scatter-gather*, espalhar e juntar) no DBProxy, o serviço em Go que fica entre a aplicação e o pooler e entende SQL, mas limitou o que ele aceita: um subconjunto que cobre cerca de 90% das consultas mais comuns, com buscas por ponto e por intervalo e junções só dentro de um colo e pela chave.O Instagram de 2012 fazia o leque na biblioteca da aplicação, com `UNION ALL` quando várias fatias lógicas estavam no mesmo banco.
+
+O Shopify registrou o outro custo do leque, menos óbvio: **disponibilidade**. No post de 2018, eles contam que, logo depois de fatiar, código compartilhado percorria todas as fatias (`Sharding.with_each_shard`), e uma fatia fora do ar tornava aquela ação indisponível para todas as lojas. Com trinta fatias, uma operação que precisa de todas falha quando qualquer uma falha. Foi um dos motivos dos pods, em que nada atravessa pods.
+
+As saídas, para cada consulta que ficou sem chave no inventário:
+
+- **Mudar a consulta para trazer a chave.** O painel da empresa sempre sabe a empresa. O link de pagamento pode carregar a empresa.
+- **Uma tabela de busca.** ID da cobrança para empresa, num banco central ou como lookup vindex no Vitess. Uma escrita a mais por criação.
+- **Tirar a consulta do banco transacional.** O painel de risco que olha todas as empresas é analítico por natureza: lê de uma cópia alimentada por CDC (captura de mudanças a partir do log do banco), assunto de "Transacional ou analítico", mais adiante na série.
+- **Aceitar o leque, com limite.** Para consultas raras e administrativas, com timeout e resultado parcial explícito.
+
+### O cliente gigante e o ponto quente
+
+O hash distribui **chaves** de forma uniforme, não **carga**. Se uma empresa faz 9% das escritas, a fatia dela recebe no mínimo 9% das escritas do sistema, e nenhum hash muda isso. A [documentação do Citus](https://docs.citusdata.com/en/stable/admin_guide/cluster_management.html) diz que o tamanho dos tenants costuma seguir uma distribuição de Zipf (poucos enormes, muitos pequenos) e que tenants de tamanhos muito diferentes dividindo a mesma fatia disputam recursos.
+
+Os casos mostram o problema em três formas:
+
+- **Desequilíbrio de fatia.** O Shopify mediu, em [2021](https://shopify.engineering/mysql-database-shard-balancing-terabyte-scale), quase 4 vezes de diferença de uso entre a fatia mais e a menos usada; nas simulações de rebalanceamento, a faixa caía para cerca de 2 vezes. E ilustra, com lojistas fictícios, o caso que nenhum hash prevê: dois lojistas grandes com vendas-relâmpago sincronizadas na mesma fatia.
+- **Ponto quente revelado.** No resharding de 2023, o Notion conta que espalhar a carga por mais máquinas revelou espaços de trabalho fora da curva, com impacto de CPU desproporcional, que antes se diluíam no meio dos outros.
+- **O cliente que não cabe.** Se uma empresa sozinha passar do que uma fatia aguenta, a chave por empresa deixa de servir para ela.
+
+O que fazer, em ordem:
+
+1. **Medir por tenant desde o primeiro dia.** Escritas, linhas e CPU por `empresa_id`; sem isso, "a fatia 7 está quente" não tem explicação.
+2. **Isolar o grande numa fatia própria.** O Citus tem uma função para isso, `isolate_tenant_to_new_shard`, que cria uma fatia só com as linhas de um tenant (com a opção `CASCADE`, em todas as tabelas co-localizadas); a fatia nova nasce no mesmo nó e depois pode ser movida para um nó dedicado, que é o que a própria documentação recomenda para tenants grandes. Na mão, o equivalente é dar ao cliente grande um schema e, se preciso, um banco só dele; o Shopify move lojas com o Ghostferry para isolar lojistas de alto tráfego.
+3. **Só no fim, uma chave mais fina para aquele cliente.** Dividir a rede de franquias por unidade, por exemplo, com `(empresa_id, unidade_id)` só para ela. Funciona e é caro: as consultas da empresa inteira dessa rede viram leque.
+
+A pergunta "e o maior cliente?" deveria estar na primeira página de qualquer proposta de fatiamento por tenant, com número: que fração das escritas ele faz e quando passa do que uma fatia aguenta. Mover um cliente como operação de produto é assunto da série "Multi-tenancy em SaaS"; aqui o recado é mecânico: **a chave por tenant precisa de uma válvula para o tenant que não cabe**.
+
+## Resharding online: a operação que você vai repetir
+
+Fatiar é a primeira vez de uma operação que se repete: o Notion fatiou em 2021 e refatiou em 2023; o Shopify move lojas entre fatias como rotina.
+
+A mecânica é a mesma em todas as ferramentas, e a de qualquer migração com o sistema no ar: copiar, acompanhar, verificar, trocar, poder voltar. O diagrama abaixo mostra a versão do fatiamento: um banco com quatro fatias lógicas manda duas delas para um banco novo.
+
+<StepDiagram
+  caption="Resharding online com fatias lógicas: o banco A tem as fatias s1 a s4; s3 e s4 vão para o banco B. A cópia inicial e a replicação contínua acontecem com o sistema no ar; a troca pausa a escrita por segundos, espera o atraso zerar, troca o mapa e liga a replicação reversa, para que a volta continue possível."
+  steps={[
+    { title: 'O mapa e as fatias lógicas', text: 'O roteador (na aplicação, no Citus ou no VTGate do Vitess) sabe que as fatias lógicas s1 a s4 moram no banco A. A aplicação nunca fala com um banco pelo nome; pede a fatia da chave.' },
+    { title: 'Cópia inicial', text: 'O banco B é criado e recebe uma cópia das fatias s3 e s4. Criar os índices depois da cópia, e não antes, foi o que levou a sincronização do Notion de 3 dias para 12 horas. A cópia pesa na origem e precisa de limite de vazão.' },
+    { title: 'Replicação contínua e verificação', text: 'Enquanto a cópia termina e depois dela, as mudanças da origem continuam chegando ao destino: replicação lógica do Postgres, leitura do log de mudanças do MySQL (o binlog), VReplication do Vitess. Em paralelo, a verificação compara origem e destino: VDiff no Vitess, leituras no escuro e amostras no Notion, verificadores no Shopify.' },
+    { title: 'A troca', text: 'A escrita nas fatias que vão mudar é pausada, o atraso da replicação vai a zero, o mapa passa a dizer que s3 e s4 moram em B e a escrita é liberada. É o único momento de indisponibilidade, medido em segundos quando a replicação estava em dia.' },
+    { title: 'Volta possível, limpeza depois', text: 'A replicação passa a correr ao contrário, de B para A, para que voltar seja trocar o mapa de novo. Só depois de dias sem problema as cópias antigas são apagadas.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 720 420" role="img" aria-label="Diagrama do resharding online. No alto, o roteador com o mapa das fatias. Embaixo à esquerda, o banco A com quatro fatias lógicas, s1 a s4. No primeiro passo, o mapa diz que s1 a s4 estão em A. No segundo, surge o banco B à direita e uma seta grossa de cópia inicial de A para B, com as fatias s3 e s4. No terceiro, uma seta tracejada de replicação contínua de A para B e o texto da verificação. No quarto, o mapa passa a dizer s1 e s2 em A e s3 e s4 em B, uma seta do roteador para B, e o texto da escrita pausada por segundos. No quinto, uma seta tracejada de replicação reversa de B para A e o texto da limpeza depois de dias.">
+    <defs>
+      <marker id="dg-arrow-reshard" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box dg-box--solid" x="200" y="16" width="320" height="76" rx="6" />
+    <text class="dg-text dg-text--on" x="360" y="44" text-anchor="middle">roteador e mapa</text>
+    <g data-to="3">
+      <text class="dg-text dg-text--on" x="360" y="72" text-anchor="middle">s1 a s4 no banco A</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--on" x="360" y="72" text-anchor="middle">s1, s2 em A; s3, s4 em B</text>
+    </g>
+    <path class="dg-line" d="M300 92 L170 146" marker-end="url(#dg-arrow-reshard)" />
+
+    <rect class="dg-box" x="30" y="150" width="260" height="170" rx="6" />
+    <text class="dg-text" x="160" y="176" text-anchor="middle">banco A (origem)</text>
+    <rect class="dg-box" x="50" y="194" width="100" height="44" rx="6" />
+    <text class="dg-text dg-text--mono" x="100" y="221" text-anchor="middle">s1</text>
+    <rect class="dg-box" x="170" y="194" width="100" height="44" rx="6" />
+    <text class="dg-text dg-text--mono" x="220" y="221" text-anchor="middle">s2</text>
+    <rect class="dg-box" x="50" y="254" width="100" height="44" rx="6" />
+    <text class="dg-text dg-text--mono" x="100" y="281" text-anchor="middle">s3</text>
+    <rect class="dg-box" x="170" y="254" width="100" height="44" rx="6" />
+    <text class="dg-text dg-text--mono" x="220" y="281" text-anchor="middle">s4</text>
+
+    <g data-from="2">
+      <rect class="dg-box" x="430" y="150" width="260" height="170" rx="6" />
+      <text class="dg-text" x="560" y="176" text-anchor="middle">banco B (destino)</text>
+      <rect class="dg-box dg-box--ghost" x="450" y="224" width="100" height="44" rx="6" />
+      <text class="dg-text dg-text--mono" x="500" y="251" text-anchor="middle">s3</text>
+      <rect class="dg-box dg-box--ghost" x="570" y="224" width="100" height="44" rx="6" />
+      <text class="dg-text dg-text--mono" x="620" y="251" text-anchor="middle">s4</text>
+      <path class="dg-line dg-line--thick" d="M292 216 L428 216" marker-end="url(#dg-arrow-reshard)" />
+      <text class="dg-text dg-text--soft" x="360" y="206" text-anchor="middle">cópia inicial</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--dashed" d="M292 262 L428 262" marker-end="url(#dg-arrow-reshard)" />
+      <text class="dg-text dg-text--soft" x="360" y="252" text-anchor="middle">replicação</text>
+      <text class="dg-text" x="360" y="350" text-anchor="middle">verificação: VDiff, leitura no escuro, amostras</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line" d="M420 92 L560 146" marker-end="url(#dg-arrow-reshard)" />
+      <text class="dg-text" x="360" y="376" text-anchor="middle">escrita pausada por segundos, atraso zero, mapa trocado</text>
+    </g>
+
+    <g data-from="5">
+      <path class="dg-line dg-line--dashed" d="M428 300 L292 300" marker-end="url(#dg-arrow-reshard)" />
+      <text class="dg-text dg-text--soft" x="360" y="290" text-anchor="middle">reversa</text>
+      <text class="dg-text dg-text--soft" x="360" y="402" text-anchor="middle">a origem só é apagada depois de dias</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Cada passo tem uma armadilha documentada.
+
+**A cópia pesa na origem, que já está no limite.** A [referência do Reshard](https://vitess.io/docs/reference/vreplication/reshard/) do Vitess avisa que a fase de cópia pode carregar bastante os primários da origem e oferece limites de vazão. O Notion, em 2021, rodou o preenchimento numa máquina grande à parte (uma `m5.24xlarge`, por cerca de 3 dias) e, em 2023, adiou a criação de índices no destino até o fim da cópia, o que derrubou a sincronização de 3 dias para 12 horas. A mesma referência do Vitess avisa que a estimativa de progresso da cópia pode errar de 50% a 60%: não prometa data pela barra de progresso.
+
+**A replicação precisa de identidade de linha, e o esquema congela.** A replicação lógica precisa identificar cada linha no destino: o rebalanceador do Citus [falha](https://docs.citusdata.com/en/stable/admin_guide/cluster_management.html) em tabela sem chave primária ou identidade de réplica. E a replicação lógica do Postgres não carrega mudanças de esquema: durante a migração, `ALTER TABLE` precisa ser aplicado dos dois lados, ou proibido. O Vitess, por padrão, [ignora](https://vitess.io/docs/reference/vreplication/reshard/) comandos de mudança de esquema (DDL, como `ALTER TABLE`) que chegam pelo fluxo de replicação (`--on-ddl` com valor `IGNORE`). Combine um congelamento de esquema com o time antes de começar.
+
+**A verificação precisa de alguém que não escreveu a migração.** No Notion, pessoas diferentes escreveram a migração e a verificação. A verificação comparava amostras de UUIDs aleatórios e as faixas vizinhas contra o banco antigo, e fazia leituras no escuro (*dark reads*: a consulta roda nos dois lados, só a resposta antiga vai ao usuário, e as diferenças são registradas). Em 2023, para não dobrar a CPU, compararam só consultas de até 5 linhas, numa amostra, com pausa de 1 segundo para a replicação alcançar; quase 100% de equivalência, com as diferenças explicadas por `LIMIT` sem ordem total e atraso. O Shopify roda verificadores antes, durante e depois de cada mudança de loja e tem o algoritmo central do Ghostferry especificado em TLA+ (uma linguagem de especificação formal). A técnica geral de leitura dupla, espelhamento e batimento está em [Escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/).
+
+**A troca é o único momento de indisponibilidade, e ele é engenharia, não propriedade da ferramenta.** Os números publicados contam a evolução:
+
+| Caso | Indisponibilidade na troca | O que pesou |
+|---|---|---|
+| Instagram, 2012 | ~30 s de manutenção a cada novo mapa | Publicar o mapa novo |
+| Notion, 2021 | ~5 min com o site fora | A sincronização final; o time escreveu que, com ela abaixo de uns 30 s, teria trocado sem parar |
+| Figma, 2024 | ~10 s de disponibilidade parcial nos primários | O failover físico |
+| Notion, 2023 | No pior caso, ~1 s de "salvando" na tela | Replicação lógica em dia e o pooler pausando o tráfego |
+
+No Vitess, a referência diz que, na troca da escrita, a origem fica só de leitura enquanto o destino alcança, que escritas podem pausar ou falhar nesse intervalo, e que o VTGate (o roteador do Vitess) pode segurar as consultas durante a troca para quase eliminar o efeito visível. O Shopify faz a troca de cada loja com uma trava de escrita na própria aplicação, guardada no Redis.
+
+**A volta precisa existir depois da troca, não só antes.** O Notion, em 2023, ligava a replicação reversa na própria troca: os bancos novos passavam a alimentar os antigos. No Vitess, a replicação reversa é [ligada por padrão](https://vitess.io/docs/reference/vreplication/reshard/) quando a escrita é trocada; desligada, não há volta depois da troca de escrita. O Shopify relata que, no aplicativo Shop, a replicação reversa deu erro cerca de uma hora depois da troca da escrita, e o time decidiu seguir em frente. O caminho de volta é a peça menos testada da migração, porque quase nunca é usado.
+
+**A limpeza é destrutiva e não tem pressa.** O `Complete` do Vitess remove as fatias de origem e, por padrão, apaga as tabelas. O Shopify, no `MoveTables`, renomeou as tabelas antigas com sufixo `_old` em vez de apagá-las. Espaço em disco por alguns dias é o seguro mais barato da operação inteira.
+
+## Quem faz isso hoje
+
+Três caminhos levam ao mesmo desenho. A comparação de alto nível (onde mora o roteamento, faixa ou hash, onde roda gerenciado) está na tabela de [JSONB ou MongoDB, parte 2](/blog/jsonb-ou-mongodb-parte-2/). Aqui, o que cada um entrega de fatiamento e o que deixa para você.
+
+### Na aplicação, ou num proxy seu
+
+É o caminho de Notion, Figma e Instagram. O que você constrói: o mapa (num banco pequeno, não fatiado; o Shopify guarda a tabela de roteamento assim), a biblioteca ou o proxy que consulta o mapa, a geração de IDs, as ferramentas de cópia, replicação, verificação e troca, e o inventário de consultas.
+
+O Figma mostra até onde isso vai. O DBProxy tem um analisador de SQL, um planejador lógico e um físico, e em 2026 roda em [centenas de réplicas sem estado](https://www.figma.com/blog/pgkeeper-building-the-bouncer-we-needed-for-postgres/). O time também trocou o PgBouncer por um pooler próprio em Go, o PGKeeper, porque o PgBouncer, com uma thread só, não escalava verticalmente e desbalanceava a carga quando escalado em largura. É um time de bancos dedicado construindo infraestrutura de banco, por escolha: o post de 2024 descartou CockroachDB, TiDB, Spanner e Vitess porque a migração entre dois bancos e a perda da experiência em RDS Postgres eram risco demais para poucos meses de fôlego.
+
+A peça mais copiável do Figma não é o proxy; é a ordem. Eles fizeram primeiro um **fatiamento lógico**: views (consultas salvas que se comportam como tabelas) no banco ainda único, uma por fatia, com o tráfego passando por elas aos poucos, ligado por *feature flag* (chave de configuração que liga e desliga o comportamento em produção) e com volta em segundos. Mediram menos de 10% de sobrecarga no pior caso. Só depois de o código provar que funcionava contra fatias lógicas veio o corte físico, com cópia e troca. Isso separa as duas fontes de risco: "o código entende fatias?" e "a cópia está certa?".
+
+### Citus: o rebalanceador, e o que ficou aberto
+
+A apresentação do Citus (coordenador, co-localização, tabelas de referência, limitações de SQL) está em [JSONB ou MongoDB, parte 2](/blog/jsonb-ou-mongodb-parte-2/). Aqui importam três coisas.
+
+**O rebalanceador é online desde a versão 11.0** na edição comunitária. A [documentação de gestão do cluster](https://docs.citusdata.com/en/stable/admin_guide/cluster_management.html) diz que `citus_rebalance_start()` move fatias com replicação lógica do Postgres, com a aplicação rodando, e que a escrita fica bloqueada só por um instante no fim de cada fatia, enquanto os metadados mudam. Por padrão, as fatias se movem uma por vez por nó, e as fatias co-localizadas sempre andam juntas e em sequência: mover uma empresa grande é mover todas as tabelas dela.
+
+**O número de fatias é decidido na criação.** O padrão de 32 por tabela distribuída é a "fatia lógica" do Citus. O rebalanceador move fatias inteiras; com 32 fatias, na prática, dá para espalhar por até uns 32 nós. A função `alter_distributed_table` muda o número de fatias de uma tabela já distribuída, e a documentação não descreve o custo; trate como reescrita da tabela e teste numa cópia antes de contar com ela.
+
+**O que ficou aberto é onde rodar.** O serviço gerenciado é o Azure Database for PostgreSQL com Elastic Clusters, disponível de forma geral desde novembro de 2025 segundo o [registro do Message Center](https://mc.merill.net/message/AZ523583) (espelho não oficial), com fatiamento por linha ou por schema e [rebalanceamento online](https://learn.microsoft.com/en-us/azure/postgresql/elastic-clusters/concepts-elastic-clusters). O produto anterior, o Azure Cosmos DB for PostgreSQL, está em retirada. Fora da Azure, não há Citus gerenciado nas outras grandes nuvens: você opera o cluster, com coordenador, nós, réplicas, backup e atualização de versão por sua conta.
+
+O Notion recusou o Citus em 2021 por achá-lo opaco. Na minha leitura, o argumento enfraqueceu (rebalanceador online, isolamento de tenant) e continua forte num ponto: quem fatia na aplicação pode estar em qualquer Postgres gerenciado.
+
+### Vitess e PlanetScale: VReplication, MoveTables e Reshard
+
+O [Vitess](https://vitess.io/) é uma camada de fatiamento para MySQL. A aplicação fala com o VTGate como se fosse um MySQL; o VTGate roteia por vindexes; cada fatia é um MySQL comum com um processo ao lado (o VTTablet). É o caminho mais completo para fatiar sem escrever o próprio proxy, se o banco é MySQL e o time aceita mais uma camada.
+
+O que o diferencia é que o resharding do diagrama acima vem pronto, como fluxos de trabalho do **VReplication** (o mecanismo interno que copia e acompanha mudanças entre fatias):
+
+- **MoveTables** move tabelas de um *keyspace* (o banco lógico do Vitess, fatiado ou não) para outro. É o primeiro passo típico: separar as tabelas que serão fatiadas das globais.
+- **Reshard** divide (ou junta) as fatias de um keyspace. O ciclo, na [referência v24](https://vitess.io/docs/reference/vreplication/reshard/): `create`, acompanhar com `status`, verificar com **VDiff** (a comparação completa entre origem e destino), `SwitchTraffic` (leituras e escrita, em qualquer ordem, com replicação reversa ligada por padrão), `ReverseTraffic` para voltar e `Complete` para limpar. `Cancel` só antes de trocar qualquer tráfego.
+
+O caso público mais detalhado é o do Shopify no aplicativo Shop, em [janeiro de 2024](https://shopify.engineering/horizontally-scaling-the-rails-backend-of-shop-app-with-vitess). A sequência: pôr o Vitess na frente do MySQL existente sem fatiar nada (o que eles relatam ter feito sem indisponibilidade), separar as tabelas em keyspaces (usuários, global e configuração, mais tarde um de lookup fatiado) com MoveTables e VDiff, e só então rodar o Reshard por `user_id`, trocando primeiro leitura e depois escrita. Antes, verificadores de consulta na aplicação apontavam consultas sem a chave e transações ou escritas entre fatias, primeiro em teste e depois em produção só registrando, com relatório semanal. Antes do reshard em produção, um hackathon de uma semana com todos do projeto, num ambiente de teste, achou cerca de 25 bugs, no Vitess, na aplicação e na infraestrutura. O resharding em produção levou cerca de uma semana.
+
+Vinte e cinco bugs num ensaio com o Vitess, uma ferramenta madura, numa empresa que fatia MySQL desde 2015 (pelo post dos pods): a ferramenta encurta o trabalho, não o elimina. E o ensaio é a lição, porque os bugs apareceram em teste, não na migração de verdade.
+
+A PlanetScale vende o Vitess gerenciado; o fatiamento de Postgres dela, o Neki, segue em pré-visualização em dezembro de 2026, e o Multigres, o "Vitess para Postgres" anunciado pela Supabase em 2025, sem estado público claro. Para Postgres em produção, os caminhos maduros de fatiar você mesmo são a aplicação e o Citus; o Aurora Limitless, serviço da AWS, está em [JSONB ou MongoDB, parte 2](/blog/jsonb-ou-mongodb-parte-2/).
+
+## Os casos: o que mudou depois e o que fica para um time enxuto
+
+O limite que quebrou, as alternativas descartadas, o preço aceito e a prova de cada caso já apareceram nas seções acima. Faltam duas das seis perguntas que valem para qualquer caso de blog de engenharia: o que mudou anos depois e o que um time enxuto tira dali.
+
+| Caso | O que mudou anos depois | Para um time enxuto |
+|---|---|---|
+| **Figma** (2022 a 2024) | Em 2026, a frota segue fatiada na casa, com o DBProxy em centenas de réplicas e um pooler próprio; a reavaliação de bancos distribuídos que o post de 2024 prometia "quando houvesse fôlego" não apareceu em público. | A ordem: fatias lógicas com volta em segundos antes do corte físico, e um subconjunto de SQL declarado. |
+| **Notion** (2021 e 2023) | As 480 fatias lógicas pagaram em 2023: triplicar as máquinas foi mover schemas, sem mudar a chave, e a CPU e o IOPS (operações de disco por segundo) de pico caíram para cerca de 20%. | Carregar a chave em toda tabela e escolher um número de fatias lógicas com muitos divisores. |
+| **Shopify** (2015 a 2024) | A mesma empresa usa duas formas: pods por loja para lojistas e Vitess por usuário para um aplicativo de consumidor. A chave segue a forma da carga, não a empresa. | Os verificadores de consulta em modo de registro, a peça mais barata e mais copiável. |
+
+Dois casos pedem mais espaço, porque não foram contados acima.
+
+**Instagram (2012, marco histórico).** Os [slides](https://media.postgresql.org/sfpug/instagram_sfpug.pdf) registram as alternativas descartadas: NoSQL, o proxy de fatiamento do Skype, partição por data e, para IDs, servidores de tíquete, UUID, Snowflake e IDs na aplicação. O preço: IDs grandes desde o primeiro dia, varredura por intervalo ruim entre fatias e cerca de 30 segundos de manutenção a cada novo mapa. A prova é a de 2012: "centenas de milhões de IDs gerados com este esquema, sem problemas". O desenho (fatia lógica por schema, ID que carrega a fatia) é o que o Notion repete nove anos depois. E os slides têm a frase que todo time deveria ler antes de adiar a decisão: a crença de que "certamente teremos contratado alguém experiente antes de precisar fatiar", seguida de "nunca é verdade".
+
+**OpenAI (2026, o contraponto, porque não fatiou).** O [post de janeiro de 2026](https://openai.com/index/scaling-postgresql/) descreve um primário só, com quase 50 réplicas de leitura em várias regiões. O limite que aparece é o de escrita: o único incidente de severidade máxima do Postgres em doze meses foi uma onda de escrita de mais de 10 vezes no lançamento de geração de imagens. Fatiar o Postgres existente foi descartado porque exigiria mudar centenas de endpoints da aplicação, em meses ou anos, e porque a carga, sobretudo de leitura, ainda tem folga. A saída foi outra: cargas que fatiam com facilidade e escrevem muito foram para sistemas já fatiados, como o Azure Cosmos DB, e nenhuma tabela nova entra no banco atual. Para um time enxuto, é o caso mais útil da lista: **parar de piorar o problema** compra anos sem tocar na chave de nenhuma tabela.
+
+Repare no que os quatro que fatiaram têm em comum, além do Postgres ou MySQL: todos tinham, ou construíram antes do corte, um caminho único de acesso aos dados. A biblioteca do Instagram, o roteamento do Notion, o DBProxy do Figma, o Sorting Hat e depois o VTGate do Shopify. O OpenAI mostra o custo de não tê-lo pronto: centenas de endpoints a mudar. O post não diz como esses endpoints chegam ao banco; ligar uma coisa à outra é leitura minha. **Na minha leitura, o pré-requisito do fatiamento não é a ferramenta; é o código passar por um lugar só para chegar ao banco.**
+
+## Quando usar e quando evitar
+
+| Caminho | Use quando | Evite quando |
+|---|---|---|
+| Fatiar na aplicação | A chave é natural e cobre quase tudo (tenant, usuário); o provedor gerenciado não oferece fatiamento que sirva; há gente para manter mapa, roteamento e ferramentas de migração | O código acessa o banco de dezenas de lugares sem camada comum: a primeira obra é essa camada |
+| Citus | Multi-tenant com tabelas co-localizáveis; SQL completo dentro da fatia importa; Azure ou operar o cluster é aceitável | É obrigatório rodar gerenciado em outra nuvem; as consultas quentes cruzam entidades com chaves diferentes; ninguém opera banco distribuído |
+| Vitess, gerenciado ou não | O banco é MySQL; o resharding vai se repetir; o time quer MoveTables, Reshard e VDiff prontos | O banco é Postgres (o equivalente não está maduro em dezembro de 2026); a escala cabe com folga num primário |
+| Não fatiar ainda | A maior instância aceitável tem folga de escrita; dá para tirar do monólito as cargas de muita escrita que fatiam fácil | O sinal já apareceu em números de escrita ou de recuperação: cada mês de espera aumenta a tabela a copiar e o código a adaptar |
+
+## Como falha em produção
+
+As falhas abaixo já foram explicadas nas seções anteriores; aqui ficam reunidas com o sinal que as denuncia.
+
+| Falha | Sinal |
+|---|---|
+| A chave escolhida pelo diagrama de entidades, não pelas consultas | Depois do corte, a maior parte das consultas vira leque, e o p99 (o tempo que 99 de cada 100 respostas cumprem) acompanha a fatia mais lenta |
+| Uma fatia lógica por máquina | Antes do incidente: o documento de desenho tem tantas fatias quanto máquinas; na primeira expansão, é preciso dividir fatias e reescrever o mapa de hash |
+| O cliente gigante descoberto depois | Uma fatia com CPU muito acima das outras, que rebalancear não resolve, e uma empresa no topo do uso por tenant (se ele estiver sendo medido) |
+| A transação que virou duas | Registros órfãos ou saldos que não batem, achados pela conciliação semanas depois |
+| A unicidade que sumiu em silêncio | Dois cadastros com o mesmo e-mail em empresas diferentes, quando a regra dizia que não podia |
+| O leque que derruba tudo | A manutenção de uma fatia vira indisponibilidade de uma funcionalidade inteira |
+| A troca sem volta | Um problema descoberto uma hora depois da troca, sem caminho de volta que não perca escrita |
+| A cópia que derrubou a origem | A latência de produção sobe no momento em que a migração começa |
+| O esquema que mudou no meio | Erro de replicação ou coluna faltando no destino, horas depois de um `ALTER TABLE` |
+
+## Do tamanho do seu problema
+
+**O número que decide: a escrita do primário no pico, na maior instância que o orçamento aceita, depois de cortar índices e escritas redundantes.** Se ela cabe, o problema ainda não é de fatiamento. Se não cabe, a pergunta é quantos primários, e quem constrói o caminho até eles.
+
+A conta abaixo usa o exemplo da cobrança: hoje um `db.r7g.4xlarge` Multi-AZ (16 vCPUs, 128 GiB), e a necessidade de quatro vezes essa capacidade de escrita. Preços sob demanda, us-east-1, 730 horas por mês, consultados em dezembro de 2026. **Só computação**: disco, backup, tráfego e o roteador ficam de fora e entram logo abaixo.
+
+| Caminho | Configuração | Computação por mês | Fonte |
+|---|---|---|---|
+| Instância maior (não fatia) | RDS `db.r7g.16xlarge` Multi-AZ, 64 vCPUs, 512 GiB, US$ 15,30/h | ~US$ 11.170 | [lista oficial do RDS](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonRDS/current/us-east-1/index.csv) |
+| Fatiar na aplicação | 4 × RDS `db.r7g.4xlarge` Multi-AZ, US$ 3,825/h cada | ~US$ 11.170 (4 × ~US$ 2.790) | idem |
+| Citus gerenciado | Azure Elastic Clusters, 4 nós Memory Optimized de 16 vCores, US$ 2,00/h cada | ~US$ 5.840 sem alta disponibilidade | [Azure Retail Prices API](https://prices.azure.com/api/retail/prices), eastus |
+| Vitess gerenciado | PlanetScale PS-1280 (16 vCPUs, 128 GB, 3 nós) por fatia, 4 fatias | ~US$ 11.200, se cada fatia custar um cluster | [planetscale.com/pricing](https://planetscale.com/pricing) |
+
+O disco se soma por fora e é parecido na AWS e na Azure: o gp3 do RDS custa US$ 0,115 por GB-mês, o dobro em Multi-AZ, e o disco do Azure, os mesmos US$ 0,115. Para os 3 TB da `cobrancas`, são uns US$ 700 por mês no RDS Multi-AZ, numa instância ou em quatro.
+
+Quatro ressalvas. A linha do Citus está sem alta disponibilidade, cuja cobrança a página não esclarece; conte com algo perto do dobro e confirme na calculadora da Azure. A do PlanetScale supõe uma fatia por cluster; a página não publica preço por fatia (para o Neki, diz que cada fatia é um cluster, mais roteadores). A primeira linha não é fatiamento: é o mesmo primário único, quatro vezes maior, com os mesmos VACUUM, migração e restauração de uma tabela de 3 TB, só mais rápidos. E ela supõe que a escrita cresce com o hardware, o que deixa de ser verdade acima de certo ponto: o WAL continua sendo de um primário só e o volume tem teto de IOPS (o gp3 vai a 64.000). Na prática, a instância 4 vezes maior compra menos de 4 vezes de escrita, e é por isso que ela tem prazo. Fora da tabela ficam ainda o dobro de máquinas durante cada resharding (origem e destino ao mesmo tempo) e a frota do roteador.
+
+O que a tabela mostra, na minha leitura, é que **a fatura de máquina quase não decide**: quatro primários de 16 vCPUs custam o mesmo que um de 64. O que muda é o custo que não aparece nela. O Figma levou cerca de nove meses, de ponta a ponta, até a primeira tabela fatiada, com um time de bancos dedicado. O Shopify, com o Vitess e uma empresa que fatia MySQL desde 2015 (pelo post dos pods, em outra arquitetura), levou cerca de uma semana de resharding no aplicativo Shop, depois de um hackathon de uma semana que achou os 25 bugs. Esse é o número que entra na proposta.
+
+**A opção mais simples, que vem antes de tudo: parar de piorar e ganhar a camada.** Carregar `empresa_id` em toda tabela, com teste que falha sem ela; proibir tabelas novas no banco principal para cargas que podem nascer em outro lugar (a regra do OpenAI); cortar escrita redundante; e fazer todo acesso a dados passar por uma camada só, mesmo que ela ainda fale com um banco só. Custa engenharia, nenhuma fatura. Junto, a instância maior: de `4xlarge` para `16xlarge`, a computação do primário vai de ~US$ 2.790 para ~US$ 11.170 por mês, uns US$ 100 mil a mais por ano. Ponha esse número ao lado do custo de gente do parágrafo acima antes de decidir que a máquina é cara, lembrando que ela compra tempo, não escrita sem limite.
+
+**O degrau seguinte: fatias lógicas num banco só**, a ordem do Figma descrita acima. O corte físico vira uma migração de dados, não de código.
+
+**A opção de escala: fatias físicas, com a ferramenta que o time sabe operar.** No MySQL, Vitess, gerenciado ou não. No Postgres, Citus se a Azure (ou operar o cluster) é aceitável; fatiar na aplicação se o time precisa ficar no RDS ou no Aurora comum.
+
+**Os sinais de troca, com número** (os cortes são meus, inspirados nos casos; ajuste ao seu):
+
+- a CPU do primário passa de uns 60% a 65% no pico, com a maior parte em escrita, **na maior instância que o orçamento aceita** (o Figma via mais de 65% no pico e planejou, primeiro, a subida para a maior instância disponível);
+- o IOPS do primário passa de uns 80% do teto do volume de forma recorrente (o Notion desenhou cada fatia para ter ao menos 60 mil IOPS);
+- uma tabela passa de uns 500 GB e o VACUUM dela não termina antes do próximo começar (o Notion usou 500 GB por tabela e 10 TB por banco como metas de desenho de cada fatia);
+- uma migração de esquema na maior tabela passa de uma semana (o Shopify tinha migrações de semanas);
+- restaurar o banco inteiro leva mais que o RTO (quanto tempo o negócio aceita ficar fora) prometido;
+- o maior tenant faz mais de uns 5% das escritas e cresce mais rápido que a média: a válvula para ele entra no desenho antes do primeiro corte.
+
+## Como decidir (visão staff)
+
+**Faça o inventário antes de escolher a chave.** Uma planilha com as consultas e escritas mais frequentes, a chave candidata e, para cada linha, se ela traz a chave, se toca uma ou várias fatias e se precisa de atomicidade entre elas. O Figma automatizou isso com o planejamento em sombra.
+
+**Separe as três decisões que a reunião mistura.** Chave, número de fatias lógicas e ferramenta. A chave sai do inventário; o número de fatias, da projeção de máquinas em cinco anos, com divisores; a ferramenta, do banco que vocês têm e do que o time sabe operar. Discutir Citus contra Vitess antes da chave é discutir o caminhão antes de saber o que vai na caçamba.
+
+**Escreva o que o banco deixa de garantir, e quem garante no lugar.** Transações entre fatias, unicidade global, IDs, consultas sem chave e o maior cliente, cada item com dono e com número. É a lista que o Figma publicou como "não suportado", e ela deve existir antes do corte.
+
+**Trate o resharding como produto interno, não como projeto.** Se a primeira migração termina com scripts descartáveis, a segunda começa do zero, e ela vai acontecer: o Notion precisou de uma nova em menos de dois anos.
+
+**Exija número para fatiar, e número para não fatiar.** "O banco não vai aguentar" não é sinal; a lista acima é. E "fatiar é caro demais" também precisa de número: quanto custa a instância maior por ano, e quanta escrita ela de fato compra.
+
+Voltando à plataforma de cobrança: a instância maior compra o próximo ano e não resolve a tabela de 3 TB; o Citus fatia se a empresa aceitar a Azure ou operar o cluster, sem decidir a chave nem a rede de franquias; fatiar na mão funciona no RDS e cobra uma camada que eles ainda não têm. O plano que eu defenderia começa pelo que serve a qualquer uma das três: `empresa_id` em toda tabela, uma camada única de acesso com verificadores registrando as consultas sem a chave, métrica de escrita por empresa e a instância maior para ganhar o ano. Com o inventário pronto, a chave escolhida e a rede de franquias medida, a escolha da ferramenta vira uma decisão de semanas, não de meses de arrependimento.
+
+Fica uma pergunta que este artigo deixou de propósito. Tudo aqui supõe que o time aceita escrever no código o que o banco deixou de garantir: transação entre fatias, unicidade global, o roteamento, o resharding. Existe outro caminho, o de um banco que fatia sozinho, move as fatias sozinho e mantém transação serializável entre elas. **O que esse banco cobra em troca, em latência, em retry, em pontos quentes e em licença, e quando esse preço fica menor que o de fatiar você mesmo?** É o assunto da [parte 2: o SQL distribuído que fatia por você](/blog/sharding-parte-2-sql-distribuido/).
+
+## Para aprofundar
+
+- [How Figma's databases team lived to tell the scale](https://www.figma.com/blog/how-figmas-databases-team-lived-to-tell-the-scale/), Sammy Steele, Figma, 2024. O caso mais completo de fatiar Postgres na casa, com colos, DBProxy e a lista do que ficou de fora. E [PGKeeper](https://www.figma.com/blog/pgkeeper-building-the-bouncer-we-needed-for-postgres/), Figma, 2026, para o estado atual.
+- [The Great Re-shard](https://www.notion.com/blog/the-great-re-shard), Notion, 2023, e [Herding elephants](https://www.notion.com/blog/sharding-postgres-at-notion), Notion, 2021. Os dois lidos juntos mostram por que fatias lógicas pagam a segunda migração.
+- [Horizontally scaling the Rails backend of Shop app with Vitess](https://shopify.engineering/horizontally-scaling-the-rails-backend-of-shop-app-with-vitess), Shopify, 2024. MoveTables, Reshard e os verificadores de consulta, com os bugs contados.
+- [Shard Balancing: Moving Shops Confidently with Zero-Downtime at Terabyte-scale](https://shopify.engineering/mysql-database-shard-balancing-terabyte-scale), Shopify, 2021. Mover tenants entre fatias com o Ghostferry.
+- [Scaling PostgreSQL to power 800 million ChatGPT users](https://openai.com/index/scaling-postgresql/), OpenAI, 2026. O contraponto: até onde um primário vai e como não piorar o problema.
+- Vitess: [Reshard](https://vitess.io/docs/reference/vreplication/reshard/) e [Vindexes](https://vitess.io/docs/reference/features/vindexes/).
+- Citus: [Cluster management](https://docs.citusdata.com/en/stable/admin_guide/cluster_management.html), para o rebalanceador e o isolamento de tenant.
+- [A Pods Architecture To Allow Shopify To Scale](https://shopify.engineering/a-pods-architecture-to-allow-shopify-to-scale), Shopify, 2018, e os slides [Sharding @ Instagram](https://media.postgresql.org/sfpug/instagram_sfpug.pdf), Mike Krieger, 2012: dois marcos históricos que explicam boa parte do vocabulário de hoje.
+- Nesta casa: [Escalar o relacional](/blog/escalar-o-relacional/) (os degraus antes de fatiar), [Postgres com JSONB ou MongoDB, parte 2](/blog/jsonb-ou-mongodb-parte-2/) (a consulta com e sem a chave, Citus e Aurora Limitless), [Escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/) (provar a migração antes da troca), [Por dentro: B-tree, LSM e o preço de cada escrita](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) (UUID e a B-tree) e [Como sistemas famosos começaram pequenos](/blog/como-sistemas-famosos-comecaram-pequenos/) (a escada do Instagram e do Figma).

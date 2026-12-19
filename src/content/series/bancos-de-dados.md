@@ -47,6 +47,7 @@ items:
   - title: 'Sharding, parte 1: fatiar o seu Postgres ou MySQL'
     level: Staff
     summary: A chave de shard, Citus e Vitess, e o que Instagram, Notion, Figma e Shopify fizeram.
+    slug: sharding-parte-1-fatiar-o-seu-banco
   - title: 'Sharding, parte 2: o SQL distribuído que fatia por você'
     level: Staff
     summary: 'Spanner, CockroachDB e Aurora DSQL: o que resolvem e o que cobram em retry, hotspot e licença.'
