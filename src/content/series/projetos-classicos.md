@@ -10,7 +10,8 @@ items:
     slug: encurtador-de-url
   - title: Rate limiter distribuído
     level: S
-    summary: Algoritmos, onde o limite mora e o que fazer quando o limitador cai.
+    summary: Onde o limite mora, o erro entre decidir local e global e o que fazer quando o limitador cai.
+    slug: rate-limiter-distribuido
   - title: Sistema de notificações
     level: S+
     summary: Vários canais, preferências, entrega garantida e o usuário que não quer ser incomodado.

@@ -1,0 +1,277 @@
+---
+title: 'Rate limiter distribuído: decidir na instância, corrigir o erro depois'
+description: 'O desenho de curso põe um Redis no caminho de toda requisição. Databricks e Uber tiraram o contador central de lá. Onde o limite mora, quanto erro cada desenho compra, o limitador como dependência que pode derrubar a API, o contrato com o cliente e a versão de custo zero antes da de escala.'
+date: 2026-12-19
+tags: ['System Design', 'Sistemas Distribuídos', 'APIs']
+series: projetos-classicos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Em setembro de 2025, a Databricks [contou](https://www.databricks.com/blog/high-performance-ratelimiting-databricks) como refez o próprio limitador de taxa (o *rate limiter*, componente que recusa requisições de quem passa de um limite). O desenho de 2023 era exatamente o que se desenha no quadro branco de uma entrevista: o gateway de entrada, um Envoy (proxy de rede de código aberto), perguntava a um serviço de limite se a requisição podia passar, e esse serviço consultava um Redis. Três problemas apareceram com o crescimento do tráfego. A latência de cauda ficou inaceitável, porque cada decisão custava duas idas à rede, e num dos provedores de nuvem só o p99 da rede (o tempo abaixo do qual ficam 99% das idas) era de 10 a 20 milissegundos. A vazão parou de crescer: acrescentar máquinas e otimizar pontos isolados deixou de ajudar. E o texto diz sem rodeio que o Redis único era o ponto único de falha do sistema.
+
+Cinco meses depois, a Uber [descreveu](https://www.uber.com/blog/ubers-rate-limiting-system/) o seu limitador global, que hoje atende cerca de 80 milhões de requisições por segundo em mais de 1.100 serviços. Entre as alternativas descartadas está a mesma resposta de quadro branco: um contador central em Redis, que, segundo a estimativa deles, exigiria centenas de clusters para manter o estado global exato.
+
+As duas empresas chegaram ao mesmo lugar por caminhos diferentes: a decisão de recusar ou deixar passar acontece na própria máquina, sem rede, e a coordenação entre máquinas acontece fora do caminho da requisição, com atraso. É a tese deste artigo:
+
+**Um rate limiter distribuído não é um contador compartilhado. É um sistema de controle com atraso: cada instância decide sozinha, com informação um pouco velha, e o projeto consiste em escolher quanto erro aceitar, em que direção, e o que acontece quando a informação para de chegar.**
+
+O contador central em Redis é uma boa primeira versão para muita gente, mas é um ponto do espectro, não a resposta.
+
+## O que já está em outro artigo
+
+Algoritmos, script atômico, escolha da chave e política de falha por tipo de limite estão em [Rate limiting de verdade: o algoritmo é a parte fácil](/blog/redis-rate-limiting/). O resto deste texto supõe token bucket ou GCRA, que separam a taxa sustentada da maior rajada aceita, e trata do que vem em volta. A diferença entre limitar taxa (429, um cliente passou da cota) e descartar carga (503, o sistema inteiro está no limite) está em [Concorrência sem teto e backpressure](/blog/concorrencia-sem-teto-e-backpressure/).
+
+## O problema de verdade
+
+Um exemplo hipotético para ter números na mão: uma API de SaaS com uns 2.000 clientes (tenants, as empresas que contratam o produto), três planos, pico de 3.000 requisições por segundo, servida por 12 instâncias atrás de um balanceador de carga, que sobem para 30 em dias de pico. O produto promete, na página de preços, 600 requisições por minuto no plano básico e 6.000 no plano empresarial. A rota de login dispara um SMS com código de verificação, pago por envio.
+
+Nas entrevistas técnicas que conduzo, vejo um padrão que vale aqui: muitos candidatos, inclusive sênior e staff, desenham para uma instância só, e muitos não se perguntam como saber se a operação está saudável. Num limitador, as duas coisas se encontram. Um token bucket guardado na memória de um processo funciona até o balanceador espalhar o mesmo cliente por 12 máquinas, cada uma com o seu balde. E um componente que nega serviço por definição precisa de um jeito de dizer se está negando para a pessoa errada.
+
+Antes de desenhar, quatro requisitos que costumam ficar implícitos:
+
+- **Quem perde com cada tipo de erro.** Um limitador erra em duas direções: deixa passar a mais (o cliente usa mais do que contratou, o fornecedor de SMS cobra mais) ou recusa a mais (um cliente pagante recebe 429 sem ter passado do plano). Escrever qual delas é pior para cada limite decide quase todo o resto.
+- **Quanto tempo de reação basta.** Para proteger um banco, segundos podem bastar; para tentativas de senha, a quinta tentativa já é tarde.
+- **Quanto o limitador pode custar por requisição.** Em latência, ele soma a toda chamada, inclusive às que passam, e soma também na cauda.
+- **Quão disponível ele precisa ser.** Se o limitador estiver no caminho e falhar fechado, a disponibilidade da API passa a ser, no máximo, a dele. A conta disso está mais adiante.
+
+## A versão inicial, com pouco recurso
+
+Para o exemplo acima, eu começaria sem peça nova nenhuma, em três camadas que custam zero ou quase:
+
+1. **Um limite de concorrência em cada instância.** Um semáforo que aceita, digamos, 200 requisições em andamento e recusa a 201ª com 503 rápido. Não depende de rede e protege a própria máquina. É o assunto de [Concorrência sem teto e backpressure](/blog/concorrencia-sem-teto-e-backpressure/).
+2. **Um limite por IP na borda, generoso, só contra abuso.** Se a API já está atrás da Cloudflare, o plano grátis inclui [uma regra de limite de taxa](https://developers.cloudflare.com/waf/rate-limiting-rules/), contando só por IP, com período de 10 segundos (condições consultadas em 19 de dezembro de 2026). Se está atrás de um nginx, o `limit_req` faz o mesmo. A precisão é baixa e não importa: o objetivo é cortar o robô que manda mil requisições por segundo, não cobrar o plano.
+3. **O limite do plano, por tenant, em memória, dividido pelo número de instâncias.** Cada instância aplica 1/*N* do limite: com 12 instâncias, 50 por minuto do plano básico em cada uma. O valor de *N* vem da mesma fonte que o balanceador usa para saber quantas instâncias existem, e não de uma constante no código.
+
+O quanto essa versão erra está em "Local ou global". Ela funciona enquanto ninguém mede o limite de perto. No dia em que um cliente reclama de ter sido limitado antes do plano, ou um fornecedor cobra por excesso, o limite do plano precisa de estado compartilhado, e a escolha mais barata é um script no Redis que você já opera, como o do [artigo da série de Redis](/blog/redis-rate-limiting/).
+
+Uma armadilha de custo nessa troca: um limitador faz uma operação por requisição, e isso combina mal com Redis cobrado por comando. Na [Upstash](https://upstash.com/pricing/redis), consultada em 19 de dezembro de 2026, o plano por uso custa US$ 0,20 por 100 mil comandos, com 500 mil grátis por mês, e o plano fixo começa em US$ 10 por mês. Supondo um comando por verificação, o plano por uso empata com um nó fixo de uns US$ 19 por mês (um `cache.t4g.small` com Valkey, o derivado aberto do Redis, a US$ 0,0256 por hora na [lista de preços do ElastiCache](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/us-east-1/index.json) de dezembro de 2026, sem réplica; com uma réplica para failover, o dobro) em uns 9,5 milhões de verificações por mês, uma média de menos de 4 requisições por segundo. O exemplo do artigo, supondo uma média de 200 a 300 por segundo, pagaria de uns US$ 1.000 a US$ 1.600 por mês no plano por comando. Cobrança por operação é ótima para o que acontece pouco; o limitador acontece em toda requisição.
+
+## Onde o limite mora
+
+"Onde pôr o limitador" costuma ser respondido com uma peça: no gateway. A pergunta útil é outra: **o que cada camada sabe sobre a requisição quando ela passa por ali?** Cada limite precisa ser decidido num ponto que conhece a chave dele.
+
+<StepDiagram
+  caption="Cada camada vê uma parte da requisição. O limite mora onde a sua chave é conhecida, e o estado compartilhado pode ser consultado a cada requisição ou corrigido em lote, fora do caminho."
+  steps={[
+    { title: 'A borda', text: 'A CDN (a rede que serve conteúdo perto do usuário) ou o WAF (o firewall de aplicação web) vê o IP, o caminho e o país, antes de qualquer autenticação. Não sabe quem é o cliente nem quanto a requisição vai custar.' },
+    { title: 'O gateway ou proxy', text: 'Depois de validar a credencial, sabe qual chave de API ou qual token fez a requisição, e para qual rota.' },
+    { title: 'O serviço', text: 'Só a aplicação sabe o tenant (quando ele não está no token), o plano do cliente e quanto a operação custou de verdade: quantas linhas a consulta leu, quantos SMS a rota disparou. Limite por custo real só pode morar aqui.' },
+    { title: 'Estado central, a cada requisição', text: 'Para um limite global exato, o gateway ou o serviço pergunta a um serviço de limite, que consulta um armazenamento compartilhado. Preciso, e põe rede e uma dependência no caminho de toda chamada.' },
+    { title: 'Decidir local, corrigir em lote', text: 'Cada instância decide sozinha e manda as suas contagens em lote (a cada 100 ms, no exemplo da Databricks). O estado central devolve quem deve ser recusado. O preço é o excesso que passa enquanto a informação viaja.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 300" role="img" aria-label="Uma requisição vai do cliente à borda, que vê IP e rota, ao gateway, que vê a chave e a rota, e ao serviço, que vê tenant e custo. Abaixo, um serviço de limite central ligado a um Redis. O gateway consulta o serviço central de forma síncrona a cada requisição; o serviço da aplicação manda contagens em lote a cada 100 ms, por uma linha tracejada, e decide localmente.">
+    <defs>
+      <marker id="dg-arrow-rl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="10" y="70" width="90" height="44" rx="6" />
+    <text class="dg-text" x="55" y="97" text-anchor="middle">Cliente</text>
+    <g data-from="1">
+      <path class="dg-line" d="M100 92 L128 92" marker-end="url(#dg-arrow-rl)" />
+      <rect class="dg-box dg-box--solid" x="130" y="70" width="120" height="44" rx="6" />
+      <text class="dg-text" x="190" y="97" text-anchor="middle">Borda</text>
+      <text class="dg-text dg-text--soft" x="190" y="54" text-anchor="middle">IP e rota</text>
+    </g>
+    <g data-from="2">
+      <path class="dg-line" d="M250 92 L278 92" marker-end="url(#dg-arrow-rl)" />
+      <rect class="dg-box dg-box--solid" x="280" y="70" width="140" height="44" rx="6" />
+      <text class="dg-text" x="350" y="97" text-anchor="middle">Gateway</text>
+      <text class="dg-text dg-text--soft" x="350" y="54" text-anchor="middle">chave e rota</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line" d="M420 92 L448 92" marker-end="url(#dg-arrow-rl)" />
+      <rect class="dg-box dg-box--solid" x="450" y="70" width="180" height="44" rx="6" />
+      <text class="dg-text" x="540" y="97" text-anchor="middle">Serviço</text>
+      <text class="dg-text dg-text--soft" x="540" y="54" text-anchor="middle">tenant e custo</text>
+    </g>
+    <g data-from="4">
+      <rect class="dg-box" x="230" y="210" width="220" height="44" rx="6" />
+      <text class="dg-text" x="340" y="237" text-anchor="middle">Serviço de limite</text>
+      <rect class="dg-box" x="480" y="210" width="80" height="44" rx="6" />
+      <text class="dg-text" x="520" y="237" text-anchor="middle">Redis</text>
+      <path class="dg-line" d="M450 232 L478 232" marker-end="url(#dg-arrow-rl)" />
+      <path class="dg-line dg-line--thick" d="M340 114 L340 208" marker-end="url(#dg-arrow-rl)" />
+      <text class="dg-text dg-text--soft" x="330" y="165" text-anchor="end">a cada requisição</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line dg-line--dashed" d="M520 114 L430 208" marker-end="url(#dg-arrow-rl)" />
+      <text class="dg-text dg-text--soft" x="490" y="165">em lote,</text>
+      <text class="dg-text dg-text--soft" x="490" y="183">a cada 100 ms</text>
+      <text class="dg-text" x="10" y="285">decide na instância; corrige depois</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+| Camada | Sabe | Bom para | Não consegue |
+|---|---|---|---|
+| Borda (CDN, WAF) | IP, caminho, país, assinatura do cliente HTTP | Robôs e rajadas antes de chegarem à sua conta de nuvem | Limite por cliente autenticado; precisão (contagem por data center, com atraso) |
+| Gateway ou proxy | Credencial, rota, método | Limite por chave de API; cota simples por consumidor | Custo real da operação; plano, se não estiver na credencial |
+| Sidecar do service mesh (o mesh é a camada de proxies que cuida da conversa entre serviços; o sidecar é o proxy que roda ao lado de cada um) | O serviço chamador e o método chamado | Limite entre serviços internos, configurado num lugar só | Atributos de negócio |
+| Biblioteca na aplicação | Tenant, plano, custo real, estado de negócio | Cota do plano, limite por custo, limites de fluxo sensível (senha, SMS) | Proteger a aplicação de tráfego que já a derrubou antes de chegar ao código |
+| Serviço central de limite | O que o chamador mandar | Contagem global, configuração central, observabilidade única | Ficar fora do caminho, se consultado a cada requisição |
+
+Três detalhes do quadro valem mais que o resto.
+
+**A borda é imprecisa por construção.** A Cloudflare escreve na documentação que as regras de limite [não foram feitas para deixar passar um número preciso de requisições](https://developers.cloudflare.com/waf/rate-limiting-rules/): os contadores atualizam com segundos de atraso, e o excesso chega à origem antes da mitigação. Mais importante: [cada data center tem os seus contadores](https://developers.cloudflare.com/waf/rate-limiting-rules/request-rate/), compartilhados só entre data centers na mesma localidade, e a empresa diz que não há contador global para a rede inteira. Um cliente cujo tráfego entra por cinco cidades tem, na prática, cinco limites. Nada disso é defeito: é o preço de decidir perto do cliente.
+
+**O custo real só existe depois da execução.** A Shopify cobra a API GraphQL por pontos: a consulta precisa de saldo para o [custo pedido](https://shopify.dev/docs/apps/build/apis/graphql-admin/rate-limits), calculado antes de rodar, e quando termina o balde recebe de volta a diferença entre o pedido e o custo real (imagine uma lista que pediu 250 itens e trouxe 10: custa menos do que reservou). A Amazon descreve uma variante num texto de 2020 que continua sendo a melhor descrição do problema, escrito por David Yanacek na Builders' Library, sobre [justiça em sistemas multi-tenant](https://builder.aws.com/content/3Eupj3d2bo4fEvlzYbICMZNhQ3B/fairness-in-multi-tenant-systems): contar cada requisição como a mais barata possível e debitar o custo verdadeiro depois, aceitando que a cota fique negativa por um tempo. Esse tipo de limite só pode morar na aplicação, porque só ela sabe o custo.
+
+**Limites em camadas não são redundância, são chaves diferentes.** O limite por IP na borda e o limite por tenant na aplicação não se substituem: um robô sem credencial nunca chega ao segundo, e um cliente legítimo atrás de um NAT corporativo (muitos computadores saindo pelo mesmo IP) não deveria ser medido pelo primeiro. O [artigo sobre gateway](/blog/api-gateway-quando-vale-a-pena/) chega à mesma conclusão.
+
+## Local ou global: a conta do erro
+
+Para um limite global (600 por minuto para o tenant, somando todas as instâncias), há três famílias de desenho, e cada uma erra de um jeito que dá para pôr em número.
+
+### Dividir a cota entre as instâncias
+
+Cada uma das *N* instâncias aplica *L*/*N*. É o que a versão inicial faz, e o texto da Amazon a descreve como uma das formas usadas lá, com a premissa explícita: funciona quando o balanceador espalha as requisições por igual. O erro vem de três fontes.
+
+- **Distribuição desigual: recusa a mais.** Com 12 instâncias e limite de 600 por minuto, cada uma aceita 50. Um cliente que mantém conexões persistentes e cai sempre nas mesmas 2 instâncias consegue no máximo 100 por minuto: um sexto do que contratou. O texto da Amazon cita conexões desbalanceadas e cache de DNS como os casos em que a premissa quebra.
+- **Variância: recusa a mais, mesmo com balanceamento perfeito.** Se o balanceador sorteia a instância de cada requisição, as 600 do minuto não chegam em 50 exatas por máquina. Pela minha conta (uma aproximação estatística que vale para sorteio, não para rodízio estrito), o desvio é de uns 7 por instância, cerca de 14%, e um tenant a 90% do plano já encontra instâncias que recusam. Com 30 instâncias a fatia cai para 20 e o desvio relativo sobe para uns 22%. Quanto menor a fatia, maior o erro relativo: *L*/*N* serve a limites grandes e a proteção, não a planos pequenos que o cliente mede.
+- ***N* desatualizado: as duas direções.** Se o autoscaling (o aumento e a redução automáticos da frota) sobe de 12 para 30 instâncias e cada uma continua aplicando 50, o limite efetivo vira 1.500 por minuto, duas vezes e meia o contratado. Se desce de 30 para 12 com cada uma aplicando o valor calculado para 30 (20 por minuto), o limite efetivo cai para 240, e os clientes pagantes são recusados com 40% do plano.
+
+Para proteção de capacidade, o erro de dividir a cota é aceitável. Para um plano que o cliente mede, não.
+
+### Perguntar a um contador central a cada requisição
+
+O desenho de curso: toda requisição faz uma ida ao Redis (ou a um serviço de limite na frente dele), com um script atômico. O erro de contagem é quase zero. O custo vai para dois lugares que a seção seguinte detalha: latência em toda requisição e uma dependência nova no caminho. E aparece um terceiro problema em escala: o cliente enorme vira uma chave só, num nó só. Por maior que seja o cluster, um tenant de 20 mil requisições por segundo são 20 mil scripts por segundo no mesmo primário ([Redis Cluster na prática](/blog/redis-cluster-na-pratica/) trata dessa chave quente). O texto da Amazon descreve a saída que eles usam quando distribuem as chaves por hash entre servidores que contam: à medida que a taxa de uma chave sobe, a decisão dela migra para o modo local, porque é justamente a chave mais quente que não cabe num servidor só.
+
+### Decidir local e sincronizar fora do caminho
+
+A família que Databricks e Uber escolheram. Cada instância conta e decide em memória; de tempos em tempos, as contagens sobem para um agregador, que devolve quem deve ser recusado e em que proporção.
+
+Na **Databricks**, o cliente do limitador não faz nenhuma chamada remota no caminho da requisição. Ele conta localmente e, a cada intervalo (o exemplo do texto é 100 ms), reporta as contagens ao servidor, que devolve, por chave, a partir de quando e em que taxa recusar. O servidor passou a contar em memória, sem Redis, com as chaves divididas entre máquinas por um sistema próprio. O texto diz que aceitaram não ter garantia estrita do limite em troca de escala, porque os serviços protegidos toleravam algum excesso, e que miraram um excesso limitado (o exemplo é 5% acima do limite), com um limitador local por instância como defesa extra. O ganho relatado foi uma cauda até 10 vezes menor em alguns casos, sem números absolutos.
+
+Na **Uber**, o desenho tem três níveis: o cliente, no service mesh de cada máquina, aplica as decisões; um agregador por zona soma as taxas que os clientes reportam; controladores regionais e um global calculam o uso total e, a cada segundo ou poucos segundos (o texto usa as duas formas), mandam de volta uma proporção de descarte. A fórmula é simples: proporção = (taxa real − limite) / taxa real. Com o chamador a 1,5 vez o limite, um terço das requisições dele é descartado, em todas as instâncias ao mesmo tempo. Começaram com token buckets por proxy e os tiraram: a divisão ficava injusta quando havia mais instâncias chamadoras do que o limite, e máquinas com rajadas recusavam cedo demais. O preço aceito está escrito: a aplicação do limite pode atrasar até 2 ou 3 segundos em relação ao tráfego real, o que, segundo eles, raramente importa, salvo em rajadas muito curtas e muito altas.
+
+O erro dessa família tem uma conta de guardanapo útil (estimativa minha, não dos textos): **o excesso que passa é aproximadamente o tráfego acima do limite multiplicado pelo atraso da informação.** Um chamador que salta para 15 mil requisições por segundo contra um limite de 10 mil, com 2 segundos de atraso, passa umas 10 mil requisições a mais antes de o descarte começar. Com relatórios a cada 100 ms e o mesmo salto, passam umas 500. Dá para escolher o intervalo de sincronização a partir do excesso tolerado: se o serviço protegido aguenta mil requisições a mais por episódio, e o maior salto plausível é de 5 mil por segundo acima do limite, a informação precisa circular em uns 200 ms.
+
+Há uma variante mais barata de construir, e vale conhecer também por que ela foi recusada. Em vez de relatar contagens, cada instância reserva do Redis um lote de fichas (digamos, 10% do saldo do tenant) e só volta a ele quando o lote acaba. Uma ida ao Redis passa a cobrir dezenas de requisições, e o excesso máximo é a soma dos lotes em mãos. A Databricks avaliou essa pré-busca de fichas e a descartou: o texto cita casos de borda na inicialização e quando as fichas acabam ou vencem. Na minha leitura, os dois mais traiçoeiros são o lote que sobra numa instância ociosa (cota que o próprio tenant não consegue usar em outra máquina) e a instância nova, que nasce sem lote. É o tipo de desenho que parece simples na conta e custa nos casos de borda.
+
+O Envoy oferece as duas formas principais. O filtro de limite global consulta um serviço externo [a cada requisição](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/other_features/global_rate_limiting), e a documentação recomenda pôr um token bucket local antes dele, como primeira etapa grosseira que absorve rajadas e alivia o serviço global. E há o modo por cota: o filtro de [quota](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/rate_limit_quota_filter) agrupa as requisições em baldes, reporta a carga de cada balde periodicamente e recebe do serviço de cotas uma atribuição com prazo de validade, que ele aplica localmente. Uma ressalva prática: a [visão geral do Envoy](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/other_features/global_rate_limiting) diz que não há implementação aberta de referência desse serviço de cotas; quem quiser usar precisa escrever o servidor ou usar o do Google Cloud.
+
+### O resumo da escolha
+
+| Desenho | Erro típico | Direção | Custo por requisição | Se o estado compartilhado some |
+|---|---|---|---|---|
+| Dividir a cota (*L*/*N*) | Desbalanceamento, variância, *N* desatualizado | As duas | Zero | Nada muda |
+| Contador central síncrono | Quase zero | Nenhuma | Uma ida à rede | Decide a política de falha, a cada requisição |
+| Local com sincronização | Excesso ≈ tráfego acima do limite × atraso | Deixa passar a mais (e recusa a mais se a decisão velha não tiver prazo) | Zero no caminho | Continua com a última decisão até ela vencer |
+
+A última coluna é a que costuma decidir, e é o assunto das duas próximas seções.
+
+## O limitador é uma dependência
+
+**A conta da latência.** A consulta soma à latência de toda requisição, inclusive das que passam, e soma com a cauda dela, não com a média. A Databricks tinha duas idas à rede por decisão e um p99 de rede de 10 a 20 ms; o problema dela era a cauda. [Latência de cauda e fan-out](/blog/latencia-de-cauda-fan-out-e-lei-de-little/) explica por que uma dependência rápida "quase sempre" pesa em quase toda página quando entra em toda chamada.
+
+**A conta da disponibilidade.** Se o limitador falha fechado (recusa tudo quando não consegue decidir), a API só está disponível quando os dois estão. Uma API de 99,95% (uns 22 minutos fora por mês) atrás de um limitador de 99,9% passa a ter uns 99,85% se as falhas dos dois forem independentes (o produto das duas): perto de 65 minutos fora por mês. O limitador, que existia para proteger a disponibilidade, triplicou o tempo fora do ar. Por isso a regra que eu defenderia é que **a decisão nunca dependa de forma síncrona de algo menos disponível do que a própria API**. O contador central é aceitável quando a falha dele leva a um comportamento local definido (aberto, ou um limite local conservador), e não à recusa geral.
+
+O desenho de decidir local e sincronizar fora do caminho resolve as duas contas de uma vez: a latência do limitador some do caminho, e a queda do estado central vira "informação velha", não "sem resposta". Na minha leitura, é a razão que mais pesa para um time enxuto, mais do que a vazão, que só aperta em escala como a da Uber.
+
+## Quando o limitador cai: a política é configuração por rota
+
+A escolha entre falhar aberto (deixar passar) e fechado (recusar), conforme o que cada limite protege, está no [artigo de Redis](/blog/redis-rate-limiting/). Do ponto de vista do projeto do sistema, três pontos que lá não cabiam.
+
+**A política é por limite, então precisa ser configurável por rota.** No exemplo, a API de leitura deve falhar aberta, e a rota de login que dispara SMS deve cair para um limite local conservador. Parece óbvio até a ferramenta não deixar. No filtro de limite global do Envoy, o `failure_mode_deny`, que faz o proxy negar tráfego quando não consegue falar com o serviço de limite, é um [campo do filtro](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/ratelimit/v3/rate_limit.proto), e a configuração por rota não tem um campo equivalente. Uma saída possível, sugestão minha, é levar o limite da rota sensível para a aplicação, onde a política de falha é código seu.
+
+**Há um terceiro estado além de aberto e fechado: o limite de reserva.** O filtro de cota do Envoy torna isso explícito com dois comportamentos configuráveis por balde: o que fazer [antes de receber a primeira atribuição](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/rate_limit_quota_filter) do serviço de cotas e o que fazer quando a atribuição vence sem ser renovada (continuar com a última ou cair para um limite de reserva). No exemplo de configuração da documentação, o tráfego de produção passa livre enquanto não há atribuição, o de homologação é negado, e o balde padrão também passa livre até a primeira atribuição e cai para uma reserva de mil requisições por segundo quando a atribuição vence sem renovação. É a política de falha escrita como configuração, por tipo de tráfego.
+
+**A decisão velha precisa de prazo, e a queda precisa ser testada.** A Uber diz que, quando o plano de controle do limitador ficou indisponível, os clientes falharam abertos e o tráfego continuou, em vez de arriscar uma queda causada por eles mesmos. Isso é uma escolha, não uma consequência automática da decisão local. Aplicar para sempre a última proporção de descarte recebida recusaria quem já voltou ao normal, o erro na direção oposta; é por isso que a atribuição do filtro de cota do Envoy tem prazo de validade e, sem renovação, cai para uma reserva definida. É código que só roda no dia ruim: derrube o serviço central em homologação, com carga, e veja o que acontece com a latência e com os 429.
+
+## O contrato com o cliente
+
+O código 429, o `Retry-After`, o espalhamento dos retornos e os campos do rascunho de cabeçalhos estão no artigo de Redis. O que muda quando se olha o limitador como produto:
+
+**O padrão de cabeçalhos ainda não é padrão.** O rascunho do IETF está na [versão 12, de 20 de novembro de 2026](https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/), ainda um Internet-Draft (rascunho de trabalho, não uma RFC), válido até maio de 2027. A novidade desta versão é o `RateLimit-Partition`, que declara por quais dimensões a cota é dividida (usuário, cliente, método). As ferramentas andam atrás: o Envoy, quando você liga os cabeçalhos de limite, emite o formato `X-RateLimit-*` do [rascunho 03](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/ratelimit/v3/rate_limit.proto), de anos atrás. Se a sua API os expõe, documente qual versão segue.
+
+**A resposta pode ensinar o cliente a sair do limite.** A Figma mudou os limites da API REST em [17 de novembro de 2025](https://developers.figma.com/docs/rest-api/rate-limits), e o 429 dela traz, além do `Retry-After`, o plano do recurso pedido (`X-Figma-Plan-Tier`), se o limite aplicado é o baixo ou o alto (`X-Figma-Rate-Limit-Type`) e um link para a página de preços ou de configurações (`X-Figma-Upgrade-Link`). A Shopify faz o equivalente no corpo da resposta GraphQL, devolvendo em toda chamada o custo pedido, o custo real e o saldo do balde, para o cliente se regular antes de ser recusado.
+
+**Mostre o consumo antes do 429.** O texto da Amazon conta que eles publicam o uso como métrica em que o cliente pode pôr alarme. Para um SaaS, é o painel de uso da conta: quem vê o uso subir na semana anterior pede o plano maior em vez de abrir um chamado urgente.
+
+## Limites por tenant e por plano
+
+Num produto que atende empresas, o limite que importa é do tenant, não do usuário. [Tenant não é usuário](/blog/tenant-nao-e-usuario/) explica a diferença. A Figma mostra a consequência prática: o cabeçalho de plano do 429 informa o plano do recurso pedido, então o mesmo usuário, com o mesmo token, recebe limites diferentes conforme o arquivo pertence a um time no plano básico ou a uma organização no empresarial. O limite segue o dono do dado.
+
+Daí saem duas decisões de desenho. **O plano é configuração, não código:** a Shopify e a Figma publicam limites que variam por plano (a Figma também por tipo de assento e por nível do endpoint), e a troca de plano muda o limite sem deploy, porque o limitador lê o plano do tenant de uma fonte que a cobrança atualiza; a Uber lista, entre os problemas do mundo antigo, justamente o limite que exigia redeploy para mudar. **Os limites se empilham:** tenant, usuário dentro dele e custo por rota. No serviço de referência do Envoy, por padrão, uma requisição é conferida contra todas as regras que casam e é recusada se qualquer uma estourar; só o campo `replaces` faz uma regra [tomar o lugar](https://github.com/envoyproxy/ratelimit) de outra.
+
+O limitador não é o medidor de cobrança, e a fila justa que impede um cliente de prejudicar os vizinhos é outro mecanismo; os dois são assunto da série de multi-tenancy.
+
+## Observabilidade: o limitador também precisa de alarme
+
+Um limitador nega serviço por definição, então precisa de mais observação que a média. Eu acompanharia:
+
+- **Decisões por regra e por resultado.** Quantas passaram, quantas foram recusadas e quantas ficaram perto do limite. O serviço de referência do Envoy emite [`near_limit`](https://github.com/envoyproxy/ratelimit) para as requisições acima de 80% do limite (o padrão, configurável): é o sinal que avisa antes de o cliente receber o primeiro 429.
+- **429 por tenant, com alerta sobre a variação.** Um salto de recusas para todos os clientes ao mesmo tempo costuma ser chave errada ou configuração errada, e não abuso (o caso da PostHog, no artigo de Redis, é exatamente esse). Se a métrica por tenant ficar cara, [a fatura de observabilidade](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/) mostra como agrupar os menores.
+- **A saúde do próprio limitador.** Latência da decisão (p99, não média), erros, quantas vezes o comportamento de falha foi usado e, no desenho com sincronização, a idade da última atribuição recebida.
+- **Falsos positivos e negativos, medidos.** O texto da Amazon descreve a prática: logar a chave e o limite aplicado em cada requisição e, depois, calcular sobre os logs da frota inteira a taxa real por chave e comparar com as decisões tomadas. É assim que se confere o erro calculado.
+
+E o modo sombra antes de qualquer limite novo. O serviço de referência do Envoy tem o [`shadow_mode`](https://github.com/envoyproxy/ratelimit), em que a regra é avaliada, conta nas estatísticas e sempre deixa passar; a Uber usa o mesmo para os limites gerados automaticamente, que ficam em observação antes de valer. Limite que nunca rodou em sombra é palpite.
+
+## Abuso: o limite por IP é a primeira linha, não a defesa
+
+O limite por IP pega o robô ingênuo. O atacante que importa espalha o tráfego por milhares de IPs (máquinas infectadas, proxies residenciais alugados), cada um abaixo de qualquer limite razoável, e, com contadores por data center, ainda por contadores diferentes.
+
+A defesa é limitar pela chave do recurso atacado, não pela origem. O OWASP, no item de [consumo irrestrito de recursos](https://api-security.owasp.org/editions/2023/en/0xa4-unrestricted-resource-consumption) do seu Top 10 de segurança de APIs de 2023, descreve o cenário do exemplo deste artigo: uma rota de recuperação de senha que manda SMS por um fornecedor que cobra US$ 0,05 por envio, chamada milhares de vezes por um script, custa milhares de dólares em minutos. As recomendações que importam para o desenho: limitar quantas vezes um mesmo cliente executa uma operação sensível, como validar código ou recuperar senha; configurar teto de gasto em todo fornecedor pago por uso, e alarme de cobrança onde não houver teto. Traduzindo para o exemplo: além do limite por IP, limite de envios por número de telefone de destino e por conta, um teto diário de SMS no total, e o teto de gasto no painel do fornecedor, que é o único limitador que continua funcionando se todo o resto falhar aberto. O [encurtador de URL](/blog/encurtador-de-url/), primeiro caso desta série, usa a mesma lógica: limite de criação por conta e alerta sobre a taxa de 404 por IP.
+
+O mesmo item do OWASP mostra o outro contorno comum: uma API GraphQL que limita requisições, mas aceita muitas operações numa requisição só, em lote. O limite por requisição conta uma; o servidor executa cem. Limite por custo (como os pontos da Shopify) ou por número de operações por requisição fecha esse buraco.
+
+## A versão em escala
+
+Quando a API do exemplo crescer uma ou duas ordens de grandeza, o desenho que eu levaria junta as peças: borda aproximada contra robôs; em cada instância, limite de concorrência e um limitador local que aplica as decisões de cota; fora do caminho, um agregador pequeno que recebe contagens em lote e devolve recusas ou proporções de descarte com prazo de validade (se ele cair, as instâncias seguem com a última decisão até ela vencer e então caem para *L*/*N*); na aplicação, os limites de fluxo sensível e de custo real; planos numa tabela que a cobrança atualiza, regras novas em modo sombra e chave de desligamento por regra.
+
+Para a maioria dos times, a escala não chega a esse ponto, e a tradução dos casos de Databricks e Uber para um time enxuto não é construir um plano de controle; é adotar a forma: decidir na instância, deixar o estado compartilhado corrigir devagar, saber de antemão o que acontece quando ele some. Um Redis consultado a cada requisição, com prazo de poucos milissegundos e limite local como reserva, já é uma versão honesta dessa forma.
+
+## Como falha em produção
+
+- **A recusa em massa por configuração.** Uma regra nova, uma chave errada, um limite com um zero a menos. Sintoma: 429 sobe para todos ao mesmo tempo. Defesa: modo sombra, alarme sobre a variação de 429, chave de desligamento.
+- **Os modos já descritos acima:** o *N* que mudou com o autoscaling, o limitador lento que deixa a API lenta sem recusar ninguém e a política de falha que só se revela no incidente. Defesa comum: *N* lido do balanceador, decisão local e derrubar o limitador em homologação, rota por rota.
+- **A chave quente.** Um cliente enorme concentra a contagem num nó. Sintoma: um primário do Redis saturado enquanto os outros sobram. Defesa: decisão local para as chaves mais quentes.
+- **O atraso que vira rajada.** No desenho com sincronização, um salto de tráfego passa inteiro durante o atraso. Defesa: limite local por instância como teto da rajada, e o intervalo de sincronização escolhido pela conta do excesso.
+- **A decisão velha sem prazo.** O agregador some e as instâncias continuam aplicando a última proporção de descarte. Sintoma: um cliente que já voltou ao normal segue recusado. Defesa: prazo de validade em toda decisão recebida.
+- **O limite contornado.** Lote de operações numa requisição, tráfego espalhado por milhares de IPs. Sintoma: custo subindo sem 429 nenhum. Defesa: limite por custo e pela chave do recurso, teto de gasto no fornecedor.
+
+## Do tamanho do seu problema
+
+Preços consultados em 19 de dezembro de 2026, salvo o do ElastiCache (lista de 10 de dezembro de 2026). Trate como ordem de grandeza.
+
+**O mais simples, custo zero:** limite de concorrência por instância, limite por IP no proxy que já existe (ou na regra grátis da Cloudflare: uma regra, só por IP, janela de 10 segundos) e cota do plano dividida por *N* em memória. Serve enquanto o limite protege capacidade e ninguém mede o plano de perto.
+
+**O contador central no Redis que você já tem:** um script por requisição, custo de infraestrutura zero se o Redis existe; se não existe, o nó fixo de uns US$ 19 por mês (US$ 38 com réplica) da conta acima, e não o plano por comando. Precisa de prazo curto, comportamento de falha por rota e, quando o limite virar contrato, um Redis separado do cache (despejo de chaves apaga cota, como mostra o artigo de Redis).
+
+**Gateway ou WAF gerenciado:** se o tráfego já passa por eles, o limite vem junto, com a precisão de melhor esforço que as próprias documentações admitem; os preços da AWS estão no [artigo de Redis](/blog/redis-rate-limiting/).
+
+**Decidir local com sincronização:** o custo é de engenharia, não de máquina: na minha estimativa, algumas semanas de um time que conhece o próprio tráfego, mais a manutenção. A Databricks lançou as duas mudanças separadamente, com um simulador de tráfego próprio para medir precisão a cada passo. Não é projeto para quem ainda não mediu o erro do desenho central.
+
+**Os sinais de troca:**
+
+- **Da divisão em memória para o contador central:** um cliente reclama de ter sido limitado abaixo do plano, ou um fornecedor cobra por excesso que o limite deveria ter barrado.
+- **Do Redis cobrado por uso para o nó fixo:** a fatura passa de uns US$ 20 por mês só em verificações de limite.
+- **Do contador central para a decisão local com sincronização:** o limitador aparece no p99 da API, uma chave de cliente está entre as mais acessadas do Redis, ou a disponibilidade do limitador vira o teto da disponibilidade da API.
+- **O sinal para descer:** se o limitador central nunca recusou ninguém fora de testes, um limite local por instância e o limite da borda fazem o mesmo trabalho com uma dependência a menos.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de limitador, eu começaria pela direção do erro: "para este limite, o que é pior, deixar passar 20% a mais ou recusar 20% a mais de um cliente pagante?". A resposta separa os limites de proteção (tolera excesso, decide local) dos de contrato e de custo com terceiros (tolera pouco, precisa de estado compartilhado ou de teto no fornecedor). Um desenho com uma política só para todos os limites ainda não fez essa pergunta.
+
+A segunda é onde cada chave é conhecida: se o desenho põe o limite por tenant na borda, vale perguntar como a borda sabe o tenant.
+
+A terceira é a dependência: "se o estado compartilhado parar de responder agora, o que cada rota faz, quanto tempo cada requisição espera antes de fazer, e por quanto tempo vale a última decisão recebida?". A resposta precisa existir por rota, caber na ferramenta escolhida e ter sido vista funcionando com o estado central desligado.
+
+A quarta é o contrato: como o cliente sabe quanto resta, onde a mudança de plano entra sem deploy e qual versão do rascunho de cabeçalhos a documentação promete. A quinta, como saber se está funcionando: `near_limit` antes da recusa, 429 por tenant com alarme e uma medição periódica de falsos positivos.
+
+Só então o algoritmo, e aí a conversa é curta. O que Databricks e Uber ensinam não é um algoritmo novo; é que, numa frota grande, a pergunta deixa de ser "como contar certo" e passa a ser "quanto erro eu compro para não pôr a rede no caminho". Um time enxuto pode fazer a mesma pergunta com um Redis e um limite local.
+
+## Para aprofundar
+
+- [High Performance Ratelimiting at Databricks](https://www.databricks.com/blog/high-performance-ratelimiting-databricks), Databricks, 2025. O caminho do Envoy com Redis para a contagem em memória com relatório em lote, e o excesso aceito.
+- [Uber's Rate Limiting System](https://www.uber.com/blog/ubers-rate-limiting-system/), Uber, 2026. Controle em três níveis, descarte por proporção, o atraso de 2 a 3 segundos e o modo sombra.
+- [Fairness in multi-tenant systems](https://builder.aws.com/content/3Eupj3d2bo4fEvlzYbICMZNhQ3B/fairness-in-multi-tenant-systems), David Yanacek, Amazon Builders' Library, 2020. As formas de decidir em frota e como medir falsos positivos.
+- [Global rate limiting](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/other_features/global_rate_limiting) e [Rate limit quota filter](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/rate_limit_quota_filter), documentação do Envoy, e o serviço de referência [envoyproxy/ratelimit](https://github.com/envoyproxy/ratelimit).
+- [RateLimit header fields for HTTP](https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/), IETF, rascunho 12, novembro de 2026.
+- [GraphQL Admin API rate limits](https://shopify.dev/docs/apps/build/apis/graphql-admin/rate-limits), Shopify, e [REST API rate limits](https://developers.figma.com/docs/rest-api/rate-limits), Figma. Dois contratos de limite por plano, bem documentados.
+- [API4:2023 Unrestricted Resource Consumption](https://api-security.owasp.org/editions/2023/en/0xa4-unrestricted-resource-consumption), OWASP. O limite como defesa de custo.
+- [Rate limiting de verdade: o algoritmo é a parte fácil](/blog/redis-rate-limiting/), neste blog. Algoritmos, script, chave e a política de falha por tipo de limite.
