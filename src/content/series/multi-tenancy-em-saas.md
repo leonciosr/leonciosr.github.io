@@ -15,6 +15,7 @@ items:
   - title: 'Isolar dados, parte 1: uma tabela para todos e o RLS do Postgres'
     level: S+
     summary: 'Coluna de tenant, políticas de RLS, BYPASSRLS, dono da tabela, contexto que vaza pelo pool de conexões e o teste que prova o isolamento.'
+    slug: isolar-dados-parte-1-rls
   - title: 'Isolar dados, parte 2: schema, banco ou cluster por tenant'
     level: Staff
     summary: 'Schema por tenant, banco por tenant e stamps: migração em mil bancos, limites de cada modelo e o restore de um cliente só.'

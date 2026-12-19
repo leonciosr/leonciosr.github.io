@@ -1,0 +1,347 @@
+---
+title: 'Isolar dados, parte 1: uma tabela para todos e o RLS do Postgres'
+description: 'A segurança em nível de linha do Postgres segura o filtro de tenant que alguém esqueceu, mas só se a conexão não puder passar por cima dela, se o contexto do cliente viver na transação e não na sessão, e se um teste rodando com o papel da aplicação provar isso a cada mudança. Com SQL conferido no PostgreSQL 18, o vazamento pelo pool de conexões, o custo no plano de consulta e os casos de Lovable e Moltbook.'
+date: 2026-12-19
+tags: ['Bancos de Dados', 'Segurança', 'Multi-tenancy']
+series: multi-tenancy-em-saas
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+O SaaS de notas fiscais que acompanha esta série chegou à conclusão do [artigo anterior](/blog/silo-pool-ou-ponte/): a rede de farmácias aceitou os controles, e todos os clientes continuam no pool, numa tabela de notas só, com o `tenant_id` em cada linha. O [primeiro artigo](/blog/tenant-nao-e-usuario/) deixou três peças no lugar: um middleware que abre o contexto do tenant, uma camada de acesso a dados que não sabe consultar sem ele, e um teste de travessia nas rotas.
+
+Imagine que, seis meses depois, alguém precisa de um relatório de faturamento por loja para o time financeiro. É urgente, o relatório é "interno", e a pessoa escreve o SQL à mão num job agendado, fora do repositório de notas, porque a camada de acesso não tem agregação. A consulta não tem `WHERE tenant_id`. O job envia um e-mail para cada loja com o seu resumo, e o resumo de cada loja soma as notas de todas.
+
+Nenhuma das três peças segurou, porque o código passou ao lado delas. É para esse dia que existe a segurança em nível de linha do Postgres, o **RLS** (*row-level security*): uma regra que o próprio banco aplica a toda consulta numa tabela, escreva quem escrever o SQL. A promessa é forte, e por isso o RLS tem fama de bala de prata. A minha tese é mais estreita. **O RLS é uma segunda tranca, e ela só tranca se três condições forem verdadeiras ao mesmo tempo: a conexão usa um papel que não pode passar por cima dela, o tenant vive na transação e não na sessão, e um teste que roda com o mesmo papel da aplicação prova o isolamento a cada mudança.** Falte qualquer uma, e o time fica com a sensação de proteção sem a proteção, que é pior do que saber que não tem.
+
+Um aviso de vocabulário que vale para a série inteira: **isolamento** aqui é a separação entre clientes, não o isolamento de transação do ACID, assunto do [artigo sobre isolamento e anomalias](/blog/isolamento-e-anomalias/). Este artigo fala muito de transação, e as duas ideias vão se cruzar: o contexto do tenant precisa viver *dentro* da transação, mas isso não tem nada a ver com o nível de isolamento dela.
+
+## Uma tabela para todos: o que a coluna já resolve
+
+No modelo de tabela compartilhada, a fronteira entre clientes é um valor numa coluna. O primeiro artigo mostrou duas alavancas baratas que valem antes de qualquer RLS: a chave primária composta, `(tenant_id, id)`, e a chave estrangeira composta, que faz o banco recusar uma nota que aponte para o cliente de outra loja. A segunda é mais importante do que parece neste artigo, porque, como se verá, as checagens de chave estrangeira passam por cima do RLS. A chave composta é o que impede uma referência cruzada que a política não vê.
+
+A coluna tem uma terceira consequência: **o tenant vai na frente de todo índice** das tabelas de tenant. Quase toda consulta do plano de aplicação já filtra por um tenant só; com RLS, *toda* consulta passa a filtrar, porque o banco acrescenta a condição. Um índice em `(tenant_id, issued_at)` serve à listagem de notas do mês da loja; um índice só em `issued_at` obriga o banco a percorrer as notas de todas as lojas naquele intervalo e descartar as dos outros. O [artigo sobre índices e o plano de execução](/blog/indices-e-o-plano-de-execucao/) explica a ordem das colunas; aqui a regra é curta: o tenant primeiro, o resto depois.
+
+O que a coluna não resolve é o esquecimento. A Microsoft, no guia de [armazenamento em soluções multi-tenant](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/approaches/storage-data) atualizado em novembro de 2026, diz que levar o tenant até o banco em cada consulta é complexo de desenhar, implementar, testar e manter, e que muitas soluções multi-tenant não usam RLS por causa dessa complexidade. É um contrapeso honesto: o RLS não é obrigatório, e a camada de acesso a dados continua sendo a primeira barreira. A pergunta deste artigo é quanto custa pôr a segunda, e o que faz ela parecer posta quando não está.
+
+## O RLS em poucas linhas
+
+A [documentação do PostgreSQL](https://www.postgresql.org/docs/current/ddl-rowsecurity.html) (versão 19, a atual; as notas da 19 não mudam nada no RLS) descreve o mecanismo assim: com a segurança em nível de linha ligada numa tabela, cada consulta só vê e só altera as linhas que passam nas políticas dela, e, se nenhuma política existir, vale uma negação por padrão: nenhuma linha visível, nenhuma alterável. Quem consulta é sempre um **papel** (*role*, o nome do Postgres para usuário e grupo), e as regras valem por papel. Para o SaaS de notas, o mínimo que funciona tem quatro partes:
+
+```sql
+-- Dono das tabelas: só o pipeline de migração tem esta credencial.
+CREATE ROLE app_owner LOGIN NOSUPERUSER NOBYPASSRLS;
+-- Papel da aplicação: dono de nada. BYPASSRLS é o atributo que ignora o RLS.
+CREATE ROLE app_user LOGIN NOSUPERUSER NOBYPASSRLS;
+
+ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE invoices FORCE ROW LEVEL SECURITY;  -- vale até para o dono
+
+CREATE POLICY tenant_isolation ON invoices
+  USING      (tenant_id = current_setting('app.tenant_id')::uuid)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id')::uuid);
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON invoices TO app_user;
+```
+
+Cada linha tem um motivo. `ENABLE` liga o mecanismo. A política tem duas metades, e a [página do `CREATE POLICY`](https://www.postgresql.org/docs/current/sql-createpolicy.html) separa bem as duas: `USING` decide quais linhas existentes a consulta enxerga (em `SELECT`, `UPDATE` e `DELETE`), e `WITH CHECK` decide quais linhas novas ou alteradas podem ser gravadas, avaliada contra o conteúdo novo da linha. Sem `WITH CHECK`, numa política para todos os comandos, o `USING` vale para os dois, então a versão explícita acima é redundante de propósito: deixa claro, para quem lê a migração daqui a dois anos, que a escrita também está protegida. É ela que faz um `INSERT` com o tenant de outra loja falhar com "new row violates row-level security policy" em vez de gravar.
+
+O tenant vem de `current_setting('app.tenant_id')`, um parâmetro de configuração que a aplicação define na conexão (o prefixo com ponto é o jeito do Postgres de aceitar parâmetros próprios da aplicação). Não é a única forma: dá para criar um papel por tenant e trocar com `SET ROLE`, ou ler o tenant de uma tabela de sessões. O parâmetro é o padrão mais comum em SaaS com muitos clientes, porque não exige um papel do banco por cliente, e é o que o [guia da Microsoft para PostgreSQL multi-tenant](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/service/postgresql), atualizado em novembro de 2026, recomenda: o tenant numa configuração local à transação, lida pelas políticas, e a aplicação sem ser dona das tabelas que consulta.
+
+Duas propriedades das políticas evitam sustos. Elas são **permissivas por padrão**, e políticas permissivas se somam com "ou": basta uma deixar passar. Quem acrescenta, meses depois, uma política "para o suporte" com `USING (true)` e esquece o `TO suporte` abre a tabela para todos os papéis, porque o padrão do `TO` é `PUBLIC`. E existem políticas **restritivas**, que se somam com "e", mas a documentação avisa que elas só reduzem o que uma permissiva já liberou: só com restritivas, nada fica visível. O uso típico é pôr o isolamento de tenant numa restritiva e as regras de negócio nas permissivas, de modo que nenhuma regra nova consiga atravessar a fronteira; para um time começando, uma política permissiva por tabela, revisada como código, basta.
+
+## Quem passa por cima
+
+A frase que mais pesa na documentação do RLS é esta, em paráfrase fiel: superusuários e papéis com o atributo `BYPASSRLS` sempre passam por cima do sistema de segurança em nível de linha, e os donos da tabela normalmente também, a menos que a tabela tenha `FORCE ROW LEVEL SECURITY`. Ela explica a maior parte das configurações que parecem corretas e não protegem nada. Num banco novo, criado pelo usuário administrador, as tabelas costumam nascer com dono igual ao usuário da aplicação, porque a aplicação roda as migrações com a mesma string de conexão. Nesse desenho, o RLS está ligado, as políticas existem, e nenhuma consulta da aplicação é filtrada.
+
+A lista completa de quem passa por cima é maior que os três da documentação, e cada item foi conferido num PostgreSQL 18:
+
+| Quem ou o quê | O que acontece | Defesa |
+|---|---|---|
+| Superusuário | Ignora o RLS sempre | A aplicação nunca conecta como superusuário |
+| Papel com `BYPASSRLS` | Ignora o RLS sempre | Só o papel do plano de controle tem o atributo, com credencial própria |
+| Dono da tabela | Ignora o RLS, salvo `FORCE ROW LEVEL SECURITY` | Dono separado (`app_owner`) e `FORCE` em toda tabela de tenant |
+| View comum | Aplica as políticas e permissões **do dono da view**; se o dono passa por cima, a view devolve tudo | `security_invoker = true` (PostgreSQL 15 em diante) |
+| Função `SECURITY DEFINER` | Roda com os direitos do dono da função; se o dono passa por cima, ela vê tudo | Dono sujeito ao RLS (o `app_owner` com `FORCE`); exceção só em função revisada como código de segurança |
+| Partição acessada direto | A política do pai só vale quando a consulta passa pelo pai | Não conceder acesso às partições, ou habilitar RLS nelas |
+| `TRUNCATE` e `REFERENCES` | Operações sobre a tabela inteira, fora do RLS | Não conceder esses privilégios à aplicação |
+| `pg_dump` | Liga `row_security = off`; quem não pode ver tudo recebe erro, não um backup incompleto | Backup com papel próprio, com `BYPASSRLS`: com `FORCE` ligado, nem o dono consegue o dump |
+
+A view merece um parágrafo, porque é o furo mais silencioso. A [página do `CREATE VIEW`](https://www.postgresql.org/docs/current/sql-createview.html) diz que, quando uma tabela por baixo da view tem RLS, valem por padrão as políticas do dono da view. As views costumam ser criadas pelas migrações, ou seja, pelo dono das tabelas. Sem `FORCE`, o dono passa por cima, e a view de relatório devolve as notas de todas as lojas a um `app_user` que, consultando a tabela direto, só veria as da própria. O mesmo acontece, com ou sem `FORCE`, quando a migração roda com o usuário administrador do banco, que costuma ser superusuário ou ter `BYPASSRLS`: a view nasce com um dono que passa por cima de tudo. A opção `security_invoker`, que chegou no [PostgreSQL 15](https://www.postgresql.org/docs/release/15.0/), em 2022, inverte isso: valem as políticas de quem consulta. O `FORCE` também fecha esse furo (o dono passa a ser filtrado), mas a regra que eu adotaria é cinto e suspensório: `FORCE` em toda tabela de tenant e `security_invoker` em toda view sobre elas.
+
+```sql
+CREATE VIEW invoice_totals WITH (security_invoker = true) AS
+  SELECT tenant_id, date_trunc('month', issued_at) AS month, sum(amount) AS total
+  FROM invoices
+  GROUP BY 1, 2;
+```
+
+### O atributo que uma mudança de rotina concede
+
+O `BYPASSRLS` costuma aparecer por um caminho banal. O job do relatório financeiro falha com erro de parâmetro ausente, porque roda sem contexto de tenant; alguém dá `BYPASSRLS` ao papel da aplicação "só para o job"; o job passa; e, a partir dali, nenhuma consulta da aplicação é filtrada. O PostgreSQL só deixa conceder o atributo a quem é superusuário ou já o tem, segundo a [página do `CREATE ROLE`](https://www.postgresql.org/docs/current/sql-createrole.html), e o padrão é `NOBYPASSRLS`. Em serviço gerenciado, a regra pode ser outra: o guia da Microsoft para o [Azure Database for PostgreSQL](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/service/postgresql), atualizado em novembro de 2026, registra que, nos servidores com PostgreSQL 16 ou mais novo, um administrador pode criar papéis não administrativos com `BYPASSRLS`, e conclui que uma mudança de permissão de rotina pode remover a fronteira de isolamento entre tenants sem nenhum erro visível.
+
+A defesa é separar papéis pelo que cada um faz, que é a separação entre plano de aplicação e plano de controle do primeiro artigo levada para dentro do banco. **`app_user`** atende requisições, sem bypass, dono de nada. **`app_owner`** é dono das tabelas e só roda migrações; a credencial dele fica no pipeline de migração, não na aplicação. E um papel de **plano de controle**, para o trabalho que precisa de uma visão agregada (o relatório financeiro, a conferência de cobrança de todos os clientes), tem `BYPASSRLS`, credencial própria, guardada fora da aplicação, e acesso registrado. O job que só percorre os tenants um a um continua abrindo um contexto por vez, como no primeiro artigo, com o papel da aplicação. O job do relatório agregado é legítimo; o erro foi rodá-lo com a credencial da aplicação. Há um efeito colateral do `FORCE` que vale prever: uma migração que altera linhas (preencher uma coluna nova, corrigir um dado) roda como dono e passa a ser filtrada, e sem contexto falha. Ela roda tenant a tenant, com o contexto de cada um, ou com o papel de plano de controle.
+
+## O contexto do tenant e o pool de conexões
+
+A política lê o tenant de um parâmetro da conexão. A pergunta que decide se o RLS funciona em produção é **quanto tempo esse parâmetro vive**, e a resposta depende de um detalhe do comando `SET`. A [documentação do `SET`](https://www.postgresql.org/docs/current/sql-set.html) diz que `SET` sem qualificador vale para a sessão: depois que a transação em volta faz commit, o efeito persiste até o fim da sessão. Com `LOCAL`, vale só até o fim da transação atual, e no `COMMIT` ou `ROLLBACK` volta o valor da sessão.
+
+Num servidor com pool de conexões, a sessão do Postgres não é a requisição. É uma conexão real que atende, uma depois da outra, requisições de lojas diferentes. Se o tenant foi definido na sessão, ele fica na conexão quando ela volta ao pool:
+
+<StepDiagram
+  caption="O contexto de tenant definido na sessão sobrevive ao commit e viaja com a conexão para a próxima requisição. Definido na transação, ele some no commit."
+  steps={[
+    { title: 'A loja A usa a conexão 7', text: 'A requisição da loja A pega a conexão 7 do pool, define o tenant com SET (escopo de sessão) e lê as próprias notas. Até aqui, tudo certo.' },
+    { title: 'A conexão volta ao pool', text: 'COMMIT. A conexão 7 volta ao pool ainda com o tenant A definido, porque um SET de sessão persiste depois do commit.' },
+    { title: 'A loja B herda o tenant A', text: 'Um caminho de código da loja B que não define o contexto (um job novo, um tratamento de erro) pega a conexão 7. A política lê tenant A, e a requisição de B recebe as notas de A.' },
+    { title: 'Com SET LOCAL, a conexão volta limpa', text: 'Com o tenant definido só na transação, ele some no COMMIT. A requisição de B sem contexto recebe um erro do banco, não o dado de outra loja.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 270" role="img" aria-label="À esquerda, as requisições da loja A e da loja B. No meio, um pool com a conexão 7, que mostra o tenant definido nela. À direita, a tabela de notas com linhas das lojas A e B. A requisição da loja A define o tenant A na sessão; depois do commit, a conexão 7 continua com o tenant A; a requisição da loja B pega a mesma conexão sem definir contexto e lê as notas de A. Com o tenant definido só na transação, a conexão volta vazia e a requisição de B recebe um erro.">
+    <defs>
+      <marker id="dg-arrow-rls-pool" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="10" y="40" width="150" height="50" rx="6" />
+    <text class="dg-text" x="85" y="70" text-anchor="middle">requisição loja A</text>
+    <rect class="dg-box dg-box--ghost" x="220" y="20" width="190" height="200" rx="6" />
+    <text class="dg-text dg-text--soft" x="315" y="42" text-anchor="middle">pool de conexões</text>
+    <rect class="dg-box" x="240" y="100" width="150" height="60" rx="6" />
+    <text class="dg-text" x="315" y="124" text-anchor="middle">conexão 7</text>
+    <text class="dg-text dg-text--soft" x="530" y="42" text-anchor="middle">tabela de notas</text>
+    <rect class="dg-box dg-box--ghost" x="460" y="52" width="140" height="120" rx="6" />
+    <rect class="dg-box" x="470" y="64" width="120" height="24" rx="4" />
+    <text class="dg-text dg-text--mono" x="530" y="81" text-anchor="middle">nota · loja A</text>
+    <rect class="dg-box" x="470" y="96" width="120" height="24" rx="4" />
+    <text class="dg-text dg-text--mono" x="530" y="113" text-anchor="middle">nota · loja A</text>
+    <rect class="dg-box" x="470" y="128" width="120" height="24" rx="4" />
+    <text class="dg-text dg-text--mono" x="530" y="145" text-anchor="middle">nota · loja B</text>
+    <g data-from="1" data-to="3">
+      <text class="dg-text dg-text--mono" x="315" y="146" text-anchor="middle">tenant = A</text>
+    </g>
+    <g data-from="1" data-to="1">
+      <path class="dg-line" d="M160 70 L238 112" marker-end="url(#dg-arrow-rls-pool)" />
+      <path class="dg-line" d="M390 120 L458 100" marker-end="url(#dg-arrow-rls-pool)" />
+      <text class="dg-text" x="20" y="250">A define o tenant na sessão e lê as próprias notas</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text" x="20" y="250">COMMIT: a conexão volta ao pool ainda com tenant = A</text>
+    </g>
+    <g data-from="3">
+      <rect class="dg-box" x="10" y="170" width="150" height="50" rx="6" />
+      <text class="dg-text" x="85" y="200" text-anchor="middle">requisição loja B</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--dashed" d="M160 190 L238 150" marker-end="url(#dg-arrow-rls-pool)" />
+      <path class="dg-line dg-line--thick" d="M390 130 L458 100" marker-end="url(#dg-arrow-rls-pool)" />
+      <text class="dg-text" x="20" y="250">B não define contexto e recebe as notas de A</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--mono" x="315" y="146" text-anchor="middle">tenant: vazio</text>
+      <path class="dg-line dg-line--dashed" d="M160 190 L238 150" marker-end="url(#dg-arrow-rls-pool)" />
+      <text class="dg-text" x="20" y="250">com SET LOCAL: B sem contexto recebe erro, não dado</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O mesmo vale para o pool de conexões dentro da aplicação e para um pooler externo. O [artigo sobre escalar o relacional](/blog/escalar-o-relacional/) mostra a tabela do PgBouncer em modo *transaction* (a conexão real só pertence ao cliente durante a transação): `SET` e `RESET` nunca funcionam nesse modo, segundo a [tabela de compatibilidade](https://www.pgbouncer.org/features.html), e a configuração "some" ou vale para outro cliente. O guia da Microsoft para PostgreSQL faz o alerta específico de multi-tenancy: o contexto de tenant guardado na sessão pertence à conexão do servidor, não ao cliente lógico, e uma conexão do pool pode carregar o contexto do tenant anterior para a próxima unidade de trabalho. A recomendação é a mesma nas duas fontes: definir o tenant **dentro de cada transação**.
+
+Na aplicação, isso vira um padrão fixo, aplicado pelo mesmo middleware do primeiro artigo, que abre a transação e define o contexto antes de qualquer consulta:
+
+```sql
+BEGIN;
+SELECT set_config('app.tenant_id', $1, true);  -- true: vale só nesta transação
+SELECT number, customer_id, amount FROM invoices WHERE issued_at >= $2;
+COMMIT;
+```
+
+`set_config` com o terceiro argumento `true` tem o efeito do `SET LOCAL`, com uma vantagem prática: aceita o valor como parâmetro da consulta (`$1`), enquanto `SET LOCAL` é um comando que não recebe parâmetros e tentaria o programador a montar a string à mão, com o tenant concatenado no SQL. Atrás do PgBouncer e do pool da própria aplicação, os dois funcionam igual. Atrás do RDS Proxy, o pooler gerenciado da AWS, não: a [documentação de *pinning*](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html) (quando o proxy prende o cliente a uma conexão real até ele desconectar, e a conexão deixa de ser reaproveitada) isenta o `SET LOCAL` dentro de `BEGIN ... COMMIT`, mas diz com todas as letras que a isenção não vale para `set_config(nome, valor, true)`, que prende. Ali, a versão certa é o `SET LOCAL`, com um cuidado que o parâmetro dava de graça:
+
+```sql
+BEGIN;
+SET LOCAL app.tenant_id = '6f1c2a4e-0d1b-4f7a-9c3e-2b8d5e7a1f90';  -- montado a partir de um UUID já validado
+SELECT number, customer_id, amount FROM invoices WHERE issued_at >= $1;
+COMMIT;
+```
+
+O valor vem do contexto que o middleware já resolveu e converteu para o tipo UUID da linguagem, e só então é formatado no comando; nunca o texto que chegou na requisição. Um UUID formatado pelo próprio tipo só tem dígitos hexadecimais e hífens, o que fecha a porta da injeção. A outra saída é aceitar o *pinning* e medir a métrica `DatabaseConnectionsCurrentlySessionPinned`; o [artigo sobre pools e esgotamento silencioso](/blog/pools-keep-alive-e-esgotamento-silencioso/) mostra por que um proxy com quase tudo preso vira uma fileira de conexões diretas com uma cobrança por cima. Três detalhes completam o padrão, com qualquer das duas formas.
+
+**Fora de transação, o contexto local não faz nada.** A documentação diz que o `SET LOCAL`, fora de um bloco de transação, emite um aviso e não tem efeito. O `set_config(..., true)` nem avisa: devolve o valor, que dura só aquele comando, e a consulta seguinte já não o vê. Uma biblioteca em modo *autocommit* (cada comando é a sua própria transação) que mande um dos dois num comando e a consulta no seguinte não define contexto nenhum. Por isso o contexto e as consultas precisam estar na mesma transação explícita.
+
+**Sem contexto, a política deve falhar alto.** A forma `current_setting('app.tenant_id')`, sem o segundo argumento, gera erro se o parâmetro nunca foi definido naquela conexão ("unrecognized configuration parameter"). E há uma pegadinha conferida no PostgreSQL 18: depois que uma transação da mesma conexão definiu o parâmetro só para ela (`SET LOCAL` ou `set_config(..., true)`) e terminou, ele não volta a "inexistente", volta como texto vazio; o cast `''::uuid` falha com "invalid input syntax for type uuid". Nos dois casos, a consulta sem contexto quebra, que é o comportamento certo: um erro aparece no monitoramento no primeiro dia, uma lista vazia pode passar meses parecendo "loja sem notas". Muito material na internet recomenda `current_setting('app.tenant_id', true)`, que devolve nulo em vez de erro, às vezes com um `NULLIF(..., '')` para tratar o texto vazio. A política continua segura (nulo não é igual a nada, então nenhuma linha aparece), mas o bug some do radar. Na minha leitura, a forma estrita é melhor para o plano de aplicação.
+
+**O parâmetro não é autenticação.** Qualquer SQL que a conexão execute pode chamar `set_config` e trocar o tenant. O RLS por parâmetro protege contra o filtro esquecido, o job escrito às pressas, a consulta que a biblioteca de mapeamento objeto-relacional (o ORM) montou sem uma condição; não protege contra quem consegue executar SQL arbitrário pela sua aplicação (uma injeção de SQL), que pode simplesmente definir outro tenant. Papel por tenant com `SET ROLE` tem o mesmo limite, porque o papel de login pode voltar com `RESET ROLE`. Defesa contra injeção é consulta parametrizada; o RLS é outra camada, contra outro erro.
+
+Quem usa `SET ROLE` ou funções `SECURITY DEFINER` com políticas diferentes por papel tem mais um motivo para manter o Postgres atualizado: a [CVE-2024-10976](https://www.postgresql.org/support/security/CVE-2024-10976), corrigida em novembro de 2024 nas versões 17.1, 16.5, 15.9, 14.14, 13.17 e 12.21, aplicava a política errada quando uma consulta era planejada sob um papel e executada sob outro, em subconsultas, `WITH`, views com `security_invoker` e funções SQL. O padrão de um papel só com o tenant num parâmetro não depende dessa troca de papéis.
+
+## O que o RLS custa no plano de consulta
+
+A política é acrescentada à consulta como uma condição a mais, e a primeira pergunta de desempenho é se essa condição usa índice. Com o tenant na frente do índice, usa. Num banco de teste com 400 mil notas de 200 lojas, no PostgreSQL 18, a busca por número de nota de uma loja vira uma leitura de índice com as duas condições juntas (planos resumidos, sem as conversões de tipo):
+
+```text
+Index Scan using invoices_tenant_id_number_key on invoices
+  Index Cond: ((tenant_id = (current_setting('app.tenant_id'))::uuid)
+               AND (number = 5432))
+```
+
+`current_setting` é uma função estável (o valor não muda durante a consulta), e o planejador a avalia uma vez e a usa como chave do índice. O cuidado aparece quando a política chama uma função mais cara, que o banco acaba avaliando linha a linha. A Supabase, que vive de RLS (o navegador dos clientes dela fala direto com o banco), publicou na página de [boas práticas de desempenho de RLS](https://supabase.com/docs/guides/troubleshooting/rls-performance-and-best-practices-Z5Jjwv), atualizada em novembro de 2026, testes numa tabela de 100 mil linhas. Indexar a coluna da política levou uma consulta de 171 para menos de 0,1; envolver a função que lê o usuário num `select`, para que seja avaliada uma vez e não por linha, levou outra de 179 para 9; e uma política que chamava uma função de checagem de papel caiu de 178 mil para 12 com o mesmo truque. Os tempos parecem estar em milissegundos, mas a página não declara a unidade nem o hardware. E os números medem política mal escrita contra política bem escrita, não "com RLS" contra "sem RLS". As fontes públicas não trazem uma medição confiável da sobrecarga de uma política simples e indexada contra a mesma consulta sem RLS, em carga real; a resposta honesta é medir no seu banco, com o seu volume.
+
+### O custo escondido: funções que não são à prova de vazamento
+
+O segundo custo é menos conhecido e pesa justamente em quem cresce. O `CREATE POLICY` documenta que o sistema aplica as condições da política **antes** das condições da consulta do usuário, para que uma função não confiável na consulta não veja linhas que a política esconderia. A exceção são funções e operadores marcados como `LEAKPROOF` ("à prova de vazamento": não revelam nada sobre os argumentos, nem por mensagem de erro), que podem ser avaliados antes. A igualdade de inteiros, de texto e de UUID, e as comparações de data, são `LEAKPROOF`. `LIKE`, `ILIKE`, expressões regulares, o `@@` da busca textual, o `@>` do JSONB e até a igualdade de `numeric` (o tipo comum para valores monetários) não são. A coluna `proleakproof` do catálogo `pg_proc` diz, no seu banco, quais dos operadores que você usa estão em cada lado.
+
+Na prática, uma condição com operador que não é `LEAKPROOF` não pode virar condição de índice numa tabela com RLS. No mesmo banco de teste, a busca de cliente por prefixo, como superusuário (sem RLS), usa o índice de texto:
+
+```text
+Index Scan using invoices_customer_idx on invoices
+  Index Cond: ((customer ~>=~ 'Cliente 12345') AND (customer ~<~ 'Cliente 12346'))
+```
+
+Com o papel da aplicação, a mesma consulta lê pelo índice todas as notas da loja e aplica o `LIKE` linha a linha, mesmo com um índice composto em `(tenant_id, customer)` disponível e mesmo repetindo o filtro de tenant na consulta:
+
+```text
+Bitmap Heap Scan on invoices
+  Recheck Cond: (tenant_id = (current_setting('app.tenant_id'))::uuid)
+  Filter: (customer ~~ 'Cliente 12345%')
+  Rows Removed by Filter: 2000
+```
+
+A busca textual com índice GIN se comporta igual. Para uma loja com 2 mil notas, ninguém nota. Para a rede de farmácias, com milhões, a caixa de busca do produto vira uma varredura de tudo o que é dela. É o tipo de problema que aparece seis meses depois, no maior cliente, e que o teste de carga com dados uniformes não mostra.
+
+Há três saídas, cada uma com preço. Marcar a função como `LEAKPROOF` exige superusuário (o banco responde "only superuser can define a leakproof function"), privilégio que muitos bancos gerenciados não dão ao cliente, e é uma promessa de segurança que você assume. Uma função `SECURITY DEFINER` cujo dono passa por cima do RLS (um papel com `BYPASSRLS` criado só para isso; o `app_owner` com `FORCE` continuaria filtrado e com o mesmo problema) pode fazer a busca lendo o tenant de `current_setting` dentro da própria função, sem recebê-lo como argumento, o que tira o RLS daquela consulta e a devolve à disciplina de quem escreve o código. É o mesmo atributo que a tabela de quem passa por cima manda evitar, e por isso a lista de funções assim precisa ser curta. E, para o tenant grande, a busca pode ir para fora da tabela compartilhada, como mostra o [artigo sobre Postgres para quase tudo](/blog/postgres-para-quase-tudo/), ou o próprio tenant pode ir para um lugar só dele, assunto da parte 2. A minha preferência é a segunda saída, restrita a poucas funções de busca, revisadas como código de segurança e cada uma com um teste que a chama como loja A e confere que nada da loja B volta.
+
+## Canais ocultos: o que o RLS não esconde
+
+A documentação tem um aviso que o desenho de schema precisa levar a sério. As checagens de integridade (chave primária, `UNIQUE`, chave estrangeira) **sempre passam por cima do RLS**, para que a integridade seja mantida, e isso abre o que ela chama de canal oculto: tentar inserir um valor duplicado numa coluna única e ver o `INSERT` falhar revela que o valor existe, mesmo numa linha que a consulta não enxerga.
+
+Imagine que o SaaS de notas tem cupons de desconto com código único global. A loja A, consultando a tabela, não vê nenhum cupom `BLACKFRIDAY-B`. Ao tentar criar um com esse código, recebe "duplicate key value violates unique constraint". Com códigos previsíveis, a loja A descobre quais campanhas a concorrente tem. A correção é a mesma alavanca do primeiro artigo: a unicidade vira `(tenant_id, code)`, e cada loja tem o seu espaço de códigos. Unicidade global só para o que é global de verdade, como o subdomínio de cada loja, que mora no catálogo de tenants do plano de controle e não é lido pelo plano de aplicação.
+
+As chaves estrangeiras também são checadas sem RLS, o que significa que uma chave estrangeira simples deixa a loja A gravar uma nota apontando para o cliente da loja B, se souber o id. A chave estrangeira composta com `tenant_id` fecha isso. É o motivo pelo qual o RLS não substitui o desenho de chaves: um cuida da leitura e da escrita de linhas, o outro das relações entre elas.
+
+## O teste que prova o isolamento
+
+Tudo acima se resume a uma pergunta que ninguém consegue responder lendo código: **com a credencial que a aplicação usa em produção, uma loja consegue ver ou alterar a linha de outra?** A resposta precisa vir de um teste que rode na integração contínua (o CI, a esteira automática de testes) a cada mudança de schema, com três propriedades: conecta com o mesmo papel e a mesma forma de conexão da aplicação (não com o superusuário que o ambiente de teste costuma usar), cria dois tenants com dados parecidos, e percorre o catálogo do banco em vez de uma lista de tabelas escrita à mão, para que a tabela criada amanhã entre no teste sem ninguém lembrar.
+
+```sql
+-- Roda conectado como app_user, depois das migrações e de um seed com as lojas A e B.
+DO $$
+BEGIN
+  IF (SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user) THEN
+    RAISE EXCEPTION 'rode o teste com o papel da aplicação, não com %', current_user;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tableowner = current_user) THEN
+    RAISE EXCEPTION 'o papel da aplicação é dono de tabelas';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'tenant_id'
+    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+      AND NOT (c.relrowsecurity AND c.relforcerowsecurity)
+  ) THEN
+    RAISE EXCEPTION 'há tabela com tenant_id sem RLS ou sem FORCE';
+  END IF;
+END $$;
+
+BEGIN;
+SELECT set_config('app.tenant_id', '00000000-0000-0000-0000-00000000000a', true);
+DO $$
+DECLARE r record; n bigint;
+BEGIN
+  FOR r IN  -- toda tabela, partição e view com tenant_id
+    SELECT c.relname FROM pg_class c
+    JOIN pg_namespace ns ON ns.oid = c.relnamespace
+    JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'tenant_id'
+    WHERE ns.nspname = 'public' AND c.relkind IN ('r', 'p', 'v')
+  LOOP
+    EXECUTE format('SELECT count(*) FROM %I WHERE tenant_id IS DISTINCT FROM %L',
+                   r.relname, current_setting('app.tenant_id')) INTO n;
+    IF n > 0 THEN
+      RAISE EXCEPTION 'leitura cruzada em %: % linhas de outro tenant', r.relname, n;
+    END IF;
+  END LOOP;
+
+  UPDATE invoices SET customer_id = customer_id
+  WHERE tenant_id = '00000000-0000-0000-0000-00000000000b';
+  GET DIAGNOSTICS n = ROW_COUNT;
+  IF n > 0 THEN RAISE EXCEPTION 'escrita cruzada em invoices'; END IF;
+END $$;
+ROLLBACK;
+```
+
+O primeiro bloco confere a configuração: o teste se recusa a rodar como superusuário ou com `BYPASSRLS` (senão ele passaria sempre, que é o erro mais comum de teste de RLS), falha se o papel da aplicação for dono de alguma tabela, e falha se houver tabela de tenant sem RLS ou sem `FORCE`. Como partições aparecem no catálogo como tabelas comuns, uma partição com `tenant_id` sem os dois também derruba o teste, mesmo que o acesso direto a ela não tenha sido concedido: é uma regra rígida de propósito, porque concessão de acesso muda numa linha de migração. O segundo bloco faz a travessia: como loja A, conta, em cada tabela, partição e view com `tenant_id`, as linhas de qualquer outro tenant, e tenta alterar uma linha da loja B. Vale acrescentar, para cada tabela com escrita, a tentativa de `INSERT` com o tenant da loja B, que deve falhar com violação de política.
+
+Num PostgreSQL 18, ele fica vermelho pelos motivos certos: com uma view sem `security_invoker` criada pelo administrador do banco, acusou "leitura cruzada" com as linhas da outra loja; com uma tabela nova sem RLS, ou com o `FORCE` retirado, acusou a tabela; rodando como superusuário, recusou-se a continuar. Uma view sem `security_invoker` criada pelo `app_owner`, com `FORCE` ligado, não vaza e o teste passa, como deve: é o `FORCE` fazendo o trabalho dele. Ele não substitui o teste de travessia nas rotas do primeiro artigo, que prova o middleware e a camada de acesso. São duas trancas, e cada uma precisa do seu teste: a das rotas pega o endpoint que lê o tenant da URL; a do banco pega a consulta que esqueceu o filtro e a mudança de permissão que desligou a política.
+
+Para o canal do pool, o teste é de integração na aplicação: duas requisições seguidas, de lojas diferentes, forçadas na mesma conexão (um pool com uma conexão só no ambiente de teste resolve), a segunda por um caminho que não define contexto. O resultado esperado é erro.
+
+## Quando o RLS é a única barreira
+
+Os casos públicos de vazamento por RLS dos últimos dois anos têm um desenho em comum, diferente do SaaS de notas: o navegador do usuário fala direto com o banco, pela API que a Supabase gera a partir do Postgres, usando uma chave pública por desenho. Nesse modelo não existe servidor da aplicação nem camada de acesso a dados; **o RLS é a única tranca**, e uma tabela sem política é uma tabela pública.
+
+Em março de 2025, Matt Palmer analisou 1.645 projetos publicados pela Lovable, uma plataforma que gera aplicações completas a partir de pedidos em linguagem natural, e [encontrou 303 endpoints vulneráveis em 170 projetos](https://mattpalmer.io/posts/statement-on-CVE-2025-48757/), cerca de 10,3%, olhando só as páginas iniciais. Os dados expostos incluíam e-mails, telefones, estado de pagamento e chaves de API de terceiros; num dos casos, uma requisição sem autenticação gravou um registro com o pagamento marcado como pago. O relato, que deu origem à CVE-2025-48757, registra o detalhe que mais ensina: o verificador de segurança que a plataforma lançou depois conferia se existia alguma política de RLS, não se ela estava correta ou alinhada à lógica da aplicação. O relato é do pesquisador, que conta que a Lovable negou o problema em público e depois apagou as mensagens; uma versão da própria empresa sobre o caso não está publicada.
+
+Em fevereiro de 2026, a Wiz [descreveu o caso Moltbook](https://www.wiz.io/blog/exposed-moltbook-database-reveals-millions-of-api-keys): uma rede social para agentes de IA, com a chave do Supabase no JavaScript do site e o RLS nunca habilitado. Leitura e escrita abertas em todas as tabelas, cerca de 1,5 milhão de tokens de API, uns 35 mil e-mails e milhares de conversas privadas. Do primeiro contato ao último ajuste passaram pouco mais de três horas, e a correção levou quatro rodadas, porque a cada tabela protegida aparecia outra esquecida, que é exatamente o que um teste percorrendo o catálogo pegaria de uma vez. E, em setembro de 2026, a UpGuard [varreu cerca de 300 mil domínios](https://www.upguard.com/blog/everything-everywhere-systemic-data-exposure-in-supabase-apps) com indício de Supabase e achou 16.326 bancos com tabelas legíveis pela chave pública, mais da metade com dado pessoal. O mesmo relatório anota que a Supabase passou a ligar o RLS por padrão nas tabelas criadas pelo editor visual, mas não nas criadas por API, que é o caminho dos agentes que escrevem código.
+
+Esses casos não são de SaaS B2B com servidor próprio, e o leitor do SaaS de notas não deve tirar deles a lição errada. Eles mostram o que acontece quando a segunda tranca é a única. Não há postmortem público conhecido de um SaaS com servidor próprio que tenha vazado entre clientes por RLS mal configurado (o que pode dizer tanto que o problema é raro quanto que ele não vira postmortem), e os vazamentos entre clientes desse tipo de empresa aconteceram mais em cache e em pool de conexões, como a série vai mostrar. A lição que transfere é outra: **política que existe não é política que funciona**, e a única forma de saber é um teste que tenta atravessar. O mesmo vale para a credencial: o [artigo sobre modelagem de ameaças](/blog/modelagem-de-ameacas-em-45-minutos/) conta o caso de um agente de código ligado ao banco com o papel de serviço da Supabase, que ignora o RLS, e que pôde ser levado por um texto malicioso a ler e expor tokens. A credencial com bypass é o primeiro lugar para olhar.
+
+## Quando usar e quando evitar
+
+**Use RLS como segunda tranca** quando os clientes compartilham tabelas e mais de um caminho de código chega ao banco: jobs, consumidores de fila, relatórios, scripts de suporte, um segundo serviço lendo o mesmo banco. Quanto mais caminhos, mais vale uma regra que não depende de cada um lembrar. Para o SaaS de notas, com uma tabela de notas lida por API, jobs e relatórios, eu ligaria.
+
+**RLS é obrigatório** quando o cliente fala direto com o banco (a Supabase, o PostgREST, que gera uma API web a partir das tabelas, ou qualquer API gerada a partir do schema). Aí ele não é segunda tranca; é a tranca.
+
+**Evite, ou adie,** quando o banco é acessado por um único serviço pequeno com uma camada de acesso que já impõe o tenant e um teste de travessia nas rotas, e o time não tem como manter o teste de RLS no CI. Um RLS sem teste dá ao time a confiança de um controle que ninguém verificou. Também pese antes de ligar quando a busca textual ou por prefixo em tenants grandes é central no produto: o custo do `LEAKPROOF` muda o desenho dessa busca.
+
+**RLS não é a resposta** quando o que o cliente pede é isolamento de capacidade (o vizinho barulhento), restauração de um cliente só, chave de criptografia própria ou residência de dados. Nada disso se resolve com uma política por linha. Schema, banco ou cluster por tenant, e o que quebra quando eles passam de mil, são o assunto da parte 2; cache, fila, busca e arquivos, onde o tenant também precisa viajar, têm um artigo próprio mais adiante na série.
+
+## Como falha em produção
+
+**1. A aplicação conecta como dona das tabelas.** As migrações e a aplicação usam a mesma string de conexão; o RLS está ligado e não filtra nada. Sintoma: nenhum, até o dia do filtro esquecido. Prevenção: papéis separados, `FORCE ROW LEVEL SECURITY` e o primeiro bloco do teste.
+
+**2. O `BYPASSRLS` concedido para destravar um job.** O job que agrega dados de todos os tenants falha por falta de contexto, e alguém resolve com o atributo no papel da aplicação. Prevenção: papel de plano de controle com credencial própria, e uma consulta periódica em `pg_roles` por papéis com `rolbypassrls`, com alerta para qualquer um fora da lista esperada.
+
+**3. O contexto na sessão.** `SET` em vez de `SET LOCAL`, ou `set_config(..., false)`, atrás de um pool. Funciona em todos os testes com uma requisição por vez; vaza sob concorrência. A variante silenciosa é o contrário: atrás do RDS Proxy, o contexto certo por `set_config(..., true)` não vaza, mas prende cada conexão e anula o proxy. Prevenção: contexto só dentro da transação, definido num único lugar, e o teste de duas requisições na mesma conexão.
+
+**4. A política que alguém tornou tolerante.** Para parar um erro em produção, a política passa a usar `current_setting(..., true)` com um valor padrão, ou ganha um `OR` para "quando não houver contexto". O erro some e o furo aparece. Prevenção: política revisada como código de segurança; sem contexto, erro.
+
+**5. O objeto que passa por cima.** A view criada pelo administrador do banco (ou pelo dono, numa tabela sem `FORCE`), a função `SECURITY DEFINER` de conveniência, a partição concedida direto ao papel da aplicação. Prevenção: `security_invoker` em toda view, `FORCE` nas tabelas, e o teste percorrendo views e partições, não só tabelas.
+
+**6. A tabela nova sem política.** A migração cria a tabela, esquece o `ENABLE ROW LEVEL SECURITY`, e o RLS que protege dez tabelas não protege a décima primeira. Foi o mecanismo dos casos Supabase. Prevenção: o teste que lê o catálogo, ou uma regra no próprio pipeline de migração que recusa tabela com `tenant_id` sem RLS e sem `FORCE`.
+
+**7. A política permissiva que abre tudo.** Uma política nova para um papel de suporte, sem `TO`, soma-se por "ou" à de isolamento e vale para todos. Prevenção: isolamento de tenant numa política restritiva quando houver mais de uma política na tabela, e o teste de travessia, que acusa na hora.
+
+**8. A busca que escala com o maior cliente.** `LIKE`, busca textual e filtros em JSONB não usam índice sob RLS e percorrem todas as linhas do tenant. Sintoma: latência da busca proporcional ao tamanho do cliente, que só aparece nos grandes. Prevenção: conferir o plano das consultas de busca com o papel da aplicação, e não como superusuário, e decidir cedo onde fica a busca do tenant grande.
+
+## Do tamanho do seu problema
+
+Preços e versões conferidos em 19 de dezembro de 2026.
+
+**A opção mais simples que resolve (um banco, um serviço ou poucos, dezenas a milhares de tenants).** RLS com uma política por tabela de tenant, `FORCE` em todas, três papéis (`app_user`, `app_owner`, plano de controle), contexto por `set_config(..., true)` (ou `SET LOCAL`, se houver RDS Proxy) na transação aberta pelo middleware, índices com `tenant_id` na frente, e o teste de isolamento no CI. Custo de infraestrutura: zero, é o mesmo banco. Custo de engenharia: na minha estimativa, poucos dias para um schema pequeno, a maior parte gasta no teste e em achar os caminhos de código que rodavam como dono. O custo de desempenho de uma política simples e indexada é pequeno, mas não tem número público confiável: meça as suas dez consultas mais frequentes com e sem a política antes de ligar em produção.
+
+**A opção de escala (muitas instâncias da aplicação, pooler, vários serviços no mesmo banco).** O mesmo desenho atrás de um pooler em modo *transaction*, onde o contexto por transação deixa de ser boa prática e vira condição de funcionamento. O PgBouncer é software livre e roda numa máquina pequena; o RDS Proxy, na AWS, custa US$ 0,015 por vCPU-hora da instância associada, uns US$ 22 por mês num banco de 2 vCPUs, pela lista de preços de dezembro de 2026 citada no [artigo sobre escalar o relacional](/blog/escalar-o-relacional/), e prende a conexão a um cliente quando vê `SET` de sessão e também `set_config(..., true)`; só o `SET LOCAL` dentro de `BEGIN ... COMMIT` escapa, por isso, atrás dele, o contexto vai por `SET LOCAL` com o UUID já validado, como mostrado acima. A partir daqui, o RLS vale como padrão para todo serviço que toca a tabela, e o teste roda no CI de cada um. Quando um banco só não basta, o fatiamento por tenant é o tema do [artigo sobre sharding](/blog/sharding-parte-1-fatiar-o-seu-banco/), e o RLS continua valendo dentro de cada fatia.
+
+**Os sinais para olhar além da tabela compartilhada:** o maior cliente com busca ou relatório que não cabe no plano sob RLS; um contrato que pede restauração de um cliente só, chave própria ou separação física comprovável; a política de uma tabela acumulando exceções (suporte, parceiro, tenant pai e filho) até ninguém conseguir dizer quem vê o quê; e o time pedindo para desligar o RLS "por desempenho". Cada um desses empurra parte dos clientes para schema, banco ou cluster próprio, e é aí que começa a parte 2.
+
+## Como decidir (visão staff)
+
+Se eu fosse revisar o isolamento de dados de um SaaS no pool, não perguntaria "vocês usam RLS?". Perguntaria **"com que papel a aplicação conecta, e quem mais conecta com um papel que passa por cima?"**. A resposta a essa pergunta diz mais sobre o isolamento real do que a existência das políticas, e costuma revelar a string de conexão compartilhada entre migração e aplicação, o job com credencial de administrador e a planilha ligada direto no banco.
+
+**Onde olhar primeiro num sistema que já existe.** Três consultas no catálogo, em minutos: o dono de cada tabela de tenant contra o papel da aplicação (`pg_tables.tableowner`); os papéis com `rolsuper` ou `rolbypassrls` em `pg_roles` e quem usa cada um; e as tabelas com `tenant_id` e `relrowsecurity` falso em `pg_class`. Depois, no código, onde o contexto do tenant é definido: se for `SET` sem `LOCAL`, ou no momento em que a conexão é aberta, o pool é o próximo incidente.
+
+**A alavanca simples feita cedo.** Separar os papéis no primeiro dia, quando custa uma linha na configuração da migração, e não depois, quando cada job descobre que dependia de ser dono. Junto, a chave única e a chave estrangeira compostas com `tenant_id`, que fecham o que o RLS não vê. Ligar o RLS em si pode vir depois; os papéis errados são caros de desfazer.
+
+**Como provar antes de confiar.** O teste de isolamento rodando com o papel da aplicação, visto falhar uma vez de propósito (num ramo, tire o `FORCE` de uma tabela, ou crie uma view sem `security_invoker` com o usuário administrador, e confira que o CI fica vermelho); o teste das duas requisições na mesma conexão; e o plano das consultas de busca conferido com o papel da aplicação, com o volume do maior cliente. Se os três passam, o RLS é uma segunda tranca de verdade. Se algum não existe, ele é uma promessa.
+
+Voltando ao job do relatório financeiro: com o RLS configurado assim, ele teria falhado no primeiro dia, com erro de contexto ausente. A pessoa que o escreveu teria duas saídas legítimas: rodar uma vez por loja, com o contexto de cada uma, ou pedir a credencial do plano de controle, que existe para isso, é registrada e não é a da aplicação. As duas são mais trabalhosas que o SQL sem `WHERE`, e esse atrito é o produto. A tabela compartilhada, porém, tem limites que nenhuma política resolve: o cliente que quer a própria chave, o próprio backup, a própria capacidade. Separar o armazenamento por tenant, em schema, banco ou cluster, e o que acontece quando são mil, é o próximo passo da série.
+
+## Para aprofundar
+
+- PostgreSQL, [Row Security Policies](https://www.postgresql.org/docs/current/ddl-rowsecurity.html), [CREATE POLICY](https://www.postgresql.org/docs/current/sql-createpolicy.html) e [CREATE VIEW](https://www.postgresql.org/docs/current/sql-createview.html) (versão 19): quem passa por cima, `LEAKPROOF`, canais ocultos e `security_invoker`, na fonte.
+- Microsoft, [Multitenancy and Azure Database for PostgreSQL](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/service/postgresql) (atualizado em novembro de 2026): o guia vivo mais direto sobre `BYPASSRLS`, contexto de tenant e pool de conexões, útil fora da Azure.
+- Supabase, [RLS performance and best practices](https://supabase.com/docs/guides/troubleshooting/rls-performance-and-best-practices-Z5Jjwv) (atualizado em novembro de 2026): os padrões de política que custam caro, com números e o código dos testes.
+- Matt Palmer, [Statement on CVE-2025-48757](https://mattpalmer.io/posts/statement-on-CVE-2025-48757/) (maio de 2025); Wiz, [Hacking Moltbook](https://www.wiz.io/blog/exposed-moltbook-database-reveals-millions-of-api-keys) (fevereiro de 2026); UpGuard, [Systemic Data Exposure in Supabase Apps](https://www.upguard.com/blog/everything-everywhere-systemic-data-exposure-in-supabase-apps) (setembro de 2026): o que acontece quando o RLS é a única tranca.
+- PostgreSQL, [CVE-2024-10976](https://www.postgresql.org/support/security/CVE-2024-10976): por que manter o banco atualizado também é parte do isolamento, se você troca de papel dentro da sessão.
+- PgBouncer, [Features](https://www.pgbouncer.org/features.html): a tabela do que funciona em cada modo de pool.
