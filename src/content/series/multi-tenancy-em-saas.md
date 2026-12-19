@@ -54,7 +54,8 @@ items:
     slug: isolamento-por-conformidade
   - title: 'Como o isolamento falha: postmortems entre clientes'
     level: Staff
-    summary: 'ChatGPT, GitHub, Steam, ChaosDB, ExtraReplica e RLS mal configurado: o mecanismo de cada vazamento e a defesa que teria segurado.'
+    summary: 'Cinco tipos de coisa compartilhada que vazaram dados entre clientes, do ChatGPT ao ExtraReplica, a defesa que pega cada um e o único em que o silo ajuda.'
+    slug: como-o-isolamento-falha
   - title: Como decidir a arquitetura multi-tenant
     level: Staff
     summary: 'As perguntas com número, a ordem de investimento e os sinais para revisar o modelo.'

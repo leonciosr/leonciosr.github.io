@@ -1,0 +1,305 @@
+---
+title: 'Como o isolamento falha: postmortems entre clientes'
+description: 'Na amostra de vazamentos entre clientes com relato público, a maioria não nasceu da tabela com tenant_id: nasceu de cinco tipos de coisa compartilhada que ninguém tratou como fronteira. O artigo separa cada classe, com casos, sinal antecipado, a defesa que pega a classe inteira e o custo, e mostra que só uma delas melhora com silo.'
+date: 2026-12-19
+tags: ['Arquitetura', 'Segurança', 'Multi-tenancy']
+series: multi-tenancy-em-saas
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine uma sexta-feira, perto das 17h, no SaaS de notas fiscais que acompanha esta série. Chega um chamado da padaria: por alguns segundos, o topo da tela mostrou o nome de um bar de outra cidade; a dona apertou F5 e voltou ao normal. Ela mandou a captura de tela. O primeiro atendimento classifica como "cache do navegador" e fecha o chamado, porque a resposta honesta do time é que aquilo não pode acontecer: toda tabela tem `tenant_id`, a segurança em nível de linha do banco (o RLS) está ligada, o teste de travessia passa.
+
+Na mesma semana, o diretor de segurança da rede de farmácias, que desde o [artigo sobre mover um tenant](/blog/mover-um-tenant/) tem os dados das trezentas lojas num banco só dela, manda um e-mail curto. Ele leu sobre uma falha num serviço de banco de dados de um provedor de nuvem que deixou um cliente ler o banco de outro, e pergunta: "O nosso banco dedicado nos protege disso?".
+
+As duas perguntas têm a mesma resposta, e ela não está na tabela. **Na amostra deste artigo, a maioria dos vazamentos entre clientes com relato público não nasceu onde o time desenhou a fronteira. Nasceu em algo compartilhado que ninguém tinha declarado fronteira: uma conexão, um cache, uma configuração que o próprio cliente controla, um token, um componente que roda código do cliente. E, nos casos em que a fonte conta o que mudou antes do vazamento, nenhuma mudança foi descrita como de segurança: uma refatoração de desempenho, uma configuração de emergência, um recurso novo ligado por padrão.** A exceção são os casos do Supabase, em que a tranca única é o RLS e ela faltou; eles entram na classe da configuração que o próprio cliente escreve. Organizados assim, os casos públicos caem em cinco classes, cada uma com uma defesa que pega a classe inteira em vez do bug, e só uma das cinco melhora de forma relevante com silo. É essa a resposta que o diretor da rede merece, e é a tese deste artigo.
+
+Vocabulário, como em toda a série: **isolamento** é separação entre clientes, não o isolamento de transação do [artigo sobre isolamento e anomalias](/blog/isolamento-e-anomalias/). **Tenant** é o cliente que contrata o SaaS. E **plano de controle** é a parte do sistema que cadastra, autentica e opera todos os tenants, separada do produto que cada um usa, como no [primeiro artigo](/blog/tenant-nao-e-usuario/).
+
+## A amostra, e como ler um postmortem entre clientes
+
+Os casos deste artigo têm relato de quem operava o sistema ou de quem encontrou a falha, com o mecanismo descrito. Alguns já foram contados em detalhe em outros artigos do site e aparecem aqui só com uma frase e o link; os que ainda não tinham sido analisados ganham espaço.
+
+Dois vieses precisam ficar na mesa antes de qualquer conclusão. O primeiro: vira relato público o que é grande, o que um pesquisador externo achou, ou o que a lei obrigou a comunicar. Um `WHERE tenant_id` esquecido num SaaS B2B, descoberto por um cliente e corrigido em uma hora, raramente vira post. A ausência de casos dessa classe na amostra pode querer dizer que ela é rara ou que ela é silenciosa; o [artigo sobre RLS](/blog/isolar-dados-parte-1-rls/) já registrou essa dúvida. O segundo viés: boa parte dos casos é de provedores de nuvem e plataformas, não de SaaS de aplicação. Eles entram porque o mecanismo é o mesmo que atravessaria os tenants de qualquer SaaS, e porque o seu SaaS roda em cima deles. E a contagem é de casos, não de aplicações afetadas: contando aplicações, os casos do Supabase, com centenas de projetos expostos, pesariam muito mais.
+
+Para ler cada caso, três perguntas organizam melhor do que "qual foi o bug":
+
+1. **O que estava compartilhado?** Uma conexão, um objeto em memória, uma entrada de cache, uma credencial, uma rede.
+2. **Quem supunha saber o dono?** Nos casos da primeira classe abaixo, nenhuma camada conferia de quem era o dado que chegava; nos outros, alguém supunha que a configuração, o token ou a rede só alcançavam o dono.
+3. **Qual mudança disparou?** E com que intenção ela foi feita.
+
+A terceira pergunta é a que mais muda a prática, e, nos quatro casos em que a fonte conta a mudança que veio antes, a resposta se repete de um jeito incômodo. O ChatGPT vazou depois de uma mudança que aumentou o número de requisições canceladas (a OpenAI diz só que ela foi introduzida sem querer, sem dar o motivo). O GitHub, depois de uma refatoração de desempenho que tirou trabalho do caminho da requisição. O Steam, depois de uma configuração de cache aplicada às pressas para aguentar um ataque. O Cosmos DB, o banco de dados distribuído da Azure, depois que um recurso novo passou a vir ligado por padrão. Nenhum dos relatos descreve essas mudanças como mudanças de segurança, e nenhum diz que elas tenham passado por uma revisão com esse olhar. Nos demais casos, a fonte não diz o que mudou.
+
+## Classe 1: o estado de execução que passa de uma requisição para outra
+
+**O mecanismo.** Um servidor atende milhares de requisições reaproveitando coisas caras de criar: conexões, objetos, buffers, páginas de memória. O reaproveitamento é seguro enquanto cada coisa volta limpa. A classe 1 é o dia em que algo volta sujo, com um pedaço da requisição anterior, e a próxima requisição, de outro dono, o lê como se fosse dela.
+
+### ChatGPT, março de 2023: a resposta que ficou na conexão
+
+O [relato da OpenAI](https://openai.com/index/march-20-chatgpt-outage/) é o exemplo mais limpo da classe, e vale ler o mecanismo devagar, porque ele se repete fora do Redis. O serviço guardava informação de usuários num Redis Cluster, acessado pela biblioteca cliente `redis-py` num servidor Python assíncrono (o `asyncio`, em que muitas requisições dividem uma mesma linha de execução e se revezam). A biblioteca mantinha um pool de conexões compartilhado, e cada conexão funcionava como duas filas: quem chama empurra o comando numa, depois tira a resposta da outra e devolve a conexão ao pool.
+
+<StepDiagram
+  caption="Uma conexão do pool funciona como duas filas. Se o pedido é cancelado depois de enviar o comando e antes de ler a resposta, a conexão volta ao pool com uma resposta que não é de ninguém, e o próximo a usá-la a recebe."
+  steps={[
+    { title: 'U1 envia o comando', text: 'A requisição do usuário U1 pega a conexão, envia o comando ao Redis e fica esperando a resposta.' },
+    { title: 'U1 é cancelado no meio', text: 'Um cancelamento chega depois do envio e antes da leitura. A conexão volta ao pool, mas a resposta de U1 continua a caminho.' },
+    { title: 'U2 lê a resposta de U1', text: 'A requisição de U2 pega a mesma conexão, envia o próprio comando e lê a primeira resposta da fila: a de U1. Se o tipo do dado bate com o esperado, nada quebra.' },
+    { title: 'A conferência do dono segura', text: 'Com o dono gravado no valor e conferido na leitura, U2 percebe que o dado é de U1, descarta, gera alarme e a conexão é fechada em vez de voltar ao pool.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 270" role="img" aria-label="À esquerda, os pedidos dos usuários U1 e U2. No meio, uma conexão do pool. À direita, o Redis. U1 envia um comando pela conexão e é cancelado antes de ler a resposta. A resposta de U1 fica na fila da conexão. U2 pega a mesma conexão e lê a resposta que era de U1. Com a conferência do dono, U2 descarta o dado e a conexão é fechada.">
+    <defs>
+      <marker id="dg-arrow-falha-iso" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="10" y="40" width="140" height="50" rx="6" />
+    <text class="dg-text" x="80" y="70" text-anchor="middle">pedido de U1</text>
+    <rect class="dg-box dg-box--ghost" x="220" y="50" width="200" height="150" rx="6" />
+    <text class="dg-text dg-text--soft" x="320" y="74" text-anchor="middle">conexão do pool</text>
+    <rect class="dg-box" x="490" y="80" width="140" height="80" rx="6" />
+    <text class="dg-text" x="560" y="125" text-anchor="middle">Redis</text>
+    <g data-from="1" data-to="1">
+      <path class="dg-line" d="M150 65 L218 95" marker-end="url(#dg-arrow-falha-iso)" />
+      <path class="dg-line" d="M420 110 L488 110" marker-end="url(#dg-arrow-falha-iso)" />
+      <text class="dg-text dg-text--soft" x="320" y="130" text-anchor="middle">esperando 1 resposta</text>
+      <text class="dg-text" x="10" y="250">U1 envia o comando e espera a resposta</text>
+    </g>
+    <g data-from="2">
+      <text class="dg-text dg-text--soft" x="80" y="112" text-anchor="middle">cancelado</text>
+      <rect class="dg-box dg-box--solid" x="235" y="110" width="170" height="36" rx="4" />
+      <text class="dg-text dg-text--mono" x="320" y="133" text-anchor="middle">resposta de U1</text>
+      <path class="dg-line dg-line--dashed" d="M488 135 L407 128" marker-end="url(#dg-arrow-falha-iso)" />
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text" x="10" y="250">a conexão volta ao pool com a resposta de U1 a caminho</text>
+    </g>
+    <g data-from="3">
+      <rect class="dg-box" x="10" y="170" width="140" height="50" rx="6" />
+      <text class="dg-text" x="80" y="200" text-anchor="middle">pedido de U2</text>
+      <path class="dg-line" d="M150 212 L218 192" marker-end="url(#dg-arrow-falha-iso)" />
+      <path class="dg-line dg-line--thick" d="M235 140 L152 198" marker-end="url(#dg-arrow-falha-iso)" />
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text" x="10" y="250">U2 pega a conexão e lê a primeira resposta da fila: a de U1</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text" x="10" y="250">o dono gravado no valor é U1: U2 descarta, alarma e fecha a conexão</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O defeito estava no cancelamento: se uma requisição era cancelada depois de empurrar o comando e antes de tirar a resposta, a conexão voltava ao pool corrompida, e a próxima resposta lida nela podia ser a de outra requisição. Quase sempre isso dava erro, porque o dado não tinha o formato esperado. Quando tinha, parecia válido. A mudança causadora, segundo a OpenAI, foi uma alteração no servidor, às 1h (horário do Pacífico) de 20 de março, que aumentou muito o número de cancelamentos. Durante cerca de nove horas, usuários viram títulos de conversas de outros, e até 1,2% dos assinantes do plano pago ativos na janela podem ter tido expostos nome, e-mail, endereço de cobrança, bandeira, os quatro últimos dígitos e a validade do cartão.
+
+A lista de correções tem uma linha que interessa mais que o patch da biblioteca: a OpenAI acrescentou verificações redundantes para garantir que o dado devolvido pelo cache pertence a quem pediu. É a defesa de classe. O patch corrige este defeito; a verificação pega o próximo, que estará em outra biblioteca.
+
+### GitHub, 2021: o objeto da requisição que outra thread leu
+
+O caso do GitHub mostra a mesma classe sem nenhum cache. O [anúncio de 8 de março de 2021](https://github.blog/news-insights/company-news/github-security-update-a-bug-related-to-handling-of-authenticated-sessions/), de Mike Hanley, conta que, num punhado de casos, uma sessão autenticada foi entregue a outro usuário, em menos de 0,001% das sessões, por um defeito que existiu por menos de duas semanas somadas entre 8 de fevereiro e 5 de março. O [relato técnico de Dirkjan Bussink](https://github.blog/security/vulnerability-research/how-we-found-and-fixed-a-rare-race-condition-in-our-session-handling/), dez dias depois, explica o mecanismo, e ele é uma corrida (*race condition*: o resultado depende da ordem em que duas execuções simultâneas acontecem) com quatro ingredientes.
+
+O servidor de aplicação, o Unicorn, reaproveitava o mesmo objeto de ambiente da requisição (o `env`, um dicionário com cabeçalhos e cookies) em todas as requisições do processo, limpando-o entre uma e outra. Uma refatoração de desempenho tinha levado parte do trabalho para uma thread em segundo plano, que relatava exceções com um contexto que incluía funções guardadas de uma requisição anterior. Uma dessas funções apontava para o controlador daquela requisição antiga, que lia o cookie de sessão do `env` compartilhado, que agora era o de outra requisição. No fim da sequência, a resposta de uma terceira requisição saiu com o cookie de sessão de um usuário autenticado.
+
+A investigação também ensina. O primeiro suspeito foi uma mudança recente nos balanceadores de carga, descartada porque as requisições afetadas tinham passado por caminhos diferentes. O que apontou a causa foi notar, nos logs, que as requisições afetadas tinham sido atendidas pelo mesmo processo. As correções foram em camadas: a thread foi revertida em 5 de março, um patch no Unicorn para cada requisição ganhar o seu próprio `env` entrou em 8 de março e foi levado ao projeto original, e todas as sessões criadas antes das 12h03 UTC daquele dia foram invalidadas.
+
+### Os outros casos da classe
+
+Três já foram analisados no [artigo sobre o que mora além do banco](/blog/alem-do-banco-cache-fila-busca-e-arquivos/): o RDS Proxy que entregou a usuários do aplicativo MyActiveSG+ respostas de outras requisições (2024), o cache de páginas da GPU que vazou pedidos entre clientes do Workers AI da Cloudflare (2026), e o Cloudbleed (2017), em que um processo de proxy compartilhado devolvia memória de outros sites. Os cinco têm a mesma forma.
+
+**O sinal antecipado.** Um relato que parece impossível ("estou vendo dado de outra pessoa", "fui logado como outro usuário"), raro, sem reprodução, e que coincide com carga alta ou com uma mudança em concorrência: mais cancelamentos, timeouts mais curtos, uma thread nova, um pool novo, um proxy novo. Em pelo menos dois dos casos (GitHub e MyActiveSG+), a primeira hipótese do time foi outra, porque esta parecia improvável demais.
+
+**A defesa que pega a classe.** Três regras, em ordem de custo:
+
+- **Conferir o dono na leitura.** Todo valor que sai de um cache, de uma sessão ou de uma resposta de serviço carrega o tenant (e, se fizer sentido, o usuário) que o gravou, e quem lê compara com o contexto atual. Se não bate, descarta e dispara um alarme que acorda alguém. O [artigo sobre o que mora além do banco](/blog/alem-do-banco-cache-fila-busca-e-arquivos/) tem o código desse embrulho. É a única das três que não depende de achar o defeito.
+- **Conexão com estado incerto não volta ao pool.** Cancelamento, timeout ou erro no meio de um comando é motivo para fechar a conexão, não para devolvê-la. Custa reconexões; a alternativa custou um postmortem.
+- **Nada de contexto de requisição capturado fora dela.** Thread em segundo plano, fila em memória, função guardada para "depois" não recebem referências ao objeto da requisição; recebem cópias dos valores de que precisam.
+
+**O custo.** Uma comparação por leitura e alguns bytes por valor. A conexão descartada custa um aperto de mão a mais em casos raros. É barato em qualquer tamanho de SaaS.
+
+**O silo ajuda?** Pouco. Processos separados por tenant conteriam o vazamento entre tenants, mas é o silo mais caro que existe (um conjunto de processos por cliente), e o ChatGPT e o GitHub vazaram entre usuários de um mesmo "tenant" de produto. Para o SaaS de notas, a classe 1 apareceria entre a padaria e o bar dentro do mesmo pool de processos, e a defesa é a conferência, não o silo.
+
+## Classe 2: o cache que guarda o que é de alguém
+
+**O mecanismo.** Um cache compartilhado (uma CDN, a rede de servidores de borda que guarda cópias das respostas perto de quem acessa; um proxy reverso, o servidor que fica na frente da aplicação e repassa as requisições; um cache de aplicação) guarda uma resposta que pertencia a uma pessoa e a entrega a outra, porque a chave não distinguia as duas. A diferença para a classe 1 é que aqui nada está corrompido: o cache fez exatamente o que a configuração mandou.
+
+### Steam, Natal de 2015: a configuração de emergência
+
+O [comunicado da Valve](https://store.steampowered.com/news/19852) é curto e completo. Na manhã de 25 de dezembro de 2015, um ataque de negação de serviço levou o tráfego da loja a um nível 2.000% acima da média da liquidação de fim de ano. Para continuar atendendo, a Valve pediu ao parceiro de cache que aplicasse regras para aliviar os servidores. Numa segunda onda do ataque, entrou uma segunda configuração, que, nas palavras do comunicado, guardou em cache, de forma incorreta, o tráfego de usuários autenticados. Entre 11h50 e 13h20 (horário do Pacífico), páginas da loja geradas para cerca de 34 mil usuários podem ter sido vistas por outros, com endereço de cobrança, parte do telefone usado na verificação em duas etapas, histórico de compras, e-mail e os dois últimos dígitos do cartão. A loja foi tirada do ar, todas as configurações de cache foram revistas e o conteúdo guardado nos servidores de borda foi apagado.
+
+O que torna o caso didático é o momento. A mudança causadora foi feita durante um incidente, por um motivo legítimo (manter a loja de pé), com a pressão máxima e o tempo mínimo para pensar em quem estava autenticado. No Steam, a configuração que vazou foi a escrita no pior dia.
+
+**O sinal antecipado.** Respostas autenticadas com `Cache-Control` que permite guardar; taxa de acerto do cache acima de zero em caminhos que exigem login; regra de CDN alterada direto no console, fora do repositório; e, sobretudo, qualquer mudança de cache feita durante um incidente.
+
+**A defesa que pega a classe.** O [artigo sobre o que mora além do banco](/blog/alem-do-banco-cache-fila-busca-e-arquivos/) detalha a regra para a CDN (origem que marca toda resposta autenticada como `private, no-store`, política sem cache nos caminhos autenticados, o `Host` na chave quando o conteúdo varia por tenant). O Steam acrescenta duas peças. **A configuração de emergência existe antes da emergência**: o modo "aguentar ataque" é escrito, testado e guardado num dia calmo, e no dia do ataque alguém só o liga. E **o teste de duas identidades roda contra toda configuração de cache, inclusive a de emergência**: duas sessões diferentes pedem o mesmo caminho pelo cache real e as respostas precisam ser diferentes.
+
+**O custo.** Quase zero na fatura. Um caminho autenticado sem cache custa alguma carga a mais na origem, que é o preço correto.
+
+**O silo ajuda?** Não. A CDN é compartilhada por definição, com silo ou sem.
+
+## Classe 3: a fronteira que o próprio cliente configura
+
+**O mecanismo.** A plataforma dá ao cliente o poder de publicar dados (um portal, uma API gerada a partir das tabelas, uma página pública), e o controle de quem vê o quê fica numa configuração que o cliente escreve. Quando ela é permissiva por padrão, ou difícil de entender, o dado de um tenant fica aberto para qualquer um, inclusive para os outros tenants. A rigor, não é um vazamento "entre clientes" no sentido das classes anteriores: é um vazamento para fora. Entra na taxonomia porque o "qualquer um" inclui o concorrente, e porque o desenho da plataforma decide quantos clientes caem nele.
+
+### Power Apps, 2021, e Power Pages, 2024
+
+Em agosto de 2021, a UpGuard publicou a [análise dos portais do Power Apps](https://www.upguard.com/breaches/power-apps), a plataforma da Microsoft para criar aplicações com pouco código. Os portais podiam publicar listas como feeds OData (um protocolo de API que expõe tabelas para consulta). As permissões por tabela bloqueariam o acesso anônimo, mas as listas as ignoravam, a menos que quem montou o portal ligasse a opção "Enable Table Permissions", que vinha desligada. A pesquisa achou cerca de 38 milhões de registros abertos em 47 organizações, entre órgãos de governo e empresas, com dados de agendamento de vacina, de candidatos a emprego e campos com formato de número de documento.
+
+O caso é interessante pelo debate. A UpGuard avisou a Microsoft em 24 de junho; o caso foi encerrado cinco dias depois, com o comportamento classificado como intencional, porque a documentação avisava do risco. A UpGuard respondeu que um aviso na documentação não basta e que é melhor mudar o produto em resposta ao comportamento observado dos usuários. A Microsoft depois lançou uma ferramenta para achar listas com acesso anônimo e mudou o padrão. A página de [mudanças e descontinuações do Power Pages](https://learn.microsoft.com/en-us/power-pages/important-changes-deprecations) registra que, desde a versão 9.3.7.x, os sites novos aplicam as permissões de tabela em formulários e listas com ou sem a opção marcada, que as listas com feed OData de qualquer site passaram a exigir permissões configuradas, e que o próprio recurso de feeds estava programado para remoção até junho de 2026, mês a partir do qual, segundo a mesma página, os sites passam a ter permissões de tabela aplicadas em formulários e listas, com ou sem a opção marcada. A página que descrevia os feeds hoje redireciona para a documentação da API web que os substituiu.
+
+Três anos depois, a mesma classe voltou no sucessor do produto. Em novembro de 2024, Aaron Costello, da AppOmni, descreveu [sites do Power Pages expondo vários milhões de registros](https://appomni.com/ao-labs/microsoft-power-pages-data-exposure-reviewed/), entre eles dados de mais de 1,1 milhão de funcionários do sistema público de saúde do Reino Unido (o NHS), expostos por um grande prestador de serviços compartilhados da área. O mecanismo mudou de nome, não de forma: o papel de usuários anônimos recebia acesso global de leitura a tabelas, a API web expunha todas as colunas com `*`, e o cadastro aberto (ligado por padrão quando o site é criado) deixava qualquer visitante virar "usuário autenticado", com permissões maiores. O padrão seguro numa porta não fecha a porta ao lado. A Microsoft acabou fechando uma dessas portas: segundo a mesma página de mudanças, o curinga `*` nas colunas da API web foi proibido em sites novos em agosto de 2026 e removido de todos os sites em 14 de setembro de 2026.
+
+### Salesforce Experience Cloud e a tranca única do Supabase
+
+O mesmo desenho aparece nos sites públicos da Salesforce. Em 2021, Nitay Bachrach, da Varonis, [descreveu](https://www.varonis.com/blog/misconfigured-salesforce-experiences) como o perfil de visitante de um site do Experience Cloud, com permissões demais, deixava qualquer pessoa na internet consultar objetos como contas, usuários e chamados de suporte (e contatos, quando o perfil os concedia) pelo mesmo ponto de API que o próprio site usa. Em 2023, uma [reportagem do KrebsOnSecurity](https://krebsonsecurity.com/2023/04/many-public-salesforce-sites-are-leaking-private-data/) achou bancos, prestadores de saúde e órgãos de governo nessa situação, e a Salesforce respondeu que as exposições vinham de controles de acesso mal configurados e não de uma vulnerabilidade da plataforma. Segundo a Varonis, a empresa vinha estreitando o que um visitante pode receber desde 2020, sem conseguir fechar tudo, porque cada cliente tem necessidades diferentes.
+
+Os casos do Supabase, em que o navegador fala direto com o banco e o RLS é a única tranca (a pesquisa sobre aplicações geradas pela Lovable, o Moltbook, a varredura da UpGuard), estão contados no [artigo sobre RLS](/blog/isolar-dados-parte-1-rls/). Eles acrescentam o detalhe que mais ensina sobre a classe: o verificador que a Lovable lançou depois conferia se existia política, não se ela funcionava.
+
+### De quem é a responsabilidade, e por que a pergunta é ruim
+
+O debate entre a UpGuard e a Microsoft, e a frase da Salesforce, convidam a decidir se a falha é do cliente ou da plataforma. A pergunta útil é outra: **quem decide o padrão, e quem consegue ver o acesso efetivo?** As duas respostas são a plataforma. O cliente escolhe abrir um dado; a plataforma escolhe se "aberto" é o ponto de partida, se a tela deixa claro o que um anônimo verá, e se existe alguém conferindo, de fora, o que de fato está acessível. Depois do relato público, a Microsoft passou a ligar as permissões por padrão e lançou uma ferramenta de verificação, e a Salesforce vem estreitando o que um visitante recebe; nenhuma das fontes descreve uma tela que mostre ao cliente, antes de salvar, o que um anônimo verá, e é essa a peça que falta.
+
+Para o SaaS de notas, a classe 3 chega no dia em que o produto deixa o lojista publicar alguma coisa: um portal para o contador, um link público da DANFE (o documento auxiliar impresso que acompanha a mercadoria) para o comprador, uma API para o ERP (o sistema de gestão) do cliente com chave gerada pelo próprio lojista. Cada opção de compartilhamento é uma configuração de fronteira escrita por quem não é especialista em segurança.
+
+**O sinal antecipado.** Na sua plataforma: a fração de tenants com algum recurso acessível sem login, configurações com "global", "todos" ou `*`, e verificadores que olham a configuração em vez do acesso. No mercado: qualquer recurso que o cliente "publica".
+
+**A defesa que pega a classe.** **Padrão fechado**, com abertura explícita, recurso a recurso e coluna a coluna. **Prova de acesso efetivo feita pela plataforma**: um processo do plano de controle que, para cada tenant, faz requisições anônimas a tudo o que ele publicou e mede o que volta (a lição da Lovable: conferir o efeito, não a existência da regra). E **a tela que mostra o que um anônimo verá**, antes de salvar. Tudo isso entra antes do lançamento do recurso: padrão fechado custa pouco no primeiro dia e muito depois, quando mudar o padrão quebra clientes que dependiam dele.
+
+**O custo.** Atrito de produto: cliente que precisa de dois cliques a mais para publicar, chamados de suporte de quem não entendeu por que o link não abre. É o custo que a Microsoft e a Salesforce aceitaram pagar ao fechar o padrão depois.
+
+**O silo ajuda?** Não. Uma configuração aberta expõe o banco dedicado tanto quanto o compartilhado.
+
+## Classe 4: identidade certa, tenant errado
+
+**O mecanismo.** A credencial é legítima, a assinatura confere, o usuário existe, e o sistema deixa de perguntar se o tenant da credencial é o tenant do recurso. Ou, na variante mais sutil, um serviço com poder sobre os recursos de vários tenants age em nome de um deles contra o recurso de outro: o **deputado confuso** (*confused deputy*), nome clássico para quem tem a permissão e é enganado por quem não tem.
+
+Três casos dessa classe já foram contados no site. O **BingBang** e o **nOAuth** (2023), no [primeiro artigo da série](/blog/tenant-nao-e-usuario/): um aplicativo que aceitava tokens de qualquer diretório do Entra ID (o serviço de identidade da Microsoft) sem conferir qual, e aplicações que achavam a conta pelo e-mail, um campo que o administrador de outro diretório edita. E o **Storm-0558** (2023), no [artigo sobre sessão, token e revogação](/blog/sessao-token-e-revogacao-de-acesso/): uma chave de assinatura de contas pessoais aceita, por falha de validação, para tokens corporativos. Dois casos novos completam o quadro.
+
+### Os tokens de ator do Entra ID, 2025
+
+Em setembro de 2025, Dirk-jan Mollema publicou [como obteve acesso de administrador global em qualquer tenant do Entra ID](https://dirkjanm.io/obtaining-global-admin-in-every-entra-id-tenant-with-actor-tokens/) (aqui, "tenant" é o diretório de uma organização no serviço de identidade da Microsoft, não um cliente de SaaS). A Microsoft usa internamente, entre serviços, tokens não documentados chamados *actor tokens*, que permitem a um serviço agir em nome de um usuário. A partir de um token desses, obtido no próprio diretório do atacante, dava para montar um token de personificação sem assinatura, válido por 24 horas, sem que as leituras deixassem registro no diretório da vítima (as alterações deixavam, mas atribuídas ao administrador personificado). O defeito estava na API antiga do Azure AD Graph: ela aceitava o token mesmo quando o identificador de tenant dentro dele não era o do diretório acessado. Com o identificador do diretório da vítima (público, deduzível do domínio) e o identificador interno de um usuário dela, o atacante agia como esse usuário, inclusive como administrador global.
+
+O relato foi feito em 14 de julho de 2025, a correção global saiu em 17 de julho, e a vulnerabilidade virou a CVE-2025-55241. Segundo o pesquisador, a telemetria da Microsoft não mostrou abuso. É, na essência, a mesma regra que o [primeiro artigo](/blog/tenant-nao-e-usuario/) tirou da documentação de validação de claims da Microsoft: confira que o tenant do token é o tenant em que o dado mora. Aqui, quem deixou de conferir foi o próprio provedor de identidade, numa API legada.
+
+### AWS AppSync, 2022: o deputado confuso e o campo em minúsculas
+
+O AppSync é o serviço de APIs GraphQL da AWS. Ao configurar uma fonte de dados, o cliente indica um papel do IAM (uma identidade com permissões que um serviço pode assumir) para o AppSync usar ao chamar outros serviços. Como o AppSync é um serviço com poder de assumir papéis de muitas contas, ele conferia que o papel indicado era da mesma conta de quem configurava. Nick Frichette, da Datadog, [mostrou](https://securitylabs.datadoghq.com/articles/appsync-vulnerability-disclosure/) que a conferência olhava o campo `serviceRoleArn`, mas a API aceitava o mesmo campo escrito como `servicerolearn`, e nesse caso a conferência não acontecia e o papel era usado mesmo assim. Bastava conhecer o identificador de um papel de outra conta que confiasse no AppSync para criar uma API que lia os dados dessa conta. O relato foi feito em 1º de setembro de 2022, a correção saiu em 6 de setembro, e o [boletim da AWS](https://aws.amazon.com/security/security-bulletins/AWS-2022-009/) diz que a única atividade encontrada foi entre contas do próprio pesquisador.
+
+O caso tem duas lições. A primeira é a do deputado: quando um serviço age por muitos clientes, a pergunta não é "este papel confia em mim?", e sim "estou agindo por quem é dono deste papel?". A AWS documenta a defesa na página sobre o [problema do deputado confuso](https://docs.aws.amazon.com/IAM/latest/UserGuide/confused-deputy.html): o `ExternalId` gerado pelo serviço para cada cliente, e as condições `aws:SourceAccount` e `aws:SourceArn`, que amarram o acesso à conta e ao recurso em nome dos quais o serviço age. A segunda é de engenharia de software: **a validação e o uso leram o mesmo dado de formas diferentes**. Normalize uma vez, valide o resultado normalizado e use exatamente esse resultado.
+
+### O deputado do SaaS de notas
+
+O SaaS de notas tem um deputado poderoso, e é fácil não enxergá-lo. Para emitir nota fiscal eletrônica, cada lojista entrega o seu certificado digital, e o serviço de emissão assina e transmite as notas em nome dele. Esse serviço guarda dois mil certificados e age por dois mil emitentes. Imagine uma rota de emissão que recebe o CNPJ do emitente no corpo do pedido e escolhe o certificado por esse campo. Uma requisição autenticada como a padaria, com o CNPJ do bar no corpo, faz o SaaS assinar uma nota em nome do bar. Nenhum dado vazou, mas o SaaS emitiu um documento fiscal em nome de outro cliente, o que é pior.
+
+A defesa é a do AppSync, traduzida: o certificado é escolhido pelo tenant do contexto (o que o middleware resolveu), nunca por um campo da requisição; o CNPJ do corpo é conferido contra o tenant antes de qualquer coisa; e o serviço que assina só recebe, de quem o chama, o identificador do tenant, nunca o do certificado.
+
+**O sinal antecipado.** Qualquer ponto que decide acesso por um token ou credencial "do nosso provedor" sem comparar o tenant de dentro dela com o tenant do recurso; serviços internos que agem por muitos tenants e recebem o tenant, ou pior, o recurso, como parâmetro; e campos validados num formato e usados em outro.
+
+**A defesa que pega a classe.** **Comparar o tenant em todo salto**, não só no login: o tenant da credencial contra o tenant do recurso, com negação por padrão. **Amarrar a ação do deputado ao tenant do pedido**, com um identificador que o cliente não controla. E **uma representação canônica** de identificadores, produzida uma vez na entrada.
+
+**O custo.** Baixo em código. Moderado quando exige refazer como as credenciais são guardadas (por exemplo, os certificados num cofre com uma chave por tenant, acessível só com a credencial daquele tenant, como a credencial com escopo do [artigo sobre o que mora além do banco](/blog/alem-do-banco-cache-fila-busca-e-arquivos/)).
+
+**O silo ajuda?** Não. O provedor de identidade e o serviço de emissão são compartilhados em qualquer modelo.
+
+## Classe 5: o componente compartilhado que roda o código do cliente
+
+**O mecanismo.** A plataforma oferece um recurso que executa algo controlado pelo cliente: um notebook, uma consulta com extensões, um pipeline de treino, um modelo enviado pelo usuário, um build. Para funcionar, esse recurso roda perto de coisas compartilhadas (uma rede interna, uma credencial de serviço, um registro de imagens, um certificado de administração). O cliente mal-intencionado não precisa de uma falha grave: precisa de uma pequena, e de algo compartilhado ao alcance. A Wiz, que encontrou vários desses casos, resumiu a causa no texto que apresenta o [PEACH, um modelo de revisão de isolamento entre tenants](https://www.wiz.io/blog/introducing-peach-a-tenant-isolation-framework-for-cloud-applications) (dezembro de 2022): fronteiras de segurança mal implementadas, em geral somadas a bugs inofensivos em interfaces expostas ao cliente.
+
+### ChaosDB, 2021: o recurso que veio ligado
+
+O mais antigo dos quatro é o [ChaosDB](https://www.wiz.io/blog/chaosdb-how-we-hacked-thousands-of-azure-customers-databases), no Azure Cosmos DB. O banco tinha, desde 2019, um recurso de notebooks Jupyter para visualizar dados, e em fevereiro de 2021 o recurso passou a vir ligado automaticamente em todas as contas. Uma série de configurações erradas no contêiner do notebook permitiu à Wiz escalar privilégio e chegar às chaves primárias de outros clientes, que dão leitura, escrita e exclusão completas, de longa duração, a partir da internet. A Wiz fala em acesso irrestrito às contas de vários milhares de clientes. A [Microsoft](https://www.microsoft.com/en-us/msrc/blog/2021/08/update-on-vulnerability-in-the-azure-cosmos-db-jupyter-notebook-feature) registra o relato em 12 de agosto de 2021, limita o alcance às contas com o recurso ligado, diz que não houve acesso de terceiros além do pesquisador e recomendou regenerar as chaves primárias. Na análise que a Wiz fez com o PEACH, dois elementos compartilhados explicam a travessia: um certificado de administração acessível a partir da máquina do tenant, e chaves de API dos clientes cifradas com uma chave comum.
+
+### ExtraReplica, 2022: o banco dedicado que não estava sozinho
+
+O [ExtraReplica](https://www.wiz.io/blog/wiz-research-discovers-extrareplica-cross-account-database-vulnerability-in-azure-postgresql) responde diretamente ao diretor da rede de farmácias, porque cada cliente afetado tinha o seu próprio servidor PostgreSQL gerenciado, o Azure Database for PostgreSQL Flexible Server. A cadeia teve três elos. Uma modificação da Azure no motor permitia escalar para superusuário e executar comandos no sistema operacional. O contêiner do banco compartilhava a rede com a máquina que o hospedava, e dali alcançava instâncias de outros clientes numa sub-rede interna, mesmo com o firewall delas configurado para recusar tudo. E a regra que mapeava certificados de cliente para usuários do banco (no arquivo `pg_ident.conf`) usava uma expressão regular que aceitava qualquer coisa depois do nome esperado: um certificado emitido para um domínio do atacante, com o identificador da vítima no começo do nome, autenticava como o usuário de replicação, que copia o banco inteiro.
+
+A Wiz relatou em 11 de janeiro de 2022, recebeu recompensa de US$ 40 mil, e a correção chegou a todas as instâncias em 25 de fevereiro. Um detalhe vale para o leitor que escolhe configuração: as instâncias com acesso privado, ligadas à rede virtual do próprio cliente, não eram alcançáveis pela travessia. O que protegeu não foi ter o banco dedicado; foi não estar na rede compartilhada.
+
+### SAPwned e Hugging Face, 2024: a IA roda código por definição
+
+Os dois casos de 2024 trazem a classe para onde ela vai crescer. No [SAPwned](https://www.wiz.io/blog/sapwned-sap-ai-vulnerabilities-ai-security), a Wiz rodou código próprio no SAP AI Core, o que o serviço permite por desenho: o texto lembra que treinar IA exige, por definição, executar código arbitrário. O controle de admissão do Kubernetes bloqueava rodar como administrador, mas aceitava rodar com o identificador de usuário 1337, o do proxy de rede do Istio (a malha de serviços que controla o tráfego entre os contêineres do cluster), que as regras de firewall do próprio Istio ignoram. Sem restrição de rede, a pesquisa achou um serviço de logs que expunha chaves da AWS, compartilhamentos de arquivos sem autenticação organizados por identificador de cliente, e um componente de implantação sem autenticação que permitiu instalar um pacote com poder de administrador do cluster e ler os segredos dos clientes. O relato foi em 25 de janeiro de 2024; a primeira correção foi contornada, e tudo só foi corrigido em 15 de maio.
+
+Na [Hugging Face](https://www.wiz.io/blog/wiz-and-hugging-face-address-risks-to-ai-infrastructure), o código entrou como modelo: o formato *pickle* do Python executa código ao ser carregado, e a plataforma, mesmo marcando o arquivo como suspeito, o rodava na API de inferência. De dentro, o serviço de metadados da nuvem (o endereço interno que entrega a uma máquina as credenciais dela) deu acesso a um papel do nó do Kubernetes e, por ele, aos segredos de outros. Em outro produto, um registro de imagens compartilhado entre clientes aceitava que um deles sobrescrevesse imagens dos outros.
+
+**O sinal antecipado.** Um recurso que executa código, consulta ou conteúdo ativo vindo do cliente (notebook, script, modelo, template com lógica, build); qualquer credencial ao alcance desse recurso que vale para mais de um tenant; serviços internos sem autenticação porque "a rede é nossa"; e um recurso novo ligado por padrão para todos antes de passar por uma revisão de isolamento.
+
+**A defesa que pega a classe.** Nos quatro casos, quem precisava dela era quem operava o componente, o provedor; o cliente do provedor tinha outro caminho: escolher a configuração (rede privada, rotação de chaves) e perguntar ao fornecedor como ele isola. A defesa muda de dono no dia em que o seu produto passa a executar algo do cliente. Para esse dia, o PEACH nomeia cinco elementos para conferir, e eu os leio assim (os parênteses são leitura minha, não definição da Wiz): **privilégio** (o ambiente do tenant não tem credencial nem permissão além das dele), **cifra** (chave por tenant, não uma chave comum), **autenticação** (certificados e tokens validados por igualdade exata, nunca por padrão de texto), **conectividade** (rede entre tenants negada por padrão, metadados da nuvem bloqueados) e **higiene** (nenhum segredo, log ou ferramenta esquecido no ambiente). O mesmo texto sugere três caminhos de redesenho: simplificar a interface exposta, separar mais os tenants e duplicar a interface por tenant em vez de compartilhá-la.
+
+Antes de tudo isso vem uma decisão mais barata: dá para não executar? Um template de DANFE em linguagem sem lógica, só com campos e formatação, é muito menos código, e a superfície que sobra é bem menor. Um "assistente de IA" que chama ferramentas com a credencial do serviço é a classe 5 com outro nome. Quando executar é inevitável, a execução separada e a credencial com escopo entram juntas, antes do lançamento do recurso, e o recurso não nasce ligado por padrão para todos.
+
+**O custo.** O mais alto das cinco classes, porque a defesa que funciona é separar a execução de verdade. Uma máquina virtual leve por execução ou por tenant, como a do Firecracker que a AWS usa no Lambda, já é oferecida pronta: o Lambda ganhou em novembro de 2025 um [modo de isolamento por tenant](https://docs.aws.amazon.com/lambda/latest/dg/tenant-isolation.html), em que os ambientes de execução nunca são reaproveitados entre tenants, mediante cobrança a cada ambiente novo criado. E a mesma página traz o aviso que separa quem entendeu a classe de quem não entendeu: **o papel de execução da função vale para todos os tenants**. Isolar a execução sem isolar a credencial deixa o elo do SAPwned e da Hugging Face no lugar; a credencial precisa ter o escopo do tenant, como a do [artigo sobre o que mora além do banco](/blog/alem-do-banco-cache-fila-busca-e-arquivos/).
+
+**O silo ajuda?** Aqui, sim, e é a única classe em que ajuda de forma relevante. Mas o silo que ajuda é o do componente que executa o código, não o banco do cliente. O ExtraReplica atravessou bancos dedicados.
+
+## A tabela-síntese
+
+| Classe | O que estava compartilhado | Casos | Sinal antecipado | Defesa que pega a classe | Custo | O silo ajuda? |
+|---|---|---|---|---|---|---|
+| 1. Estado de execução | Conexão, objeto de requisição, buffer, memória | ChatGPT 2023, GitHub 2021; MyActiveSG+, Workers AI, Cloudbleed (outro artigo) | Relato "impossível" sob carga, mudança em concorrência ou cancelamento | Conferir o dono na leitura; descartar conexão incerta; nada de contexto capturado | Uma comparação por leitura | Pouco, e caro |
+| 2. Cache | Entrada de cache sem dono na chave | Steam 2015 | Resposta autenticada guardável; mudança de cache durante incidente | Origem `private, no-store`; modo de emergência testado antes; teste de duas identidades | Quase zero | Não |
+| 3. Configuração do cliente | O controle de acesso que o tenant escreve | Power Apps 2021, Power Pages 2024, Salesforce; Supabase (outro artigo) | Recurso publicado com padrão aberto; verificador que olha a regra | Padrão fechado; prova de acesso efetivo pela plataforma | Atrito de produto | Não |
+| 4. Identidade | Provedor de identidade, serviço que age por muitos | Tokens de ator 2025, AppSync 2022; BingBang, nOAuth, Storm-0558 (outros artigos) | Tenant da credencial não comparado; recurso escolhido por campo do pedido | Tenant comparado em todo salto; deputado amarrado ao tenant do pedido; forma canônica | Baixo a moderado | Não |
+| 5. Código do cliente | Rede, credencial, registro, certificado do componente | ChaosDB 2021, ExtraReplica 2022, SAPwned e Hugging Face 2024 | Recurso que executa algo do cliente perto de credencial comum | Privilégio, cifra, autenticação, conectividade e higiene por tenant | Alto: execução separada | Sim, o da execução |
+
+Em quatro das cinco classes, a defesa não é mais isolamento de infraestrutura: é uma conferência num ponto de passagem (de custo baixo nas classes 1, 2 e 4; na 3, o preço é atrito de produto). E **nos quatro casos em que a fonte conta a mudança que veio antes, ela não foi descrita como de segurança**: cancelamentos que passaram a acontecer, uma thread de desempenho, uma regra de cache para aguentar um ataque, um recurso ligado por padrão. Nos outros casos a fonte não diz o que mudou, e a amostra é pequena demais para afirmar mais que isto: quem revisa só mudanças "de segurança" com olhar de segurança deixa passar, no mínimo, estas quatro.
+
+## Como testar o seu
+
+O [artigo sobre RLS](/blog/isolar-dados-parte-1-rls/) tem o teste que percorre o catálogo do banco como tenant A procurando linhas de B, e o [primeiro artigo](/blog/tenant-nao-e-usuario/) tem o teste de travessia nas rotas. Os dois pegam o `WHERE` esquecido, que é justamente a classe que a amostra quase não mostra. Para as cinco classes deste artigo, o teste muda de natureza: em vez de procurar a linha errada numa tabela, ele força a situação em que o compartilhado entrega o dado errado. A matriz abaixo é a que eu montaria para o SaaS de notas, uma linha por classe.
+
+| Classe | O teste | Onde roda | O que precisa acontecer |
+|---|---|---|---|
+| 1 | Duas identidades alternando requisições num pool de **uma** conexão, com timeouts curtos que provocam cancelamentos no meio dos comandos, por alguns minutos | CI noturno, com o Redis e o banco reais em contêiner | Nenhuma resposta com dono diferente de quem pediu; cada cancelamento fecha a conexão |
+| 1 | O contador de alarmes da conferência do dono em produção | Painel e alerta | Zero, sempre; um alarme é um incidente |
+| 2 | Duas sessões diferentes pedem o mesmo caminho autenticado através da CDN e do proxy reais | Ambiente de homologação, a cada mudança de configuração de cache, inclusive a de emergência | Respostas diferentes; cabeçalho `private, no-store`; acerto de cache zero |
+| 3 | Uma varredura anônima de tudo o que cada tenant publicou (portal, link de DANFE, API do ERP) | Plano de controle, diariamente, em produção | Só volta o que o tenant marcou como público, campo a campo |
+| 4 | Token válido da padaria contra cada recurso do bar; token de outro emissor; emissão de nota com o CNPJ do bar no corpo | CI, gerado a partir da lista de rotas | Recusa antes de tocar o recurso ou o certificado |
+| 5 | De dentro do ambiente que executa algo do cliente: pedir o serviço de metadados da nuvem, abrir conexão com a rede de outro tenant, enviar imagem ao registro, listar segredos | CI do componente, e a cada mudança da imagem base | Tudo recusado; cada tentativa vira um caso do teste |
+
+Três cuidados fazem a matriz valer. **Cada teste é visto falhando uma vez**: num ramo, tire a conferência do dono, ponha um `max-age` na resposta do painel, marque um recurso como público por padrão, troque a escolha do certificado para o campo do corpo; o teste precisa ficar vermelho. **O teste da classe 1 roda com a biblioteca e o pool reais**, não com dublês, porque o defeito mora nelas. E **o teste da classe 3 roda em produção**, com credencial nenhuma, porque o que ele mede é o efeito da configuração que o cliente escreveu, e essa configuração não existe em homologação.
+
+Repare que a matriz não tem uma linha para "o banco está separado". O banco dedicado da rede de farmácias passa em todas as linhas exatamente como passaria no pool.
+
+## Como falha em produção
+
+**1. O chamado fechado como "cache do navegador".** O relato impossível é o principal sinal antecipado da classe 1, e ele chega pelo suporte. Prevenção: um caminho de escalonamento para "vi dado de outro cliente" que vai direto à engenharia, com captura de tela e horário, e nunca é fechado sem procurar estado compartilhado nos logs daquele processo.
+
+**2. A defesa que corrige o bug e não a classe.** Atualizar a biblioteca e seguir em frente. Prevenção: todo postmortem de vazamento termina com a pergunta "qual conferência teria pegado este e o próximo?".
+
+**3. A mudança de desempenho que ninguém olha como fronteira.** Pool novo, thread nova, cache novo, proxy novo, timeout mais curto. Prevenção: uma pergunta fixa no modelo de revisão de mudanças, "o que esta mudança passa a compartilhar entre requisições ou entre clientes?", obrigatória para quem mexe em concorrência e cache.
+
+**4. O silo comprado contra a classe errada.** O cliente paga caro por um banco dedicado esperando proteção contra as classes 1 a 4, que o silo não muda. Prevenção: responder ao questionário com a tabela-síntese, não com o modelo de tenancy.
+
+## Do tamanho do seu problema
+
+Preços de lista da AWS conferidos em 19 de dezembro de 2026; as contas são hipotéticas, para o SaaS de notas.
+
+**A opção mais simples que resolve (um produto que não publica nada nem executa nada do cliente).** As defesas das classes 1, 2 e 4: o embrulho de cache com conferência do dono, conexão descartada em cancelamento, contexto de requisição não capturado, `private, no-store` imposto pelo middleware, o teste de duas identidades, a comparação do tenant em todo salto e o serviço de emissão escolhendo o certificado pelo contexto. Custo de infraestrutura: nenhum que apareça na fatura. Custo de engenharia, numa estimativa minha, de ordem de grandeza e sem projeto real por trás: semanas de uma pessoa, não meses, num sistema do tamanho do SaaS de notas. O que tende a pesar mais é o teste da classe 1 (reproduzir cancelamentos no meio de um comando exige controlar o tempo de resposta do Redis) e achar os lugares que escolhem recurso por campo do pedido.
+
+**A opção de escala (o produto publica dados e executa algo do cliente).** Some a varredura anônima diária, que custa uma requisição por recurso publicado por dia (para dois mil tenants com algumas dezenas de recursos cada, algumas dezenas de milhares de requisições, irrelevante), e a execução separada. Para ter ordem de grandeza da execução: no Lambda, a [tabela de preços](https://aws.amazon.com/lambda/pricing/) cobra US$ 0,20 por milhão de requisições e US$ 0,0000166667 por GB-segundo na arquitetura x86. Um milhão de execuções de um segundo com 512 MB custa uns US$ 8,53 (US$ 0,20 de requisições mais 500 mil GB-segundo, US$ 8,33), sem contar a camada gratuita. O modo de isolamento por tenant cobra à parte cada ambiente novo, e a própria página de preços traz um exemplo de SaaS: 1.000 tenants, 200 ambientes novos por tenant no mês (2% de partidas a frio), 1 GB de memória, 2 segundos por invocação e 10 milhões de invocações. Dá US$ 335,34 de requisições e computação mais US$ 33,40 pelos 200 mil ambientes novos (US$ 0,000167 por ambiente, ajustado pela memória configurada), US$ 368,74 no total. O adicional ficou em cerca de 9% da fatura do exemplo; o que o dispara é a quantidade de ambientes novos, e por isso a taxa de partida a frio por tenant é o número a medir. O modo tem limites que pesam na decisão: só pode ser ligado na criação da função (migrar uma função existente é criar outra), exige o identificador do tenant em toda invocação e não funciona com URLs de função, concorrência provisionada nem SnapStart. E o teto é de 2.500 ambientes isolados para cada 1.000 execuções simultâneas configuradas. O custo grande não está na fatura: está em redesenhar o componente para que nada compartilhado fique ao alcance, e em manter o teste da classe 5 vivo.
+
+**Os sinais para subir de opção:** o primeiro recurso que o cliente publica sozinho; o primeiro recurso que executa algo vindo dele (inclusive um assistente de IA com ferramentas); o primeiro serviço que guarda credenciais de muitos clientes; e o primeiro alarme da conferência do dono, que diz que existe um defeito abaixo do seu código.
+
+## Como decidir (visão staff)
+
+Se eu fosse responder ao diretor da rede de farmácias, não diria "sim" nem "não". Mandaria a tabela-síntese com uma coluna a mais, preenchida para o SaaS de notas: **qual conferência existe hoje em cada classe, e qual teste prova que ela funciona**. O banco dedicado dele aparece em uma linha só, e honestamente: protege contra o filtro esquecido e contra o vizinho barulhento, que não são as classes que aparecem com mais frequência na amostra deste artigo. A falha que ele leu no jornal é da classe 5, num provedor; a defesa do SaaS contra ela é a configuração (rede privada, como no ExtraReplica) e a rotação de chaves, não o modelo de tenancy.
+
+Num sistema que já existe, eu começaria por quatro perguntas, que cabem numa manhã. Onde o código lê um valor de cache, de sessão ou de outro serviço sem conferir o dono? Que mudanças dos últimos três meses mexeram em pool, thread, cache, proxy ou timeout? Que serviço age por muitos clientes, e como ele escolhe em nome de quem age? E existe alguma coisa que o cliente publica ou executa? A quarta pergunta decide se as classes 3 e 5 já são problema seu.
+
+Se fosse para fazer uma coisa só nesta semana, seria a conferência do dono no ponto de leitura. É a única defesa da lista que não depende de entender o defeito, pega a classe mais comum da amostra, custa uma comparação, e transforma o próximo vazamento silencioso num alarme. Junto dela, a pergunta "o que esta mudança passa a compartilhar?" na revisão de toda mudança de desempenho e disponibilidade, porque é onde nasceram os gatilhos que as fontes conseguem datar.
+
+Para saber se tudo isso funciona, não basta a revisão de código. Valem a matriz de testes, com cada linha vista falhar uma vez de propósito, e um ensaio do pior dia: simule um ataque no ambiente de homologação, ligue o modo de emergência do cache e rode o teste de duas identidades com ele ligado. Se a configuração que você usaria no dia do ataque passa no teste, a lição do Steam foi aprendida antes do Natal.
+
+E o chamado da padaria? No cenário hipotético, a investigação seguiu a tabela de cima para baixo e parou na linha 2: na semana anterior, durante uma lentidão, alguém tinha posto uma regra de cache no fragmento do cabeçalho do painel, que mostrava o nome da loja, para aliviar a origem. A mudança causadora era de disponibilidade, feita com boa intenção, no console, fora do repositório. O teste de duas identidades contra a CDN real teria ficado vermelho no mesmo minuto.
+
+As cinco classes respondem "como falha". O que fica em aberto é a ordem em que um time de seis pessoas investe em cada camada da série (modelo, dados, vizinho barulhento, custo, ciclo de vida e estas conferências), e com que números ele decide revisar. Juntar essas peças numa decisão é o assunto do último artigo da série.
+
+## Para aprofundar
+
+- Dirk-jan Mollema, [One Token to rule them all: obtaining Global Admin in every Entra ID tenant via Actor tokens](https://dirkjanm.io/obtaining-global-admin-in-every-entra-id-tenant-with-actor-tokens/) (setembro de 2025): o caso recente mais claro de tenant do token não comparado com o tenant do recurso, com linha do tempo e lacunas de log.
+- Aaron Costello, AppOmni, [Microsoft Power Pages: Data Exposure Reviewed](https://appomni.com/ao-labs/microsoft-power-pages-data-exposure-reviewed/) (novembro de 2024): a classe da configuração do cliente voltando num produto novo, com a ordem de auditoria.
+- Wiz, [SAPwned](https://www.wiz.io/blog/sapwned-sap-ai-vulnerabilities-ai-security) (julho de 2024) e [Hugging Face](https://www.wiz.io/blog/wiz-and-hugging-face-address-risks-to-ai-infrastructure) (abril de 2024): por que a IA leva a classe 5 para dentro de produtos que antes não executavam nada do cliente.
+- AWS, [Tenant isolation no Lambda](https://docs.aws.amazon.com/lambda/latest/dg/tenant-isolation.html) e [The confused deputy problem](https://docs.aws.amazon.com/IAM/latest/UserGuide/confused-deputy.html): o isolamento de execução pronto, com o aviso sobre o papel compartilhado, e a defesa do deputado.
+- Amitai Cohen, Wiz, [Introducing PEACH](https://www.wiz.io/blog/introducing-peach-a-tenant-isolation-framework-for-cloud-applications) (dezembro de 2022, mantido como marco): a lista de conferência para qualquer componente que executa algo do cliente.
+- OpenAI, [March 20 ChatGPT outage](https://openai.com/index/march-20-chatgpt-outage/) (março de 2023), e GitHub, [How we found and fixed a rare race condition in our session handling](https://github.blog/security/vulnerability-research/how-we-found-and-fixed-a-rare-race-condition-in-our-session-handling/) (março de 2021, mantido como marco): os dois melhores relatos da classe 1, com a defesa que pega a classe.
+- Wiz, [ExtraReplica](https://www.wiz.io/blog/wiz-research-discovers-extrareplica-cross-account-database-vulnerability-in-azure-postgresql) (abril de 2022) e [ChaosDB](https://www.wiz.io/blog/chaosdb-how-we-hacked-thousands-of-azure-customers-databases) (agosto de 2021), mantidos como marco: travessias pelo plano de controle do provedor, inclusive de bancos dedicados.
+- Valve, [comunicado sobre o Natal de 2015](https://store.steampowered.com/news/19852): um caso de 2015, mantido como marco de como uma configuração de emergência vira vazamento.
