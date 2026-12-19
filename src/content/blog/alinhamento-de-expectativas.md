@@ -3,6 +3,7 @@ title: 'Alinhamento de expectativas'
 description: 'Como ser intencional com o que se espera de você e com o que você espera da empresa: saber o que quer, perguntar, registrar o combinado e realinhar, para que a sua carreira não dependa só de quem avalia.'
 date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Liderança']
+cover: ../../assets/blog/alinhamento-de-expectativas.jpeg
 series: engenharia-staff-hoje
 draft: true
 ---

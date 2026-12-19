@@ -3,6 +3,7 @@ title: 'Comunicar o desenho e pedir revisão'
 description: 'Como conduzir 45 minutos de quadro com tempo, narrativa e premissas ditas em voz alta, e por que pedir crítica da solução, na entrevista e no trabalho, é a mesma habilidade e um sinal de força.'
 date: 2026-12-11
 tags: ['System Design', 'Entrevistas', 'Carreira']
+cover: ../../assets/blog/comunicar-o-desenho-e-pedir-revisao.jpeg
 series: system-design-metodo
 draft: true
 ---

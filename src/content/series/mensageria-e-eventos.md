@@ -1,6 +1,7 @@
 ---
 title: Mensageria e Arquitetura Orientada a Eventos
 description: Fila, tópico e log, comandos e eventos, garantias de entrega, Kafka, RabbitMQ, SQS e Redis, contratos e versionamento, do básico ao que um staff precisa decidir.
+cover: ../../assets/series/mensageria-e-eventos.jpeg
 draft: true
 items:
   - title: 'Síncrono ou assíncrono: o que muda de verdade'

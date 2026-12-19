@@ -3,6 +3,7 @@ title: 'Pensar como produto'
 description: 'Por que valor, experiência e métricas fazem parte do trabalho de engenharia, e como trazê-los para as decisões técnicas sem virar um segundo PM.'
 date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Produto']
+cover: ../../assets/blog/pensar-como-produto.jpeg
 series: engenharia-staff-hoje
 draft: true
 ---

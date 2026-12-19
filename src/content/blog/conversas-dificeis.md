@@ -3,6 +3,7 @@ title: 'Conversas difíceis, parte 1: preparar, conduzir e escutar'
 description: 'Por que a conversa que evitamos vira comentário pelas costas, e como prepará-la, conduzi-la e escutar de verdade quando enfim acontece.'
 date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Liderança']
+cover: ../../assets/blog/conversas-dificeis.jpeg
 series: engenharia-staff-hoje
 draft: true
 ---

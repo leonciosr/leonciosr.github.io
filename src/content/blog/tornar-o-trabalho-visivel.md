@@ -3,6 +3,7 @@ title: 'Tornar o trabalho visível'
 description: 'Quem decide sobre o seu trabalho não estava lá. Como dar a essa pessoa o contexto que falta, com registro e narrativa, sem cair na invisibilidade nem no exibicionismo.'
 date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering']
+cover: ../../assets/blog/tornar-o-trabalho-visivel.jpeg
 series: engenharia-staff-hoje
 draft: true
 ---

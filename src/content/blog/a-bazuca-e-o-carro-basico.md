@@ -3,6 +3,7 @@ title: 'A bazuca e o carro básico'
 description: 'Por que a empresa grande escolhe Kafka e um gateway robusto e quem empreende não deveria: o custo de uma ferramenta poderosa em dinheiro, gente, conceitos e plantão, e a escada que leva do mais simples à escala.'
 date: 2026-12-11
 tags: ['System Design', 'Arquitetura', 'Custo']
+cover: ../../assets/blog/a-bazuca-e-o-carro-basico.jpeg
 series: arquitetura-do-tamanho-certo
 draft: true
 ---

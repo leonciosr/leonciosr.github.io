@@ -3,6 +3,7 @@ title: 'Decidir sob incerteza'
 description: 'Como tomar boas decisões técnicas sem ter toda a informação, dando a cada uma o cuidado proporcional ao custo de voltar atrás.'
 date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Arquitetura']
+cover: ../../assets/blog/decidir-sob-incerteza.jpeg
 series: engenharia-staff-hoje
 draft: true
 ---

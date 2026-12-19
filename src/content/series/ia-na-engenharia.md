@@ -1,6 +1,7 @@
 ---
 title: Trabalhando com IA na Engenharia
 description: A IA escreve código; o time decide o que ela precisa saber, o que a máquina confere e o que um humano revisa. Contexto, especificação, cenários de exceção, revisão e simplicidade, com evidência e um caso real, sem receita de oráculo.
+cover: ../../assets/series/ia-na-engenharia.jpeg
 draft: true
 items:
   - title: 'Não existe oráculo: o seu contexto decide'

@@ -3,6 +3,7 @@ title: 'Do código ao problema'
 description: 'Por que engenheiros maduros começam pelo problema, e não pela solução, e o que muda quando gerar código fica barato.'
 date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Produto']
+cover: ../../assets/blog/do-codigo-ao-problema.jpeg
 series: engenharia-staff-hoje
 draft: true
 ---

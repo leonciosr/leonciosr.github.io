@@ -3,6 +3,7 @@ title: 'Conversas difíceis, parte 2: história, poder e quando nada muda'
 description: 'O que muda na conversa difícil quando o outro lado construiu o sistema ou tem poder sobre você, como tirar o veto da mão de uma pessoa só e o que fazer quando a conversa não resolve.'
 date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Liderança']
+cover: ../../assets/blog/conversas-dificeis-parte-2.jpeg
 series: engenharia-staff-hoje
 draft: true
 ---

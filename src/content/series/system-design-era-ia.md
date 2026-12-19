@@ -1,6 +1,7 @@
 ---
 title: System Design na Era da IA
 description: Como desenhar sistemas com IA no caminho do valor com a mesma robustez do System Design clássico (custo, latência, avaliação, falha e governança) e a cultura de engenharia em volta, olhando para 2027.
+cover: ../../assets/series/system-design-era-ia.jpeg
 draft: true
 items:
   - title: 'Da curva ao chão: o que mudou e por que o clássico não basta'

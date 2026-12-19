@@ -1,6 +1,7 @@
 ---
 title: Bancos de Dados para Quem Decide
 description: SQL ou NoSQL sem moda. Postgres com JSONB ou MongoDB, DynamoDB, Cassandra, analítico e distribuído, com prós e contras reais, como cada um falha e quanto custa.
+cover: ../../assets/series/bancos-de-dados.jpeg
 draft: true
 items:
   - title: 'O que um banco promete quando a energia cai'

@@ -3,6 +3,7 @@ title: 'Liderança técnica dentro do time'
 description: 'Quem é a referência técnica de um time, quem desenha, quem decide e quem responde pela decisão, e o que muda quando o gestor também programa.'
 date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Liderança']
+cover: ../../assets/blog/lideranca-tecnica-no-time.jpeg
 series: engenharia-staff-hoje
 draft: true
 ---

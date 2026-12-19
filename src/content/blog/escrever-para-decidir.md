@@ -3,6 +3,7 @@ title: 'Escrever para decidir'
 description: 'Como um documento do tamanho certo, escrito para quem vai ler, alinha times e destrava decisões que as reuniões sozinhas não fecham.'
 date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Escrita técnica']
+cover: ../../assets/blog/escrever-para-decidir.jpeg
 series: engenharia-staff-hoje
 draft: true
 ---
