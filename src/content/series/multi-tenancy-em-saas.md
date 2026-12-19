@@ -19,6 +19,7 @@ items:
   - title: 'Isolar dados, parte 2: schema, banco ou cluster por tenant'
     level: Staff
     summary: 'Schema por tenant, banco por tenant e stamps: migração em mil bancos, limites de cada modelo e o restore de um cliente só.'
+    slug: isolar-dados-parte-2-schema-banco-cluster
   - title: 'Além do banco: cache, fila, busca e arquivos'
     level: S+
     summary: 'Os vazamentos reais aconteceram no cache e no pool de conexões; chave com tenant, credencial com escopo e isolamento que não depende do desenvolvedor lembrar.'

@@ -1,0 +1,324 @@
+---
+title: 'Isolar dados, parte 2: schema, banco ou cluster por tenant'
+description: 'Separar o armazenamento por cliente compra restauração, chave e capacidade próprias e cobra tudo em uma moeda: cada operação do banco passa a rodar N vezes. Schema, banco e instância por tenant no Postgres, com limites medidos, migração em mil bancos, restore de um cliente só e o piso de custo de uma instância dedicada em dezembro de 2026.'
+date: 2026-12-19
+tags: ['Bancos de Dados', 'Custo', 'Multi-tenancy']
+series: multi-tenancy-em-saas
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+O SaaS de notas fiscais que acompanha esta série terminou a [parte 1](/blog/isolar-dados-parte-1-rls/) com uma tabela de notas para todos os lojistas, o `tenant_id` em cada linha e o RLS (*row-level security*, a segurança em nível de linha do Postgres) como segunda tranca. São uns dois mil lojistas pequenos e a rede de farmácias, todos no mesmo banco, com um time de seis pessoas.
+
+Imagine que, numa segunda-feira, a rede de farmácias importa por engano uma planilha que sobrescreve o cadastro de dois mil produtos. O pedido chega ao suporte às 11h: "voltem o nosso cadastro de produtos para como estava na sexta às 18h". As notas emitidas no fim de semana precisam ficar onde estão, e nenhum outro cliente pode ser tocado. É uma variação da pergunta com que o [artigo sobre backup e PITR](/blog/backup-pitr-e-o-rpo-que-voce-promete/) terminou: se um cliente pedir o estado de ontem às 10h, sem mexer nos outros, quantas horas e quantas pessoas isso custa?
+
+Na reunião que segue, alguém propõe o que parece óbvio: dar a cada lojista um *schema* próprio (o espaço de nomes do Postgres que agrupa tabelas dentro de um banco). Cada loja teria as suas tabelas, o restore viraria "restaurar um schema", e o RLS deixaria de ser necessário. Outra pessoa vai além: um banco por lojista. E a pessoa de produto lembra que o próximo contrato corporativo já perguntou por chave de criptografia própria.
+
+A minha tese é que **separar o armazenamento por tenant compra coisas reais (restaurar um cliente sozinho, chave própria, capacidade própria, região própria) e cobra todas elas na mesma moeda: cada operação do banco passa a rodar N vezes, e o sistema passa a viver com N versões de esquema ao mesmo tempo.** Por isso a pergunta certa não é "qual modelo isola mais", e sim "quantos tenants eu separo, e a minha automação aguenta esse N". E há um corolário que contraria a intuição da reunião: **o schema por tenant é o meio-termo que paga o custo do N sem comprar quase nada do que o N promete.** Numa instância só do Postgres, ele não dá backup, chave nem capacidade por cliente; dá permissão por cliente e um catálogo do sistema que cresce com cada loja nova. (Num Postgres distribuído, como o Citus, o schema ganha uma coisa a mais, capacidade, porque vira a unidade que se move para um nó próprio; a seção sobre schemas volta a isso.)
+
+Como em toda a série, **isolamento** aqui é a separação entre clientes, não o isolamento de transação do [artigo sobre isolamento e anomalias](/blog/isolamento-e-anomalias/). E um aviso de nomes, porque o Postgres usa "cluster" num sentido próprio: na documentação dele, *database cluster* é o conjunto de bancos servido por uma instância. Neste artigo, **instância** (ou servidor) é o processo do Postgres com os seus bancos; **banco** é cada `CREATE DATABASE` dentro dela; **schema** é o espaço de nomes dentro de um banco; e **stamp** é uma cópia inteira da pilha (aplicação, banco e o resto) que atende um grupo de tenants, como o [artigo sobre silo, pool e ponte](/blog/silo-pool-ou-ponte/) definiu.
+
+## O que cada fronteira isola de fato
+
+A tentação é pensar nos três modelos como degraus da mesma escada, cada um "um pouco mais isolado". Não são. Cada fronteira separa um conjunto diferente de coisas, e a tabela abaixo é o mapa que eu gostaria de ter visto antes de qualquer reunião sobre o tema. Ela vale para o Postgres; a coluna de instância vale para qualquer banco gerenciado.
+
+| O que fica separado | Tabela compartilhada (parte 1) | Schema por tenant | Banco por tenant | Instância por tenant |
+|---|---|---|---|---|
+| Dado, contra o filtro esquecido | Só com RLS e teste | Só se a conexão entra com um papel que enxerga apenas o schema; com papel único e `search_path`, é convenção | Sim, a conexão é de um banco só | Sim |
+| Catálogo do sistema (a lista de tabelas, colunas e índices) | Um, pequeno | Um, que cresce com cada tenant | Um por banco | Um por instância |
+| Conexões | Um pool para todos | Um pool para todos | Um pool por banco | Um pool por instância |
+| CPU, memória e disco | Compartilhados | Compartilhados | Compartilhados | Dedicados |
+| Backup e restauração no ponto no tempo | Da instância inteira | Da instância inteira | Da instância inteira (no Postgres gerenciado) | Do tenant |
+| Chave de criptografia gerenciada pelo cliente | Uma para todos | Uma para todos | Uma para todos | Uma por tenant |
+| Janela de manutenção e versão do banco | Uma para todos | Uma para todos | Uma para todos | Uma por tenant |
+| Região | Uma | Uma | Uma | A que o tenant escolher |
+
+A tabela tem uma leitura que surpreende: **do schema ao banco, quase nada muda na coluna de operação.** Backup, chave, capacidade, versão e região continuam sendo da instância. O guia de [PostgreSQL multi-tenant da Microsoft](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/service/postgresql), atualizado em novembro de 2026, diz isso de forma seca: nos modelos de banco ou schema por tenant, o isolamento de dados é médio, o de desempenho é baixo (vizinho barulhento incluído), os backups valem para o servidor inteiro, e recuperar um tenant exige restaurar o backup num servidor novo e copiar os dados dele de volta. A chave gerenciada pelo cliente (CMK, *customer-managed key*, a chave de criptografia que o próprio cliente controla) é aplicada no nível do servidor; o guia conclui que um servidor dedicado é o único jeito de dar a um tenant a própria chave. O que o schema e o banco compram é a primeira linha: uma fronteira de permissão que o bug da aplicação não atravessa, no banco sempre, no schema só com um papel por tenant (a seção do schema volta a isso). É real, e é o que o RLS da parte 1 já entrega por outro caminho.
+
+Nem todo banco gerenciado segue essa regra, e a exceção importa. No Azure SQL Database, cada banco é uma unidade de backup própria: a [documentação de padrões de SaaS](https://learn.microsoft.com/en-us/azure/azure-sql/database/saas-tenancy-app-design-patterns), atualizada em agosto de 2026, descreve a recuperação de um tenant para um ponto anterior restaurando só o banco dele, sem impacto nos outros. E o mesmo serviço aceita chave gerenciada pelo cliente [no nível do banco](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/service/sql-database). Ali, o banco por tenant compra boa parte da coluna da direita sem pagar uma instância por cliente. No Postgres do RDS, não: o backup é [do volume inteiro, não de bancos individuais](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_RestoreFromSnapshot.html), como o artigo sobre backup já mostrou, e o guia da Microsoft diz o mesmo do Postgres da Azure. Antes de escolher o modelo, descubra qual é a unidade de backup do banco que você usa. Ela decide metade da conversa.
+
+## Restaurar um cliente só, modelo por modelo
+
+O pedido da rede de farmácias é o melhor teste dos quatro desenhos. A AWS publicou em 2022 um [roteiro por modelo](https://aws.amazon.com/blogs/database/managed-database-backup-and-recovery-in-a-multi-tenant-saas-application/), escrito por Dave Roberts, que serve de esqueleto. A ideia central: os backups do RDS e do Aurora são da instância (ou do cluster) inteira, então, onde há tenants dividindo recursos, separar os dados de um deles exige as ferramentas do próprio banco, como o `pg_dump`. O texto prefere separar na hora de restaurar, não na hora do backup: o backup continua sendo o recurso do serviço, contínuo e sem custo operacional por tenant, e a complexidade aparece só no dia da restauração. A outra metade do roteiro, separar na hora do backup (uma exportação lógica por tenant, por rotina), devolve um cliente em minutos e permite reter, criptografar com a chave dele e apagar por cliente; o preço é uma exportação por tenant a cada ciclo, que deixa de caber na janela com milhares de tenants.
+
+A tabela abaixo segue o roteiro para o caso mais simples de descrever, devolver o tenant inteiro a um ponto no passado (o que se faz, por exemplo, quando um script apagou tudo dele):
+
+| Modelo | Os passos | O que domina o tempo | O risco principal |
+|---|---|---|---|
+| Tabela compartilhada | Restaurar a instância inteira ao lado; extrair as linhas do tenant de todas as tabelas; apagar as linhas atuais dele na produção e inserir as antigas, na ordem das chaves estrangeiras | Restaurar a instância inteira, mais a extração tabela a tabela | Esquecer uma tabela, ou um dado do tenant numa tabela sem `tenant_id` |
+| Schema por tenant | Restaurar a instância ao lado; `pg_dump -n` do schema; `DROP SCHEMA ... CASCADE` e `pg_restore` na produção | Restaurar a instância inteira | Objeto fora do schema (extensão, tipo, função comum) de que o schema depende |
+| Banco por tenant | Restaurar a instância ao lado; `pg_dump` do banco; `pg_restore --create --clean` na produção | Restaurar a instância inteira | Conexões abertas no banco que vai ser recriado |
+| Instância por tenant | Restaurar a instância do tenant ao lado, no ponto escolhido; virar o ponteiro do catálogo de tenants para ela, ou copiar dela só o que o cliente pediu | Restaurar uma instância pequena | Virar o ponteiro e apagar, sem perceber, tudo o que o cliente fez desde o ponto |
+
+A coluna do meio é o primeiro ponto. **Nos três primeiros modelos, o tempo é dominado pelo mesmo passo: trazer de volta a instância inteira.** O artigo sobre backup fez essa conta: o tempo para restaurar uma tabela de 5 GB num banco de 2 TB é o tempo de restaurar 2 TB. No Aurora, o clone *copy-on-write* (uma cópia que nasce compartilhando as páginas do original) é rápido, mas copia o estado de agora: serve para ensaiar e investigar, não para voltar a sexta às 18h. A restauração a um ponto no tempo cria um cluster novo, cujo tempo a documentação não informa, como o artigo sobre backup mostrou. O schema e o banco por tenant encurtam o resto, não o passo caro. Só a instância por tenant, ou um serviço em que o banco é a unidade de backup, muda a ordem de grandeza.
+
+A coluna da direita é o segundo ponto, e é o que o pedido de verdade expõe. **Nenhuma linha da tabela resolve o pedido da rede de farmácias**, porque a planilha estragou o cadastro de produtos, não as notas emitidas depois. Voltar o cliente inteiro para sexta às 18h devolve o cadastro e apaga o fim de semana de notas, que num SaaS fiscal já foram transmitidas: o remédio seria pior que o erro. O pedido real é restaurar uma tabela e reconciliar: restaura-se a cópia ao lado (a instância inteira, em qualquer um dos modelos), extrai-se dela o cadastro de produtos da rede e decide-se, produto a produto, o que volta e o que foi alterado de propósito desde sexta. O que o schema e a instância própria mudam é a extração, que deixa de filtrar por `tenant_id` e deixa de tocar em dado de outro cliente. A reconciliação continua sendo trabalho de alguém, em qualquer modelo.
+
+Isso põe em perspectiva o que o [artigo sobre silo, pool e ponte](/blog/silo-pool-ou-ponte/) disse da ponte por camada (o banco por tenant com a aplicação compartilhada): que ela é boa quando restaurar um cliente sozinho tem valor. Tem valor, e ele está na exportação limpa de um banco ou de um schema, boa para devolver o cliente inteiro ou entregar os dados dele na saída. No Postgres gerenciado, o valor não vem do backup, que continua sendo da instância, e não ajuda quando o pedido é uma tabela só.
+
+A regra prática: **se restaurar dados de um cliente sozinho é promessa de contrato, ela precisa de um procedimento escrito e ensaiado em qualquer modelo, com a reconciliação incluída, e só dois modelos tornam barato o passo da cópia:** a instância por tenant e o serviço em que o banco é a unidade de backup.
+
+## Schema por tenant: o catálogo que cresce com cada cliente
+
+O schema por tenant é popular por um motivo honesto: a aplicação quase não muda. Em vez de `WHERE tenant_id = ...` em cada consulta, a conexão define o `search_path` (a lista de schemas em que o Postgres procura uma tabela sem prefixo) para o schema do tenant, e as consultas continuam as mesmas. Uma ressalva muda a conta: o `search_path` resolve nomes, não nega acesso. Com o papel (*role*) único da aplicação, uma consulta com `outro_schema.notas` ou um `search_path` errado lê outro cliente, e a única barreira volta a ser o código, como na tabela compartilhada sem RLS. A permissão por schema só existe se a conexão entra com um papel do tenant: ativado com `SET LOCAL ROLE` em cada transação, ele é mais um objeto para criar, migrar e auditar N vezes; como usuário de conexão por tenant, multiplica os pools do PgBouncer, que são por par de banco e usuário, a mesma conta que a seção de banco por tenant faz. Há bibliotecas em várias linguagens que fazem exatamente isso. Funciona muito bem com dezenas de tenants. O guia de [armazenamento multi-tenant da Microsoft](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/approaches/storage-data) chama de antipadrão criar tabelas individuais por tenant num banco só, porque o banco deixa de aguentar muitos tenants e fica cada vez mais difícil consultar, gerenciar e atualizar; o schema por tenant é a mesma ideia com um prefixo. O problema aparece numa peça que quase ninguém olha: o **catálogo do sistema**, as tabelas internas (`pg_class`, `pg_attribute` e companhia) onde o Postgres guarda a definição de cada tabela, coluna, índice e sequência.
+
+Os números desta seção e da seguinte vêm de um laboratório local, descrito aqui para quem quiser refazer, não de um benchmark: o PostgreSQL 19.0 da imagem oficial (`postgres:19-alpine`) num contêiner Docker de um computador de desenvolvimento, com a configuração padrão (`max_connections` de 100, `max_locks_per_transaction` de 128, três processos de autovacuum). Cada tenant ganhou um schema com dez tabelas: uma de clientes e nove que apontam para ela por chave estrangeira, cada uma com chave primária de identidade, um índice e colunas de texto, sem nenhum dado. Valem como ordem de grandeza; em outra máquina e outra configuração, os números mudam, e as fórmulas abaixo dizem como.
+
+No catálogo, um schema de dez tabelas não é dez linhas. Cada tabela traz a chave primária, o índice, a sequência da coluna de identidade e, por ter coluna de texto, uma tabela auxiliar para valores grandes (a TOAST) com o índice dela: umas 60 relações por schema. Os dois mil schemas viraram 120.421 linhas em `pg_class` e 679.259 em `pg_attribute`, e o banco, sem nenhum dado de cliente, ocupava 930 MB. Criar os dois mil levou quase 5 minutos. Três efeitos práticos saem desse catálogo.
+
+**A memória de cada conexão cresce com os tenants que ela visita.** Cada processo do Postgres guarda um cache próprio do catálogo, e o [post de lançamento do Citus 12](https://www.citusdata.com/blog/2023/07/18/citus-12-schema-based-sharding-for-postgres/), de Marco Slot (julho de 2023), aponta esse cache como a causa de consumo alto de memória quando há muitas tabelas. No laboratório, uma conexão que consultou duas tabelas em cada um dos dois mil schemas passou de 2 MB para 76 MB de memória, 48 MB só no cache do catálogo. Atrás de um pooler (o intermediário que reaproveita poucas conexões reais entre muitos clientes, como o PgBouncer), qualquer conexão real atende qualquer tenant, então, com o tráfego espalhado pelos tenants, esse é o caso típico, não o extremo: com 100 conexões assim, seriam até uns 7,6 GB de memória do servidor, uns 4,8 GB só no cache do catálogo, e nenhum com dado de cliente. O pooler limita o pior caso ao reciclar as conexões (o PgBouncer fecha cada uma depois de uma hora, no padrão do `server_lifetime`), mas não muda a conta dentro dessa hora. O mesmo post recomenda repensar o modelo acima de 10 mil schemas e diz que o fatiamento por schema funciona melhor para muitos tenants grandes; para muitos tenants pequenos, recomenda a coluna de tenant.
+
+**O backup lógico e a migração esbarram na tabela de travas.** O `pg_dump` trava, com o modo mais leve, cada tabela que vai exportar, tudo numa transação só. As travas moram numa tabela de tamanho fixo na memória compartilhada, com espaço para [`max_locks_per_transaction`](https://www.postgresql.org/docs/current/runtime-config-locks.html) objetos por processo do servidor ou transação preparada, e o parâmetro só muda com reinício. A conta é, grosso modo, esse parâmetro vezes `max_connections`, e ela é um piso: a tabela também reserva espaço para os processos de autovacuum, de replicação e de segundo plano. No laboratório, 128 vezes 100 dá umas 12.800 travas como piso, e o `pg_dump` do banco inteiro falhou com `out of shared memory` na casa de 12 a 18 mil tabelas (ele trava em lotes, e o erro mostra o lote que falhou, não o ponto exato do corte; num teste com tabelas simples e a mesma configuração, o corte ficou perto de 17 mil). A aplicação continuava funcionando; o backup lógico, que muita gente usa como segunda cópia, tinha parado de existir. O mesmo limite vale para a migração numa transação só: adicionar uma coluna numa tabela de cada schema (2.000 tabelas) levou 2,3 segundos; em todas as dez de cada schema (20.000), falhou depois de 39 segundos, e tudo voltou atrás.
+
+O número que importa é a proporção, não o corte do laboratório. O PostgreSQL 19 subiu o padrão de 64 para 128, e as [notas da versão](https://www.postgresql.org/docs/19/release-19.html) avisam que a contabilidade das travas mudou e que, na prática, o valor precisa dobrar para dar a mesma capacidade de antes: a ordem de grandeza continua a mesma das versões anteriores. Numa instância de 16 GiB do RDS, o padrão do `max_connections` fica [abaixo de 1.800](/blog/escalar-o-relacional/) (1.802 com a memória nominal, menos depois do desconto da memória reservada), então o mesmo produto é umas 16 vezes maior: o `pg_dump` só quebraria na casa das duzentas mil tabelas, com um catálogo de mais de um milhão de relações. Quebraria do mesmo jeito, sem aviso prévio, mais tarde. Calcule o seu limite com o `max_locks_per_transaction` e o `max_connections` do seu grupo de parâmetros (*parameter group*, a configuração do Postgres no RDS); num PostgreSQL 19 com o parâmetro ainda em 64, o corte cai pela metade. A Heroku avisa de um sintoma parecido na [página do PGBackups](https://devcenter.heroku.com/articles/heroku-postgres-backups) (atualizada em outubro de 2026): o backup pode estourar o tempo limite em bancos muito carregados, maiores que 20 GB, ou com muitos schemas ou objetos grandes. E o tempo cresce com o catálogo em qualquer configuração: no laboratório, exportar um único schema, sem dados e com 15 KB de saída, levou 10,6 segundos; na minha leitura, o tempo vai para o catálogo, que o `pg_dump` consulta com os objetos dos dois mil schemas dentro.
+
+**Por isso a migração deixa de ser atômica.** A mesma mudança das 20.000 tabelas, feita com uma transação por schema, terminou em 1 minuto e 44 segundos (eram colunas que aceitam nulo, em tabelas vazias: só catálogo, nenhum dado reescrito). Mesmo onde a transação única caberia, ninguém quer travar todas as tabelas de todos os clientes ao mesmo tempo. **Com schemas o bastante, a migração vira uma frota de pequenas migrações** (a frota é o conjunto de bancos ou schemas que a mesma mudança precisa alcançar), e o sistema passa a viver, por minutos ou horas, com tenants em versões diferentes. É o mesmo problema do banco por tenant, com um banco só.
+
+Some a isso o autovacuum, a faxina automática de linhas mortas e de estatísticas: ele percorre cada tabela, e dez tabelas por tenant multiplicam o trabalho que três processos de faxina (o padrão) precisam dar conta. E some o `search_path` atrás do pooler: em modo *transaction*, o raciocínio da parte 1 vale aqui, e o guia da Microsoft manda definir o schema do tenant com `SET LOCAL search_path` dentro de cada transação. Um `SET search_path` de sessão, atrás de um pooler, é o vazamento entre tenants que a parte 1 descreveu, com outro nome.
+
+### Schema como fatia lógica, não como cliente
+
+Há um uso de schema que escapa de quase tudo isso, e ele aparece no [artigo sobre sharding](/blog/sharding-parte-1-fatiar-o-seu-banco/): o Notion criou 480 fatias lógicas, cada uma um schema, espalhadas em 32 bancos, e os workspaces são distribuídos entre elas pela faixa do UUID de cada um. O número foi escolhido por ter muitos divisores, para crescer de 32 para 40 ou 48 bancos sem desequilíbrio. A diferença para o schema por tenant está no número: **os 480 não crescem com os clientes.** O catálogo não muda de tamanho quando entra um workspace, a migração roda 480 vezes (um número que não depende de quantos clientes existem), e o schema serve como unidade de movimento (para crescer, move-se um schema inteiro de banco), não como fronteira de cliente. Dentro de cada schema, a tabela continua compartilhada, com o identificador do workspace em cada linha.
+
+Na minha leitura, esse é o melhor uso do schema em multi-tenancy: **uma quantidade fixa de fatias lógicas, escolhida com folga, com muitos tenants dentro de cada uma**. O schema por tenant faz o contrário, amarra o tamanho do catálogo e o número de migrações ao sucesso comercial. O Citus oferece os dois caminhos e diz para quem serve cada um: o fatiamento por schema, de um a uns 10 mil tenants, de preferência grandes; o fatiamento por linha, de cem a mais de um milhão, para muitos tenants pequenos. No fatiamento por schema, cada schema pode ir para um nó próprio, e aí ele compra capacidade por cliente, o que numa instância só ele não compra. O guia da Microsoft repete os 10 mil para os *elastic clusters* da Azure (o Citus gerenciado), indica o fatiamento por schema para aplicações que não podem ser alteradas para carregar a coluna de tenant, e acrescenta um limite que pesa: esse produto aceita um banco só por cluster, então banco por tenant ali não existe.
+
+## Banco por tenant: a conexão é por banco
+
+Trocar schema por banco resolve o catálogo inchado (cada banco tem o seu, pequeno) e o `pg_dump` (cada banco se exporta sozinho). E cria dois problemas novos, ambos de multiplicação.
+
+**O primeiro é a conexão.** No Postgres, uma conexão pertence a um banco: não há como trocar de banco dentro dela. Um pool de conexões que servia a todos os tenants vira um pool por banco. O PgBouncer mantém um pool [para cada par de banco e usuário](https://www.pgbouncer.org/config.html), com até 20 conexões reais por par no padrão (`default_pool_size`). Faça a conta para o SaaS de notas, num desenho hipotético com 500 bancos de lojistas por instância: 500 pools possíveis, e, se cada um chegasse a 20 conexões no padrão, 10 mil conexões reais, contra um teto de [menos de 1.800](/blog/escalar-o-relacional/) numa instância de 16 GiB no RDS. Na aplicação, sem pooler, é pior: se cada uma das 20 instâncias da aplicação mantiver uma conexão ociosa por banco, são 10 mil conexões paradas. A defesa existe e precisa ser decidida, não descoberta: pool pequeno e aberto sob demanda, fechamento de conexões ociosas (o `server_idle_timeout` do PgBouncer fecha depois de 600 segundos, no padrão), e um teto por banco (`max_db_connections`). É também a defesa contra o vizinho barulhento que a Atlassian descreveu no [relato de 2020 sobre o Confluence](https://www.atlassian.com/blog/how-we-build/scaling-rearchitecting-and-decomposing-confluence-cloud), em que cada tenant tem um banco dedicado numa instância RDS compartilhada e um limite de conexões. O preço do pool sob demanda é latência na primeira requisição de um tenant frio, que paga o aperto de mão da conexão.
+
+**O segundo é tudo que roda "por banco".** O autovacuum tenta [iniciar um processo em cada banco a cada `autovacuum_naptime`](https://www.postgresql.org/docs/current/routine-vacuuming.html) (um minuto, no padrão), com no máximo `autovacuum_max_workers` (três) ao mesmo tempo; com 500 bancos, a tentativa vira uma a cada 120 milissegundos, e um banco grande ocupando os três processos atrasa a faxina de todos os outros. Cada banco tem a própria idade de congelamento de transações, e é ela que leva ao [*wraparound*](/blog/escalar-o-relacional/), o contador que dá a volta e derruba o banco quando a faxina não acompanha; o monitoramento precisa olhar N bancos, não um. E cada banco vazio custa espaço: no laboratório, um banco novo ocupa cerca de 7,6 MB antes de qualquer tabela, e criar 200 bancos a partir de um banco-modelo (`CREATE DATABASE ... TEMPLATE`, que copia um banco já com o esquema) levou 2 minutos e 37 segundos.
+
+Os serviços gerenciados põem números nesse limite, e vale conhecê-los antes de prometer banco por cliente:
+
+| Serviço | Limite de bancos | Fonte |
+|---|---|---|
+| Azure SQL Database, servidor lógico | 5.000 bancos por servidor; perto do limite, consultas ao `master` e operações de gestão ficam lentas | [Resource management](https://learn.microsoft.com/en-us/azure/azure-sql/database/resource-limits-logical-server), out. 2026 |
+| Azure SQL Database, elastic pool (modelo DTU) | 100 a 500 bancos por pool no Standard, conforme o tamanho; 50 a 100 no Premium | [DTU elastic pool limits](https://learn.microsoft.com/en-us/azure/azure-sql/database/resource-limits-dtu-elastic-pools), out. 2026 |
+| RDS e Aurora PostgreSQL | Sem limite publicado de bancos; o limite prático são conexões, autovacuum e catálogo | (análise própria) |
+| Azure PostgreSQL elastic clusters | Um banco por cluster | [Guia de PostgreSQL multi-tenant](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/service/postgresql) |
+
+A linha do Postgres sem limite publicado é a mais perigosa da tabela, porque convida a descobrir o limite em produção. A Microsoft, no SQL Server gerenciado, fez o caminho contrário: transformou o banco por tenant em produto, com o *elastic pool* (um conjunto de capacidade comprado uma vez e dividido entre muitos bancos, com teto e piso por banco) e o Elastic Jobs para rodar scripts em grupos de bancos. A documentação diz que o serviço tem recursos de gestão para bem mais de 100 mil bancos e classifica o banco por tenant como escala "alta", de 1 a centenas de milhares. É o mesmo modelo, com outra fatura de operação, porque o fornecedor absorveu parte dela.
+
+## Instância ou stamp por tenant: o que só o silo compra
+
+Subir da instância compartilhada para uma instância por tenant é a única mudança da tabela inicial que mexe na coluna de operação inteira. O guia da Microsoft lista o que só ela dá: região perto do tenant, tamanho de máquina sob medida, chave própria e restauração no ponto no tempo sem afetar os outros. E lista o preço: monitorar cada servidor e coordenar janelas de manutenção e atualizações de versão maior, uma por tenant.
+
+Esse último item costuma ser esquecido no contrato. Com instâncias por tenant, **a atualização do Postgres deixa de ser um evento e vira uma campanha**: cada instância tem a sua janela, alguns clientes vão pedir para adiar, e o fim do suporte de uma versão chega para todos no mesmo dia. O suporte estendido pago, quando a versão vence, aparece no [artigo sobre banco gerenciado](/blog/banco-gerenciado-rds-aurora-serverless/) como item de fatura; com N instâncias, ele aparece N vezes.
+
+O stamp por tenant, a pilha inteira dedicada, acrescenta a aplicação ao pacote, e o artigo sobre silo, pool e ponte já mostrou o que isso exige: o mesmo artefato e a mesma versão do pool, implantados pelo plano de controle comum. Para o assunto deste artigo, a consequência é simples: um stamp por tenant herda todas as operações da instância por tenant e soma a de implantar a aplicação. Ele só se paga quando o cliente compra também o isolamento de computação, de rede ou de região, não só o de dados.
+
+Trabalhei numa empresa com o desenho que este artigo chama de banco por tenant, como o artigo sobre silo, pool e ponte contou. Ele serve aqui como roteiro, porque obriga a responder três perguntas de operação que nunca aparecem no diagrama de arquitetura: como a mudança de esquema chega a todos os bancos, e o que acontece com o que ficou para trás; como uma requisição descobre em que banco o tenant mora; e como se restaura um cliente sozinho. A terceira está respondida acima; as duas primeiras são as próximas seções.
+
+## Migração de esquema em mil bancos
+
+Com um banco só, a migração de esquema é um evento: roda, termina, o código novo sobe. Com mil bancos (ou mil schemas), ela vira um processo com começo, meio e fim, durante o qual parte dos tenants está na versão nova e parte na velha. Dois dos antipadrões que a Microsoft lista no guia de [armazenamento em soluções multi-tenant](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/approaches/storage-data) (novembro de 2026) resumem o tema: **mudança de esquema manual**, porque fica fácil perder a conta do que foi aplicado onde, e **dependência de versão**, a aplicação que só funciona com uma versão do esquema. A recomendação para o segundo é a frase que organiza esta seção: a versão da aplicação precisa ser compatível com pelo menos uma versão anterior do esquema, e mudanças destrutivas precisam ser sequenciadas ao longo de várias versões.
+
+Na prática, isso significa cinco decisões, nesta ordem.
+
+**1. Toda migração é aditiva primeiro.** O padrão tem nome: *expand and contract* (expandir e depois contrair). Primeiro a forma nova convive com a antiga (coluna nova que aceita nulo, tabela nova ao lado da velha), e o código lê as duas; só quando todos os tenants estão na versão nova, e o código já não lê a forma antiga, uma segunda migração a remove. O [artigo sobre versionar eventos](/blog/versionar-eventos-e-comandos/) mostra o mesmo padrão aplicado a mensagens. Aqui ele deixa de ser boa prática e vira condição: com mil bancos, sempre haverá um momento em que a aplicação nova conversa com um esquema velho. O teste que prova isso roda no CI: a aplicação nova contra o esquema anterior.
+
+**2. O catálogo de tenants sabe a versão de cada um.** O mesmo catálogo que diz onde cada tenant mora (o "campo onde mora" dos artigos anteriores) passa a guardar a versão do esquema e o estado da última migração. Um esboço:
+
+```sql
+CREATE TABLE tenant_placement (
+  tenant_id      uuid PRIMARY KEY,
+  server_ref     text NOT NULL,  -- nome lógico da instância; a credencial fica no cofre de segredos
+  database_name  text NOT NULL,
+  wave           smallint NOT NULL DEFAULT 2,  -- 0 internos, 1 amostra e maiores, 2 o resto
+  schema_version integer NOT NULL,
+  migration      text NOT NULL DEFAULT 'idle'
+                 CHECK (migration IN ('idle', 'running', 'failed')),
+  updated_at     timestamptz NOT NULL DEFAULT now()
+);
+
+-- Quantos tenants estão em cada versão, e quantos falharam
+SELECT schema_version, migration, count(*)
+FROM tenant_placement
+GROUP BY schema_version, migration
+ORDER BY schema_version;
+```
+
+A consulta é o painel mais útil de um sistema com banco por tenant: numa frota saudável, ela devolve uma linha, ou duas durante uma migração, e os que falharam aparecem numa linha própria, ao lado da versão em que ficaram. Cada banco de tenant também guarda o próprio histórico de migrações (a tabela que Flyway, Liquibase e afins criam em cada banco), e o catálogo é a visão central desse histórico, não a verdade. As duas coisas divergem quando um passo falha no meio, então um job periódico compara a versão que cada banco diz ter com a que o catálogo registra.
+
+**3. A migração anda em ondas.** Primeiro os tenants internos (a conta de demonstração, a do próprio time); depois uma amostra pequena que inclui os maiores clientes, porque é neles que uma migração demora e trava; depois o resto. Entre as ondas, um portão: se a taxa de falha passa de um limite, a próxima onda não começa e alguém é chamado. O paralelismo dentro da onda é medido pela capacidade da instância, não pelo número de tenants, porque os bancos de uma mesma instância disputam a mesma CPU e o mesmo disco. A documentação de uma ferramenta de migração para banco por tenant, o [Atlas](https://atlasgo.io/guides/database-per-tenant/rollout), dá esse conselho, e ainda lembra que, com schemas no mesmo banco, as migrações disputam a mesma trava da ferramenta, então mais paralelismo não as torna paralelas.
+
+**4. A falha de um tenant é o caso normal, não a exceção.** Com mil bancos, algum vai estar com uma transação longa aberta, um vai ter um índice a mais, um vai estar no meio de um backup. Cada migração de tenant roda com `lock_timeout` curto (para desistir em vez de enfileirar todas as consultas daquele cliente atrás dela), é registrada como falha no catálogo, e a frota segue. O tenant que ficou para trás não fica fora do ar: a aplicação, compatível com a versão anterior, continua atendendo. O que precisa existir é um limite: nenhum tenant mais de uma versão atrás, e nenhuma contração (a migração que remove a forma antiga) começa enquanto houver tenant atrasado. Esse limite é o que impede a frota de virar mil esquemas ligeiramente diferentes.
+
+**5. Quem dispara a migração muda com o tamanho da frota.** Com poucos bancos, o pipeline de deploy percorre a lista. Com muitos, a Microsoft sugere o contrário: a própria aplicação detecta a versão do banco do tenant e dispara a atualização. Os dois funcionam; o que não funciona é o laço num terminal, rodado por uma pessoa, que para no banco 347 quando o laptop dorme.
+
+<StepDiagram
+  caption="Uma migração aditiva em ondas numa frota de mil bancos. Cada quadrado representa um grupo de bancos; as contagens reais estão no catálogo, na base. Cheio: esquema 42; vazio: esquema 41. A aplicação nova funciona com as duas versões até o último tenant chegar."
+  steps={[
+    { title: 'Expandir', text: 'A migração 42 só acrescenta (coluna que aceita nulo). A aplicação v7 lê e escreve nas duas formas e sobe antes de qualquer banco mudar.' },
+    { title: 'Onda 0: tenants internos', text: 'Dois bancos do próprio time migram primeiro. Confere-se o tempo, as travas e a aplicação contra o esquema novo.' },
+    { title: 'Onda 1: amostra e os maiores', text: 'Dezoito bancos, incluindo os clientes grandes, onde a migração demora e trava. Um falha por lock_timeout: fica no 41, registrado no catálogo, e continua atendendo.' },
+    { title: 'Onda 2: o resto', text: 'Os outros 980, com paralelismo medido pela capacidade de cada instância. O que falhou na onda 1 é refeito; um novo atrasado aparece e é perseguido.' },
+    { title: 'Contrair', text: 'Só com os mil no 42 a aplicação v8 deixa de ler a forma antiga, e a migração 43, que a remove, pode começar o mesmo ciclo.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 300" role="img" aria-label="Uma caixa no topo representa a aplicação, primeiro v7 compatível com os esquemas 41 e 42, depois v8 só com o 42. Abaixo, três grupos de quadrados, cada quadrado representando um grupo de bancos de tenants: onda 0 (2 bancos), onda 1 (18 bancos) e onda 2 (980 bancos). Ao longo dos passos, os quadrados ficam cheios conforme migram para o esquema 42; um grupo da onda 1 falha e só migra no passo seguinte; um da onda 2 fica atrasado e migra por último. Na base, o catálogo de tenants mostra a contagem real por versão.">
+    <rect class="dg-box" x="40" y="16" width="560" height="40" rx="6" />
+    <g data-from="1" data-to="4">
+      <text class="dg-text" x="320" y="41" text-anchor="middle">app v7: funciona com o esquema 41 e com o 42</text>
+    </g>
+    <g data-from="5">
+      <text class="dg-text" x="320" y="41" text-anchor="middle">app v8: só esquema 42; migração 43 liberada</text>
+    </g>
+    <text class="dg-text dg-text--soft" x="105" y="102" text-anchor="middle">onda 0: 2 internos</text>
+    <text class="dg-text dg-text--soft" x="285" y="102" text-anchor="middle">onda 1: 18, com os maiores</text>
+    <text class="dg-text dg-text--soft" x="495" y="102" text-anchor="middle">onda 2: os outros 980</text>
+    <rect class="dg-box" x="75" y="120" width="30" height="30" />
+    <rect class="dg-box" x="115" y="120" width="30" height="30" />
+    <rect class="dg-box" x="210" y="120" width="30" height="30" />
+    <rect class="dg-box" x="250" y="120" width="30" height="30" />
+    <rect class="dg-box" x="290" y="120" width="30" height="30" />
+    <rect class="dg-box" x="330" y="120" width="30" height="30" />
+    <rect class="dg-box" x="405" y="120" width="30" height="30" />
+    <rect class="dg-box" x="445" y="120" width="30" height="30" />
+    <rect class="dg-box" x="485" y="120" width="30" height="30" />
+    <rect class="dg-box" x="525" y="120" width="30" height="30" />
+    <rect class="dg-box" x="565" y="120" width="30" height="30" />
+    <rect class="dg-box" x="405" y="160" width="30" height="30" />
+    <rect class="dg-box" x="445" y="160" width="30" height="30" />
+    <rect class="dg-box" x="485" y="160" width="30" height="30" />
+    <rect class="dg-box" x="525" y="160" width="30" height="30" />
+    <rect class="dg-box" x="565" y="160" width="30" height="30" />
+    <g data-from="2">
+      <rect class="dg-box dg-box--solid" x="75" y="120" width="30" height="30" />
+      <rect class="dg-box dg-box--solid" x="115" y="120" width="30" height="30" />
+    </g>
+    <g data-from="3">
+      <rect class="dg-box dg-box--solid" x="210" y="120" width="30" height="30" />
+      <rect class="dg-box dg-box--solid" x="250" y="120" width="30" height="30" />
+      <rect class="dg-box dg-box--solid" x="290" y="120" width="30" height="30" />
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text dg-text--soft" x="345" y="172" text-anchor="middle">falhou</text>
+    </g>
+    <g data-from="4">
+      <rect class="dg-box dg-box--solid" x="330" y="120" width="30" height="30" />
+      <rect class="dg-box dg-box--solid" x="405" y="120" width="30" height="30" />
+      <rect class="dg-box dg-box--solid" x="445" y="120" width="30" height="30" />
+      <rect class="dg-box dg-box--solid" x="485" y="120" width="30" height="30" />
+      <rect class="dg-box dg-box--solid" x="525" y="120" width="30" height="30" />
+      <rect class="dg-box dg-box--solid" x="565" y="120" width="30" height="30" />
+      <rect class="dg-box dg-box--solid" x="405" y="160" width="30" height="30" />
+      <rect class="dg-box dg-box--solid" x="445" y="160" width="30" height="30" />
+      <rect class="dg-box dg-box--solid" x="485" y="160" width="30" height="30" />
+      <rect class="dg-box dg-box--solid" x="525" y="160" width="30" height="30" />
+    </g>
+    <g data-from="4" data-to="4">
+      <text class="dg-text dg-text--soft" x="580" y="212" text-anchor="middle">atrasado</text>
+    </g>
+    <g data-from="5">
+      <rect class="dg-box dg-box--solid" x="565" y="160" width="30" height="30" />
+    </g>
+    <rect class="dg-box dg-box--ghost" x="40" y="232" width="560" height="40" rx="6" />
+    <g data-from="1" data-to="1">
+      <text class="dg-text dg-text--mono" x="320" y="257" text-anchor="middle">catálogo: 41 = 1000 · 42 = 0</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text dg-text--mono" x="320" y="257" text-anchor="middle">catálogo: 41 = 998 · 42 = 2</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text dg-text--mono" x="320" y="257" text-anchor="middle">catálogo: 41 = 981 · 42 = 19 · falhou = 1</text>
+    </g>
+    <g data-from="4" data-to="4">
+      <text class="dg-text dg-text--mono" x="320" y="257" text-anchor="middle">catálogo: 41 = 1 · 42 = 999 · atrasado = 1</text>
+    </g>
+    <g data-from="5">
+      <text class="dg-text dg-text--mono" x="320" y="257" text-anchor="middle">catálogo: 42 = 1000 · contração liberada</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+A ferramenta pesa menos do que parece. Flyway e Liquibase rodam por banco e precisam de um laço em volta, com registro de estado, paralelismo e retomada, que você escreve. O Atlas tem grupos de implantação com um grupo canário (que migra primeiro e serve de teste), paralelismo por grupo e a escolha entre parar no primeiro erro ou continuar. No Azure SQL, o Elastic Jobs roda scripts em grupos de bancos. O que nenhuma delas decide por você é a regra das duas versões, o portão entre as ondas e o limite de atraso. São decisões de produto e de operação, e são elas que distinguem uma frota de mil bancos de mil bancos.
+
+### O contraexemplo da Salesforce: nenhuma tabela por cliente
+
+O problema da migração em frota é escolhido, não inevitável. A Salesforce descreve, na [página de arquitetura multi-tenant](https://architect.salesforce.com/fundamentals/platform-multitenant-architecture) escrita por Steve Bobrowski e Tom Leddy, um pool extremo: um banco e um schema compartilhados, com o `OrgID` em toda linha (o [primeiro artigo](/blog/tenant-nao-e-usuario/) da série já citou). Quando um cliente cria um objeto ou campo próprio, a plataforma não roda DDL (os comandos que mudam a estrutura, como `CREATE TABLE` e `ALTER TABLE`): guarda a definição como metadado e os valores em colunas genéricas de texto, convertidas na leitura, com os índices tipados mantidos à parte. A manutenção do esquema de um cliente vira, segundo a página, uma operação on-line que não bloqueia os outros. O preço é um motor de metadados que poucas empresas construiriam. A lição que transfere é a do artigo sobre silo, pool e ponte, um degrau abaixo: lá, a configuração por cliente precisava ser dado; aqui, **a customização de esquema por cliente também**. Cada índice ou coluna exclusiva de um cliente é um banco que a frota não pode mais tratar como igual aos outros.
+
+## Roteamento: o catálogo como peça crítica
+
+Com mais de um lugar onde o tenant pode morar, toda requisição começa com uma pergunta ao catálogo: em que instância, em que banco, em que schema. O [primeiro artigo](/blog/tenant-nao-e-usuario/) da série pôs esse catálogo no plano de controle, com um escritor só. Aqui ele vira caminho quente, e o guia de [SQL Database multi-tenant](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/service/sql-database) da Microsoft (outubro de 2026) resume as obrigações dele: o mapa de tenant para banco precisa ser durável, altamente disponível e atualizado de forma atômica junto com a movimentação de um tenant; as instâncias da aplicação podem guardar o mapa em cache, mas precisam invalidar ou renovar quando ele muda.
+
+Três decisões fecham o desenho. **O cache tem prazo e tem invalidação**, porque o dia em que um tenant muda de lugar é o dia em que uma instância com o mapa velho escreve no lugar antigo. **O catálogo não guarda credencial**, só o nome lógico da instância; a senha fica no cofre de segredos. E **o catálogo fora do ar não pode derrubar todos os tenants**: cache local com validade, réplica de leitura, e o caminho de leitura do mapa testado com o catálogo desligado. Com N lugares, ele é o ponto único de falha que todo mundo esquece de chamar assim. Como mover um tenant vivo de um lugar para outro, com o catálogo virando no meio, é o assunto do artigo sobre mover um tenant, mais adiante na série.
+
+## Quando usar e quando evitar
+
+**Tabela compartilhada com RLS** continua sendo o padrão para muitos clientes pequenos, como a parte 1 defendeu. Os limites medidos acima são o motivo de ela ser o padrão.
+
+**Schema por tenant** faz sentido com poucos tenants (dezenas, talvez poucas centenas) quando a aplicação não consegue carregar a coluna de tenant em toda tabela, por exemplo um sistema legado que nasceu single-tenant e vai virar SaaS. Ou na forma de fatias lógicas, em número fixo, com muitos tenants dentro de cada uma. Evite como fronteira de cliente quando o número de tenants cresce com as vendas, quando o que o cliente pede é restauração, chave ou capacidade (numa instância só, o schema não dá nenhuma das três), e acima de alguns milhares de schemas num banco, onde a memória por conexão, a duração do `pg_dump` e o tempo de uma migração em frota cobram (o limite de travas depende de `max_connections` e de `max_locks_per_transaction`, e você calcula o seu).
+
+**Banco por tenant numa instância compartilhada** compra a fronteira de permissão mais forte, a exportação e o apagamento de um cliente com um comando, e um teto de conexões por cliente. No Azure SQL, compra também restauração e chave por cliente, o que o torna muito mais atraente lá do que no Postgres gerenciado. Evite sem automação de migração em ondas e sem o catálogo com versão.
+
+**Instância por tenant** é a resposta para os poucos clientes que precisam de chave própria aplicada pelo servidor, restauração independente, janela própria, região própria ou capacidade garantida, e que pagam por isso. É a ponte por cliente do artigo sobre silo, pool e ponte, agora com o custo de operação nomeado.
+
+**Stamp por tenant** só quando o cliente compra isolamento de computação ou de rede além do dado, ou exige o ambiente inteiro numa região ou conta próprias.
+
+## Como falha em produção
+
+**1. O backup lógico que parou em silêncio.** O schema por tenant cresce, e o `pg_dump` noturno começa a falhar por falta de espaço na tabela de travas, ou a levar mais de uma hora, e o alerta do job de backup não existe porque "o RDS já faz backup". Prevenção: o backup lógico, se for parte da estratégia, tem alerta de falha e de duração, e o limite de travas é calculado a cada crescimento do catálogo.
+
+**2. A migração que deixou de ser atômica, e o tenant que ficou para trás.** O script que rodava numa transação com cem schemas falha com dois mil; ou uma migração falhou num cliente grande meses atrás, ninguém olhou, e as seguintes passaram a supor uma coluna que ele não tem. Prevenção: as decisões 1, 2 e 4 da seção de migração, desde o primeiro tenant separado, com alerta para qualquer tenant mais de uma versão atrás.
+
+**3. A explosão de conexões e a faxina que não alcança.** As duas contas da seção de banco por tenant, esquecidas num pico: pools por banco que passam do teto da instância, e três processos de autovacuum ocupados por um tenant grande enquanto a idade de congelamento de um banco esquecido anda para o limite. Prevenção: teto por banco no pooler, refazer a conta de conexões a cada lote de tenants e monitorar `age(datfrozenxid)` de todos os bancos.
+
+**4. O restore que só foi testado no plano.** O documento diz "banco por tenant, restauração por cliente", e no dia do pedido descobre-se que o backup é da instância, que restaurar 2 TB leva horas, que o `pg_restore` não consegue recriar um banco com conexões abertas, e que o cliente queria uma tabela, não o banco inteiro. Prevenção: o pedido da rede de farmácias ensaiado a cada trimestre, com cronômetro e reconciliação, num tenant interno.
+
+**5. O mapa velho.** Um tenant muda de banco; uma instância da aplicação, com o catálogo em cache por uma hora, continua escrevendo no lugar antigo. Prevenção: cache curto e invalidação explícita no movimento, e o banco antigo do tenant em modo só leitura assim que o corte acontece, para que o erro apareça como falha, não como dado perdido.
+
+**6. A cota que trava o cadastro.** O plano premium com instância dedicada vende bem, e o cadastro de um dos primeiros quarenta clientes falha (o banco principal e as réplicas também contam): a [cota padrão](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_Limits.html) é de 40 instâncias por conta e por região (20 em ap-south-1), somando RDS, Aurora, Neptune e DocumentDB. Prevenção: cotas da nuvem no dimensionamento, pedidas antes de faltar.
+
+## Do tamanho do seu problema
+
+Preços consultados em 19 de dezembro de 2026. Para a AWS, uso os números do [artigo sobre silo, pool e ponte](/blog/silo-pool-ou-ponte/), da lista de preços de us-east-1 publicada em 18 de dezembro de 2026, com 730 horas por mês; Multi-AZ é a opção do RDS que mantém uma cópia de espera em outra zona de disponibilidade. Para a Azure, a [API de preços de varejo](https://prices.azure.com/api/retail/prices), em eastus, com preços por dia vigentes desde abril de 2025 (multiplicados por 30,4 dias), no modelo DTU, em que a capacidade é vendida em eDTUs (uma unidade que mistura CPU, memória e E/S). Tudo hipotético para o SaaS de notas, só o banco, sem as pessoas que operam.
+
+| Desenho | Conta | Por mês |
+|---|---|---|
+| Pool ou banco por tenant na mesma instância: um `db.r7g.large` Multi-AZ, 200 GB | do artigo sobre silo, pool e ponte | ≈ US$ 395, para qualquer número de tenants que caiba |
+| Azure SQL, elastic pool Standard de 200 eDTUs (até 500 bancos, 200 GB incluídos) | 14,50 × 30,4 | ≈ US$ 441 (≈ US$ 4,40 por tenant com 100 bancos; ≈ US$ 0,88 com 500) |
+| Azure SQL, elastic pool Standard de 100 eDTUs (até 200 bancos) | 7,25 × 30,4 | ≈ US$ 220 |
+| Instância dedicada mínima: `db.t4g.micro` Multi-AZ, 20 GB | do artigo sobre silo, pool e ponte | ≈ US$ 28 por tenant |
+| Instância dedicada mais realista: `db.t4g.medium` Multi-AZ, 20 GB | do artigo sobre silo, pool e ponte | ≈ US$ 99 por tenant |
+
+Três leituras.
+
+**O banco por tenant numa instância compartilhada não muda a fatura; muda a operação.** A mesma instância de US$ 395 atende o pool ou um banco por lojista. O custo novo é o laço de migração, o pooler com teto por banco, o monitoramento de N bancos: engenharia, não nuvem, e por isso não aparece em nenhuma planilha de custo até o dia em que alguém precisa mantê-la.
+
+**O piso de uma instância dedicada é de US$ 28 a US$ 99 por mês, antes de qualquer pessoa.** Para os dois mil lojistas, a instância mínima para todos daria uns US$ 56 mil por mês, contra US$ 395 do pool: impossível para quem paga pouco, e um piso razoável para a rede de farmácias, cujo contrato corporativo comporta algumas centenas de dólares de banco. **A instância dedicada é um produto com preço mínimo, e o preço precisa pagar também a campanha de atualização de versão, que deixa de ser uma e passa a ser N.** Quanto custa cada cliente, de fato, tem artigo próprio mais adiante na série.
+
+**O elastic pool é a exceção que vale conhecer, com duas ressalvas.** Por algo entre US$ 0,88 e US$ 4,40 por banco, ele entrega o que o Postgres gerenciado só entrega com uma instância por cliente: restauração de um banco só e chave por banco. As ressalvas: a linha não tem necessariamente a mesma redundância entre zonas de disponibilidade que o Multi-AZ da linha do RDS (compare as duas antes de comparar o preço), e os US$ 0,88 só valem se quase todos os tenants ficam parados quase o tempo todo, porque 500 bancos dividem 200 eDTUs, menos de meia unidade por banco. Para um SaaS que já está no ecossistema da Microsoft, ou que tem a restauração por cliente como requisito de contrato e ainda está escolhendo o banco, essa linha muda a decisão.
+
+**A opção mais simples que resolve:** tabela compartilhada com RLS para todos, mais um procedimento escrito e ensaiado de restauração de dados de um cliente (instância restaurada ao lado, extração por `tenant_id`, reconciliação e devolução em ordem de chaves estrangeiras), mais um catálogo de tenants que já tem os campos "onde mora" e "versão do esquema", mesmo que todos morem no mesmo lugar. Custo de infraestrutura: zero além do pool. Custo de engenharia: o procedimento e o ensaio, na minha estimativa uns dias, e a disciplina de toda migração ser aditiva primeiro.
+
+**A opção de escala:** pool para a maioria, instância dedicada para os poucos que compram chave, restauração ou capacidade próprias, criada pelo plano de controle e migrada pela mesma frota em ondas. Ou, se o número de tenants separados passa das dezenas e o requisito é só de dados, banco por tenant num serviço em que o banco é a unidade de backup.
+
+**Os sinais de troca:** o primeiro contrato que pede restauração de um cliente só com um prazo de recuperação (o RTO, quanto tempo o cliente aceita ficar sem o dado) que a restauração da instância inteira não cumpre; o primeiro que pede chave própria aplicada pelo servidor; o tempo de restaurar a instância compartilhada passando do que você promete a qualquer cliente. E, no sentido contrário, os sinais de que o N passou da automação: migrações que precisam de alguém acordado, tenants com versão diferente da maioria por mais de um ciclo, o `pg_dump` ou a memória por conexão crescendo com o número de clientes.
+
+## Como decidir (visão staff)
+
+Se eu estivesse naquela reunião da segunda-feira, começaria separando os dois pedidos que chegaram juntos. "Volte o nosso cadastro para sexta às 18h" é um pedido de **restauração de uma tabela, com reconciliação**. "Queremos a nossa chave" é um pedido de **criptografia**. Nenhum dos dois se resolve com um schema por lojista, e a proposta da reunião, aplicada aos dois mil, compraria o catálogo inchado, a migração em frota e a memória por conexão sem entregar nenhum dos dois.
+
+**Decida pelo que o cliente compra, não pelo que parece mais isolado.** A tabela do começo do artigo vira um questionário: dos oito itens da coluna da esquerda, quais este cliente comprou de fato, e qual é a menor fronteira que entrega exatamente esses? Na maior parte dos casos, a resposta é "nenhum além do dado", e a tabela compartilhada com RLS já entrega o dado. Quando a resposta inclui chave aplicada pelo servidor, restauração a um ponto no tempo independente, janela ou região, a fronteira mínima no Postgres é a instância. Se o contrato só exige que o dado do cliente seja ilegível sem a chave dele, a criptografia na aplicação, com uma chave por tenant num serviço de chaves, custa bem menos que uma instância, e tem custos próprios que o artigo sobre isolamento por conformidade, mais adiante na série, retoma.
+
+**Onde olhar primeiro num sistema que já existe.** Quatro perguntas. Qual é a unidade de backup do banco que vocês usam, e quanto tempo leva restaurá-la hoje? Quantos objetos tem o catálogo (`SELECT count(*) FROM pg_class`), quanto ele cresce por tenant novo, e quanto falta para o limite de travas da sua configuração? Se há mais de um banco ou schema de tenant, existe um lugar que diz a versão de esquema de cada um, e ele concorda com o histórico de migrações de cada banco? E o `pg_dump`, se faz parte da estratégia, terminou ontem, e em quanto tempo?
+
+**A alavanca simples feita cedo.** Duas colunas no catálogo de tenants, "onde mora" e "versão do esquema", e a regra de que toda migração é aditiva primeiro. Nada disso exige separar um tenant hoje. Tudo isso é o que torna barato separar o primeiro amanhã, e o que impede que o primeiro separado vire o primeiro esquecido.
+
+**Como provar antes de apostar.** Antes de prometer restauração por cliente, cronometre o ensaio com um tenant interno, do pedido ao dado de volta e reconciliado, no modelo atual. Antes de adotar schema ou banco por tenant, crie no ambiente de teste, com a configuração de produção, o número de tenants que você espera ter em três anos (criar dois mil schemas leva minutos) e rode três coisas: o `pg_dump`, uma migração em todos e a sua consulta mais comum depois de visitar todos os tenants na mesma conexão. Se as três passam, o modelo aguenta o seu N. Se uma falha, você descobriu isso num teste, não numa madrugada.
+
+Voltando à rede de farmácias: no pool, com o procedimento ensaiado, o pedido da segunda-feira custa umas horas de restauração da instância ao lado, a extração do cadastro dela e a reconciliação com o que mudou desde sexta. Numa instância dedicada, a cópia ao lado custaria minutos e a extração dispensaria o filtro por cliente; a reconciliação seria a mesma. Esse é um bom argumento para o plano corporativo que ela já paga, junto com a chave própria. Os lojistas pequenos continuam onde estavam, na tabela compartilhada. O dado do tenant, porém, não mora só no banco: está no cache, na fila, no índice de busca e nos arquivos, onde o isolamento depende das mesmas ideias e falha de jeitos diferentes. É o próximo passo da série.
+
+## Para aprofundar
+
+- Microsoft, [Architectural approaches for storage and data in multitenant solutions](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/approaches/storage-data) (atualizado em novembro de 2026): os antipadrões de mudança de esquema manual e de dependência de versão, e quem deve disparar a atualização numa frota de bancos.
+- Microsoft, [Multitenancy and Azure Database for PostgreSQL](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/service/postgresql) (novembro de 2026) e [Multitenancy and Azure SQL Database](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/service/sql-database) (outubro de 2026): o contraste entre um banco em que o backup é do servidor e um em que é do banco, e as obrigações do mapa de tenants.
+- Microsoft, [Multitenant SaaS patterns](https://learn.microsoft.com/en-us/azure/azure-sql/database/saas-tenancy-app-design-patterns) (agosto de 2026): a comparação de escala e complexidade entre banco por tenant e bancos fatiados com vários tenants.
+- Dave Roberts, AWS, [Managed database backup and recovery in a multi-tenant SaaS application](https://aws.amazon.com/blogs/database/managed-database-backup-and-recovery-in-a-multi-tenant-saas-application/) (dezembro de 2022): o passo a passo da restauração de um tenant em silo, ponte e pool, com os comandos.
+- Marco Slot, [Citus 12: schema-based sharding for PostgreSQL](https://www.citusdata.com/blog/2023/07/18/citus-12-schema-based-sharding-for-postgres/) (julho de 2023): quando o schema por tenant serve, e o limite de 10 mil.
+- PostgreSQL, [The Autovacuum Daemon](https://www.postgresql.org/docs/current/routine-vacuuming.html), [Lock Management](https://www.postgresql.org/docs/current/runtime-config-locks.html) e [pg_dump](https://www.postgresql.org/docs/current/app-pgdump.html) (versão 19): os três parâmetros que mudam de significado quando os tenants viram objetos do catálogo.
+- Salesforce, [Platform Multitenant Architecture](https://architect.salesforce.com/fundamentals/platform-multitenant-architecture): o contraexemplo de quem resolveu a customização por cliente sem nenhuma tabela por cliente.
