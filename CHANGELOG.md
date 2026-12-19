@@ -5,6 +5,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Artigo em rascunho com revisão crítica da série Engenharia Staff+ Hoje: formar quem chega quando a IA escreve o primeiro rascunho (os estudos de Stanford, IZA, Burning Glass e FGV Ibre com os seus limites, a escada de aprendizado redesenhada de propósito e o custo de formar), sem casos do autor; perguntas para ele no dossiê.
 - Artigo em rascunho com revisão crítica da série Engenharia Staff+ Hoje: priorização e ambiguidade (dar forma ao problema vago, custo do atraso, WSJF e RICE com os seus limites, dizer não e a lista do que não vamos fazer), sem casos do autor; perguntas para ele no dossiê.
 - Artigo em rascunho com revisão crítica da série Engenharia Staff+ Hoje: influência sem autoridade (de onde vem a influência, a conversa antes da reunião, discordar e se comprometer, escalar junto e onde a influência vira manipulação), sem casos do autor; perguntas para ele no dossiê.
 - Artigo em rascunho com revisão crítica que fecha a série Trabalhando com IA: política para times (o que padronizar e o que deixar com cada time, medir o efeito da IA sem métrica de vaidade com o DORA 2025 e a conta de tokens com preços conferidos em dezembro de 2026).

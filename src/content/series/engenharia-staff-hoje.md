@@ -58,6 +58,7 @@ items:
   - title: Formar quem chega quando a IA escreve o primeiro rascunho
     level: Staff
     summary: Com menos vagas de entrada e a IA fazendo a tarefa que ensinava, o staff que não reconstrói a escada fica sem os próximos seniores.
+    slug: formar-quem-chega
   - title: 'FDE, o engenheiro que mora no problema: papel novo ou nome novo?'
     level: S+
     summary: De onde vem o Forward Deployed Engineer, por que as empresas de IA passaram a contratá-lo e o que o papel exige, promete e cobra.
