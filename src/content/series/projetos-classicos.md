@@ -47,6 +47,7 @@ items:
   - title: Pagamentos
     level: Staff
     summary: Idempotência, livro-razão, conciliação e o dinheiro que não pode sumir nem duplicar.
+    slug: pagamentos
   - title: Aplicação com LLM em produção
     level: S+
     summary: Contexto, custo por conversa, avaliação e o que fazer quando o modelo erra.

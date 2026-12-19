@@ -1,0 +1,426 @@
+---
+title: 'Pagamentos: o seu banco de dados é a hipótese, o extrato é o fato'
+description: 'Quem decide se o dinheiro se moveu é o extrato de quem liquida (o PSP, a bandeira, o Pix), não a sua tabela. Máquina de estados que admite "não sei", livro-razão que só acrescenta e soma zero, conciliação diária e o dinheiro que volta meses depois, por contestação no cartão ou devolução no Pix.'
+date: 2026-12-19
+tags: ['System Design', 'Sistemas Distribuídos', 'Bancos de Dados', 'Arquitetura']
+series: projetos-classicos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+No dia de Natal de 2021, o Santander do Reino Unido fez duas vezes cerca de 75 mil pagamentos ordenados por uns 2 mil clientes empresariais: [£130 milhões](https://www.rte.ie/news/business/2021/1230/1269219-santander-uks-christmas-mistake/) saíram das reservas do próprio banco para destinatários que já tinham recebido. A explicação pública foi curta, um problema de agendamento, identificado e corrigido. O que veio depois é a parte que interessa a quem desenha sistemas: não havia `ROLLBACK` possível. O banco precisou pedir a muitos outros bancos que devolvessem o dinheiro, e a reportagem registra que um deles relutava em debitar clientes que já tinham gastado o valor. Dinheiro que saiu pela porta volta por negociação, não por transação.
+
+Quase cinco anos depois, em agosto de 2026, a Uber publicou um balanço de dez anos da sua plataforma de pagamentos com um título que resume a resposta da engenharia a esse tipo de problema: [Zero-Sum by Design](https://www.uber.com/us/en/blog/ubers-payments-platform/). Cada movimentação é um registro imutável cujas entradas precisam somar zero antes de serem gravadas; ajuste é registro novo, nunca edição. A Stripe tinha descrito o mesmo princípio em 2024, no [Ledger](https://stripe.dev/blog/ledger-stripe-system-for-tracking-and-validating-money-movement), e acrescentado a outra metade: medir quanto do dinheiro movimentado já foi conferido contra o que os bancos e as bandeiras reportam.
+
+Os cursos de System Design costumam parar na chave de idempotência. Ela é necessária (este blog tem dois artigos sobre ela), mas resolve um problema só: a mesma requisição chegando duas vezes. Não resolve a resposta que nunca chegou, o aviso fora de ordem, o cliente que paga o mesmo pedido com Pix e com cartão, nem a contestação aberta quatro meses depois.
+
+A tese deste artigo:
+
+**Num sistema de pagamentos, o seu banco de dados é a hipótese; o extrato de quem liquida (o PSP, o provedor que processa o pagamento para você; a bandeira; o Banco Central, no Pix) é o fato. A divergência entre os dois não é evitável, é rotina: a rede corta respostas, avisos chegam fora de ordem e dinheiro volta meses depois. O desenho bom não finge que ela não existe; torna a divergência barata de achar e de corrigir. São três peças: uma máquina de estados que admite "não sei", um livro-razão que só acrescenta e sempre soma zero, e uma conciliação diária contra o extrato. A idempotência evita a maioria das duplicatas; a conciliação pega o resto.**
+
+## O problema de verdade
+
+Um exemplo hipotético para ter números na mão: uma plataforma brasileira de venda de ingressos para eventos regionais (shows, peças, festivais de médio porte). Ela vende em nome dos produtores, recebe o dinheiro e repassa a parte deles depois do evento. (Reter dinheiro de terceiros e repassá-lo tem implicação regulatória; antes de copiar esse modelo, confira com o jurídico se a plataforma retém ou se o PSP divide o pagamento e paga o produtor direto. O desenho abaixo serve aos dois casos.) Premissas, usadas em todas as contas do texto:
+
+- **600 mil pedidos por mês**, uns 20 mil por dia, com **ticket médio de R$ 120**: R$ 72 milhões por mês.
+- **Mix de meios:** 60% Pix, 35% cartão de crédito, 5% boleto. O mix é suposição do exemplo, não dado de mercado.
+- **Pico na abertura de vendas** de um show grande: alguns milhares de pedidos em poucos minutos, todos disputando os mesmos lugares.
+- **Um PSP** (prestador de serviços de pagamento) que aceita Pix, cartão e boleto pela mesma API. Para cartão, ele trabalha com um credenciador (o adquirente, quem habilita o lojista a aceitar o cartão de uma bandeira).
+- **A plataforma fica com 10%** de cada ingresso; o produtor recebe 90%, depois do evento.
+- **O ingresso fica reservado por 15 minutos** enquanto o cliente paga.
+
+Antes de qualquer caixa no quadro, as perguntas que decidem o desenho:
+
+- **Quando o ingresso é do cliente?** Na autorização, na captura, na confirmação do Pix ou quando o dinheiro cair? Liberar cedo vende mais e expõe a fraude; liberar tarde perde a venda.
+- **Quem é dono do dinheiro em cada momento?** Se o evento for cancelado, quem devolve, com dinheiro de quem?
+- **E o pagamento que chega depois da reserva vencer?** O Pix pago no minuto 15 e um segundo, com o lugar já de volta à venda.
+- **Quem paga a contestação** aberta dois meses depois do show, com o repasse ao produtor já feito?
+- **Como saber, toda manhã, que o dinheiro de ontem está todo explicado?** Cada real do extrato do PSP tem um pedido, e cada pedido pago tem um real no extrato.
+
+Nas entrevistas técnicas que conduzo, a maior parte das falhas vem de não focar no problema real, e pagamentos é onde isso fica mais visível. O desvio típico é desenhar uma caixa "Serviço de Pagamento" com uma seta para "Gateway", discutir a chave de idempotência com cuidado e nunca perguntar de onde vem a prova de que o dinheiro chegou. A chave aparece nos livros; o extrato é o que o financeiro abre de manhã.
+
+## A conta que manda: pouco volume, erro raro, muitas vezes por dia
+
+A [conta de guardanapo](/blog/estimativa-de-guardanapo/) com as premissas do cenário:
+
+| O quê | Conta | Resultado |
+|---|---|---|
+| Pedidos por dia | 600 mil ÷ 30 | **uns 20 mil** |
+| Pedidos por segundo, na média | 20 mil ÷ 86.400 | **menos de 1** |
+| Pico na abertura de um show | uns 5 mil pedidos em 3 minutos (suposição) | **umas dezenas por segundo, por minutos** |
+| Pagamentos com resultado desconhecido por dia | 20 mil × 0,1% (suposição) | **uns 20** |
+| Tarifas do PSP por mês | ver "Do tamanho do seu problema" | **uns R$ 1,7 milhão** |
+
+A tabela diz duas coisas que mudam a conversa.
+
+**A primeira: pagamentos não é um problema de vazão.** Menos de um pedido por segundo na média, dezenas no pico. Um Postgres comum dá conta com folga. O problema é de exatidão, e exatidão em escala tem uma aritmética própria: um erro de um em mil, a 20 mil pedidos por dia, são vinte casos por dia, todo dia. Bart de Water, da Shopify, faz a mesma observação em [10 tips for building resilient payment systems](https://shopify.engineering/building-resilient-payment-systems) (2022): em volume, o erro raro acontece várias vezes por dia.
+
+**A segunda: o custo não está na infraestrutura.** As tarifas passam de R$ 1,7 milhão por mês; o banco de dados custa algumas centenas de dólares, a mesma inversão do [artigo sobre corridas](/blog/localizacao-e-corridas/). Cada ponto percentual negociado vale mais que qualquer otimização de código.
+
+## Onde o dinheiro realmente está
+
+Antes do desenho, vale saber o que cada meio de pagamento promete, porque cada um tem um momento diferente em que "pago" passa a ser verdade, e um jeito diferente de o dinheiro voltar.
+
+**Cartão de crédito.** O emissor (o banco do cliente) **autoriza**: reserva o valor no limite, sem mover dinheiro. O lojista **captura**: confirma a cobrança, junto ou depois. A **liquidação**, o dinheiro na conta do lojista, vem dias ou semanas depois, no prazo do contrato com o credenciador, descontada a tarifa. E o dinheiro pode voltar por **contestação** (o *chargeback*: o cliente reclama no emissor e o valor é tirado do lojista). Na [documentação da Stripe](https://docs.stripe.com/disputes/how-disputes-work), a janela típica para o cliente contestar é de até 120 dias depois do pagamento, contada da data do evento quando o serviço é futuro; o valor e a tarifa saem do saldo do lojista na abertura, e a decisão leva de dois a três meses. Para ingressos, um show em junho vendido em janeiro pode ser contestado em outubro.
+
+**Pix.** O pagador manda a ordem pelo banco dele; o SPI (o Sistema de Pagamentos Instantâneos, do Banco Central) liquida em tempo real. O [Manual de Tempos do Pix](https://www.bcb.gov.br/content/estabilidadefinanceira/pix/Regulamento_Pix/IX_ManualdeTemposdoPix.pdf) põe um teto: um Pix não liquidado em 40 segundos no canal principal é rejeitado. Para quem recebe, isso é ótimo: não existe Pix "pendente por dias". Mas "liquidado" não é "definitivo". O recebedor pode devolver por conta própria em até 90 dias, e o **MED** (Mecanismo Especial de Devolução) permite que o banco de quem recebeu bloqueie e debite o valor, sem autorização a cada caso, quando há suspeita de fraude do recebedor. O [Guia do MED](https://www.bcb.gov.br/content/estabilidadefinanceira/pix/Guia_MED.pdf) exige essa cláusula no contrato de todo cliente de banco participante do Pix; volto a ele na seção sobre o dinheiro que volta.
+
+**Boleto.** O cliente paga quando quiser, dentro das regras de aceite da emissão, e o aviso chega depois da compensação, às vezes com o pedido já cancelado.
+
+| | Cartão de crédito | Pix | Boleto |
+|---|---|---|---|
+| Quando "pago" é verdade | captura confirmada | liquidação no SPI (segundos) | aviso depois da compensação |
+| Quando o dinheiro chega | no prazo do contrato com o credenciador | na hora, na conta | depois da compensação |
+| Como volta | estorno, contestação (até ~120 dias) | devolução (até 90 dias), MED | devolução negociada |
+| Identificador para conciliar | referência do PSP | `txid` (seu) e `endToEndId` (do SPI) | nosso número |
+
+Repare na última linha, porque ela decide metade do desenho. No Pix, a [API Pix do Banco Central](https://github.com/bacen/pix-api) define que o `txid` é **criado exclusivamente pelo recebedor**, único por CPF ou CNPJ, e diz para que ele existe: permitir que o PSP do recebedor ofereça conciliação de pagamentos. É a sua chave, viajando dentro da mensagem do SPI até voltar para você no aviso de recebimento. O `endToEndId`, de 32 caracteres, é o identificador do próprio pagamento no SPI. Uma cobrança Pix criada com um `txid` derivado do pagamento interno nasce conciliável; o formato aceito é de 26 a 35 letras e números, então um UUID sem hífens serve.
+
+## A versão inicial, com pouco recurso
+
+Com 5 mil pedidos por mês, eu não montaria nenhum serviço separado. Um monólito com o Postgres que o produto já tem e um PSP que ofereça Pix, cartão e boleto pela mesma API. As peças:
+
+- **Checkout hospedado ou campos do PSP na sua página.** O número do cartão nunca passa pelo seu servidor; o PSP devolve um token (um identificador que só tem valor para ele).
+- **Uma tabela `payments` com máquina de estados explícita**, uma linha por tentativa de cobrar um pedido, com a referência do PSP e o `txid`.
+- **Uma tabela de lançamentos (`ledger_entries`)** que só aceita inserção, em partidas dobradas.
+- **Uma caixa de entrada de avisos do PSP** (os *webhooks*: chamadas HTTP que o PSP faz ao seu servidor quando algo muda), com o identificador do evento como chave única.
+- **Uma fila no próprio Postgres** ([fila no Postgres](/blog/fila-no-postgres/)) para as chamadas ao PSP e o processamento dos avisos, e a [outbox](/blog/outbox-e-cdc/) para avisar o resto do sistema.
+- **Um script diário de conciliação** que baixa o extrato do PSP e compara com o livro.
+
+Infraestrutura: o banco que já existe. A conciliação parece luxo nesse tamanho, e é a peça que eu não cortaria.
+
+## A máquina de estados: "não sei" é um estado
+
+O erro mais caro em pagamentos não é a cobrança recusada; é tratar um resultado desconhecido como falha. A plataforma chama o PSP para capturar R$ 150, o tempo limite estoura, e o código marca o pagamento como `failed`. A tela diz "não deu certo, tente de novo". O cliente tenta, com um pagamento novo, e o PSP, que tinha capturado a primeira tentativa, captura a segunda. É o mesmo padrão do incidente da Twilio de 2013, que o [artigo de deduplicação](/blog/idempotencia-e-deduplicacao/) conta em detalhe: a ausência de registro lida como "não aconteceu".
+
+A defesa começa na modelagem. O pagamento tem estados explícitos, e um deles é a dúvida:
+
+| Estado | Quer dizer | Sai para |
+|---|---|---|
+| `created` | intenção registrada, nada enviado ao PSP | `pending`, `failed` |
+| `pending` | chamada ao PSP em andamento | `authorized`, `captured`, `failed`, `unknown` |
+| `unknown` | o PSP pode ter cobrado ou não | `authorized`, `captured`, `failed` |
+| `authorized` | valor reservado no cartão | `captured`, `voided`, `expired` |
+| `captured` | cobrança confirmada | (estado de chegada; o que vem depois é outro registro) |
+| `failed` | o PSP recusou ou nada foi enviado | (estado de chegada) |
+| `voided` | autorização cancelada antes da captura | (estado de chegada) |
+| `expired` | autorização que venceu sem captura | (estado de chegada) |
+
+Três regras dão sentido à tabela.
+
+**`unknown` nunca vira `failed` por tempo.** Ele só sai por uma resposta do PSP: o aviso, a consulta ou o extrato. Enquanto isso, a tela do cliente diz "estamos confirmando seu pagamento", e o botão de pagar de novo não aparece para aquele pedido. O resto do contrato está no [artigo sobre idempotência e dinheiro](/blog/redis-idempotencia-e-dinheiro/): a repetição usa sempre a chave derivada do pagamento; dentro da janela do PSP, ela devolve o resultado da primeira vez; fora dela, consulta-se. Um processo de fundo faz isso com os `unknown` de mais de alguns minutos.
+
+**Reembolso e contestação não são estados do pagamento.** São registros próprios, ligados a ele: um pagamento pode ter três reembolsos parciais e uma contestação, e a regra "a soma dos reembolsos não passa do capturado" precisa de linhas para somar. A API Pix modela a devolução do mesmo jeito.
+
+**A transição é uma escrita condicional, com as transições permitidas numa tabela.** O pagamento só muda para `captured` se o estado atual tiver uma transição permitida para `captured`. O teste é uma linha no `WHERE` do `UPDATE`, a mesma técnica da [reserva do motorista](/blog/localizacao-e-corridas/): se ninguém casou, nada muda, e quem chamou sabe disso pelo número de linhas afetadas. No banco, a tabela de transições vale também para o script de correção das 2h da manhã.
+
+### O aviso do PSP é uma dica, não a verdade
+
+O webhook parece a fonte natural de verdade, e tem três propriedades que o tornam um mau juiz. A [documentação de webhooks da Stripe](https://docs.stripe.com/webhooks) lista as duas primeiras sem rodeio: não há garantia de que os eventos cheguem na ordem em que foram gerados, e o mesmo evento pode chegar mais de uma vez (a recomendação é registrar os identificadores dos eventos já processados). A terceira é que o aviso pode nunca chegar a tempo: a Stripe tenta entregar por até três dias, com esperas crescentes, se o seu servidor estiver fora; na API Pix, o prazo de disparo do aviso fica a critério de cada PSP, e só Pix com `txid` são notificados.
+
+Daí o desenho que funciona com qualquer PSP:
+
+1. **Receber e guardar, responder rápido.** O aviso entra na caixa de entrada com o identificador do evento como chave única (duplicata vira conflito ignorado) e o servidor responde com sucesso (qualquer status 2xx) antes de qualquer lógica, como a própria Stripe orienta. Assinatura conferida na entrada: o PSP assina o corpo, ou, no Pix, a conexão usa certificado dos dois lados (mTLS).
+2. **Processar como dica.** O processador lê o aviso, e, em vez de confiar no conteúdo, busca o estado atual do objeto na API do PSP. A Stripe sugere exatamente isso para lidar com eventos fora de ordem.
+3. **Aplicar só transições para a frente.** Se o aviso de `authorized` chega depois do de `captured`, a escrita condicional não acha transição de `captured` para `authorized` e não faz nada. A ordem de chegada deixa de importar, porque o estado só anda num sentido.
+
+No laboratório (PostgreSQL 18 num contêiner local), com `captured` e depois `authorized` aplicados ao mesmo pagamento, a segunda escrita afetou zero linhas e o pagamento continuou capturado. Numa cópia com a transição `captured → authorized` permitida por engano, o estado regrediu, e a conciliação passou a acusar divergência num pagamento que estava certo. É um teste barato de manter, e vale manter.
+
+### Timeout curto, repetição com a mesma chave
+
+O tempo limite da chamada ao PSP é uma decisão de produto disfarçada de configuração. A Shopify conta que o padrão da biblioteca HTTP do Ruby é de 60 segundos para conectar e mais 60 para ler, e sugere 1 e 5 segundos como ponto de partida. O cliente não espera 60 segundos; fecha o aplicativo e paga de novo por outro caminho. E cada chamada pendurada segura uma conexão justamente quando o PSP está lento.
+
+A repetição automática segue as regras de [Falhas: retry, backoff, DLQ e backpressure](/blog/falhas-retry-dlq-e-backpressure/), com uma restrição a mais: **só se repete com a mesma chave de idempotência, e só o que o PSP declara seguro repetir.** A Stripe, num [texto de 2025](https://stripe.dev/blog/because-nobody-likes-being-charged-twice), lista erros de integração comuns, e um deles é este: a repetição feita pela camada de infraestrutura (um worker de fila, um balanceador) sem a chave, que chega ao PSP como uma cobrança nova. A camada de idempotência existe e não protege nada.
+
+O caminho completo de uma cobrança, do pedido ao extrato:
+
+<StepDiagram
+  caption="Uma cobrança de cartão do pedido à conciliação. A chamada ao PSP pode terminar sem resposta; o pagamento vai para 'desconhecido' e só sai de lá por uma resposta do PSP (aviso, consulta ou extrato). O livro registra o fato quando ele é conhecido, e a conciliação do dia seguinte confere o livro contra o extrato."
+  steps={[
+    { title: 'Intenção', text: 'O pedido cria o pagamento em created, com uma chave de idempotência derivada do próprio pagamento, na mesma transação. Nada foi enviado ao PSP ainda.' },
+    { title: 'Chamada ao PSP', text: 'O pagamento passa a pending e a chamada sai com timeout curto e a chave derivada. Se a resposta não chega, o estado vira unknown: nem falhou, nem passou. O cliente vê "estamos confirmando".' },
+    { title: 'Aviso ou consulta', text: 'O aviso do PSP chega (talvez duas vezes, talvez fora de ordem) ou o processo de fundo consulta o objeto. A transição só anda para a frente: unknown vira captured ou failed.' },
+    { title: 'Livro-razão', text: 'Com o fato conhecido, entra um lançamento que soma zero: o PSP passa a dever o valor; o produtor passa a ter a receber a parte dele; a plataforma reconhece a sua.' },
+    { title: 'Conciliação', text: 'No dia seguinte, o extrato do PSP é comparado com o livro, linha a linha. O que casa, fecha. O que não casa vira caso, com dono e prazo.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 240" role="img" aria-label="Diagrama em duas linhas. Na primeira, da esquerda para a direita: Intenção, chave derivada do pagamento; seta para Chamada ao PSP, com timeout curto; seta tracejada para Desconhecido, nem falhou nem passou. Do Desconhecido desce uma seta para a segunda linha, que vai da direita para a esquerda: Aviso ou consulta, só para a frente; seta para Livro-razão, lançamento soma zero; seta para Conciliação, o extrato decide.">
+    <defs>
+      <marker id="dg-arrow-pagamentos" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <g data-from="1">
+      <rect class="dg-box dg-box--solid" x="10" y="20" width="180" height="44" rx="6" />
+      <text class="dg-text" x="100" y="47" text-anchor="middle">Intenção</text>
+      <text class="dg-text dg-text--soft" x="100" y="86" text-anchor="middle">chave do pagamento</text>
+    </g>
+    <g data-from="2">
+      <path class="dg-line" d="M190 42 L228 42" marker-end="url(#dg-arrow-pagamentos)" />
+      <rect class="dg-box dg-box--solid" x="230" y="20" width="180" height="44" rx="6" />
+      <text class="dg-text" x="320" y="47" text-anchor="middle">Chamada ao PSP</text>
+      <text class="dg-text dg-text--soft" x="320" y="86" text-anchor="middle">timeout curto</text>
+      <path class="dg-line dg-line--dashed" d="M410 42 L448 42" marker-end="url(#dg-arrow-pagamentos)" />
+      <rect class="dg-box dg-box--ghost" x="450" y="20" width="180" height="44" rx="6" />
+      <text class="dg-text" x="540" y="47" text-anchor="middle">Desconhecido</text>
+      <text class="dg-text dg-text--soft" x="540" y="86" text-anchor="middle">nem falhou, nem passou</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line" d="M618 64 L618 138" marker-end="url(#dg-arrow-pagamentos)" />
+      <rect class="dg-box dg-box--solid" x="450" y="140" width="180" height="44" rx="6" />
+      <text class="dg-text" x="540" y="167" text-anchor="middle">Aviso ou consulta</text>
+      <text class="dg-text dg-text--soft" x="540" y="206" text-anchor="middle">só para a frente</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M450 162 L412 162" marker-end="url(#dg-arrow-pagamentos)" />
+      <rect class="dg-box dg-box--solid" x="230" y="140" width="180" height="44" rx="6" />
+      <text class="dg-text" x="320" y="167" text-anchor="middle">Livro-razão</text>
+      <text class="dg-text dg-text--soft" x="320" y="206" text-anchor="middle">lançamento soma zero</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line dg-line--thick" d="M230 162 L192 162" marker-end="url(#dg-arrow-pagamentos)" />
+      <rect class="dg-box dg-box--solid" x="10" y="140" width="180" height="44" rx="6" />
+      <text class="dg-text" x="100" y="167" text-anchor="middle">Conciliação</text>
+      <text class="dg-text dg-text--soft" x="100" y="206" text-anchor="middle">o extrato decide</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+No desenho, a caixa vazada e a seta tracejada marcam o único estado que o sistema não controla; o traço grosso marca o que é registro de dinheiro.
+
+## Pedido e pagamento: dois serviços, uma promessa
+
+Quando pedido e pagamento viram serviços separados, a tentação é a transação distribuída, e a resposta curta é não: o PSP não participa de nenhuma confirmação em duas fases com você. O que resolve são três regras.
+
+**O pedido é dono da promessa ao cliente; o pagamento é dono do dinheiro.** O serviço de pedidos orquestra (reserva, cobrança, emissão, cancelamento), como defende o [artigo sobre coreografia e orquestração](/blog/coreografia-ou-orquestracao/); o de pagamentos só afirma fatos sobre dinheiro.
+
+**Os fatos saem pela outbox.** `PaymentCaptured`, `RefundSettled`, `ChargebackOpened` são gravados na mesma transação que muda o estado do pagamento, como em [Publicar sem perder](/blog/outbox-e-cdc/); sem isso, o processo que cai entre capturar e publicar deixa o pedido esperando para sempre.
+
+**Um pagamento capturado por pedido, garantido pelo banco.** Um índice único parcial em `payments (order_id) WHERE status = 'captured'` transforma a segunda captura do mesmo pedido num erro de banco, em vez de um caso descoberto pelo atendimento. Repare no que ele não impede: o cliente que pagou o Pix, viu a tela travar, e pagou de novo com cartão. As duas cobranças aconteceram no PSP; o índice só garante que a segunda não seja registrada em silêncio como mais um pagamento válido. O código que recebe esse erro registra a segunda cobrança como excedente (um estado próprio, fora do caminho feliz) e dispara o reembolso automático. Isso precisa ser uma regra escrita, não uma descoberta.
+
+### O pagamento que chega depois
+
+O Pix pago no minuto 15 e um segundo, com o lugar de volta à venda, não tem resposta técnica certa; tem três respostas de produto:
+
+- **Honrar** o pagamento se o lugar ainda estiver livre, e devolver se não estiver.
+- **Devolver sempre** o que chega depois do prazo, com aviso claro.
+- **Alinhar os relógios**: criar a cobrança Pix com expiração menor que a reserva (a API Pix tem o campo de expiração da cobrança), para que o pagamento tardio seja raro, e mesmo assim tratar o caso.
+
+Eu ficaria com a terceira mais a primeira. O que não pode é nenhuma estar escrita: o dinheiro fica parado sem pedido até a conciliação achá-lo. É problema de experiência do cliente antes de ser de engenharia, e vale levar ao produto com o número de casos por semana.
+
+## O livro-razão: só acrescentar, sempre somar zero
+
+A forma mais comum de guardar dinheiro num sistema é uma coluna de saldo: `UPDATE accounts SET balance = balance + 150`. Funciona até a primeira pergunta de auditoria: por que o saldo do produtor é R$ 3.412,50? A coluna não sabe. Ela guarda o resultado e esquece o caminho, e cada correção manual apaga mais um pedaço da história.
+
+O livro-razão em partidas dobradas (o método contábil em que todo movimento sai de uma conta e entra em outra, de modo que cada lançamento soma zero) inverte isso: o que se guarda são os lançamentos, e o saldo é uma soma deles. Duas propriedades vêm de graça:
+
+- **A história é a fonte.** O saldo de qualquer conta, em qualquer data, é uma consulta. A Uber, no texto de 2026, conta que mantém um registro de toda mudança de saldo por entidade justamente para poder reconstruir um livro desde o início.
+- **O erro de fluxo aparece sozinho.** Se o dinheiro entrou numa conta de passagem e não saiu, ela fica com saldo. A Stripe chama essas contas de compensação (*clearing accounts*) e as usa como detector: em regime, elas devem zerar; saldo parado, na imagem do texto de 2024, é água presa nos canos.
+
+Para o cenário, os lançamentos da venda de um ingresso de R$ 150 no cartão, com a convenção contábil (valor positivo é débito, negativo é crédito; o que importa é que cada lançamento soma zero):
+
+| Evento | Conta | Valor |
+|---|---|---|
+| Captura | `psp_a_receber` | +150,00 |
+| | `repasse_produtor` | −135,00 |
+| | `receita_plataforma` | −15,00 |
+| Tarifa do PSP, pelo extrato | `tarifas_psp` | +6,38 |
+| | `psp_a_receber` | −6,38 |
+| Liquidação | `banco` | +143,62 |
+| | `psp_a_receber` | −143,62 |
+| Repasse depois do evento | `repasse_produtor` | +135,00 |
+| | `banco` | −135,00 |
+
+No fim, `psp_a_receber` e `repasse_produtor` zeram: o PSP pagou o que devia e a plataforma pagou o produtor. Se uma delas ficar com saldo, há um fluxo incompleto para investigar, e a consulta que acha isso é uma soma por conta.
+
+Repare na linha da tarifa. Pela tabela de lista, 3,99% de R$ 150 mais R$ 0,39 dá R$ 6,375, e o arredondamento decide se são R$ 6,37 ou R$ 6,38. Quem decide é o PSP. A regra que evita uma classe inteira de divergência de centavos: **o livro registra a tarifa que o extrato informa, nunca a que o seu código calcula.** Se o seu cálculo serve para alguma coisa, é para ser comparado com a do PSP na conciliação.
+
+### Só acrescentar, e quem garante
+
+"Os lançamentos não se editam" precisa ser garantido por alguém, e um comentário no código não é alguém. No Postgres, três camadas, da mais barata à mais forte:
+
+- **Permissão.** O usuário da aplicação tem `INSERT` e `SELECT` na tabela, e não tem `UPDATE`, `DELETE` nem `TRUNCATE`.
+- **Gatilhos que recusam `UPDATE`, `DELETE` e `TRUNCATE`**, para pegar também quem tem mais permissão que deveria (o script de correção, o administrador cansado).
+- **A soma zero conferida pelo banco no `COMMIT`.** O `CHECK` do Postgres só enxerga uma linha, então não serve para somar as pernas de um lançamento. Mas um gatilho de restrição adiado (*deferrable constraint trigger*) roda no momento do `COMMIT`, quando todas as pernas do lançamento já estão lá:
+
+```sql
+CREATE FUNCTION journal_must_balance() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM ledger_entries
+              WHERE journal_id = NEW.journal_id
+              GROUP BY currency HAVING sum(amount_cents) <> 0) THEN
+    RAISE EXCEPTION 'journal % does not sum to zero', NEW.journal_id;
+  END IF;
+  RETURN NULL;
+END $$;
+
+CREATE CONSTRAINT TRIGGER journal_balanced
+  AFTER INSERT ON ledger_entries
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION journal_must_balance();
+```
+
+No laboratório, um lançamento de −100,00 e +99,90 foi recusado no `COMMIT`, e nenhuma das duas linhas ficou; um de −100,00 e +100,00 passou; `UPDATE` e `DELETE` na tabela foram recusados pelos gatilhos. Numa cópia sem o gatilho adiado, o lançamento desequilibrado entrou sem erro, e o teste ficou vermelho, que é o que ele existe para fazer. Dois cuidados: o gatilho consulta o lançamento a cada linha inserida, então `journal_id` precisa de índice; e ele é a última barreira, não a primeira, porque o código que monta o lançamento deve montá-lo certo. É a mesma ideia da Uber, que valida a soma zero antes de gravar, só que no banco, onde vale também para quem não passa pelo código.
+
+### Corrigir é lançar de novo
+
+Corrige-se com um lançamento que desfaz o anterior (o estorno contábil) e outro que registra o certo. A Stripe descreve o processo do Ledger como reverter e reprocessar, com uma ferramenta que mostra o impacto antes e revisão em duas fases, como integração contínua para dado; na Uber, ajuste é uma nova ordem de dinheiro. Custa mais que um `UPDATE`, e em troca o erro e a correção ficam visíveis para sempre, com data e autor.
+
+### O saldo é uma projeção
+
+Somar tudo a cada consulta não escala, e o saldo volta como projeção: uma tabela atualizada na mesma transação do lançamento, ou saldo até ontem mais lançamentos de hoje. A diferença para a coluna mutável é quem manda: se a projeção diverge da soma, a soma vence.
+
+E a projeção traz de volta um problema conhecido: a conta quente. Toda venda credita `receita_plataforma`; com dezenas de vendas por segundo na abertura de um show, todas as transações disputam a mesma linha de saldo. A Uber conta no texto de 2026 que o crescimento de clientes corporativos criou exatamente essa disputa em entidades muito atualizadas, e que a resolveu agrupando as escritas dessas entidades em lotes serializados, com dez vezes mais vazão. Para o cenário, a saída mais barata é não manter projeção síncrona das contas da própria plataforma (ninguém precisa do saldo de `receita_plataforma` ao vivo) e manter só a dos produtores, que são muitos e cada um pouco disputado.
+
+### Uma ressalva que o livro não cobre
+
+As partidas dobradas pegam o fluxo incompleto, não a duplicata: uma captura registrada duas vezes gera dois lançamentos perfeitos. A defesa interna (identificador do lançamento derivado da chave, com restrição única) está no [artigo sobre idempotência e dinheiro](/blog/redis-idempotencia-e-dinheiro/); a externa é a conciliação, em que o extrato terá uma captura e o seu livro, duas.
+
+### Dinheiro em inteiros
+
+Centavos em inteiro (`bigint`) ou `numeric` de escala fixa, nunca ponto flutuante, e a moeda em todo lançamento, com a soma zero conferida por moeda, como no gatilho acima. A regra que mais escapa é a do resto: dividir R$ 100,00 entre três produtores de um festival dá 33,33 para cada e sobra um centavo. Quem leva o centavo (o primeiro, ou a plataforma) precisa estar escrito, ser determinístico e gerar lançamentos que somam o total; senão, a conta de compensação acusa uma diferença que ninguém sabe explicar.
+
+## A conciliação: o extrato é o fato
+
+Todo dia, o PSP disponibiliza um extrato: o que ele capturou, devolveu, cobrou de tarifa, sofreu de contestação e liquidou na sua conta. Conciliar é comparar esse extrato com o seu livro, linha a linha, e transformar cada diferença em trabalho com dono. A Shopify trata a conciliação com os parceiros financeiros em dois níveis, transação a transação e por agregados, e registra as divergências como anomalias, muitas corrigidas automaticamente. A frase dela que eu levaria para a revisão de desenho: corrigir pela anomalia deve ser o último recurso, não o processo normal.
+
+A forma da comparação importa mais do que parece. Comparar só "os meus pagamentos capturados que não estão no extrato" é olhar um lado. O caso mais caro está do outro: **a cobrança que o PSP fez e você não sabe que fez**, que é exatamente a tentativa repetida com chave nova depois de um timeout. Só uma junção completa (*full outer join*, que mantém as linhas sem par dos dois lados) mostra os dois. E a junção não pode ser pela referência do PSP, porque ela só existe se a resposta chegou, e o caso que mais importa é o contrário: o `unknown` do timeout não tem referência nenhuma no seu banco. A junção é pelo identificador interno do pagamento, que foi nos metadados da cobrança (no Pix, o `txid`) e volta no extrato:
+
+```sql
+SELECT coalesce(p.id::text, s.psp_ref) AS ref,
+       CASE
+         WHEN p.id IS NULL                      THEN 'only_at_psp'
+         WHEN s.psp_ref IS NULL
+          AND p.status = 'captured'
+          AND p.captured_at < now() - interval '3 days' THEN 'missing_at_psp'
+         WHEN s.psp_ref IS NULL                 THEN 'not_in_statement_yet'
+         WHEN p.status <> 'captured'            THEN 'status_mismatch'
+         WHEN p.amount_cents <> s.amount_cents  THEN 'amount_mismatch'
+         ELSE 'matched'
+       END AS result
+  FROM payments p
+  FULL OUTER JOIN (SELECT * FROM psp_settlement WHERE kind = 'capture') s
+    ON s.payment_id = p.id;
+```
+
+Cada resultado tem um significado e um dono:
+
+| Resultado | O que costuma ser | O que fazer |
+|---|---|---|
+| `matched` | o caso normal | nada |
+| `only_at_psp` | cobrança feita com chave nova, aviso perdido, captura manual no painel do PSP | achar o pedido; se for duplicata, devolver |
+| `status_mismatch` | o `unknown` que o extrato resolve | aplicar a transição e seguir o fluxo |
+| `amount_mismatch` | captura parcial, divergência de valor | investigar; nunca "ajustar para bater" |
+| `missing_at_psp` | você acha que cobrou e o PSP não registrou | consultar o PSP; o cliente pode ter recebido o ingresso sem pagar |
+| `not_in_statement_yet` | dentro do prazo normal para a captura aparecer no extrato (aqui, 3 dias; cada meio tem o seu) | esperar; vira `missing_at_psp` depois do prazo |
+
+No laboratório, uma massa com um caso de cada tipo, incluindo um `unknown` sem referência do PSP, foi classificada corretamente. Duas cópias erradas falharam sem nenhum erro de banco: com `LEFT JOIN` no lugar do `FULL OUTER JOIN`, a cobrança que só existia no PSP sumiu do resultado; com a junção pela referência do PSP, o `unknown` virou duas linhas, uma cobrança "sem dono" no PSP e um pagamento "ainda não no extrato" do seu lado. É por isso que esse teste existe: a versão errada da consulta parece funcionar.
+
+Quatro detalhes separam a conciliação que serve da que vira planilha:
+
+- **A chave de casamento nasce no seu sistema, antes da resposta.** É o identificador interno do pagamento, enviado nos metadados da cobrança (no Pix, o `txid`). Se o extrato do seu PSP não trouxer os metadados, a chave passa a ser a referência que você obtém consultando o objeto pela chave de idempotência, o que precisa acontecer antes da conciliação. Casar por "valor e data" é o último recurso e erra sempre que dois clientes compram o mesmo ingresso no mesmo minuto.
+- **Prazo é parte da regra.** Um pagamento capturado hoje não está no extrato de hoje. Cada meio tem uma janela para a captura aparecer, e a liquidação (o dinheiro na conta) tem outra, mais longa no cartão; só passar dela vira divergência.
+- **Agregado também.** Além de linha a linha, o total liquidado no banco num dia precisa bater com a soma do extrato do PSP. O depósito que chegou com valor diferente da soma das linhas é uma divergência que nenhuma linha mostra.
+- **A fila de casos tem dono e idade.** Uma divergência sem dono vira uma divergência de três meses atrás que ninguém consegue mais explicar.
+
+A Stripe mede o próprio Ledger assim: no texto de 2024, 99,99% do volume em dólar está ingerido e verificado em até quatro dias, e a cauda longa vai para análise humana. É um alvo de outra escala, mas a métrica é a certa para qualquer tamanho: **quanto do dinheiro de ontem já está explicado.**
+
+## O dinheiro que volta: reembolso, contestação e MED
+
+Um sistema de pagamentos que só sabe fazer o dinheiro entrar está pela metade. Os três caminhos de volta têm donos e relógios diferentes, e o desenho precisa tratá-los como fatos novos, cada um com o seu lançamento.
+
+**Reembolso: você decide.** É uma operação nova, com chave de idempotência própria, ligada ao pagamento, com a regra de que a soma dos reembolsos não passa do capturado. A API Pix põe isso no protocolo: a devolução é pedida com um identificador escolhido pelo cliente, que não pode se repetir para o mesmo Pix (um segundo pedido com o mesmo identificador é recusado), a soma das devoluções não pode passar do valor original, e a janela é de 90 dias desde a liquidação. É deduplicação por identificador e teto de valor, definidos pelo Banco Central. No cartão, na tabela de lista da Stripe no Brasil, o reembolso não tem tarifa, mas a tarifa original não volta. No livro, ele desfaz a obrigação com o produtor e a receita da plataforma; se o repasse já saiu, `repasse_produtor` fica com saldo do lado errado, e o livro mostra que agora é o produtor quem deve.
+
+**Contestação no cartão: o cliente decide, o emissor julga.** O dinheiro sai do saldo do lojista quando a contestação abre, junto com a tarifa, e a decisão leva meses. A documentação da Stripe traz três detalhes que quebram modelos ingênuos: o valor contestado pode ser diferente do valor cobrado (conversão de moeda, contestação parcial, várias cobranças contestadas de uma vez); um pagamento pode ter mais de uma contestação; e, enquanto a contestação está aberta, não dá para emitir um reembolso separado. Também existe o ganho tardio, quando o emissor muda o resultado de perdido para ganho fora do processo normal. Nada disso cabe num estado `chargebacked` do pagamento. Cabe numa tabela de contestações, com lançamentos próprios na abertura, na decisão e em cada reviravolta.
+
+**MED no Pix: não é contestação comercial.** O [Guia do MED](https://www.bcb.gov.br/content/estabilidadefinanceira/pix/Guia_MED.pdf) do Banco Central (versão 4.4) é explícito: o mecanismo serve para fraude, golpe, crime e coação, não para desacordo comercial (ingresso que não agradou, entrega atrasada), nem para erro do pagador (Pix para o destinatário errado ou repetido várias vezes para o mesmo destinatário), nem contra o vendedor de boa-fé, que não pode ter a conta debitada por causa do MED. O guia diz com todas as letras que isso é completamente diferente do *chargeback* do cartão. Para a plataforma de ingressos, duas consequências. A primeira: o cliente que pagou o mesmo Pix duas vezes não tem o MED; quem devolve é a plataforma, e é a regra do excedente que resolve. A segunda: o MED ainda pode tocar a conta da plataforma quando ela é o destino suspeito, com bloqueio cautelar de até 72 horas e, se a fraude for confirmada, devolução; e a recuperação de valores, aberta para transações de até 80 dias, rastreia o dinheiro por várias contas (o guia fala em grafo de rastreamento). Uma conta de lojista com muitos recebimentos e pouca conferência é o tipo de conta que um golpista gosta de usar como passagem, e o bloqueio, mesmo de um vendedor honesto, chega como dinheiro indisponível que o livro precisa registrar.
+
+O desenho que aguenta os três tem a mesma forma: **cada volta de dinheiro é um registro novo, com estado próprio e lançamento próprio, ligado ao pagamento original, chegando pela mesma caixa de entrada e conferido pela mesma conciliação.** E uma decisão de produto que é financeira: quanto tempo segurar o repasse ao produtor. Repassar logo depois do evento é o que o produtor quer; os prazos acima dizem quanto do dinheiro ainda pode voltar depois disso. Não há número certo, há uma conta (taxa de contestação e de bloqueio por evento, vezes o valor) que o financeiro precisa fazer com os dados da conciliação.
+
+## PCI DSS: o melhor escopo é o que não existe
+
+O PCI DSS é o padrão de segurança das bandeiras para quem armazena, processa ou transmite dados de cartão. O tamanho da obrigação depende de onde o número do cartão passa, e a decisão de arquitetura que mais reduz esse tamanho é não deixar o número passar por você.
+
+Na prática, há três desenhos, do menor escopo ao maior:
+
+- **Página de pagamento do PSP** (redirecionamento) ou **campos do PSP dentro da sua página** (um *iframe*, um pedaço de página servido pelo PSP dentro da sua). O número vai do navegador direto para o PSP, que devolve um token.
+- **Seu formulário, enviando direto do navegador ao PSP por JavaScript.** O número não chega ao seu servidor, mas a sua página controla o código que o coleta.
+- **O número passa pelo seu servidor.** Você é dono do problema inteiro.
+
+O questionário de autoavaliação mais curto, o SAQ A, é para quem terceirizou completamente as funções que lidam com dados de conta. Em janeiro de 2025, o conselho que mantém o padrão, o PCI SSC, [alterou o SAQ A](https://blog.pcisecuritystandards.org/important-updates-announced-for-merchants-validating-to-self-assessment-questionnaire-a), com efeito a partir de 31 de março de 2025: retirou dele os requisitos 6.4.3 e 11.6.1 (inventário e autorização dos scripts da página de pagamento e detecção de alteração nela), mas acrescentou um critério de elegibilidade: o lojista precisa confirmar que o seu site não é suscetível a ataques de scripts que possam afetar os seus sistemas de comércio eletrônico. Na minha leitura, a mensagem é: mesmo com o *iframe*, a página que o contém continua sendo alvo, porque um script malicioso nela pode, por exemplo, trocar o *iframe* por um formulário falso. O escopo encolhe; não desaparece.
+
+Para o cenário, a primeira opção, com duas regras: o token do PSP é o único identificador de cartão no seu banco, e nenhum log ou ferramenta de observabilidade grava o corpo das requisições de pagamento sem filtro.
+
+## Como saber se está saudável
+
+Nas entrevistas, muitos candidatos não chegam a perguntar como saberiam se a operação está saudável. Em pagamentos, a resposta é metade do desenho, porque quase toda falha é silenciosa até o extrato chegar.
+
+O primeiro número é o percentual do volume do extrato conciliado em um, dois e três dias depois da venda (D+1, D+2 e D+3), por meio de pagamento, com a fila de casos por tipo e por idade. Depois, o saldo das contas que deveriam zerar (`psp_a_receber` além da janela de liquidação), a quantidade de `unknown` e a idade do mais velho (alerta se passar de minutos), os `only_at_psp` por dia e os pedidos com mais de uma cobrança, o atraso da caixa de entrada de avisos e a taxa de contestação e de bloqueio por evento. Do PSP, taxa de aprovação por meio e por bandeira, com os erros 5xx separados das recusas de negócio, como a Shopify insiste: recusa é esperada; 500 do parceiro, não.
+
+## Quando usar e quando evitar
+
+**Use estados com dúvida, caixa de entrada de avisos e conciliação desde o primeiro real cobrado**, em qualquer tamanho: não custam infraestrutura, e a história que não foi registrada não volta.
+
+**Use o livro-razão completo** quando o dinheiro tem mais de um dono (repasse a terceiros, carteira, crédito). Se você só vende o que é seu, um registro imutável de pagamentos e a conciliação fazem quase todo o trabalho.
+
+**Evite** escrever o seu próprio formulário de cartão, tratar o aviso do PSP como verdade, corrigir saldo com `UPDATE`, trocar de PSP no meio de um resultado desconhecido e um serviço de pagamentos próprio antes de ter mais de um produto movendo dinheiro.
+
+## Como falha em produção
+
+As falhas de cada peça apareceram junto delas. Seis ficaram de fora:
+
+- **A repetição sem a chave.** Um proxy, um SDK ou uma fila repete a chamada ao PSP sem o cabeçalho de idempotência. Sintoma: `only_at_psp` em rajadas, nos minutos de lentidão do PSP.
+- **O agendador que roda duas vezes.** Repasses, cobranças recorrentes e devoluções em lote saem de processos agendados. Dois nós com o mesmo agendamento, um reinício no meio do lote, uma virada de dia mal calculada, e cada pagamento sai duas vezes. O Santander não publicou a causa técnica além de "agendamento", mas o padrão provável é este, e a defesa é a mesma da API: cada pagamento do lote tem uma chave derivada do próprio lote (repasse do produtor X referente ao evento Y), com restrição única, e não do momento em que o processo rodou.
+- **A correção que edita.** Alguém corrige um saldo com `UPDATE` "só desta vez". Sintoma: a soma dos lançamentos não bate com a projeção. Com o livro só de inserção e as permissões certas, essa correção nem é possível.
+- **O PSP fora do ar e a troca automática.** Com dois PSPs, a tentação é mandar a cobrança ao segundo quando o primeiro não responde. Se o primeiro não respondeu, o resultado é desconhecido, e mandar ao segundo pode cobrar duas vezes. A troca só é segura para cobranças que nunca saíram (erro de conexão antes do envio) ou depois de resolver o `unknown`. O disjuntor (*circuit breaker*, o mecanismo que para de chamar um serviço que está falhando) por meio de pagamento e por PSP, como a Shopify faz por país, evita que uma bandeira com problema derrube as outras.
+- **O fim de semana do arquivo.** O extrato não chega, chega vazio ou chega duas vezes. A conciliação precisa distinguir "nenhuma divergência" de "nenhum dado", e o carregamento precisa ser idempotente por arquivo.
+- **O centavo que não fecha.** Arredondamento diferente do PSP, rateio sem regra de resto, ponto flutuante numa planilha intermediária. Sintoma: dezenas de `amount_mismatch` de um centavo.
+
+## A versão em escala
+
+Quando o volume cresce uma ou duas ordens de grandeza, ou quando pagamentos vira uma plataforma para vários produtos, o desenho ganha peças, sem mudar as três da tese:
+
+**Mais de um PSP, com roteamento.** Com R$ 72 milhões por mês, meio ponto percentual de tarifa vale uns R$ 360 mil por mês (R$ 4,3 milhões por ano); só no cartão, R$ 25 milhões por mês, vale uns R$ 1,5 milhão por ano. E um segundo PSP também é redundância. O custo é de engenharia: duas integrações, dois formatos de extrato, duas semânticas de chave e de aviso. A camada de integração precisa de uma interface única por operação (cobrar, pagar, devolver), como a Uber descreve para os mais de 50 meios de pagamento do Uber Pay, e a conciliação vira uma por PSP. Sinal de troca: a tarifa negociável passa a valer mais que manter duas integrações, ou uma queda do PSP já custou vendas numa abertura grande.
+
+**O livro vira um serviço**, com escrita própria, e os produtores de eventos de dinheiro (vendas, reembolsos, repasses, contestações) mandam lançamentos para ele. É o desenho da Stripe e da Uber, e cobra o seu preço: o livro passa a ser alimentado de forma assíncrona e pode atrasar, e o atraso vira uma métrica própria (a Stripe mede o tempo entre o dado entrar na empresa e chegar ao Ledger contra um limite fixo). Sinal de troca: mais de um produto passa a mover dinheiro, ou a disputa por contas quentes aparece nas transações de venda.
+
+**A conciliação vira contínua.** Em vez de um script diário, os eventos do PSP e os lançamentos são casados à medida que chegam, e o arquivo diário passa a ser a conferência final. Sinal de troca: a fila de casos cresce mais rápido do que se resolve, ou o negócio precisa saber em minutos (para segurar um repasse, por exemplo).
+
+**O fluxo com o cliente na tela pede um motor de execução durável.** A Uber conta que usa o Cadence (o motor de fluxos que deu origem ao Temporal) para os pagamentos em que o usuário está esperando a resposta. O [artigo sobre orquestração](/blog/coreografia-ou-orquestracao/) discute quando esse motor se paga.
+
+## Do tamanho do seu problema
+
+Preços consultados em 19 de dezembro de 2026: [tarifas de lista da Stripe no Brasil](https://stripe.com/br/pricing) (cartão nacional 3,99% + R$ 0,39; Pix 1,19%; boleto R$ 3,45) e [RDS for PostgreSQL](https://aws.amazon.com/rds/postgresql/pricing/), na região da Virgínia, pelo arquivo de preços publicado em 18 de dezembro de 2026. A Stripe é usada como referência por publicar a tabela; tarifas negociadas e de outros PSPs são diferentes. Trate como ordem de grandeza.
+
+**O mais simples: um PSP, o Postgres que já existe, conciliação diária.** Para 5 mil pedidos por mês de R$ 120 (R$ 600 mil), com o mix do cenário, as tarifas de lista somam uns R$ 14,2 mil por mês. A infraestrutura de pagamento é o banco que o produto já tem, algumas tabelas e um processo agendado. O trabalho que não pode faltar: estados com `unknown`, chave derivada, caixa de entrada de avisos, livro só de inserção e o script de conciliação com junção completa. Dá para fazer em semanas, e é o que evita a cobrança dupla que vira reclamação no Procon.
+
+**A versão do cenário: R$ 72 milhões por mês.** As tarifas de lista dariam uns R$ 1,7 milhão por mês (Pix R$ 514 mil, cartão R$ 1,09 milhão, boleto R$ 103,5 mil), 2,4% do volume. O banco pode continuar sendo um Postgres: um `db.m7g.large` com réplica em outra zona de disponibilidade custa US$ 0,337 por hora, uns US$ 246 por mês. A diferença entre as duas despesas é de três ordens de grandeza, e diz onde gastar a energia: negociar tarifa, rotear por custo e taxa de aprovação, reduzir contestação e fraude. Um serviço de livro separado, conciliação contínua e um segundo PSP se pagam pelo dinheiro que poupam ou recuperam, não pela carga.
+
+Os sinais para subir cada peça estão em "A versão em escala". **O sinal para descer:** se o volume é pequeno e um só meio de pagamento resolve, o checkout hospedado do PSP com conciliação diária basta, e um serviço de pagamentos próprio é complexidade sem retorno. A conciliação é a única peça que eu manteria em qualquer tamanho.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de um fluxo de pagamento, eu começaria pela pergunta que quase nunca aparece no quadro: **de onde vem a prova de que o dinheiro chegou?** Se a resposta é "o webhook" ou "a resposta da API", o desenho está confiando na peça que mais erra. A resposta que eu quero ouvir tem o extrato do PSP no fim, com a chave de casamento nascendo no começo.
+
+A segunda é **o que acontece quando a chamada ao PSP não responde**, seguida até o fim: que estado o pagamento assume, o que o cliente vê, quem resolve e com que chave a repetição sai. "O usuário tenta de novo" quase sempre esconde uma cobrança dupla.
+
+A terceira é **onde está escrito quanto dinheiro cada um tem**, e se dá para responder "por quê?" para qualquer saldo. Se a resposta é uma coluna que se atualiza, eu pediria o livro antes de qualquer outra coisa, porque ele é a peça mais cara de colocar depois.
+
+A quarta é **como o dinheiro volta**: reembolso, contestação, MED, pagamento em excesso, pagamento tardio. Cada um com dono, prazo, lançamento e decisão de produto escrita. As decisões de produto (honrar o pagamento tardio? quando repassar ao produtor?) não são da engenharia, mas é a engenharia que precisa levá-las à mesa com os números.
+
+A quinta é **como provar a mudança antes de apostar nela**: um PSP novo ou um livro novo rodam em paralelo, conciliados contra o antigo e contra o extrato, e a chave vira um meio de pagamento por vez. A conciliação, que parecia o relatório do financeiro, é a ferramenta que prova a migração.
+
+Santander, Uber e Stripe, em escalas que uma plataforma de ingressos não vai ter, apontam para a mesma medida: a qualidade de um sistema de pagamentos se mede pelo tempo entre a divergência acontecer e alguém saber dela.
+
+## Para aprofundar
+
+- [Zero-Sum by Design: 10 Years of Uber's Payments Platform](https://www.uber.com/us/en/blog/ubers-payments-platform/), Uber, agosto de 2026. Ordens de dinheiro imutáveis, soma zero validada antes de gravar, entidades quentes e dez anos de evolução.
+- [Ledger: Stripe's system for tracking and validating money movement](https://stripe.dev/blog/ledger-stripe-system-for-tracking-and-validating-money-movement), Ilya Ganelin, Stripe, 2024. Contas de compensação como detector, correção por reversão e reprocessamento, e qualidade de dado medida em volume conferido.
+- [Because nobody likes being charged twice](https://stripe.dev/blog/because-nobody-likes-being-charged-twice), Stripe, 2025. Os erros de integração que levam à cobrança dupla.
+- [Webhooks](https://docs.stripe.com/webhooks) e [Como funcionam as contestações](https://docs.stripe.com/disputes/how-disputes-work), documentação da Stripe. Ordem, duplicatas e repetição dos avisos; prazos e surpresas das contestações.
+- [API Pix](https://github.com/bacen/pix-api), Banco Central. O `txid` como chave de conciliação, os avisos e as devoluções com identificador do cliente.
+- [Guia do MED](https://www.bcb.gov.br/content/estabilidadefinanceira/pix/Guia_MED.pdf) e [Manual de Tempos do Pix](https://www.bcb.gov.br/content/estabilidadefinanceira/pix/Regulamento_Pix/IX_ManualdeTemposdoPix.pdf), Banco Central. Devoluções, bloqueio cautelar e rastreamento; o limite de 40 segundos.
+- [Atualização do SAQ A](https://blog.pcisecuritystandards.org/important-updates-announced-for-merchants-validating-to-self-assessment-questionnaire-a), PCI SSC, 2025. O que mudou para quem terceiriza o cartão.
+- [10 tips for building resilient payment systems](https://shopify.engineering/building-resilient-payment-systems), Bart de Water, Shopify, 2022. Timeouts, disjuntores, chaves e conciliação de quem processa em volume.
+- [Idempotência e dinheiro](/blog/redis-idempotencia-e-dinheiro/), [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/), [Publicar sem perder](/blog/outbox-e-cdc/) e [Coreografia ou orquestração](/blog/coreografia-ou-orquestracao/), neste blog. A chave e o resultado desconhecido, a caixa de entrada, a outbox e a saga que este artigo usa sem repetir.
