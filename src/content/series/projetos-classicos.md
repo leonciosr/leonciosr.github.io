@@ -43,6 +43,7 @@ items:
   - title: Armazenamento chave-valor distribuído
     level: Staff
     summary: Particionamento, replicação, quórum e o que o Dynamo ensinou.
+    slug: armazenamento-chave-valor-distribuido
   - title: Pagamentos
     level: Staff
     summary: Idempotência, livro-razão, conciliação e o dinheiro que não pode sumir nem duplicar.

@@ -1,0 +1,409 @@
+---
+title: 'Armazenamento chave-valor distribuído: o quórum é a parte fácil'
+description: 'O Dynamo de 2007 deixou o conflito para a aplicação; o DynamoDB de 2022 voltou ao líder por partição e gastou a engenhosidade no tráfego desigual e nos metadados. A conta de uma varejista brasileira, do Postgres ao serviço gerenciado, mostra quando construir o seu armazenamento faz sentido.'
+date: 2026-12-19
+tags: ['System Design', 'Bancos de Dados', 'Sistemas Distribuídos', 'Custo']
+series: projetos-classicos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Em 2007, a Amazon publicou o artigo do [Dynamo](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf), o armazenamento chave-valor que guardava, entre outras coisas, o carrinho de compras da loja. O texto tem uma frase que diz mais sobre o projeto do que qualquer diagrama. Ao explicar como duas versões divergentes de um carrinho são combinadas, os autores dizem que, com esse mecanismo, um "adicionar ao carrinho" nunca se perde, mas itens apagados podem reaparecer. A Amazon escolheu, por escrito, que o cliente às vezes veria de volta a meia que tinha tirado do carrinho, em troca de nunca recusar a meia que ele estava pondo.
+
+Quinze anos depois, em 2022, a AWS publicou o artigo do [DynamoDB](https://www.usenix.org/conference/atc22/presentation/elhemali) na USENIX ATC, uma das principais conferências de sistemas. Logo na seção de história, o texto diz que o serviço lançado em 2012 herdou quase todo o nome do Dynamo e pouco da arquitetura. Pelo que o artigo descreve, cada partição do DynamoDB tem um líder eleito por consenso, sem quórum relaxado, sem versões concorrentes devolvidas ao cliente, sem carrinho que ressuscita item. E boa parte do artigo trata de assuntos que o Dynamo mal mencionava: como dividir a capacidade entre partições com tráfego desigual, como admitir requisições de forma justa entre clientes que dividem as mesmas máquinas, e como impedir que o cache de metadados derrube o serviço.
+
+Os cursos de System Design cobrem bem a mecânica do Dynamo: o anel de hash, o `R + W > N` (cada chave fica em N réplicas, a escrita espera a confirmação de W delas, a leitura consulta R, e esse acordo de "basta uma parte responder" é o quórum), até os vetores de versão, as dicas e as árvores de Merkle. É a parte que cabe num capítulo, e os dois artigos a resolvem em poucas páginas. A tese deste artigo:
+
+**Um armazenamento chave-valor distribuído é um contrato sobre o que acontece com uma escrita quando algo falha, e o quórum é a parte fácil desse contrato. O difícil é o que vem em volta: decidir quem paga pelo conflito (o banco, com um líder por partição, ou a sua aplicação, com versões), sobreviver ao tráfego desigual (a chave quente, a partição que precisa se dividir, a justiça entre clientes) e manter de pé as peças que ninguém desenha (metadados, detecção de falha, a automação de operação). O Dynamo escolheu nunca recusar uma escrita e entregou o conflito à aplicação; o DynamoDB voltou ao líder e gastou a engenhosidade no resto. Para quase todo mundo, a decisão certa é comprar um desses contratos sabendo qual comprou, não construir o seu.**
+
+## O que já está em outro artigo
+
+Por que `R + W > N` não dá consistência forte está em [Consistência por operação](/blog/consistencia-por-operacao/); dica e reparo na prática, em [Cassandra e ScyllaDB](/blog/cassandra-e-scylladb-escrita-em-massa/); a partição quente vista por quem modela, em [DynamoDB: modelar pelo padrão de acesso](/blog/dynamodb-modelar-pelo-padrao-de-acesso/). Aqui fica o que é próprio de **projetar** um armazenamento chave-valor: o contrato que ele oferece e as peças em volta que o derrubam na vida real.
+
+## O problema de verdade
+
+Um exemplo hipotético para ter números na mão. Uma varejista online brasileira, de porte médio, guarda três coisas por chave:
+
+- **A sessão do usuário logado:** uns 2 milhões de sessões ativas, perto de 1 KB cada, com validade de 30 dias.
+- **O carrinho:** uns 3 milhões de carrinhos abertos, perto de 3 KB cada, que expiram depois de 30 dias sem mexer.
+- **A configuração de produto:** algumas milhares de chaves de liga e desliga (frete grátis ativo, vitrine da campanha, limite de parcelas), lidas em toda página e mudadas poucas vezes por dia.
+
+O tráfego médio é de **3 mil leituras e 400 escritas por segundo** em sessões e carrinhos. Das 400 escritas, umas 300 são da sessão (regravada a cada página para empurrar a validade) e 100 do carrinho; das 3 mil leituras, um terço é de carrinho. Na Black Friday, o pico chega a **dez vezes isso**, 30 mil leituras e 4 mil escritas por segundo, por poucos dias.
+
+O time de plataforma recebe uma proposta: "vamos construir o nosso armazenamento chave-valor, como o Dynamo, para não depender de fornecedor e servir todos os times". Para avaliá-la, é preciso saber o que um armazenamento desses faz de verdade.
+
+Antes de qualquer anel no quadro, as perguntas que decidem o desenho:
+
+- **O que acontece com uma escrita quando uma réplica está fora?** Recusar, aceitar em outro lugar ou aceitar e resolver depois. Cada resposta é um produto diferente.
+- **Quem resolve duas escritas concorrentes na mesma chave?** O banco, por uma regra fixa; a aplicação, com as duas versões na mão; ou ninguém, porque o banco impede que existam.
+- **Qual é a pior concentração de tráfego?** Uma chave lida em toda requisição (a configuração), um cliente muito maior que os outros, uma campanha que põe meio país no mesmo produto.
+- **O que pode se perder?** Perder uma sessão custa um login. Perder um carrinho custa uma venda. Perder a configuração de frete custa dinheiro em cada pedido até alguém notar.
+- **Quem opera às três da manhã?** Um armazenamento distribuído próprio é um sistema que precisa de plantão, de reparo agendado e de alguém que entenda o protocolo quando ele se comporta de um jeito que a documentação não descreve.
+
+Nas entrevistas técnicas que conduzo, a falha mais comum é não focar no problema real, e este caso convida a ela: é fácil desenhar o anel, escolher `N = 3, R = 2, W = 2` e dar o problema por resolvido, sem perguntar o que acontece com o carrinho na hora em que duas abas do navegador gravam ao mesmo tempo, nem como se saberia que o armazenamento está saudável.
+
+## A conta que manda: o dado é pequeno, o tráfego é que não é
+
+A [conta de guardanapo](/blog/estimativa-de-guardanapo/) com as premissas do cenário:
+
+| O quê | Conta | Resultado |
+|---|---|---|
+| Estado total | 2 milhões × 1 KB + 3 milhões × 3 KB | **uns 11 GB** |
+| Com 3 réplicas | 11 GB × 3 | **uns 33 GB** |
+| Leituras de sessão e carrinho | média e pico | **3 mil e 30 mil por segundo** |
+| Escritas de sessão e carrinho | média e pico | **400 e 4 mil por segundo** |
+| Leituras de configuração no pico | uma ou mais por página | **dezenas de milhares por segundo, em poucas chaves** |
+
+A primeira linha desmonta a proposta antes de qualquer discussão de protocolo. **O dado inteiro cabe na memória de uma máquina de tamanho médio.** O que torna o problema distribuído não é o volume; é a disponibilidade (a máquina vai cair), o pico (dez vezes em poucos dias) e a forma do tráfego (a configuração lida em toda página é a definição de chave quente).
+
+A segunda lição está no tamanho de cada escrita. Num serviço cobrado por unidade de escrita, como o DynamoDB, uma unidade cobre um item de até 1 KB. O carrinho de 3 KB custa três unidades a cada alteração, e a sessão custa uma a cada vez que é regravada. Se a aplicação regrava a sessão a cada página para empurrar a validade adiante, a escrita mais frequente do sistema é a menos útil. O desenho que a corta vale para qualquer banco do artigo: regravar a sessão só quando ela muda ou quando falta pouco para vencer. A conta em dinheiro está em "Do tamanho do seu problema".
+
+## A versão inicial, com pouco recurso
+
+Se a varejista fosse dez vezes menor, eu não usaria nada distribuído. Usaria o Postgres que o produto já tem, com uma tabela estreita: a chave como chave primária, o valor em `jsonb`, um número de versão e a data de expiração. Dois cuidados fazem essa versão durar, além da sessão regravada com parcimônia:
+
+- **Escrita condicional pela versão.** A aplicação lê o carrinho com a versão 7 e grava "se ainda for a versão 7, troque pelo novo valor e passe para 8". Se outra aba gravou antes, a escrita não acontece, e a aplicação relê e reaplica a mudança. É o controle de concorrência otimista, e ele resolve as duas abas do navegador sem nenhum relógio vetorial. Guarde essa frase: ela volta adiante.
+- **Expiração em lote, não linha a linha:** apagar em pedaços pequenos, ou particionar por mês de expiração e descartar a partição vencida inteira.
+
+No tamanho do cenário, a versão inicial já pede uma troca: as 30 mil leituras por segundo da Black Friday, mais a configuração lida em toda página, passam do que eu colocaria num banco relacional que também guarda pedidos. A troca natural é um serviço gerenciado, e há dois contratos baratos à disposição.
+
+**Para a sessão, um Valkey (a bifurcação de código aberto do Redis) gerenciado, com réplica.** É memória, responde em menos de um milissegundo e tem expiração por chave. O preço é a durabilidade: a réplica é assíncrona, e uma troca de primário pode perder as últimas escritas, o que [Redis: quando cai](/blog/redis-quando-cai/) detalha. Para uma sessão, perder alguns segundos de escritas custa, no pior caso, um login.
+
+**Para o carrinho, o DynamoDB sob demanda.** A expiração automática (o TTL) apaga itens vencidos [sem consumir capacidade de escrita](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TTL.html), normalmente em alguns dias depois do vencimento (por isso a leitura precisa filtrar o que já venceu). A escrita condicional pela versão é nativa, e a recusa pode trazer o item atual junto: com o parâmetro [`ReturnValuesOnConditionCheckFailure`](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_PutItem.html), o DynamoDB devolve o carrinho que impediu a escrita, sem custo extra e sem consumir unidade de leitura, e a aplicação reaplica a mudança sobre ele sem reler. A escrita recusada, porém, [consome unidades de escrita](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/read-write-operations.html) como se tivesse acontecido. E cada escrita é confirmada por duas de três réplicas em zonas de disponibilidade diferentes (prédios separados da mesma região, com energia e rede próprias) antes de responder, como se verá adiante.
+
+**Para a configuração, nenhum dos dois no caminho da página.** Cada instância mantém a configuração inteira em memória, atualizada a cada poucos segundos; algumas milhares de chaves pequenas cabem com folga em cada processo.
+
+Nada disso é construir um Dynamo. E, para a varejista do cenário, é o desenho que eu defenderia. O resto do artigo explica por quê, abrindo o que esses serviços fazem por dentro.
+
+## Quando construir o seu faz sentido (quase nunca)
+
+O argumento mais forte contra construir vem da própria Amazon. O artigo do DynamoDB conta que cada time operava a sua instalação do Dynamo e precisava virar especialista em várias partes do banco, e essa complexidade [virou barreira à adoção](https://www.usenix.org/conference/atc22/presentation/elhemali). Os engenheiros da Amazon preferiam usar serviços gerenciados como o S3 e o SimpleDB (o banco gerenciado anterior da AWS), mesmo quando o Dynamo combinava melhor com o problema deles. Se os engenheiros da empresa que escreveu o Dynamo preferiam não operar o Dynamo, a sua plataforma provavelmente também prefere.
+
+Há casos em que construir faz sentido, e o melhor exemplo público recente é o Quicksilver, da Cloudflare, contado em julho de 2025 em duas partes ([parte 1](https://blog.cloudflare.com/quicksilver-v2-evolution-of-a-globally-distributed-key-value-store-part-1/) e [parte 2](https://blog.cloudflare.com/quicksilver-v2-evolution-of-a-globally-distributed-key-value-store-part-2-of-2/)). Ele começou distribuindo configuração para os servidores da empresa e virou base de vários produtos: mais de 5 bilhões de pares, uns 1,6 TB, mais de 3 bilhões de chaves lidas por segundo em 330 cidades, 99,9% das respostas abaixo de 7 ms. As escritas entram por um nó raiz e descem por uma árvore de replicação assíncrona, com consistência sequencial desde o começo (se A foi escrita antes de B, ninguém lê B sem ver A).
+
+O que quebrou foi o disco: todo servidor guardava o conjunto inteiro, que crescera uns 50% em um ano, e a equipe mediu que só uns 20% das chaves eram lidas nos centros grandes e 1% nos pequenos. A versão intermediária dividiu as instâncias em réplicas completas e proxies com cache em disco (intermediários que guardam só o que é lido e buscam o resto numa réplica), o que, segundo a parte 2, reduziu à metade o disco de cada servidor (a parte 1 projetava até 50% em teoria, e a parte 2 fala em até 40% na rede toda) e só adiou o problema em uns dois anos. A versão 2 deixou o conjunto inteiro em poucos nós de armazenamento, com dois níveis de cache na frente. Os nós de armazenamento guardam um histórico de versões recentes, para que um proxy que está na versão 1000 receba o valor de cada chave como ele era naquela versão, e não um item gravado depois, o que quebraria a consistência sequencial. O preço está nas contas da própria Cloudflare: o que o cache não tem vira uma ida ao nó de armazenamento, e o pior cache da rede acerta mais de 99,99% das leituras. Os dois textos medem o sistema contra as versões anteriores dele, não contra produtos do mercado. A prova veio em etapas: medir o conjunto lido antes de desenhar, ligar em poucos centros de dados primeiro e migrar centenas de milhares de bases em produção sem interrupção, sempre com volta fácil.
+
+Na minha leitura, o caso diz quando construir faz sentido, e são três condições ao mesmo tempo. O padrão de acesso é um que nenhum produto do mercado atende (um escritor, bilhões de leituras por segundo espalhadas pelo planeta, leitura local em cada servidor). A escala paga um time dedicado por anos. E o armazenamento é parte do produto, não infraestrutura de apoio. A varejista do cenário não tem nenhuma das três.
+
+E mesmo quem tem as três depende de alguém. Em 12 de junho de 2025, o Workers KV, o serviço chave-valor que a Cloudflare vende, [ficou fora por cerca de duas horas e meia](https://blog.cloudflare.com/cloudflare-service-outage-june-12-2025/), com 90,22% das requisições falhando, segundo o relato da própria Cloudflare, porque parte do armazenamento central dele dependia de um provedor de nuvem terceiro que caiu; o login do Access, o Images, o Stream e outros produtos caíram junto. O armazenamento que você constrói vira a dependência de todos os produtos da casa, e "do que ele depende?" pesa tanto quanto "como ele replica?".
+
+## Particionar: o anel, os nós virtuais e a faixa
+
+Com essa ressalva registrada, vale abrir a caixa, porque quem usa um desses serviços precisa entender o que está comprando.
+
+O primeiro problema é decidir em que máquina mora cada chave. O jeito ingênuo, `hash(chave) % número_de_nós`, move quase todas as chaves quando um nó entra; o **hash consistente** põe chaves e nós no mesmo círculo de valores de hash, e um nó novo só toma o trecho do vizinho. Com **nós virtuais**, cada máquina ocupa várias posições do círculo (o Dynamo as chama de *tokens*), o que equilibra a carga e espalha o trabalho de uma falha entre vários vizinhos.
+
+Os números de uma simulação simples ajudam a calibrar (200 mil chaves, 6 nós, hash MD5, uma rodada; com poucas posições o resultado varia bastante com o hash):
+
+| Configuração | Resultado |
+|---|---|
+| Divisão por resto, de 6 para 7 nós | 85,7% das chaves mudam de nó (o esperado, 6 em cada 7) |
+| Anel com 16 posições por nó, entra o 7º nó | 13,8% das chaves mudam, todas para o nó novo (o ideal é 1/7, uns 14,3%) |
+| Nó mais carregado, 1 posição por nó | 1,94 vez a média |
+| Nó mais carregado, 16 posições por nó | 1,22 vez a média |
+| Nó mais carregado, 256 posições por nó | 1,09 vez a média |
+
+O que o artigo do Dynamo conta depois é a parte que os cursos pulam. Na primeira estratégia em produção, com posições ao acaso, a entrada de um nó novo exigia que os vizinhos varressem o próprio armazenamento atrás das chaves a transferir, em prioridade baixa, e na época de compras isso [chegou a levar quase um dia](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf); cada mudança obrigava a recalcular as árvores de Merkle (os resumos de hash usados para comparar réplicas) de muitos nós. A estratégia final dividiu o espaço de hash em Q partições de tamanho igual e fixo, distribuídas entre os nós: as partições viraram a unidade de transferência e de comparação, e a informação de quem é dono de quê encolheu em três ordens de grandeza.
+
+É a mesma lição de [fatias lógicas, não máquinas](/blog/sharding-parte-1-fatiar-o-seu-banco/): a unidade de partição precisa ser separada da unidade de máquina. O Cassandra aprendeu um lado parecido: a [documentação](https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html) conta que as 256 posições por nó do alocador antigo acoplavam cada nó a muitos vizinhos, com mais chance de indisponibilidade e mais reparos, e que o alocador da versão 3 equilibra o anel com bem menos posições.
+
+O DynamoDB foi por outro lado. O artigo de 2022 descreve cada partição como uma [faixa contígua do espaço de chaves](https://www.usenix.org/conference/atc22/presentation/elhemali) (a chave de partição passa por um hash, e o hash mais a chave de ordenação decidem o lugar do item). As partições se dividem quando crescem ou quando recebem tráfego demais, e a divisão por tráfego corta no ponto que a distribuição de chaves observada indica, não no meio. Em vez de um anel fixo onde a carga cai onde cair, a fatia se adapta à carga, como se verá em tráfego desigual.
+
+## Replicar: quórum sem líder ou um líder por partição
+
+O segundo problema é guardar cada chave em mais de uma máquina. Aqui os dois artigos tomam caminhos opostos, e a escolha define o contrato.
+
+### O caminho do Dynamo: sem líder, com quórum relaxado
+
+No Dynamo, cada chave tem uma **lista de preferência**: os N primeiros nós físicos distintos no anel a partir do hash dela. Um dos nós da lista coordena a escrita e responde ao cliente quando W réplicas confirmaram; a leitura consulta R. A configuração mais comum entre os times era [(N, R, W) = (3, 2, 2)](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf), mas cada time escolhia os próprios números: o catálogo e as promoções, muito lidos e pouco escritos, usavam `R = 1` e `W = N`.
+
+A peça que separa o Dynamo de um quórum comum é o **quórum relaxado** (*sloppy quorum*). Num quórum estrito, com duas das três réplicas fora, a escrita com `W = 2` falha. O Dynamo usa, em vez disso, os N primeiros nós **saudáveis** do anel. Se A está fora, a cópia de A vai para D, o próximo saudável, com uma **dica** (*hinted handoff*) dizendo que o dono é A; quando A volta, D entrega a cópia e apaga a sua.
+
+O preço aparece quando a rede se divide, e o diagrama mostra o caso.
+
+<StepDiagram
+  caption="Quórum relaxado com a rede dividida. Exemplo hipotético com N = 3, W = 2 e R = 2: a escrita e a leitura cumprem os seus quóruns e não se cruzam."
+  steps={[
+    { title: 'A chave mora em A, B e C', text: 'A lista de preferência da chave do carrinho tem A, B e C. As três réplicas têm a versão v1. D e E são os próximos nós do anel.' },
+    { title: 'A rede se divide', text: 'Um problema de rede separa A e B do resto. Os dois lados continuam funcionando e atendendo clientes.' },
+    { title: 'A escrita do lado direito', text: 'Um cliente do lado direito grava v2. O coordenador não alcança A nem B, então usa os primeiros nós saudáveis: C, D (com dica para A) e E (com dica para B). Duas confirmações bastam, W = 2 está cumprido.' },
+    { title: 'A leitura do lado esquerdo', text: 'Um cliente do lado esquerdo lê com R = 2 em A e B, que só conhecem v1. O quórum de leitura também está cumprido, e a resposta é a versão velha. Nenhuma regra foi violada.' },
+    { title: 'A rede volta', text: 'D e E percebem que A e B voltaram, entregam as cópias com dica e apagam as suas. As réplicas convergem para v2, sem que ninguém tenha recebido erro no caminho.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 660 260" role="img" aria-label="Cinco nós em linha: A, B e C formam a lista de preferência da chave; D e E são os próximos no anel. A rede se divide entre B e C. Uma escrita do lado direito grava v2 em C, D e E, com dicas para A e B. Uma leitura do lado esquerdo em A e B devolve v1. Quando a rede volta, D e E entregam as dicas e as cinco cópias convergem, com v2 em A, B e C.">
+    <defs>
+      <marker id="dg-arrow-kv" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text" x="70" y="40" text-anchor="middle">A</text>
+    <text class="dg-text" x="190" y="40" text-anchor="middle">B</text>
+    <text class="dg-text" x="350" y="40" text-anchor="middle">C</text>
+    <text class="dg-text" x="470" y="40" text-anchor="middle">D</text>
+    <text class="dg-text" x="590" y="40" text-anchor="middle">E</text>
+    <rect class="dg-box" x="20" y="52" width="100" height="70" rx="6" />
+    <rect class="dg-box" x="140" y="52" width="100" height="70" rx="6" />
+    <rect class="dg-box" x="300" y="52" width="100" height="70" rx="6" />
+    <rect class="dg-box dg-box--ghost" x="420" y="52" width="100" height="70" rx="6" />
+    <rect class="dg-box dg-box--ghost" x="540" y="52" width="100" height="70" rx="6" />
+    <g data-to="2">
+      <text class="dg-text dg-text--mono" x="70" y="92" text-anchor="middle">v1</text>
+      <text class="dg-text dg-text--mono" x="190" y="92" text-anchor="middle">v1</text>
+      <text class="dg-text dg-text--mono" x="350" y="92" text-anchor="middle">v1</text>
+      <text class="dg-text dg-text--soft" x="470" y="92" text-anchor="middle">vazio</text>
+      <text class="dg-text dg-text--soft" x="590" y="92" text-anchor="middle">vazio</text>
+    </g>
+    <g data-to="1">
+      <text class="dg-text dg-text--soft" x="330" y="170" text-anchor="middle">lista de preferência: A, B e C</text>
+    </g>
+    <g data-from="2" data-to="4">
+      <path class="dg-line dg-line--dashed" d="M270 30 L270 150" />
+    </g>
+    <g data-from="2" data-to="2">
+      <text class="dg-text dg-text--soft" x="330" y="170" text-anchor="middle">a rede separa A e B do resto</text>
+    </g>
+    <g data-from="3" data-to="4">
+      <text class="dg-text dg-text--mono" x="70" y="92" text-anchor="middle">v1</text>
+      <text class="dg-text dg-text--mono" x="190" y="92" text-anchor="middle">v1</text>
+      <text class="dg-text dg-text--mono" x="350" y="92" text-anchor="middle">v2</text>
+      <text class="dg-text dg-text--mono" x="470" y="84" text-anchor="middle">v2</text>
+      <text class="dg-text dg-text--soft" x="470" y="106" text-anchor="middle">dica: A</text>
+      <text class="dg-text dg-text--mono" x="590" y="84" text-anchor="middle">v2</text>
+      <text class="dg-text dg-text--soft" x="590" y="106" text-anchor="middle">dica: B</text>
+    </g>
+    <g data-from="3" data-to="3">
+      <text class="dg-text dg-text--soft" x="470" y="170" text-anchor="middle">escrita: C, D e E aceitam, W = 2 cumprido</text>
+    </g>
+    <g data-from="4" data-to="4">
+      <rect class="dg-box dg-box--solid" x="20" y="52" width="100" height="70" rx="6" />
+      <rect class="dg-box dg-box--solid" x="140" y="52" width="100" height="70" rx="6" />
+      <text class="dg-text dg-text--on dg-text--mono" x="70" y="92" text-anchor="middle">v1</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="190" y="92" text-anchor="middle">v1</text>
+      <text class="dg-text dg-text--soft" x="130" y="170" text-anchor="middle">leitura com R = 2 em A e B</text>
+      <text class="dg-text dg-text--soft" x="130" y="192" text-anchor="middle">devolve v1, a versão velha</text>
+    </g>
+    <g data-from="5">
+      <text class="dg-text dg-text--mono" x="70" y="92" text-anchor="middle">v2</text>
+      <text class="dg-text dg-text--mono" x="190" y="92" text-anchor="middle">v2</text>
+      <text class="dg-text dg-text--mono" x="350" y="92" text-anchor="middle">v2</text>
+      <text class="dg-text dg-text--soft" x="470" y="92" text-anchor="middle">vazio</text>
+      <text class="dg-text dg-text--soft" x="590" y="92" text-anchor="middle">vazio</text>
+      <path class="dg-line dg-line--thick" d="M470 126 Q273 230 76 126" marker-end="url(#dg-arrow-kv)" />
+      <path class="dg-line dg-line--thick" d="M575 48 Q395 -20 215 48" marker-end="url(#dg-arrow-kv)" />
+      <text class="dg-text dg-text--soft" x="330" y="244" text-anchor="middle">D e E entregam as dicas e apagam as suas cópias</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O que o quórum **não** garante, para ter na cabeça antes de escolher um banco dessa família:
+
+- **Com quórum relaxado, `R + W > N` deixa de garantir o cruzamento.** O cruzamento supõe as mesmas N réplicas; com nós de reserva, a conta perde o sentido.
+- **Mesmo com quórum estrito, não há leitura linearizável** (a que sempre vê a última escrita já confirmada). É o caso da escrita a caminho, em [Consistência por operação](/blog/consistencia-por-operacao/).
+- **A dica é melhor esforço.** Se D cai antes de entregar a dica, a cópia de A só volta pelo reparo de fundo. O Dynamo descreve esse reparo, a **anti-entropia**: cada nó mantém uma árvore de Merkle por faixa de chaves, e dois nós que guardam a mesma faixa comparam a raiz e descem só pelos ramos diferentes, sem trocar o conjunto inteiro. O [artigo sobre o Cassandra](/blog/cassandra-e-scylladb-escrita-em-massa/) mostra o que acontece quando esse reparo não roda a tempo: dados apagados voltam.
+- **A leitura que compara réplicas corrige o que lê, e só o que lê.** É o reparo na leitura, outra peça de melhor esforço.
+
+O que o Dynamo comprou com isso foi a escrita que nunca é recusada enquanto houver nós saudáveis em algum lugar do anel. Para o carrinho de 2007, era a propriedade que importava.
+
+### O caminho do DynamoDB: um líder por partição
+
+No DynamoDB, as réplicas de cada partição formam um grupo de replicação que usa o [Multi-Paxos](https://www.usenix.org/conference/atc22/presentation/elhemali), um protocolo de consenso, para eleger um líder e concordar sobre a ordem das escritas. O artigo descreve o caminho sem rodeio:
+
+- **Só o líder aceita escritas e leituras fortes.** Ele gera o registro no log de escrita antecipada (o *write-ahead log*, o diário que todo banco grava antes de mexer nos dados) e manda para as outras réplicas. A escrita é confirmada ao cliente quando um quórum de réplicas gravou esse registro no próprio log. Leituras eventuais podem ir a qualquer réplica.
+- **O quórum é de duas réplicas em três, em zonas de disponibilidade diferentes.** A partição aceita escritas enquanto houver um líder e duas réplicas saudáveis.
+- **A liderança é um aluguel.** O líder renova periodicamente uma concessão com prazo (o *lease*). Se uma réplica o considera morto e se elege, o novo líder espera o prazo do antigo acabar antes de aceitar escritas ou leituras fortes. São uns dois segundos em que aquela partição não escreve, e é o preço de nunca ter dois líderes ao mesmo tempo.
+- **A réplica de log segura a disponibilidade.** Reconstruir uma réplica completa (log e B-tree) leva minutos; quando uma fica ruim, o líder acrescenta uma **réplica de log**, que guarda só os registros recentes, fica pronta em segundos e vota no quórum sem ter os dados.
+
+O contrato que sai daí é outro. Não existem duas versões concorrentes da mesma chave para a aplicação resolver: a escrita condicional (grave só se o atributo `version` ainda for 7) é decidida pelo líder, numa ordem só. O preço é que a partição sem líder ou sem quórum recusa a escrita, por segundos na troca de líder, ou por mais tempo se duas zonas tiverem problema ao mesmo tempo. E esse contrato vale dentro de uma região. Entre regiões, as tabelas globais do DynamoDB, no [modo padrão](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/global-tables-mrec.html), voltam à última escrita vence, como [Dados entre regiões](/blog/dados-entre-regioes-parte-1/) detalha.
+
+O artigo de 2022 não traz uma frase do tipo "abandonamos o quórum relaxado por causa de X"; diz que juntou a escala do Dynamo com a facilidade e a consistência do SimpleDB. Na minha leitura, a troca faz sentido por um motivo que o próprio Dynamo deixa ver: num serviço público com centenas de milhares de clientes, entregar versões divergentes para cada aplicação resolver transfere ao cliente o problema mais difícil do sistema. O Dynamo podia fazer isso porque os clientes eram times internos que conheciam o banco. Um serviço vendido a qualquer um não pode. Há um segundo motivo, também leitura minha, e é o mais forte: escrita condicional, leitura forte, transações e índices secundários precisam de uma ordem única de escritas por partição, e é isso que o líder entrega e o quórum relaxado com versões concorrentes não entrega.
+
+## Conflito: quem paga a conta
+
+Num armazenamento sem líder, duas escritas concorrentes na mesma chave são normais, e alguém precisa decidir o que fica. Há três respostas, e o próprio Dynamo usava as três, cada uma num serviço.
+
+### Última escrita vence
+
+Cada versão leva a hora em que foi escrita, e a maior vence. O Dynamo usava esse modo no [serviço de sessão](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf), e o Cassandra o adotou como regra única, com a hora em cada coluna. A escrita que perde some sem erro, e um servidor com o relógio adiantado vence todas as disputas até alguém notar. Para a sessão, tudo bem: a última gravada é a certa. Para o carrinho, a regra pode perder um item incluído ao mesmo tempo em outra réplica, e aceitar essa perda rara é uma decisão de produto, não um erro do banco. A Amazon de 2007 não aceitou.
+
+### Vetores de versão: detectar e devolver
+
+O Dynamo resolvia o carrinho de outro jeito. Cada versão leva um **relógio vetorial**, que, para ser preciso, é um vetor de versão: uma lista de pares (nó coordenador, contador). Toda escrita coordenada pelo nó A incrementa o contador de A. Comparando dois vetores, dá para saber se uma versão descende da outra, e então a mais nova substitui a velha, ou se nenhuma viu a outra, e então as duas são concorrentes. Versões concorrentes não são descartadas: a leitura devolve as duas (os "irmãos"), e a aplicação junta e grava o resultado, que descende de ambas.
+
+A comparação cabe em poucas linhas, e escrevê-la ajuda a ver por que ela detecta o que o relógio de parede não detecta:
+
+```js
+// Each version carries { node: counter } for every node that coordinated a write.
+export function compare(a, b) {
+  let aAhead = false, bAhead = false;
+  for (const node of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    const x = a[node] ?? 0, y = b[node] ?? 0;
+    if (x > y) aAhead = true;
+    if (y > x) bAhead = true;
+  }
+  if (aAhead && bAhead) return 'concurrent'; // neither saw the other: keep both
+  if (aAhead) return 'after';
+  if (bAhead) return 'before';
+  return 'equal';
+}
+
+// compare({ A: 2 }, { A: 1, B: 1 }) === 'concurrent'
+```
+
+As duas abas do navegador partem da mesma versão `{A: 1}`. Uma grava pelo nó A e vira `{A: 2}`; a outra grava pelo nó B e vira `{A: 1, B: 1}`. Nenhuma tem todos os contadores maiores ou iguais aos da outra: são concorrentes, e o banco sabe disso sem olhar relógio nenhum.
+
+Dois detalhes do artigo mostram o custo real. O vetor cresce quando muitos nós coordenam escritas da mesma chave, e o Dynamo o truncava (o exemplo é de 10 pares), admitindo que isso pode atrapalhar a reconciliação. E os irmãos são raros, mas não vêm de onde se espera: num perfil de 24 horas do carrinho, [99,94% das requisições viram uma versão só](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf), e o aumento de divergências vinha menos de falhas e mais de escritores concorrentes, quase sempre robôs. O conflito que você vai resolver na aplicação nasce do seu próprio tráfego automatizado, não da rede caindo.
+
+### O carrinho que ressuscita item
+
+Agora a frase da abertura. Com dois carrinhos irmãos na mão, como o serviço juntava? A regra natural é a união dos itens, e ela é exatamente o que garante que um "adicionar" nunca se perde. É também o que faz um item apagado voltar: se uma réplica tem o carrinho sem a meia (o cliente tirou) e outra tem o carrinho com a meia e com um boné novo (escrita concorrente), a união tem a meia de novo. A união não tem como distinguir "a meia não está aqui porque foi tirada" de "a meia não está aqui porque esta réplica nunca a viu".
+
+O conserto é guardar mais informação. Os **CRDTs** (tipos de dados replicados livres de conflito, um campo com [farta literatura](https://crdt.tech/)) são estruturas cuja junção converge sempre para o mesmo resultado, em qualquer ordem. Para o carrinho, o CRDT certo é o conjunto com remoção observada (*observed-remove set*): cada inclusão ganha uma etiqueta única, e a remoção apaga só as etiquetas que a réplica viu. Uma inclusão concorrente, que a remoção não viu, tem etiqueta nova e sobrevive; a meia removida, cuja etiqueta foi vista, continua removida.
+
+```js
+// Observed-remove set: every add gets a unique tag; a remove only kills the tags it saw.
+export const orset = {
+  empty: () => ({ adds: new Map(), removed: new Set() }),
+  add: (s, item, tag) => ({ adds: new Map(s.adds).set(tag, item), removed: new Set(s.removed) }),
+  remove(s, item) {
+    const removed = new Set(s.removed);
+    for (const [tag, it] of s.adds) if (it === item) removed.add(tag);
+    return { adds: new Map(s.adds), removed };
+  },
+  merge: (a, b) => ({
+    adds: new Map([...a.adds, ...b.adds]),
+    removed: new Set([...a.removed, ...b.removed]),
+  }),
+  items: (s) => new Set([...s.adds].filter(([tag]) => !s.removed.has(tag)).map(([, it]) => it)),
+};
+```
+
+Rodando os dois trechos de código com o carrinho do exemplo, a união devolve tênis, meia e boné depois da remoção da meia; o conjunto com remoção observada devolve só tênis e boné. E um caso a mais, que costuma surpreender: se uma réplica remove a meia enquanto outra, sem ver a remoção, inclui a meia de novo, a meia fica, porque a inclusão nova tem uma etiqueta que a remoção não conhecia. A inclusão vence o empate, e para um carrinho é a escolha certa.
+
+O preço do CRDT é o que ele guarda: etiquetas de remoção que precisam de coleta de lixo, que só é segura quando todas as réplicas já viram a remoção. É o mesmo problema da lápide (a marca que registra uma exclusão), com outro nome.
+
+### O que eu faria hoje
+
+Para quase todo dado de produto, eu não escolheria nenhum dos três mecanismos na aplicação. Escolheria um armazenamento com líder por partição e escrita condicional pela versão, que é a frase que ficou guardada na versão inicial. Duas abas gravando o carrinho viram uma escrita aceita e uma recusada, e a recusada recebe o carrinho atual junto com a recusa e reaplica sobre ele a mudança do usuário. O conflito existe do mesmo jeito; a diferença é que ele é resolvido no momento da escrita, por código que todo time sabe escrever, e não depois, por uma função de junção que precisa estar certa em todos os casos raros.
+
+Os irmãos e os CRDTs voltam a valer quando a escrita **precisa** ser aceita sem coordenação: escrita em duas regiões ao mesmo tempo, aplicativo que funciona sem rede e sincroniza depois, edição colaborativa. Nesses casos, a pergunta deixa de ser qual banco e passa a ser qual tipo de dado converge. Para o carrinho escrito em duas regiões, há três respostas honestas: aceitar a última escrita vence e, raramente, perder um item, que é a escolha de produto que [Dados entre regiões, parte 1](/blog/dados-entre-regioes-parte-1/) faz para sessão, carrinho e preferências; guardar o carrinho como conjunto com remoção observada; ou dar a cada cliente uma região dona, onde as escritas dele acontecem. O mesmo artigo mostra por que nenhuma delas salva um estoque que não pode ficar negativo.
+
+## Saber quem está vivo, e quem decide que alguém morreu
+
+Um armazenamento distribuído precisa que cada nó saiba quais nós existem e quais estão respondendo. São duas perguntas diferentes, e o Dynamo as tratou de forma diferente, o que é uma das lições mais subestimadas do artigo.
+
+**Quem faz parte do anel é decisão explícita.** O Dynamo [não tirava um nó do anel por ele ter parado de responder](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf). O argumento: na Amazon, a queda de um nó quase sempre é passageira (uma falha, uma manutenção), e uma queda passageira não deveria disparar rebalanceamento nem reparo das réplicas inalcançáveis. Um administrador entrava e saía nós por linha de comando, e a mudança se espalhava por **fofoca** (*gossip*): a cada segundo, cada nó conversa com outro escolhido ao acaso e os dois reconciliam o histórico de composição.
+
+**Quem está respondendo é decisão local e rápida.** A detecção de falha serve para desviar tráfego (escrever na reserva com dica, ler de outra réplica), não para mudar a composição. O Cassandra faz o mesmo: [cada nó roda a própria variante](https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html) do detector de falha *phi accrual* (um detector que, em vez de um prazo fixo, calcula a suspeita a partir do histórico de batimentos do vizinho) e toma a sua decisão de "fora" ou "no ar", sem propagar essa decisão por fofoca.
+
+A separação importa porque o detector vai errar: errar "A está fora" custa algumas dicas; errar "A saiu do anel" custa mover os dados de A no pior momento.
+
+O DynamoDB tem a versão com líder do mesmo problema: uma réplica que para de receber batimentos do líder tenta se eleger, e a eleição tira a partição do ar por uns segundos. Nas **falhas cinzentas** (*gray failures*), o líder está saudável mas a comunicação com uma réplica está ruim. A correção vale para qualquer sistema com líder: antes de disparar uma eleição, a réplica [pergunta às outras se elas conseguem falar com o líder](https://www.usenix.org/conference/atc22/presentation/elhemali), e desiste se ouvir que sim. O artigo diz que isso reduziu muito as eleições falsas.
+
+## Os metadados: a peça que ninguém desenha
+
+Todo armazenamento particionado tem uma tabela que diz qual partição mora em qual nó. Num desenho de quadro ela costuma não aparecer; na vida real, é uma das peças que mais derrubam esse tipo de sistema.
+
+O DynamoDB conta a história dela em dois tempos. No lançamento, os roteadores de requisição (a frota que autentica cada chamada e a manda para o nó certo) baixavam o mapa de partições inteiro de uma tabela na primeira vez que a viam e o guardavam em cache. Como o mapa muda pouco, o cache acertava [umas 99,75% das requisições](https://www.usenix.org/conference/atc22/presentation/elhemali). O artigo chama o efeito colateral de comportamento bimodal: com o cache frio, por exemplo quando roteadores novos entram na frota, toda requisição vira uma consulta de metadados, e o serviço de metadados precisaria aguentar a mesma taxa do DynamoDB inteiro. Um cache que acerta 99,75% das requisições esconde um sistema que não aguenta os outros 0,25%.
+
+A resposta foi um armazenamento em memória próprio para metadados, o MemDS, e uma mudança de regra que parece estranha à primeira vista: no cache novo dos roteadores, **um acerto também dispara uma consulta assíncrona ao MemDS** para renovar a entrada. A frota de metadados recebe sempre o mesmo volume, com o cache cheio ou vazio. É mais carga no dia normal, em troca de nenhuma surpresa no dia ruim; o artigo resume a lição como desenhar para a previsibilidade acima da eficiência absoluta, e não deixar o cache esconder o trabalho que seria feito sem ele. A mesma ideia de trabalho constante aparece em [Estabilidade estática](/blog/estabilidade-estatica/). Os nós de armazenamento são a fonte da verdade sobre quem é dono de cada partição e empurram as mudanças para o MemDS; se um roteador usar um mapa velho, o nó procurado responde com o dono atual, se souber, ou com um erro que força uma nova consulta.
+
+O motivo dessa atenção tem data. Em 20 de setembro de 2015, um caso antigo que o próprio artigo de 2022 cita como referência, o DynamoDB na Virgínia [passou horas com erros por causa do serviço de metadados](https://aws.amazon.com/message/5467D2/). Os nós de armazenamento consultavam periodicamente esse serviço para confirmar quais partições eram deles e, sem resposta a tempo, se tiravam do atendimento. A adoção dos índices secundários globais, que têm partições próprias, tinha inchado essas listas sem que ninguém monitorasse o tamanho. Uma falha de rede curta fez muitos nós pedirem a lista ao mesmo tempo; as respostas passaram do prazo, os nós saíram do ar, as novas tentativas aumentaram a carga e até nós saudáveis começaram a falhar. A taxa de erro chegou a uns 55% às 2h37 (horário do Pacífico), e a maior parte dos clientes só voltou às 7h10, depois de a equipe pausar as consultas para conseguir aumentar a capacidade. A correção de longo prazo foi dividir o serviço de metadados em várias instâncias, cada uma atendendo uma parte da frota.
+
+Na minha leitura, o caso de 2015 é o melhor argumento contra construir o seu. Nada nele envolve quórum, hash ou conflito. É um mecanismo de proteção (o nó que se tira do ar quando não sabe o que é dele) que, sob carga, virou o mecanismo de falha; uma dimensão que crescia sem ninguém olhar; e uma tempestade de novas tentativas. São as peças que um time que constrói o próprio armazenamento descobre em produção, uma por incidente.
+
+## Tráfego desigual: a chave quente, a partição quente e a justiça entre clientes
+
+O pressuposto mais caro dos desenhos de livro é que o tráfego se espalha por igual entre as chaves. A seção mais longa do artigo do DynamoDB é sobre o que acontece quando não se espalha.
+
+No começo, cada tabela tinha uma capacidade provisionada, e essa capacidade era dividida por igual entre as partições. O artigo dá o exemplo: com um teto de 1.000 unidades de escrita por partição, uma tabela criada com 3.200 unidades virava [quatro partições de 800 cada](https://www.usenix.org/conference/atc22/presentation/elhemali); subindo para 6.000, virava oito partições de 750. Isso cria dois problemas que o artigo nomeia. A **partição quente**: o tráfego vai sempre para poucas chaves, a partição delas esgota a sua fatia e é estrangulada (o serviço recusa a requisição), mesmo que a tabela inteira esteja longe do total contratado. E a **diluição de vazão**: quando uma partição se divide por tamanho, a capacidade dela se divide junto, e a metade quente fica com menos capacidade do que tinha antes da divisão. O cliente via o serviço "fora do ar" enquanto o serviço fazia exatamente o que tinha sido desenhado para fazer, e a reação era contratar capacidade de sobra.
+
+A evolução teve quatro passos, cada um uma lição para qualquer sistema particionado:
+
+1. **Pico curto:** a partição guarda a capacidade não usada nos últimos 300 segundos e a gasta num pico, se o nó tiver folga.
+2. **Capacidade que se move:** a capacidade adaptativa aumenta a fatia das partições estranguladas e, segundo o artigo, eliminou mais de 99,99% dos estrangulamentos por acesso desigual, mas só depois de o cliente sentir.
+3. **Admissão global:** cada roteador mantém baldes de fichas locais (o *token bucket* do [rate limiter distribuído](/blog/rate-limiter-distribuido/)) e os reabastece a cada poucos segundos num serviço central, de estado efêmero, que estima o consumo da tabela inteira; os baldes por partição ficam como defesa extra.
+4. **Divisão por consumo:** a partição que passa de um limite se divide, em minutos, no ponto que a distribuição de chaves observada indica.
+
+E o artigo diz o que nenhum desses passos resolve: uma partição com tráfego alto **numa única chave**, ou uma faixa acessada em sequência, não melhora com divisão, e o DynamoDB detecta esses padrões e evita dividir. Uma chave é indivisível. O [artigo de modelagem do DynamoDB](/blog/dynamodb-modelar-pelo-padrao-de-acesso/) mostra o teto (1.000 escritas e 3.000 leituras fortes por segundo por partição), quanto tempo a divisão leva num teste da própria AWS e os remédios do lado da aplicação.
+
+Para a varejista do cenário, a chave quente é a configuração, e o remédio já apareceu: ela não passa pelo armazenamento na hora da página, fica em memória em cada instância. A outra chave quente previsível é o produto da campanha da Black Friday, e ela pede o mesmo tipo de resposta: cópia em cache perto de quem lê, e, para contadores, fatiamento. O Discord descreve uma terceira alavanca, a [coalescência de requisições](/blog/cassandra-e-scylladb-escrita-em-massa/): quando muitos pedem a mesma chave ao mesmo tempo, uma consulta só vai ao banco e a resposta serve a todos.
+
+Num armazenamento compartilhado por vários times, como o que a plataforma da varejista quer construir, o tráfego desigual também é entre clientes: o laço de repetição defeituoso de um time consome a capacidade dos outros. O Dynamo de 2007 já tinha a versão interna disso, com as tarefas de fundo (sincronizar réplicas, entregar dicas) atrapalhando as operações e postas atrás de um controle de admissão. Quem constrói para a casa inteira precisa construir esse controle, ou descobre no primeiro incidente que o vizinho barulhento é um colega.
+
+## O motor de cada nó: o que fica embaixo do protocolo
+
+Os dois artigos tratam o motor de armazenamento local como peça trocável: o Dynamo permitia [plugar motores diferentes](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf) (Berkeley DB, MySQL, um buffer em memória), e o DynamoDB guarda em cada réplica completa o log e uma B-tree. O Cassandra, o ScyllaDB e o Quicksilver usam árvores LSM (motores que acumulam escritas em memória, gravam arquivos imutáveis e os juntam depois, na compactação). O [artigo de B-tree e LSM](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) faz a conta de cada um. O que é próprio de quem desenha o armazenamento distribuído é outra coisa:
+
+**Durabilidade se verifica, não se supõe.** O DynamoDB descreve [somas de verificação](https://www.usenix.org/conference/atc22/presentation/elhemali) em cada registro de log, em cada mensagem entre nós e em cada arquivo; e um processo que compara continuamente as réplicas entre si e com uma reconstruída a partir do log arquivado no S3, segundo o artigo o meio mais confiável de pegar falha de hardware, corrupção silenciosa e defeito de software. O protocolo de replicação foi especificado em TLA+ (uma linguagem de especificação formal) e verificado a cada recurso novo. Outra lista que quem constrói o seu precisa construir também.
+
+## Como saber se está saudável
+
+Muitos candidatos não se perguntam, nas entrevistas, como saberiam se a operação está saudável. Latência na cauda (a das requisições mais lentas, como a do 99,9º percentil) e recusas por limite valem para qualquer serviço; o que é próprio de um armazenamento chave-valor são três grupos:
+
+- **Divergência:** num armazenamento sem líder, a fila de dicas pendentes, a idade do último reparo completo de cada faixa e a fração de leituras que encontraram réplicas divergentes. Num armazenamento com líder, eleições por hora e o atraso das réplicas.
+- **Metadados:** a taxa de acerto do cache de roteamento, a carga do serviço de metadados e o tamanho do que cada nó precisa baixar, a dimensão que ninguém monitorava em 2015.
+- **Do ponto de vista do cliente:** um processo sintético que escreve e lê chaves de teste de cada zona, por cada caminho de rede. O DynamoDB descreve [aplicações canário](https://www.usenix.org/conference/atc22/presentation/elhemali) assim, rodando em cada zona contra cada endpoint público, porque são elas que pegam as falhas cinzentas que as métricas do servidor não mostram.
+
+## Como falha em produção
+
+As falhas de protocolo, de metadados e a do Workers KV já apareceram junto das peças em que acontecem. Dois casos completam o quadro:
+
+- **O nome que sumiu.** Em outubro de 2025, o DynamoDB em `us-east-1` ficou fora das 23h48 de 19 de outubro às 2h40 do dia 20 (horário do Pacífico) porque uma corrida na automação de DNS deixou vazio o registro do endpoint regional, segundo o [resumo da AWS](https://aws.amazon.com/message/101925/). Os dados estavam inteiros; os clientes não achavam o serviço. [O custo de cada nove](/blog/o-custo-de-cada-nove/) conta o mecanismo. A lição aqui é a da tese: o protocolo de replicação não falhou; a automação em volta, sim.
+- **O armazenamento de configuração que derrubou tudo.** Em outubro de 2021, um caso já antigo mas que ensina exatamente isto, a Roblox ficou [73 horas fora](https://about.roblox.com/newsroom/2022/01/roblox-return-to-service-10-28-10-31-2021/). O Consul, um armazenamento chave-valor com descoberta de serviços, era um cluster só para descoberta, agendamento e segredos. Dois problemas se somaram: um recurso novo de transmissão de mudanças (o *streaming*) criou contenção sob carga, e um problema separado no banco embutido do Consul, o BoltDB, agravou a lentidão; o monitoramento também dependia do Consul. Um armazenamento chave-valor compartilhado por toda a empresa vira o ponto único de falha da empresa, e é exatamente o que a proposta da plataforma da varejista criaria.
+
+Num armazenamento sem líder há ainda a dica que não cabe: o nó fica fora por horas, os vizinhos descartam as dicas acumuladas no limite, e só o reparo completo o devolve ao estado certo, por isso vale um prazo claro depois do qual o nó é reconstruído, e não remendado.
+
+## A versão em escala
+
+Quando a varejista crescer uma ou duas ordens de grandeza, o desenho ganha peças, e nenhuma delas é um armazenamento próprio:
+
+**Uma camada de acesso, não um banco novo.** A plataforma oferece aos times uma interface chave-valor própria sobre um ou mais armazenamentos gerenciados: espaço de nome e cota por time (a versão doméstica da admissão global do DynamoDB), expiração obrigatória, escrita condicional por versão e chave de idempotência (o identificador que faz uma escrita repetida valer uma vez só). É onde ficam as regras e as métricas da casa, e o que permite trocar o armazenamento de baixo sem reescrever os serviços; o [artigo sobre o Cassandra](/blog/cassandra-e-scylladb-escrita-em-massa/) mostra a camada que a Netflix construiu assim. Para limitar o raio de um defeito, [células](/blog/celulas-e-raio-de-impacto/); para mais de uma região, a escolha de cada dado em [Dados entre regiões](/blog/dados-entre-regioes-parte-1/).
+
+## Do tamanho do seu problema
+
+Preços da lista oficial da AWS para São Paulo (`sa-east-1`), em dólares e sem impostos: [DynamoDB](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonDynamoDB/current/sa-east-1/index.csv) e [ElastiCache](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonElastiCache/current/sa-east-1/index.csv) na publicação de 10 de dezembro de 2026, e [EC2](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/sa-east-1/index.csv) na de 19 de dezembro, consultadas em 19 de dezembro de 2026. Contas com mês de 30 dias e 730 horas por mês para instâncias. Trate como ordem de grandeza.
+
+**O mais simples, para um produto dez vezes menor que o cenário: o Postgres que já existe.** A tabela chave-valor com versão e expiração custa o disco que ocupa, e alguns gigabytes não mudam a fatura. O sinal de troca é medido no próprio banco: as leituras por chave começam a disputar CPU com as transações dos pedidos, ou a limpeza dos vencidos passa a pesar.
+
+**O cenário, com serviços gerenciados.** O DynamoDB sob demanda cobra US$ 0,9375 por milhão de unidades de escrita e US$ 0,1875 por milhão de unidades de leitura em São Paulo, e os 11 GB do cenário cabem nos 25 GB de armazenamento gratuitos. Com a sessão regravada a cada página (300 escritas de 1 unidade e 100 de 3 unidades por segundo, em média), são 600 unidades de escrita por segundo, uns 1,56 bilhão por mês e **uns US$ 1.460 por mês só de escrita**. As 3 mil leituras eventuais por segundo de itens de até 4 KB custam meia unidade cada: uns US$ 730 por mês. **Total, uns US$ 2.190 por mês.** Regravando a sessão só quando ela muda ou perto de vencer (digamos, 30 escritas por segundo em vez de 300), a escrita cai para uns US$ 800, e o total para **uns US$ 1.530 por mês**. A linha de produto mais barata do cenário é uma decisão de aplicação, não de banco.
+
+Essas contas usam leitura eventual (meia unidade por item de até 4 KB). A recusa da escrita condicional não pede releitura, porque o item volta junto com ela; a leitura forte (uma unidade) só é necessária quando o usuário precisa ver a própria alteração logo depois de fazê-la. No limite, tratando todas as leituras de carrinho (um terço do total) como fortes, somam-se uns US$ 243 por mês. O sob demanda fica, então, **entre uns US$ 1.530 e uns US$ 1.770 por mês** com a sessão ajustada (entre uns 2.190 e uns 2.430 sem o ajuste).
+
+Esses números são o teto, porque o sob demanda cobra cada requisição pelo preço cheio. A capacidade provisionada cobra a hora de cada unidade reservada (US$ 0,000975 por unidade de escrita e US$ 0,000195 por unidade de leitura, na mesma lista). Com a sessão ajustada, reservar exatamente a média (330 unidades de escrita e de 1.500 a 2.000 de leitura) custaria uns US$ 450 a 520 por mês, mas ninguém reserva a média; reservando o dobro, para o pico do dia, fica entre uns US$ 900 e 1.050. A faixa realista do cenário vai, portanto, de uns US$ 900 a uns US$ 1.770 por mês, e a escolha entre os dois modos é o sinal de troca que aparece mais abaixo.
+
+A Black Friday soma, a cada dia com dez vezes o tráfego médio, até uns US$ 730 no sob demanda sem o ajuste da sessão (uns US$ 530 com ele). E pede preparo: o modo sob demanda acomoda na hora [até o dobro do maior pico anterior](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/on-demand-capacity-mode.html), e uma tabela nova começa sustentando 4 mil unidades de escrita e 12 mil de leitura por segundo. O pico do cenário passa disso (até 6 mil unidades de escrita, e umas 15 mil de leitura, ou umas 20 mil com o carrinho lido com leitura forte), e a saída é pré-aquecer a tabela com o *warm throughput* (a capacidade declarada de antemão), como o [artigo de modelagem](/blog/dynamodb-modelar-pelo-padrao-de-acesso/) detalha. No provisionado, a capacidade precisa ser aumentada antes da campanha, e os dias de pico são pagos no nível reservado.
+
+**A alternativa com a sessão em memória.** Um nó Valkey `cache.r7g.large` custa US$ 0,3488 por hora em São Paulo, uns US$ 255 por mês, e o par com réplica, uns US$ 510. Os 2 GB de sessões cabem com folga nos 13 GB do nó. O carrinho, sozinho no DynamoDB sob demanda, fica entre uns US$ 970 e 1.215 por mês (uns US$ 730 de escrita e de US$ 243 a 486 de leitura, conforme a fração de leitura forte). Somado, dá **entre uns US$ 1.480 e 1.720 por mês**, quase o mesmo que o DynamoDB com a sessão ajustada. A vantagem do Valkey para a sessão é a latência abaixo de um milissegundo, não o preço, e ela vem com a perda de alguns segundos de sessões numa troca de primário.
+
+**A versão "construir o nosso".** Seis nós `i4i.xlarge` (disco local rápido, dois por zona em três zonas) custam US$ 0,548 por hora cada em São Paulo: uns US$ 2.400 por mês só de máquina. É um dimensionamento folgado, e máquinas menores baixariam esse número; para 33 GB, o gasto de máquina é o argumento mais fraco contra construir. O que não baixa é a linha que falta, a maior: o plantão, o reparo agendado, as atualizações de versão, as verificações de integridade e o controle de admissão entre times. A conta do DynamoDB inclui tudo isso; a das máquinas, nada.
+
+**Os sinais de troca:**
+
+- **Do Postgres para um serviço chave-valor gerenciado:** as leituras por chave disputam o banco com as transações, ou o pico sazonal pede uma máquina que fica ociosa no resto do ano.
+- **Do sob demanda para o provisionado (no DynamoDB):** o tráfego ficou estável o bastante para a capacidade provisionada passar de uns 29% de ocupação média, a conta de virada que o [artigo de modelagem](/blog/dynamodb-modelar-pelo-padrao-de-acesso/) faz.
+- **De um armazenamento para uma camada de acesso sobre vários:** mais de um time grava no mesmo armazenamento e um incidente de um já afetou outro.
+- **Para construir o seu:** as três condições do Quicksilver ao mesmo tempo (padrão de acesso sem produto no mercado, escala que paga um time por anos, armazenamento como parte do produto). Sem as três, o sinal é para descer: voltar ao gerenciado.
+
+## Como decidir (visão staff)
+
+Numa revisão da proposta de construir o armazenamento chave-valor da casa, eu começaria pela conta da primeira tabela. Se o dado cabe numa máquina, como no cenário, o problema é de disponibilidade e de forma do tráfego, e os serviços gerenciados resolvem os dois melhor do que um projeto interno de um ano. Na minha leitura, a maioria dessas propostas deveria parar aí.
+
+A segunda pergunta é qual contrato o produto precisa diante de uma falha: recusar a escrita por alguns segundos (líder por partição) ou aceitar sempre e resolver o conflito depois (sem líder). Para quase todo dado de negócio, a primeira, com escrita condicional pela versão; a segunda só para o que precisa aceitar escrita sem coordenação, e aí o carrinho que ressuscita item lembra que união não é junção.
+
+A terceira é onde mora a chave quente. Toda empresa tem uma: a configuração lida em toda página, o produto da campanha, o cliente muito maior que os outros. Se a resposta for "o banco escala", eu pediria o teto por chave do banco escolhido e o desenho que fica abaixo dele.
+
+A quarta é o que existe em volta do protocolo: o mapa de partições com o cache frio, o mecanismo de proteção que pode virar a falha, do que o armazenamento depende e quem depende dele. Num serviço gerenciado, viram perguntas ao fornecedor e ao seu próprio desenho; num armazenamento próprio, cada uma vira um projeto.
+
+Só então o anel, os nós virtuais e o `N, R, W`. A frase para levar à reunião: escolha o contrato antes do protocolo, e compre o protocolo de quem já pagou pelas peças em volta.
+
+## Para aprofundar
+
+- [Amazon DynamoDB: A Scalable, Predictably Performant, and Fully Managed NoSQL Database Service](https://www.usenix.org/conference/atc22/presentation/elhemali), Elhemali e outros, USENIX ATC 2022. Líder por partição, réplicas de log, admissão global, metadados com trabalho constante.
+- [Quicksilver v2, parte 1](https://blog.cloudflare.com/quicksilver-v2-evolution-of-a-globally-distributed-key-value-store-part-1/) e [parte 2](https://blog.cloudflare.com/quicksilver-v2-evolution-of-a-globally-distributed-key-value-store-part-2-of-2/), Cloudflare, julho de 2025. Quando construir faz sentido.
+- [Cloudflare service outage June 12, 2025](https://blog.cloudflare.com/cloudflare-service-outage-june-12-2025/), Cloudflare. O armazenamento chave-valor como dependência de outros produtos.
+- [Summary of the Amazon DynamoDB Service Disruption](https://aws.amazon.com/message/101925/), AWS, outubro de 2025. O endpoint sem DNS com os dados intactos.
+- [Dynamo e o Cassandra](https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html), documentação do Apache Cassandra. O que o Cassandra manteve do Dynamo e o que trocou.
+- [Dynamo: Amazon's Highly Available Key-value Store](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf), DeCandia e outros, SOSP 2007. Marco histórico: quórum relaxado, dicas, vetores de versão e o carrinho que ressuscita item. Leia junto com o de 2022.
+- [Summary of the Amazon DynamoDB Service Disruption and Related Impacts in the US-East Region](https://aws.amazon.com/message/5467D2/), AWS, setembro de 2015. Marco histórico: o serviço de metadados e a tempestade de novas tentativas.
