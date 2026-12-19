@@ -15,6 +15,7 @@ items:
   - title: Sistema de notificações
     level: S+
     summary: Vários canais, preferências, entrega garantida e o usuário que não quer ser incomodado.
+    slug: sistema-de-notificacoes
   - title: Chat
     level: S+
     summary: Conexões persistentes, ordem das mensagens, presença e entrega em vários aparelhos.

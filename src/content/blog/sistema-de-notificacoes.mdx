@@ -1,0 +1,351 @@
+---
+title: 'Sistema de notificações: o trabalho é decidir não mandar'
+description: 'Mandar é a parte barata. O que define um sistema de notificações é o que ele deixa de mandar, junta, adia ou troca de canal: preferências e consentimento, agregação, o que APNs e FCM realmente garantem, reputação de e-mail, o acento que dobra o preço do SMS, o WhatsApp cobrado por mensagem e a versão de quase zero dólar antes da de escala.'
+date: 2026-12-19
+tags: ['System Design', 'Mensageria', 'Produto', 'Custo']
+series: projetos-classicos
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Em julho de 2021, a DEV, a comunidade de desenvolvedores, publicou um [relato de incidente](https://dev.to/devteam/incident-retro-failing-comment-creation-erroneous-push-notifications-55dj) que todo time com notificações deveria ler. Um pull request grande, que mudava as configurações de usuário, removeu sem querer o filtro `user_ids` da consulta que escolhia quem recebe a notificação de um comentário novo. A consulta passou a selecionar todos os usuários com notificação ligada no celular. O primeiro sintoma nem foi notificação: a consulta estourava o tempo limite depois de o comentário ser salvo, e quem comentava via a tela congelar. O time restaurou o filtro e achou que estava resolvido. Horas depois, alguém começou a receber notificações aleatórias: a fila de push, guardada num Redis, tinha acumulado uns 1,2 milhão de chaves, e o envio seguia despejando avisos sobre comentários que não tinham nada a ver com quem os recebia. Para parar, o time tirou do ar o certificado de envio para iOS, apagou os jobs pendentes e limpou as chaves em lotes. O alcance foi pequeno porque só 0,2% dos usuários tinham aparelho registrado para push.
+
+Repare no que *não* foi o problema. Nenhum provedor caiu, nenhuma mensagem se perdeu. O sistema fez exatamente o que mandaram, rápido e para muita gente. É o modo de falha mais caro de um sistema de notificações, e quase nunca aparece no quadro branco da entrevista, onde o desenho clássico é uma fila, um worker por canal e retentativa até entregar.
+
+A tese deste artigo:
+
+**Um sistema de notificações não é um carteiro. É um filtro com um carteiro no fim. Entregar é a parte barata e terceirizada; o trabalho de engenharia está em decidir o que não mandar, o que juntar, o que adiar e por qual canal, porque a atenção de quem recebe e a reputação do remetente nos provedores são recursos finitos, que se esgotam sem aviso e não voltam com um deploy. E "entregue" para o provedor não quer dizer "visto" pela pessoa.**
+
+## O que já está em outro artigo
+
+Muito do encanamento de um sistema de notificações é mensageria, e a série sobre o assunto já cobre: por que a mensagem vai chegar de novo e o que isso significa em [Semânticas de entrega](/blog/semanticas-de-entrega/); a marca de processado na mesma transação do efeito e a janela que sobra quando o efeito é um e-mail, em [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/); como gravar o fato e a intenção de notificar no mesmo commit, em [Publicar sem perder](/blog/outbox-e-cdc/); retentativa, backoff e quarentena em [Falhas: retry, DLQ e backpressure](/blog/falhas-retry-dlq-e-backpressure/). Vou linkar no ponto em que cada um entra, sem repetir. Este texto trata do que é próprio do problema.
+
+## O problema de verdade
+
+Um exemplo hipotético para ter números na mão: um app de gestão de condomínios, com uns 400 condomínios e 60 mil moradores. Uns 45 mil instalaram o app; uns 30 mil deixaram as notificações ligadas. O produto avisa quando uma encomenda chega à portaria, quando o boleto está para vencer, quando há assembleia, quando alguém comenta ou curte um post no mural e quando o síndico manda um comunicado. O login usa um código de verificação. E o time comercial quer, claro, mandar ofertas de parceiros.
+
+Cada um desses avisos tem um dono diferente no código, e cada dono acha o seu aviso importante. É aqui que o desenho começa, e não na escolha da fila. Nas entrevistas técnicas que conduzo, vejo com frequência o candidato ir direto para a solução sem entender o problema. Num sistema de notificações, esse atalho costuma ser fila, workers e um provedor por canal, sem perguntar o que acontece com a pessoa que recebe, e o requisito mais importante é exatamente esse, e ele não cabe numa caixa: o morador precisa receber o aviso da encomenda, não pode ser acordado às duas da manhã por uma curtida e vai desinstalar o app se receber oferta de parceiro três vezes por dia.
+
+Antes de desenhar, cinco perguntas que costumam ficar implícitas:
+
+- **Quais avisos são de quem não pode perder.** O código de login, a encomenda, o boleto. Para esses, a pergunta é "como garanto que a pessoa fica sabendo", e a resposta raramente é um canal só.
+- **Quais avisos o morador pode recusar, e onde ele recusa.** O mural, as ofertas, o resumo semanal. Para esses, a pergunta é "como eu provo que ele quis receber", e a resposta tem uma parte técnica e uma jurídica.
+- **Quanto custa cada canal.** Push e e-mail custam quase nada por mensagem; SMS e WhatsApp custam centavos de dólar cada. Num produto com margem pequena, a escolha do canal é uma decisão financeira.
+- **Quanto tempo o aviso vale.** Um código de login vale minutos; uma encomenda, horas; um resumo semanal, um dia. Um aviso entregue depois do prazo não é um aviso atrasado, é um aviso errado.
+- **Como saber se está funcionando.** Não "se o provedor aceitou", e sim se as pessoas estão vendo, e se estão desligando.
+
+## A versão inicial, com pouco recurso
+
+Para esse exemplo, eu começaria sem peça nova nenhuma além dos provedores de entrega:
+
+1. **Uma tabela de notificações no Postgres que já existe.** Cada linha é um aviso para uma pessoa: destinatário, tipo, chave de agrupamento, dados, estado, data de criação e data de validade. A linha nasce na mesma transação do fato que a causou (a encomenda registrada na portaria), que é a lição de [Publicar sem perder](/blog/outbox-e-cdc/) aplicada sem broker nenhum.
+2. **Um worker que consome essa tabela como fila**, com `SKIP LOCKED`, prazo de reserva e quarentena, como em [Fila no Postgres](/blog/fila-no-postgres/). Ele decide, monta e entrega.
+3. **A caixa de entrada no app é a própria tabela.** A lista de avisos dentro do app lê as mesmas linhas. É a peça mais subestimada do desenho, e a próxima seção explica por quê.
+4. **Push pelo FCM**, o serviço de mensagens do Firebase, que entrega no Android e, com a chave da Apple configurada, encaminha para o APNs (o serviço de push da Apple) no iOS. O Firebase lista o FCM entre os [produtos sem custo](https://firebase.google.com/pricing).
+5. **E-mail pelo Amazon SES**, a US$ 0,16 por mil mensagens no plano Essentials da [tabela de dezembro de 2026](https://aws.amazon.com/ses/pricing/), em que as contas novas entram desde 21 de julho de 2026 (o preço avulso, à la carte, é US$ 0,10 por mil, e a conta pode mudar para ele), com domínio autenticado desde o primeiro dia (a seção sobre reputação explica por que não dá para deixar para depois).
+6. **SMS e WhatsApp só onde nenhum outro canal resolve**: o código de login e o aviso de encomenda para quem não tem o app.
+7. **Uma tabela de preferências** por pessoa, categoria e canal, conferida pelo worker na hora do envio.
+
+O custo de infraestrutura disso é perto de zero. O custo variável é dominado por dois canais, e a conta está em "Do tamanho do seu problema": no exemplo, push e e-mail somam uns US$ 38 por mês; SMS e WhatsApp, uns US$ 700. É o primeiro sinal de que, neste problema, o canal é decisão de produto e de dinheiro, não de infraestrutura.
+
+## A caixa de entrada é o registro; o push é um aviso de que ela mudou
+
+A decisão de arquitetura que mais simplifica todo o resto é tratar a caixa de entrada dentro do app como a fonte da verdade, e o push, o e-mail e o resto como avisos de que existe algo novo lá.
+
+O motivo é o que os provedores de push prometem, que é pouco. A [documentação do APNs](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns) descreve o serviço como de melhor esforço e diz, sem rodeio, que pode reordenar as notificações enviadas ao mesmo aparelho. Se o aparelho está desligado, o APNs guarda a notificação por até 30 dias, conforme o prazo que você informar, mas guarda **uma só por aplicativo**: mandou cinco enquanto o celular estava sem sinal, a pessoa recebe uma, normalmente a última, e a própria documentação avisa que nem isso é garantido quando várias chegam em pouco tempo. As de prioridade baixa podem ser agrupadas e entregues em rajadas, e algumas, segundo o texto, podem simplesmente não ser entregues, conforme o uso que a pessoa faz do app e o estado da bateria.
+
+O FCM promete parecido, com outros números. A [documentação sobre tempo de vida](https://firebase.google.com/docs/cloud-messaging/customize-messages/setting-message-lifespan) diz que o identificador devolvido no envio significa que a mensagem foi aceita para entrega, não que chegou. Sem prazo informado, ela fica guardada até quatro semanas; com prazo zero, é descartada se o aparelho não estiver conectado naquela hora. Um Android que não se conecta há mais de um mês tem as mensagens novas aceitas e descartadas na hora.
+
+Do lado do APNs, a resposta 200 é só ["Success"](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns): a Apple aceitou o pedido. A documentação não descreve recibo de entrega para quem manda em produção; o registro de entrega que ela cita é do console de testes, no ambiente de desenvolvimento.
+
+Então o que quer dizer "entrega garantida"? No desenho, quer dizer três coisas, e nenhuma é "a pessoa viu":
+
+- **O aviso está registrado de forma durável** (a linha na tabela) e aparece na caixa de entrada na próxima vez que a pessoa abrir o app, mesmo que todo push se perca.
+- **O sistema entregou ao provedor**, com retentativa e idempotência até obter uma resposta definitiva (aceito, ou recusado por motivo que não se resolve tentando de novo).
+- **Para o que não pode ser perdido, há um segundo caminho**: se a pessoa não abriu o aviso da encomenda em, digamos, duas horas, ele vai por WhatsApp.
+
+E a confirmação de leitura é um evento separado, que vem do app: a pessoa abriu a notificação ou abriu a caixa de entrada e o item ficou visível. No iOS, dá para saber um pouco antes, que a notificação chegou ao aparelho: uma [extensão de serviço](https://developer.apple.com/documentation/usernotifications/unnotificationserviceextension) roda quando o push traz o campo `mutable-content` e mostra um alerta, e pode registrar o recebimento, com tempo limitado e sem garantia de que vai rodar. No Android, o FCM oferece [dados agregados de entrega](https://firebase.google.com/docs/cloud-messaging/understand-delivery), uma visão de tendência que não cobre todas as mensagens. Nenhuma das duas coisas é leitura.
+
+Essa separação tem uma consequência prática que vale para qualquer tamanho: o conteúdo de verdade mora no servidor, e o push carrega o mínimo para ser útil na tela de bloqueio. Quando a Uber descreveu a sua [plataforma de push em tempo real](https://www.uber.com/blog/real-time-push-platform/), em 2020, separou o sistema em três partes: quando mandar, o que mandar (o payload gerado pelas mesmas APIs que o app usa para buscar dados) e como entregar (as conexões persistentes). O mesmo dado vem por puxar ou por empurrar, e perder o empurrão não perde o dado. A entrega por conexão persistente, com número de sequência e reconexão, é assunto do próximo caso da série, o chat.
+
+## O caminho de um aviso
+
+Com a caixa de entrada como registro, o resto do sistema é um caminho de decisões em que cada etapa pode parar o aviso. O diagrama mostra a ordem que eu usaria.
+
+<StepDiagram
+  caption="Um aviso passa por decisões antes de virar entrega, e qualquer etapa pode pará-lo. O que volta dos provedores (token inválido, bounce, descadastro) alimenta as decisões seguintes."
+  steps={[
+    { title: 'O fato vira intenção', text: 'A encomenda é registrada na portaria. Na mesma transação, nasce a intenção de avisar o morador, com tipo, chave de agrupamento e prazo de validade. Nada foi enviado ainda.' },
+    { title: 'Decidir se manda', text: 'Preferência da pessoa para essa categoria e canal, consentimento quando é marketing, permissão do sistema operacional, horário silencioso no fuso dela, orçamento de avisos do dia. A maior parte dos avisos que não deveriam sair para aqui.' },
+    { title: 'Juntar', text: 'Se já existe um aviso pendente com a mesma chave (cinco curtidas no mesmo post), atualiza em vez de criar outro. Se o mesmo fato chegou duas vezes, descarta a cópia.' },
+    { title: 'Escolher canal e hora', text: 'Push se a pessoa tem o app com notificação ligada; e-mail se o aviso aguenta atraso; WhatsApp ou SMS só para o que não pode se perder. Se é madrugada para ela e o aviso não é urgente, agenda.' },
+    { title: 'Montar', text: 'O template certo para o canal e o idioma, com plural, fuso e formato de data da pessoa. A linha criada no primeiro passo fica visível na caixa de entrada do app (ou é atualizada, se foi agregada), que é o registro que fica. Push desligado não esconde o item da caixa; só tira o aviso do celular.' },
+    { title: 'Entregar e ouvir a volta', text: 'O provedor aceita ou recusa. Token inválido sai do cadastro; bounce (e-mail devolvido) e reclamação de spam suprimem o endereço; descadastro vira preferência. A volta é tão importante quanto a ida.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 640 290" role="img" aria-label="Fluxo em duas linhas. Na primeira, da esquerda para a direita: Evento, Preferências e Agregação. Uma seta desce de Agregação para Canal e horário, na segunda linha, e o fluxo segue da direita para a esquerda: Canal e horário, Template e idioma e Provedor. De Template e idioma, uma seta desce para a Caixa no app, o registro que fica. Uma linha tracejada volta do Provedor para Preferências, levando token inválido, bounce e descadastro.">
+    <defs>
+      <marker id="dg-arrow-notif" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box dg-box--solid" x="10" y="30" width="170" height="44" rx="6" />
+    <text class="dg-text" x="95" y="57" text-anchor="middle">Evento</text>
+    <g data-from="2">
+      <path class="dg-line" d="M180 52 L233 52" marker-end="url(#dg-arrow-notif)" />
+      <rect class="dg-box dg-box--solid" x="235" y="30" width="170" height="44" rx="6" />
+      <text class="dg-text" x="320" y="57" text-anchor="middle">Preferências</text>
+      <text class="dg-text dg-text--soft" x="320" y="20" text-anchor="middle">pode parar aqui</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line" d="M405 52 L458 52" marker-end="url(#dg-arrow-notif)" />
+      <rect class="dg-box dg-box--solid" x="460" y="30" width="170" height="44" rx="6" />
+      <text class="dg-text" x="545" y="57" text-anchor="middle">Agregação</text>
+      <text class="dg-text dg-text--soft" x="545" y="20" text-anchor="middle">5 curtidas, 1 aviso</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M545 74 L545 128" marker-end="url(#dg-arrow-notif)" />
+      <rect class="dg-box dg-box--solid" x="460" y="130" width="170" height="44" rx="6" />
+      <text class="dg-text" x="545" y="157" text-anchor="middle">Canal e horário</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line" d="M460 152 L407 152" marker-end="url(#dg-arrow-notif)" />
+      <rect class="dg-box dg-box--solid" x="235" y="130" width="170" height="44" rx="6" />
+      <text class="dg-text" x="320" y="157" text-anchor="middle">Template e idioma</text>
+      <path class="dg-line dg-line--thick" d="M320 174 L320 228" marker-end="url(#dg-arrow-notif)" />
+      <rect class="dg-box" x="235" y="230" width="170" height="44" rx="6" />
+      <text class="dg-text" x="320" y="257" text-anchor="middle">Caixa no app</text>
+      <text class="dg-text dg-text--soft" x="420" y="257">o registro que fica</text>
+    </g>
+    <g data-from="6">
+      <path class="dg-line" d="M235 152 L182 152" marker-end="url(#dg-arrow-notif)" />
+      <rect class="dg-box dg-box--solid" x="10" y="130" width="170" height="44" rx="6" />
+      <text class="dg-text" x="95" y="157" text-anchor="middle">Provedor</text>
+      <path class="dg-line dg-line--dashed" d="M95 130 L95 100 L300 100 L300 76" marker-end="url(#dg-arrow-notif)" />
+      <text class="dg-text dg-text--soft" x="10" y="200">volta: token inválido,</text>
+      <text class="dg-text dg-text--soft" x="10" y="218">bounce, descadastro</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O LinkedIn construiu exatamente essa separação em escala. O [Air Traffic Controller](https://www.linkedin.com/blog/engineering/messaging-notifications/air-traffic-controller-member-first-notifications-at-linkedin), descrito em 2018, é a porta por onde passa quase todo aviso a um membro, e ele não envia nada: decide se o aviso sai, quando e por qual canal (e-mail, SMS, desktop, dentro do app ou push), e entrega a decisão para os sistemas de envio. O motivo declarado foi o mesmo do condomínio: cada time decidia sozinho, e avisos repetitivos, em excesso e de baixa qualidade faziam os membros reclamar e desligar as notificações. Com a decisão centralizada, as reclamações caíram pela metade, segundo o texto. É um caso de 2018, mas a forma continua sendo a referência: **quem decide não é quem entrega, e quem decide é um só.**
+
+## Preferências e consentimento
+
+A tabela de preferências parece um detalhe de interface, e é a parte do modelo de dados que mais envelhece mal. Três camadas se sobrepõem, e o envio só acontece se as três deixarem.
+
+**A permissão do sistema operacional.** No Android 13 em diante, um app recém-instalado [começa com as notificações desligadas](https://developer.android.com/develop/ui/views/notifications/notification-permission) e precisa pedir a permissão `POST_NOTIFICATIONS`; a documentação recomenda pedir no contexto (quando a pessoa toca no sino, segue alguém ou faz um pedido), e não na primeira tela. No iOS, desde a versão 12, existe a [autorização provisória](https://developer.apple.com/documentation/usernotifications/unauthorizationoptions/provisional): o app pode mandar avisos silenciosos direto para a central de notificações, sem pedir nada, e a pessoa decide depois se quer mantê-los. Para o desenho, a consequência é que "a pessoa quer push" e "o app pode mandar push" são dois fatos diferentes, guardados em lugares diferentes, e o segundo muda sem o seu servidor saber. O app precisa informar o estado da permissão a cada abertura, e o worker precisa tratar a falta dela como "este canal não existe para esta pessoa", não como erro.
+
+**A preferência dentro do produto.** O modelo que funciona é uma matriz de categoria por canal, com padrão por categoria. As categorias são poucas e escritas do ponto de vista de quem recebe ("encomendas", "financeiro", "mural", "ofertas de parceiros"), não do time que dispara. Duas regras que evitam metade dos problemas:
+
+- **Categoria transacional não se desliga; o canal, sim.** O morador não pode recusar o aviso de que o boleto vence amanhã, mas pode escolher recebê-lo só por e-mail. Se a interface deixa desligar tudo, alguém desliga e depois reclama da multa.
+- **A preferência é conferida na hora do envio, não na hora da intenção.** Um aviso agendado para as 8h da manhã, criado às 23h, precisa respeitar o descadastro que a pessoa fez à meia-noite.
+
+**O consentimento, quando é marketing.** Aqui entra a lei, e vou ficar no nível do desenho, porque a interpretação é do jurídico. A LGPD exige uma base legal para cada finalidade. O consentimento é uma delas: precisa [referir-se a finalidades determinadas](https://www.planalto.gov.br/ccivil_03/_ato2015-2018/2018/lei/l13709.htm) (o art. 8º diz que autorizações genéricas são nulas) e pode ser revogado a qualquer momento. O legítimo interesse é outra, e a ANPD publicou em fevereiro de 2024 um guia orientativo sobre ele ([resumo do Mattos Filho](https://www.mattosfilho.com.br/unico/anpd-legitimo-interesse-lgpd/)), que descreve um teste de balanceamento em etapas e recomenda registrar a análise; e o titular pode se opor ao tratamento feito sem consentimento. Fora da LGPD, as regras de contato comercial variam por canal: o "Não Me Perturbe", por exemplo, [bloqueia ligações de telemarketing](https://www.gov.br/anatel/pt-br/consumidor/telemarketing) de operadoras de telecomunicações e de bancos que oferecem crédito consignado; segundo a página da Anatel, cobre ligações, não SMS nem WhatsApp. E os próprios provedores têm regras: o WhatsApp exige que a pessoa tenha aceitado receber mensagens da empresa, e Gmail e Yahoo exigem descadastro em um clique para e-mail de marketing.
+
+O que isso pede do sistema, qualquer que seja a interpretação do jurídico:
+
+- **Consentimento é um registro, não uma coluna booleana.** Quem aceitou, para qual finalidade, por qual canal, quando, por qual tela e com qual texto. Revogação é outro registro. No dia em que alguém perguntar "como vocês sabem que eu aceitei receber isso?", a resposta é uma consulta, não uma investigação. [LGPD na arquitetura real, parte 1](/blog/lgpd-na-arquitetura-real-parte-1/) trata do mapa por finalidade que sustenta isso.
+- **Finalidade separa categoria.** "Encomendas" e "ofertas de parceiros" podem usar o mesmo canal e o mesmo número de telefone, mas são finalidades diferentes, com bases diferentes. Juntar as duas numa categoria "WhatsApp" é o atalho que o jurídico vai pedir para desfazer.
+- **O descadastro de qualquer canal chega à tabela em minutos, não em dias.** O e-mail tem um prazo de mercado escrito (dois dias, no [Yahoo](https://senders.yahooinc.com/best-practices/)); os outros canais deveriam ter o mesmo.
+
+### Horário silencioso
+
+O horário silencioso parece uma regra simples ("não mandar entre 22h e 8h") e esconde duas decisões. A primeira é o fuso: o horário é o da pessoa, não o do servidor nem o do condomínio. Num app nacional, 22h em Brasília são 20h no Acre: uma regra com o fuso do servidor silencia o acreano cedo demais e, se o servidor estiver em UTC, o que é o padrão de muita nuvem, silencia todo mundo no horário errado.
+
+A segunda é o que fazer com o aviso que cai no silêncio: **adiar ou descartar.** A curtida no mural pode ser adiada e, de manhã, juntada com as outras. A oferta de parceiro pode ser descartada. A encomenda que chegou às 23h pode esperar até as 8h. O código de login nunca entra no horário silencioso, porque foi a própria pessoa que pediu. Essa regra mora na categoria, junto com o prazo de validade, e o worker confere as duas no momento do envio.
+
+Os sistemas operacionais fazem parte do mesmo trabalho e convém cooperar com eles. O iOS, desde a versão 15, tem [níveis de interrupção](https://developer.apple.com/documentation/usernotifications/unnotificationinterruptionlevel): o passivo vai para a lista sem acender a tela nem tocar som; o ativo é o padrão; o sensível ao tempo atravessa os controles do sistema, como os modos de foco; o crítico ignora até o botão de silencioso (e exige uma autorização especial da Apple). Marcar a curtida como passiva e a encomenda como ativa é um jeito barato de respeitar a pessoa, e marcar tudo como sensível ao tempo é o jeito mais rápido de ensiná-la a desligar o app.
+
+## Deduplicar e agregar não são a mesma coisa
+
+Três problemas diferentes costumam ser chamados de "deduplicação", e cada um tem uma solução diferente.
+
+**O mesmo fato chegou duas vezes.** A fila reentregou, o worker caiu depois de mandar e antes de marcar. É idempotência, com chave que nasce do fato (`encomenda:7781:morador:42`), e está inteira em [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/), inclusive a janela que nenhuma transação fecha quando o efeito é uma chamada ao provedor. A escolha do artigo vale aqui: para o aviso de encomenda, um push duplicado é incômodo; um que nunca chega gera ligação para a portaria.
+
+**Dois fatos diferentes dizem a mesma coisa.** O boleto venceu e a cobrança automática também avisa que o boleto venceu, de dois serviços diferentes. Nenhuma chave de idempotência pega isso, porque são dois fatos. A defesa é de desenho: um tipo de aviso tem um dono só, e a porta única de decisão é onde se descobre que dois times estão avisando a mesma coisa. O Air Traffic Controller do LinkedIn filtra exatamente esses casos: duplicatas, avisos sobre conteúdo com que a pessoa já interagiu e conteúdo vencido.
+
+**Vários fatos merecem um aviso só.** É o "5 pessoas curtiram o seu post". Aqui o desenho tem uma escolha real:
+
+- **A chave de agregação.** O que se junta com o quê: curtidas no mesmo post para o mesmo autor (`curtida:post:991:autor:42`), comentários na mesma conversa, encomendas do mesmo apartamento no mesmo dia.
+- **A janela.** Quanto tempo esperar antes de mandar. Uma janela de 15 minutos junta as curtidas de um post que viralizou no grupo do condomínio; uma de 24 horas vira o resumo diário. O LinkedIn descreve os dois extremos: as mensagens entre membros vão por tópicos de alta prioridade, com latência abaixo de um segundo, e o resumo diário tolera horas de atraso e é espalhado no tempo.
+- **Mandar o primeiro na hora ou esperar.** Um desenho comum, e o que eu usaria para o mural, é mandar o primeiro aviso de imediato e, a partir do segundo, abrir a janela: a pessoa sabe que alguém curtiu, e as próximas quatro curtidas viram um aviso só, meia hora depois.
+
+A agregação também acontece no aparelho, e os dois provedores têm o recurso. No APNs, o cabeçalho `apns-collapse-id`, de até 64 bytes, [junta várias notificações numa só](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns) para quem recebe: a nova substitui a anterior. No FCM, a `collapse_key` faz o mesmo com as mensagens que ainda esperam entrega: a nova descarta a antiga. Usar a chave de agregação como identificador de colapso faz cada aviso novo substituir o anterior no celular, em vez de empilhar. O colapso não conta nada: para a tela dizer "5 pessoas curtiram", o servidor manda, a cada atualização, o texto já recalculado. E o FCM tem uma [limitação própria](https://firebase.google.com/docs/cloud-messaging/throttling-and-quotas) para mensagens colapsáveis: uma rajada de 20 por app e aparelho, com reposição de uma a cada 3 minutos. Agregar no servidor antes de mandar continua sendo a primeira defesa.
+
+Um detalhe de idioma que aparece justo nesse texto: o português do Brasil não tem só singular e plural. As [regras de plural do Unicode](https://www.unicode.org/cldr/charts/latest/supplemental/language_plural_rules.html) tratam o 0 e o 1 da mesma forma no português brasileiro (e não no europeu) e têm uma terceira forma para os milhões redondos: "1 milhão *de* pessoas". Template com `if count == 1` resolve o mural do condomínio e erra no dia em que o produto crescer ou atravessar o Atlântico. Use uma biblioteca de mensagens que siga essas regras (o formato de mensagens ICU, usado pelas bibliotecas de internacionalização, por exemplo) desde o primeiro template.
+
+## Canal e prioridade
+
+Cada canal tem um custo, um prazo e um significado diferente para "entregue". O quadro abaixo resume, com preços consultados em 19 de dezembro de 2026.
+
+| Canal | Custo por mensagem | O que "entregue" quer dizer | Bom para | Cuidado |
+|---|---|---|---|---|
+| Dentro do app | Zero | Gravado; visto quando a pessoa abre o app | O registro de tudo | Só existe para quem abre o app |
+| Push (APNs, FCM) | Zero | Aceito pelo provedor | Avisos com urgência e que cabem numa linha | Depende da permissão; guarda pouco quando o aparelho está fora |
+| E-mail (SES) | US$ 0,00016 (US$ 0,0001 no preço avulso) | Aceito pelo servidor do destinatário, que ainda pode mandar para o spam | Conteúdo longo, recibo, resumo | Reputação do domínio |
+| WhatsApp | US$ 0,0068 (utilidade e autenticação, Brasil) | Status de entrega informado pela Meta por webhook | Quem não tem o app; avisos que precisam ser vistos | Modelo aprovado, aceite da pessoa, limite de marketing por usuário |
+| SMS | US$ 0,0599 por segmento (Brasil, Twilio, fora taxas de operadora que podem incidir) | Aceito pela operadora | Código de login; último recurso | Preço, segmentação por acento, fraude de bombeamento (robôs que disparam SMS pagos para números do golpista) |
+
+Três decisões saem do quadro.
+
+**Escalar de canal em vez de mandar em todos.** O erro comum é disparar push, e-mail e WhatsApp para o mesmo aviso "para garantir". Triplica o custo e o incômodo. A escada que eu usaria para a encomenda: caixa no app sempre; push se a pessoa tem o app com notificação ligada; WhatsApp direto para quem não tem o app e, para quem tem, só se o push estiver desligado ou se o aviso não for aberto depois de um prazo. O prazo é decisão de produto (o morador precisa saber antes de a portaria fechar), e o sinal de "aberto" vem da confirmação que o app manda.
+
+**Filas separadas por prioridade.** O código de login não pode esperar atrás de 30 mil ofertas de parceiro. A Uber descreve três faixas de prioridade, com retentativa no servidor e replicação entre regiões só para a alta; o LinkedIn usa tópicos de alta prioridade para mensagens. No exemplo, bastam duas filas (ou duas classes na mesma tabela, com workers reservados para a urgente) e um limite de vazão para os disparos em massa, que é o assunto de [Concorrência sem teto e backpressure](/blog/concorrencia-sem-teto-e-backpressure/) do lado de quem envia.
+
+**O disparo em massa derruba a sua própria API.** Um comunicado para os 60 mil moradores, enviado em um minuto, faz milhares de pessoas abrirem o app ao mesmo tempo, e cada abertura busca a caixa de entrada, o mural e o saldo. É uma rajada que o seu teste de carga provavelmente nunca simulou. A defesa: espalhar o envio no tempo (alguns minutos, em lotes) e garantir que a tela que o push abre seja barata de servir.
+
+Os limites dos provedores existem, mas raramente são o gargalo de um produto desse tamanho. O FCM aceita, por padrão, [600 mil mensagens por minuto por projeto](https://firebase.google.com/docs/cloud-messaging/throttling-and-quotas) e, no Android, até 240 por minuto e 5 mil por hora para o mesmo aparelho. O APNs devolve `TooManyRequests` quando chegam pedidos demais seguidos para o mesmo token. O limite que importa é o da pessoa, muito antes do provedor.
+
+## Tokens inválidos: o cadastro apodrece sozinho
+
+Cada aparelho registrado é um token, e uma pessoa tem vários: o celular atual, o antigo que ficou na gaveta, o tablet, o app reinstalado. Os tokens morrem sem avisar, e quem não limpa paga de três jeitos: envia para o vazio, perde a capacidade de medir e, no APNs, arrisca a própria conexão.
+
+Os provedores dizem quando um token morreu, e a resposta precisa virar ação:
+
+- **APNs:** a resposta 410 com motivo `Unregistered` [significa](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns) que o token não está mais ativo, e a Apple diz que não há motivo para continuar mandando para ele, a não ser que o app registre o mesmo token de novo. A resposta traz um `timestamp`, o momento em que o APNs confirmou que ele deixou de valer; compare com a data do último registro do token no seu cadastro antes de apagar, para não remover um token que o app acabou de registrar outra vez. A mesma documentação manda não repetir respostas como `BadDeviceToken` (que costuma ser token de ambiente de teste mandado para produção) e avisa que conexões com muitos erros são desconectadas.
+- **FCM:** `UNREGISTERED` (HTTP 404) é token inválido ou expirado; `INVALID_ARGUMENT` (400) também pode ser, mas só se o resto da mensagem estiver certo. A [documentação de gestão de tokens](https://firebase.google.com/docs/cloud-messaging/manage-tokens) considera velho, por padrão, o registro que não se conecta há mais de um mês, e no Android um registro inativo por 270 dias é dado como expirado e recusado.
+
+O desenho mínimo é uma tabela de aparelhos por pessoa, com token, plataforma, ambiente, data do último registro e data do último sinal de vida, mais três rotinas: o app reenvia o token a cada abertura (barato e resolve a maior parte das trocas); o worker apaga o token quando o provedor diz que ele morreu; e uma limpeza periódica remove o que não dá sinal há mais de um mês, como o exemplo do próprio Firebase faz a cada 24 horas com janela de 30 dias.
+
+A terceira rotina tem um efeito colateral que vale saber antes: a taxa de entrega melhora no painel no dia em que ela começa a rodar. O Firebase avisa que mandar para registros velhos produz uma queda dramática, e não real, na taxa de entrega. O contrário também é verdade: sem limpeza, a métrica de entrega mede o tamanho do cemitério, não a saúde do sistema.
+
+E um detalhe do Android que pune quem abusa da prioridade alta: se o FCM percebe, numa janela de sete dias, que as mensagens de alta prioridade de um app [não resultam em notificação visível](https://firebase.google.com/docs/cloud-messaging/android-message-priority), pode rebaixar essas mensagens para prioridade normal ou entregá-las por outro caminho, com mais atraso. Usar a prioridade alta para sincronizar dados em silêncio é pedir para o aviso urgente de amanhã chegar atrasado.
+
+## E-mail: a reputação é do domínio, e ela é compartilhada
+
+O e-mail é o canal mais barato depois do push e o único em que um erro de um time pune todos os outros. Quem decide se o seu e-mail chega à caixa de entrada não é o seu provedor de envio; é o provedor de quem recebe (Gmail, Outlook, Yahoo), olhando a reputação do seu domínio.
+
+Desde fevereiro de 2024, Gmail e Yahoo escreveram as regras. Para todo remetente, o [Gmail](https://support.google.com/a/answer/81126?hl=en) pede SPF ou DKIM (os dois mecanismos que provam que o servidor e a assinatura do e-mail pertencem ao domínio), DNS reverso válido, TLS e taxa de spam abaixo de 0,3%. Para quem manda mais de 5 mil mensagens por dia a contas pessoais do Gmail, pede SPF e DKIM, DMARC publicado (a política que diz aos destinatários o que fazer com e-mail que falha nas verificações; `p=none` basta), alinhamento entre o domínio do remetente e o da autenticação e, para marketing, descadastro em um clique, o padrão da [RFC 8058](https://www.rfc-editor.org/rfc/rfc8058), com link visível no corpo. A recomendação é ficar abaixo de 0,1% de spam. O [Yahoo](https://senders.yahooinc.com/best-practices/) exige o mesmo e põe prazo: descadastro atendido em até dois dias. E a partir de novembro de 2025, segundo o [FAQ do Google](https://support.google.com/mail/answer/14229414?hl=en), o Gmail passou a recusar, de forma temporária ou permanente, mensagens fora das regras, com aplicação gradual. Quem passou de 5 mil por dia uma vez fica classificado como remetente em massa para sempre.
+
+O provedor de envio tem a sua própria régua, e ela é mais apertada do que parece. O SES [põe a conta em revisão](https://docs.aws.amazon.com/ses/latest/dg/reputationdashboardmessages.html) com 5% de bounce (e-mail devolvido porque o endereço não existe ou recusou) ou 0,1% de reclamação de spam, e pode pausar o envio com 10% de bounce ou 0,5% de reclamação. Pausa de conta é pausa de tudo: a redefinição de senha para junto com a newsletter.
+
+Daí saem as decisões de desenho que eu tomaria no primeiro dia:
+
+- **Separar o transacional do marketing**, no mínimo em subdomínios diferentes (por exemplo, um para avisos e outro para ofertas) e, quando o volume justificar, em contas ou configurações de envio diferentes. Uma campanha que gera reclamação não pode afundar o e-mail do boleto. É uma recomendação minha, coerente com a forma como os provedores medem reputação por domínio, e não uma regra escrita por eles.
+- **Bounce e reclamação viram supressão automática**, pela volta do provedor (no SES, as notificações de evento), e não por planilha. Endereço que voltou não recebe de novo.
+- **Alarmes antes dos limites do provedor.** A documentação do SES ensina a criar [alarmes de reputação no CloudWatch](https://docs.aws.amazon.com/ses/latest/dg/reputationdashboard-cloudwatch-alarm.html) e sugere disparar nos próprios limiares de revisão, 5% de bounce e 0,1% de reclamação. Aí o alarme toca junto com a revisão. Eu anteciparia para a metade: 2,5% e 0,05%.
+- **Importar lista é o evento de maior risco.** A planilha de moradores que o síndico mandou, com endereços de cinco anos atrás, é a forma mais rápida de passar de 5% de bounce num envio só. Valide antes, mande aos poucos.
+
+## SMS e WhatsApp no Brasil: o preço muda o desenho
+
+Os dois canais pagos merecem uma seção própria, porque o preço deles tem detalhes que mudam o produto.
+
+**O acento que dobra o preço do SMS.** O SMS é cobrado por segmento, e o tamanho do segmento depende da codificação. A codificação padrão, GSM-7, cabe 160 caracteres num segmento e 153 por segmento em mensagens longas; mas ela só tem alguns caracteres acentuados, e [não inclui](https://www.twilio.com/docs/glossary/what-is-gsm-7-character-encoding) `ã`, `õ`, `ç` minúsculo, `á`, `í`, `ó`, `ê` nem `ô`. Um único caractere fora da tabela muda a mensagem inteira para UCS-2, em que [cabem 70 caracteres](https://www.twilio.com/docs/glossary/what-is-ucs-2-character-encoding) num segmento e 67 por segmento nas longas. Faça a conta com um aviso hipotético de encomenda, de 105 caracteres: "Sua encomenda chegou na portaria. Retire até 22h com o código 4829. Condomínio Jardim Primavera, bloco B." Por causa do `ó` de "código" e do `í` de "Condomínio", são dois segmentos; sem esses dois acentos, um só. O mesmo aviso custa o dobro por causa da grafia correta. A solução não é escrever errado; é um template de SMS escrito para caber, curto, conferido por um teste que conta os segmentos antes de ir para produção.
+
+**O WhatsApp passou a cobrar por mensagem.** Desde 1º de julho de 2025, a Meta [cobra por mensagem entregue](https://developers.facebook.com/docs/whatsapp/pricing), e não mais por conversa de 24 horas. As mensagens que a empresa inicia usam modelos aprovados em três categorias com preços diferentes: marketing, utilidade (um aviso sobre algo que a pessoa já tem, como a encomenda) e autenticação (o código de login). A própria página da Meta usa, numa comparação, cerca de US$ 0,0068 por mensagem de utilidade ou autenticação para o Brasil. Na tabela em reais de 1º de outubro de 2026, segundo os revendedores que a reproduzem, utilidade custa uns R$ 0,035 e marketing uns R$ 0,32, perto de nove vezes mais. Duas mudanças recentes importam para quem desenha agora: desde 1º de outubro de 2026, as mensagens de atendimento (resposta dentro da janela de 24 horas aberta pela pessoa) e as de utilidade dentro dessa janela deixaram de ser gratuitas, com 1.000 mensagens de atendimento grátis por número por mês; e as contas de empresas brasileiras elegíveis precisam migrar para cobrança em reais até 30 de junho de 2027. A Meta só muda preço no primeiro dia de um trimestre e já publicou tabelas com vigência em 1º de janeiro de 2027; confira se o Brasil mudou nelas antes de fechar a conta.
+
+**O WhatsApp aplica fadiga por você.** A Meta tem um [limite de marketing por usuário](https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/marketing-templates/per-user-limits/): quando a pessoa tende a não interagir, a plataforma limita quantas mensagens de marketing ela recebe de todas as empresas, considerando a taxa de leitura recente e quantas mensagens ela tem de amigos, família e empresas. A mensagem barrada volta com o erro `131049`, e a recomendação é esperar 24 horas para tentar de novo; insistir antes pode bloquear novas tentativas para aquela pessoa por até um dia. Para o desenho, isso quer dizer duas coisas: o código `131049` não é falha técnica e não vai para a retentativa comum, e o canal de marketing tem um teto que você não controla.
+
+**O código de login é o caso em que o preço decide sozinho.** Nas duas tabelas consultadas, o mesmo código custa US$ 0,0599 por SMS (Twilio) e uns US$ 0,0068 por WhatsApp de autenticação (Meta), quase nove vezes menos. São fornecedores diferentes, e o preço do SMS varia muito entre agregadores; compare antes de decidir. Mas a ordem de grandeza justifica oferecer o WhatsApp primeiro e o SMS como reserva. E qualquer rota que dispare SMS ou WhatsApp a pedido de alguém não autenticado precisa de limite por número de destino e teto de gasto no fornecedor, porque golpistas usam essas rotas para gerar mensagens pagas para números que eles controlam; o [Rate limiter distribuído](/blog/rate-limiter-distribuido/) trata dessa defesa.
+
+## Fadiga: a métrica que ninguém põe no painel
+
+Tudo o que veio até aqui serve a uma ideia: a atenção de quem recebe é um orçamento, e cada time que dispara aviso gasta do mesmo orçamento. O problema é que o gasto aparece num painel e o custo aparece em outro, meses depois.
+
+O LinkedIn mediu isso num experimento de 2016 que continua sendo a melhor ilustração do dilema. Num [grupo que recebia metade dos e-mails, descartados ao acaso](https://www.linkedin.com/blog/engineering/archive/less-is-more-optimizing-email-volume-part-1), as visualizações de página caíram 2,6% em relação ao grupo que recebia todos; mas o grupo que recebia todos teve 45% mais respostas negativas (descadastros e denúncias de spam). O texto explica por que a segunda métrica pesa mais do que parece: um descadastro tira para sempre a possibilidade de mandar aquele tipo de e-mail para aquela pessoa, e denúncias suficientes fazem os provedores filtrarem todo o e-mail do remetente. Mandar mais compra engajamento hoje com um canal que encolhe amanhã. A saída deles foi tratar o volume como otimização com vários objetivos, mandando ou cortando cada e-mail pela chance de resposta positiva e negativa, e não cortar no atacado. Em 2022, pesquisadores de uma grande rede social [descreveram](https://arxiv.org/abs/2202.08812) um modelo que decide se manda cada push olhando o efeito nos dias seguintes; no teste A/B, mandou menos notificações, com taxa de abertura maior e o mesmo engajamento.
+
+A Duolingo, cujos lembretes de prática viraram meme, contou em 2020 como escolhe o texto de cada lembrete: um algoritmo de bandido (o tipo de algoritmo que escolhe repetidamente entre as mesmas opções e aprende quais funcionam melhor) com um ajuste para o efeito de novidade. Segundo o [relato da empresa](https://blog.duolingo.com/hi-its-duo-the-ai-behind-the-meme/), a análise de uns 200 milhões de lembretes mostrou que uma notificação nunca vista convence mais, e que o efeito se desgasta; o algoritmo passou a rebaixar os textos vistos recentemente e a espaçar as repetições. É um caso antigo, mas a lição vale para qualquer tamanho: o mesmo aviso, repetido, vale menos a cada vez.
+
+E os sistemas operacionais estão do lado de quem recebe. O Android mostra à pessoa [quantas notificações por dia cada app manda](https://developer.android.com/develop/ui/views/notifications/notification-permission), e ela revoga a permissão quando quiser. O WhatsApp limita o marketing por usuário. O Gmail mede a taxa de spam. Quem não mede a própria fadiga vai ser medido por eles.
+
+O que eu poria no painel, do primeiro mês:
+
+- **Desligamentos por categoria e canal**: quantas pessoas desligaram "mural" no push esta semana, e logo depois de qual disparo.
+- **Permissão do sistema revogada** (o app informa a cada abertura) e desinstalações, cruzadas com o volume recebido nos sete dias anteriores. A desinstalação é a métrica mais atrasada e mais cara; o desligamento de uma categoria é o aviso antecipado.
+- **Taxa de abertura por tipo**, com cuidado: ela mede interesse, não valor. Um aviso de encomenda que ninguém abre porque a notificação já disse tudo é um sucesso.
+- **Reclamações de spam e bounces** no e-mail, e o `131049` no WhatsApp.
+
+E uma regra de governança, mais do que de código: **um orçamento de avisos por pessoa por dia, fora das categorias transacionais, aplicado na porta única de decisão.** Quando o time comercial quer a terceira oferta do dia, a discussão é sobre o orçamento, não sobre a fila.
+
+## Templates e localização
+
+O texto do aviso é código e merece o mesmo cuidado. Quatro decisões que aparecem tarde demais:
+
+- **Um template por canal, não um texto adaptado.** O push tem uma linha na tela de bloqueio; o SMS precisa caber em um segmento; o e-mail tem assunto, versão em HTML e versão em texto. O mesmo aviso tem quatro formas, escritas para cada canal.
+- **Montar na hora do envio, com os dados de agora.** Um aviso agendado ou atrasado que monta o texto com os dados da hora do fato diz "sua encomenda chegou" para quem já a retirou. Na hora de montar, o worker relê o estado e, se o aviso perdeu o sentido, descarta. É o mesmo raciocínio de [Os três sabores de evento](/blog/tres-sabores-de-evento/) sobre ler o estado atual em vez da foto do instante, aqui usado a favor.
+- **Variável faltando é erro, não texto.** "Olá, `{{nome}}`" na tela de bloqueio de 60 mil pessoas é o incidente mais comum de template. O template é validado no deploy contra um exemplo de dados, e o worker recusa montar se faltar campo obrigatório.
+- **Idioma, fuso e formato vêm da pessoa.** Data em "19 de dez., 8h" no fuso dela, plural pelas regras do idioma, valores no formato local. Mesmo num produto só em português, o fuso já muda de estado para estado.
+
+Conteúdo montado automaticamente pede uma defesa a mais. Em fevereiro de 2026, uma notificação automática de notícias do app do Google saiu com um termo racista no texto; o Google [pediu desculpas](https://futurism.com/artificial-intelligence/google-apologizes-notification) em declaração à imprensa ([TheWrap](https://www.thewrap.com/media-platforms/journalism/google-uses-racial-slur-ai-generated-sinners-alert/) também registrou), disse que só uma pequena parte dos usuários com push recebeu, que o erro não envolveu IA e que os filtros de segurança não dispararam como deveriam. Quando o texto do aviso é gerado ou montado a partir de conteúdo de terceiros, o filtro faz parte do caminho, e o volume de quem recebe transforma um erro raro num caso público.
+
+## Como falha em produção
+
+- **O público errado.** Um filtro removido, um segmento mal escrito, uma variável de ambiente apontando para a base de produção: o aviso de 50 pessoas vai para todas. É o caso da DEV. Defesa: o envio calcula o tamanho do público antes e recusa, ou pede confirmação, acima de um limite por tipo de aviso ("comentário no mural nunca passa de 200 destinatários"); disparo em massa começa por um lote pequeno e para sozinho se as métricas de desligamento subirem; e existe uma chave de desligamento por tipo de aviso, testada, que não exige tirar certificado do ar.
+- **O acúmulo entregue tarde.** A fila para por horas e, quando volta, despeja avisos que já perderam o sentido. Também é o caso da DEV. Defesa: prazo de validade em todo aviso, conferido pelo worker e repassado ao provedor (o `apns-expiration` e o tempo de vida do FCM), para o que não sair a tempo não sair.
+- **A campanha que atrasa o código de login.** Uma fila só, com 30 mil ofertas na frente. Defesa: filas ou classes separadas por prioridade, com capacidade reservada para a urgente.
+- **O marketing que afunda o transacional.** Reclamações de uma campanha derrubam a reputação do domínio, e a redefinição de senha passa a cair no spam, ou o SES pausa a conta. Defesa: subdomínios e configurações separados, supressão automática, alarme abaixo dos limites.
+- **O cadastro de tokens apodrecido.** A taxa de entrega cai devagar e ninguém sabe se é o produto ou o cemitério de aparelhos. Defesa: limpeza pela resposta do provedor e pela inatividade.
+- **O horário silencioso no fuso do servidor.** Funciona para a maioria e acorda uma parte das pessoas todos os dias. Defesa: fuso da pessoa, guardado com o perfil, e teste com um usuário de outro fuso.
+- **O duplicado na retentativa.** O worker cai entre o provedor aceitar e a marca ser gravada. Defesa: a de [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/), mais o identificador de colapso, que faz a cópia substituir o original no aparelho em vez de aparecer duas vezes.
+- **A manada depois do comunicado.** Milhares de aberturas ao mesmo tempo. Defesa: envio em lotes espalhados e tela de destino barata.
+
+E como saber se a operação está saudável? Poucos números: atraso entre o fato e a entrega ao provedor, por prioridade (o p99, o atraso que 99% dos avisos não ultrapassam, e não a média); tamanho e idade do mais antigo na fila de cada prioridade; respostas dos provedores por motivo (tokens mortos, `TooManyRequests`, bounce, `131049`); avisos descartados por prazo vencido; desligamentos por categoria; e o gasto diário com SMS e WhatsApp, com alarme. O último é o que avisa primeiro quando um bug de público ou um robô começa a gastar por você.
+
+## A versão em escala
+
+Quando o produto crescer uma ou duas ordens de grandeza, o desenho ganha peças, mas a forma é a mesma.
+
+**A decisão vira um serviço com estado por destinatário.** O LinkedIn particiona os pedidos de notificação pelo identificador do membro, de modo que todo o histórico de uma pessoa fica numa máquina só, num armazenamento local embutido no processamento de fluxo; a leitura local leva uns dois milissegundos, contra 10 a 100 de uma chamada remota, e é o que permite consultar histórico, preferências e aparelhos a cada aviso. O mesmo texto descreve o preço aceito: ao reiniciar, o processamento pode repetir pedidos (o sistema descarta os já tratados) e a ordem entre avisos pode sair levemente trocada. A escolha da chave de partição é a de [Ordenação, partições e chave](/blog/ordenacao-particoes-e-chave/): por destinatário, porque é por destinatário que se agrega, se limita e se ordena.
+
+**O volume passa a ser decidido por modelo, não por regra fixa.** Para vários tipos de aviso, o LinkedIn estima a chance de a pessoa agir ou de desligar as notificações e escolhe entre descartar, mandar só para a caixa do app ou mandar também com push. É a mesma pergunta da regra de orçamento, respondida com dados.
+
+**O dentro do app ganha conexão persistente** para avisos em tempo real, como o RAMEN da Uber, que em 2020 mantinha mais de 1,5 milhão de conexões simultâneas e passava de 250 mil mensagens por segundo, com prazo de validade de alguns segundos a 30 minutos por mensagem. É o assunto do próximo caso.
+
+**Ou se compra a orquestração.** Plataformas como Knock e Novu fazem a parte de decisão, preferências, agregação e templates, e entregam pelos provedores que você conecta. A pergunta é a de sempre: o que é diferencial do seu produto e o que é encanamento. Para a maioria dos produtos, a política de notificação (o que mandar, para quem, quando) é produto, e a entrega é encanamento.
+
+## Do tamanho do seu problema
+
+Preços consultados em 19 de dezembro de 2026. Trate como ordem de grandeza.
+
+**O mais simples, quase zero de infraestrutura:** a versão inicial. No exemplo do condomínio, supondo por mês 900 mil pushes, 240 mil e-mails, 60 mil avisos de utilidade por WhatsApp para quem não tem o app e 5 mil códigos de login por SMS:
+
+| Canal | Volume mensal | Preço unitário | Custo mensal |
+|---|---|---|---|
+| Push (FCM e APNs) | 900 mil | Zero | US$ 0 |
+| E-mail (SES, plano Essentials) | 240 mil | US$ 0,16 por mil | ~US$ 38 |
+| WhatsApp, utilidade | 60 mil | ~US$ 0,0068 | ~US$ 408 |
+| SMS, código de login, 1 segmento | 5 mil | US$ 0,0599 (Twilio) | ~US$ 300 |
+| **Total** | | | **~US$ 745** |
+
+Duas observações sobre a tabela. Push e e-mail levam uns 95% do volume e uns 5% do custo (no preço avulso do SES, o e-mail cai para US$ 24 e o total para uns US$ 730); WhatsApp e SMS levam uns 5% do volume e quase todo o resto. E as duas otimizações com mais retorno não são de infraestrutura: mandar o código de login por WhatsApp de autenticação derruba os US$ 300 para uns US$ 34, e convencer quem não tem o app a instalá-lo tira avisos do WhatsApp. Um aviso de SMS com acento que passa de 70 caracteres dobra a linha do SMS.
+
+**A plataforma comprada:** na mesma ordem de 1,2 milhão de mensagens por mês, o plano Team da [Novu](https://novu.co/pricing) (US$ 250 com 250 mil execuções, US$ 1,20 por mil a mais) dá no máximo uns US$ 1.400 por mês: a Novu cobra por fluxo executado para uma pessoa, e um fluxo que manda caixa no app, push e e-mail de reserva conta uma vez só; contei uma execução por mensagem, que é o teto. A [Knock](https://knock.app/pricing) (US$ 250 com 50 mil mensagens, US$ 0,005 por mensagem a mais) cobra por mensagem, uma por canal e por pessoa, e dá uns US$ 6.000. As unidades de cobrança são diferentes; compare com os seus fluxos reais, não com esta conta. Os provedores de entrega continuam cobrados à parte. A edição comunitária da Novu pode ser hospedada por você sem licença paga, e aí o custo vira operação.
+
+**A versão em escala construída:** o custo é de engenharia, não de máquina: um serviço de decisão com estado por destinatário, filas por prioridade e um time que cuida de reputação e de política de envio. Só se paga quando a política de notificação é parte central do produto e o volume é de muitas dezenas de milhões de avisos por dia.
+
+**Os sinais de troca:**
+
+- **Da tabela no Postgres para um broker:** o worker de notificações aparece entre as maiores cargas do banco principal, ou um disparo em massa atrasa os avisos urgentes mesmo com prioridade. [Assíncrono com pouco dinheiro, parte 2](/blog/assincrono-com-pouco-dinheiro-parte-2/) tem a escada e os preços.
+- **Das regras no worker para uma porta única de decisão:** mais de dois times disparam avisos para as mesmas pessoas, ou alguém pergunta "quantos avisos um morador recebeu ontem?" e ninguém sabe responder.
+- **Para uma plataforma comprada:** o time gasta mais tempo em preferências, templates e painel de entrega do que no produto, e a fatura dela cabe no orçamento.
+- **Do SMS para o WhatsApp no código de login:** a linha do SMS passa de algumas centenas de dólares por mês.
+- **Para separar contas de e-mail:** a taxa de reclamação do marketing encosta em 0,05%.
+- **O sinal para descer:** se a caixa de entrada do app quase nunca é aberta e o push resolve, o aviso por e-mail das mesmas coisas é ruído que custa reputação.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de notificações, eu começaria pela pergunta que o quadro branco pula: "quem decide se este aviso sai, e onde está escrita a regra?". Se a resposta é "cada serviço decide", a próxima pergunta é quantos avisos uma pessoa recebeu ontem, somando todos os times. Se ninguém sabe, o sistema não tem um problema de fila; tem um problema de governança que vai aparecer como desinstalação.
+
+A segunda é o que "entregue" quer dizer para cada tipo de aviso. Para o que não pode se perder, a resposta precisa ter um registro durável que a pessoa encontra sem o push, um prazo de validade e um segundo canal com gatilho definido. Para o resto, a resposta honesta é "o provedor aceitou", e está bem.
+
+A terceira é o raio do erro: "qual é o maior público que este tipo de aviso pode atingir, e o que impede um bug de atingir todo mundo?". A DEV respondeu tirando o certificado do ar, com o estrago já em andamento. Um limite de público por tipo e uma chave de desligamento testada respondem antes.
+
+A quarta é a reputação como recurso compartilhado: quem pode mandar marketing pelo mesmo domínio que manda a redefinição de senha, e o que acontece com o transacional se uma campanha passar de 0,3% de spam.
+
+A quinta é o custo por canal, por mês, com um dono. Num produto com SMS e WhatsApp, a escolha do canal tem mais impacto na fatura do que qualquer decisão de infraestrutura.
+
+Só então a fila, e aí a conversa é curta: a da série de mensageria resolve. O que LinkedIn, Uber e o incidente da DEV ensinam juntos é que a parte difícil de um sistema de notificações nunca foi entregar; foi saber o que não entregar, e ter como parar quando o sistema começa a entregar o que não devia.
+
+## Para aprofundar
+
+- [Sending notification requests to APNs](https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns) e [Handling notification responses from APNs](https://developer.apple.com/documentation/usernotifications/handling-notification-responses-from-apns), Apple. O que o APNs guarda, reordena e responde, e o que fazer com cada erro.
+- [Setting the lifespan of a message](https://firebase.google.com/docs/cloud-messaging/customize-messages/setting-message-lifespan), [Manage registration tokens](https://firebase.google.com/docs/cloud-messaging/manage-tokens) e [Throttling and quotas](https://firebase.google.com/docs/cloud-messaging/throttling-and-quotas), Firebase. Prazo, colapso, tokens velhos e limites.
+- [Email sender guidelines](https://support.google.com/a/answer/81126?hl=en) e o [FAQ](https://support.google.com/mail/answer/14229414?hl=en), Google, e [Sender best practices](https://senders.yahooinc.com/best-practices/), Yahoo. As regras de 2024 e a aplicação de 2025.
+- [Pricing on the WhatsApp Business Platform](https://developers.facebook.com/docs/whatsapp/pricing) e [Per-user marketing template message limits](https://developers.facebook.com/documentation/business-messaging/whatsapp/templates/marketing-templates/per-user-limits/), Meta. Cobrança por mensagem e o limite de marketing por usuário.
+- [Incident Retro: Failing Comment Creation + Erroneous Push Notifications](https://dev.to/devteam/incident-retro-failing-comment-creation-erroneous-push-notifications-55dj), DEV, 2021. O filtro que sumiu e a fila que despejou avisos horas depois.
+- [Air Traffic Controller: Member-First Notifications at LinkedIn](https://www.linkedin.com/blog/engineering/messaging-notifications/air-traffic-controller-member-first-notifications-at-linkedin), LinkedIn, 2018. A porta única que decide se, quando e por onde.
+- [Uber's Real-Time Push Platform](https://www.uber.com/blog/real-time-push-platform/), Uber, 2020. Quando, o quê e como entregar, separados.
+- [Less Is More: Optimizing Email Volume](https://www.linkedin.com/blog/engineering/archive/less-is-more-optimizing-email-volume-part-1), LinkedIn, 2016. Um caso antigo, e ainda a medição mais clara do preço de mandar demais.
+- [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/) e [Publicar sem perder](/blog/outbox-e-cdc/), neste blog. O encanamento que este artigo supõe.
