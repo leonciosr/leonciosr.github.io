@@ -49,6 +49,7 @@ items:
   - title: Liderança técnica entre times
     level: Staff
     summary: Alinhamento, visão técnica e o trabalho de bastidores que ninguém vê.
+    slug: lideranca-tecnica-entre-times
   - title: Impacto e negócio
     level: Staff
     summary: Custo, risco e retorno como linguagem da decisão técnica.
