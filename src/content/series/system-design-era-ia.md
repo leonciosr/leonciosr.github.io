@@ -15,6 +15,7 @@ items:
   - title: Confiabilidade composta
     level: S+
     summary: Por que 95% por etapa vira 77% em cinco etapas, e quando trocar a etapa do modelo por código.
+    slug: confiabilidade-composta
   - title: 'Orçamento de tokens: custo e latência como requisito'
     level: S+
     summary: Tempo até o primeiro token, custo por conversa e o preço do multiagente.

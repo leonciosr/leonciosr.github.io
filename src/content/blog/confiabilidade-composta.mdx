@@ -1,0 +1,337 @@
+---
+title: 'Confiabilidade composta: por que cinco etapas de 95% não entregam 95%'
+description: 'Acerto em série se multiplica como disponibilidade em série, e a premissa de independência erra para os dois lados. Quando dividir a tarefa compra acerto, quando trocar a etapa do modelo por código, a verificação que põe o teto, a retentativa com limite, o estado que permite retomar e o humano onde o risco pede.'
+date: 2026-12-19
+tags: ['System Design', 'IA', 'Sistemas Distribuídos', 'Arquitetura']
+series: system-design-era-ia
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Imagine um time que automatiza pedidos de reembolso de uma loja online (o caso é hipotético). O cliente escreve do jeito que quiser, e um agente resolve em cinco etapas: entende o que a pessoa quer, extrai o número do pedido e o item, consulta o pedido e a política de devolução, decide se o reembolso cabe e redige a resposta, acionando o estorno quando for o caso. O time fez a lição de casa: montou um conjunto de avaliação para cada etapa, com casos reais e resposta esperada, e cada uma acerta perto de 95%. Na revisão de desenho, a pergunta "qual é o acerto do fluxo inteiro?" recebe a resposta "uns 95%, que é o de cada etapa".
+
+Na primeira semana em produção, a amostra lida pelo time de atendimento mostra perto de um pedido em quatro resolvido de forma errada. Nenhuma etapa piorou. O número estava errado desde a revisão, e a conta que o corrige é a mesma que você já faz para disponibilidade.
+
+O [primeiro artigo desta série](/blog/da-curva-ao-chao/) defendeu que, com um modelo no caminho do valor, o acerto deixa de ser propriedade do componente e vira uma taxa do sistema, tratada como a disponibilidade: com meta, orçamento e medição contínua. Este artigo pega a consequência mais imediata dessa ideia. A tese:
+
+**Cada etapa probabilística no caminho é uma dependência em série do acerto, e acerto em série se multiplica do mesmo jeito que disponibilidade em série. A conta de 95% elevado a 5 é uma régua, não uma previsão: erros correlacionados a melhoram, erros que se propagam a pioram, e só a medição de ponta a ponta diz qual lado vence. O que levanta o acerto do fluxo não é uma etapa mais esperta, e sim menos etapas probabilísticas no caminho crítico (o que tem regra vira código) e uma verificação barata entre as que ficam. A retentativa só funciona quando alguém consegue dizer que a etapa errou, e quem põe o teto do acerto é esse verificador, não o número de tentativas.**
+
+## O que já está em outro artigo
+
+Os padrões internos de um agente (o laço de raciocinar e agir, o plano seguido de execução, o orquestrador com subagentes) são o assunto da série Padrões de Agentes de IA; aqui o agente é tratado como uma cadeia de etapas dentro de um sistema, sem abrir como ele decide. A retentativa de transporte, a que repete porque o fornecedor devolveu erro ou demorou, tem orçamento e disjuntor (o *circuit breaker*, que corta as chamadas a quem está falhando) no caso [Aplicação com LLM em produção](/blog/aplicacao-com-llm-em-producao/), e a mecânica geral de espera, sorteio e teto está em [Falhas: retry, backoff, DLQ e backpressure](/blog/falhas-retry-dlq-e-backpressure/). O mapa das peças em volta do modelo está em [O sistema composto](/blog/o-sistema-composto/). Este artigo trata de outra repetição, a que acontece porque a resposta veio errada, e do desenho que impede o acerto de escorrer etapa por etapa.
+
+## A conta
+
+Se o fluxo só acerta quando todas as etapas acertam, e se o erro de uma não muda a chance de erro das outras, o acerto de ponta a ponta é o produto dos acertos. Cinco etapas de 95%: 0,95 × 0,95 × 0,95 × 0,95 × 0,95 ≈ 0,774. Uns 77%, quase um pedido errado em cada quatro, com cada etapa "acertando quase sempre".
+
+É a conta de [disponibilidade em série](/blog/o-custo-de-cada-nove/), trocando "estar de pé" por "acertar". E ela tem a mesma propriedade implacável: todo número menor que um, multiplicado por outro, dá um número menor ainda. A tabela mostra o que acontece quando as etapas se multiplicam.
+
+| Acerto por etapa | 3 etapas | 5 etapas | 10 etapas | 20 etapas |
+|---|---|---|---|---|
+| 90% | 73% | 59% | 35% | 12% |
+| 95% | 86% | 77% | 60% | 36% |
+| 98% | 94% | 90% | 82% | 67% |
+| 99% | 97% | 95% | 90% | 82% |
+
+Duas leituras saem dela. A primeira: um agente que dá dez ou vinte passos numa tarefa (consultar, ler, chamar ferramenta, ler de novo) está na metade direita da tabela, e ali 95% por passo é pouco. A Anthropic registra o risco numa frase do [guia de agentes de dezembro de 2024](https://www.anthropic.com/engineering/building-effective-agents): a autonomia dos agentes traz custo maior e o potencial de erros que se acumulam. A segunda leitura é a conta ao contrário, que é a que serve para desenhar. Se o produto precisa de 90% de ponta a ponta, cada uma de cinco etapas precisa de uns 97,9% (a raiz quinta de 0,9); com dez etapas, de uns 99%. É a mesma lógica de orçamento que o Google usa para dependências críticas, a da [regra do nove a mais](/blog/o-custo-de-cada-nove/): o erro que o fluxo pode cometer é repartido entre as etapas, e cada uma recebe uma fatia menor do que o fluxo inteiro.
+
+No caso do reembolso, a pergunta certa na revisão teria sido: com 95% por etapa, o fluxo dá 77%; o negócio aceita 77%? Se não, qual etapa vai receber um orçamento de erro menor, e como ela vai chegar lá?
+
+## Por que a conta erra, e para os dois lados
+
+A multiplicação pressupõe independência: o erro da etapa 2 não fica mais nem menos provável porque a etapa 1 errou ou acertou. No artigo sobre disponibilidade, a independência era a premissa esquecida da redundância. Aqui ela erra para os dois lados, e saber para qual lado o seu fluxo pende é metade do trabalho.
+
+### Quando o fluxo acerta mais que o produto
+
+**Os erros se concentram nos mesmos casos.** As etapas não erram em pedidos sorteados; erram nos pedidos difíceis. A mensagem ambígua ("quero devolver, mas na verdade foi o outro pedido") confunde quem entende a intenção, quem extrai o número e quem decide. Se os erros caem sempre nos mesmos pedidos, eles se sobrepõem, e o fluxo erra menos do que a multiplicação diz. No extremo, se as cinco etapas errassem exatamente nos mesmos 5% de pedidos, o fluxo acertaria 95%.
+
+Um exemplo hipotético, mais realista que o extremo. Suponha que 10% dos pedidos sejam difíceis, e neles cada etapa acerta 60%; nos outros 90%, cada etapa acerta uns 98,9%. A média por etapa continua 95%, e o conjunto de avaliação de cada etapa continua mostrando 95%. De ponta a ponta: 0,9 × 0,989⁵ + 0,1 × 0,6⁵ ≈ 0,851 + 0,008 ≈ **86%**, nove pontos acima dos 77%. O preço aparece em outro lugar: uns dois terços dos erros do fluxo moram nos 10% difíceis, que o fluxo só acerta 8% das vezes (0,6⁵). Para o produto, isso é informação útil, porque um classificador que reconhece o pedido difícil pode mandá-lo direto para uma pessoa.
+
+**Uma etapa corrige a anterior.** O modelo da etapa 4 pode notar que o número de pedido extraído não bate com o item e consertar. A Anthropic, no [relato pós-incidente (*postmortem*) de setembro de 2025](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues), sobre três bugs de infraestrutura e não do modelo, escreveu que as próprias avaliações não pegaram a degradação que os usuários relatavam, em parte porque o modelo costuma se recuperar bem de erros isolados. A frase serve aos dois lados deste artigo: a autocorreção levanta o acerto, e também esconde o erro da medição.
+
+Há evidência pública de que a independência não descreve bem os agentes. Toby Ord, pesquisador da Universidade de Oxford, propôs em maio de 2025, sobre os dados do METR (uma organização que mede o que modelos conseguem fazer sozinhos), que o sucesso dos agentes em tarefas longas cai [como se houvesse uma taxa constante de falha por minuto de tarefa](https://www.tobyord.com/writing/half-life), cada subtarefa com chance fixa e independente de derrubar a tentativa: a mesma conta deste artigo, com "meia-vida" no lugar de "acerto por etapa". Em fevereiro de 2026, o próprio Ord acrescentou ao texto que, com uma análise posterior de Gus Hamilton, os agentes provavelmente não seguem taxa constante: a chance de falhar parece cair à medida que a tarefa avança. A conta multiplicativa é uma boa primeira aproximação, e quem propôs essa leitura para agentes já registrou onde ela para.
+
+### Quando o fluxo acerta menos que o produto
+
+**A etapa foi medida com a entrada errada.** Este caso engana porque nasce de uma boa prática. Para avaliar a etapa 4 (decidir), o time montou casos com a entrada ideal: o pedido certo, o item certo, a política certa. Em produção, a etapa 4 recebe a saída real da etapa 3, que às vezes está certa pelo critério da etapa 3 e mesmo assim chega diferente: um resumo que perdeu um detalhe, uma data em outro formato, um campo vazio onde o gabarito tinha um valor. O 95% medido é o acerto da etapa **dada uma entrada perfeita**; o que entra na multiplicação é o acerto **dada a entrada que a etapa anterior entrega de fato**, e ele pode ser bem menor. Se, num exemplo hipotético, as quatro etapas depois da primeira caírem para 92% com a entrada real: 0,95 × 0,92⁴ ≈ **68%**.
+
+**O erro silencioso viaja.** Uma etapa que erra e se anuncia (devolve formato inválido, não acha o pedido) para o fluxo. Uma que erra com confiança passa adiante um dado plausível, e as etapas seguintes trabalham bem em cima dele. O resultado final não é só errado; é errado e coerente, o tipo de erro que a amostra de atendimento tem mais dificuldade de pegar.
+
+**O número de etapas não é fixo.** Num fluxo de cinco etapas, a conta tem cinco fatores. Num agente que decide quantos passos dar, a tarefa difícil leva mais passos, e mais passos são mais fatores, justamente onde cada fator é menor.
+
+A consequência para o desenho é uma só: **o acerto que importa é medido de ponta a ponta, em entradas reais, e o acerto de cada etapa é medido com a entrada que a etapa anterior entrega em produção, não com o gabarito.** Na prática, isso quer dizer guardar a entrada e a saída de cada etapa no traço da requisição (o registro passo a passo de uma requisição, o *trace*) e montar os casos de avaliação de cada etapa a partir desses registros. Como esse conjunto vira portão de liberação é o artigo "Evals como CI e portão de liberação", desta série.
+
+## Dividir a tarefa: quando mais etapas compram acerto
+
+Se cada etapa a mais multiplica por um número menor que um, a conclusão apressada é juntar tudo numa chamada só. Seria um erro, e a mesma Anthropic que alerta para o acúmulo de erros recomenda dividir. No mesmo guia, o encadeamento de chamadas aparece como um jeito de trocar latência por acerto, [tornando cada chamada uma tarefa mais fácil](https://www.anthropic.com/engineering/building-effective-agents), com verificações programáticas entre as etapas.
+
+As duas recomendações cabem na mesma conta. Dividir vale quando o ganho de acerto por etapa supera a multiplicação. Uma chamada só que acerta 80% contra três etapas de 95%: 0,95³ ≈ 86%, a divisão ganha. As mesmas três etapas a 92%: 0,92³ ≈ 78%, a divisão perde, com mais latência e mais custo. A pergunta de desenho não é "quantas etapas?", e sim: **a etapa nova é tão mais fácil que o acerto dela compensa o fator a mais?** E, em seguida, a que muda a conta de verdade: **dá para conferir a saída dela?** Uma etapa cuja saída é conferível pode ter o erro pego antes de seguir; uma que não é só soma um fator.
+
+Na minha leitura, é isso que separa um fluxo dividido com propósito de um fluxo dividido por organização. Etapas que existem porque "fica mais limpo" multiplicam sem devolver nada. Etapas que transformam uma tarefa aberta numa sequência de saídas conferíveis são o melhor uso da divisão.
+
+## Tirar a etapa do modelo
+
+A forma mais barata de melhorar um produto de fatores é trocar um deles por um. Uma etapa que vira código não tem acerto de 95%: tem a garantia pontual do código determinístico, que pode ter bug, mas um bug reproduzível, que se corrige uma vez e se prende com um teste.
+
+O Nubank contou o caso que virou referência, ao [descrever os agentes que construiu para os clientes](https://building.nu.com/building-ai-agents-for-127-million-customers/) em março de 2026, e [Da curva ao chão](/blog/da-curva-ao-chao/) o resume: três ferramentas em cadeia, cuja ordem o modelo errava ou largava no meio, viraram uma ferramenta composta determinística, e o modelo passou a tomar uma decisão só. O texto não publica números de antes e depois; o que ele mostra é o método.
+
+Lido pela conta, o método é claro. Três decisões do modelo em série (qual ferramenta, em que ordem, até o fim) viraram uma. Se cada decisão acertasse 95%, o caminho ia de 86% para 95%, sem nenhum modelo melhor. A sequência saiu do modelo porque **a sequência tinha regra**: ninguém precisa de julgamento para saber que se confere o endereço antes de reemitir.
+
+No reembolso, o mesmo crivo separa as cinco etapas:
+
+| Etapa | Tem regra escrita? | Onde mora |
+|---|---|---|
+| Entender o que o cliente quer | Não: linguagem livre | Modelo |
+| Extrair número do pedido e item | Não, mas o resultado é conferível | Modelo, com verificação no banco |
+| Consultar o pedido e a política | Sim: é uma consulta | Código |
+| Decidir se o reembolso cabe | Sim, quando a política é prazo, estado do item e valor | Código |
+| Redigir a resposta | Não: linguagem livre | Modelo, com verificação dos números |
+
+Duas das cinco saem do modelo, e a decisão, que é a etapa com consequência financeira, passa a ser a mais confiável do fluxo. É dela, em código, que sai o estorno; a etapa de resposta só comunica o que já foi feito. Repare que o modelo continua onde ele é insubstituível: ler o que o cliente escreveu e escrever de volta. O diagrama abaixo mostra o efeito, passo a passo, com as premissas da seção seguinte.
+
+<StepDiagram
+  caption="O acerto acumulado do fluxo de reembolso (caso hipotético) em três desenhos. Premissas: 95% por etapa no modelo, erros independentes; onde há o que conferir, a verificação pega 80% dos erros e a nova tentativa acerta metade das vezes; a etapa de entender a intenção não tem verificador; etapas em código contam como 100%."
+  steps={[
+    { title: 'Cinco etapas no modelo', text: 'Cada barra é o acerto acumulado até aquela etapa: 95%, 90%, 86%, 81% e 77%. Nenhuma etapa é ruim; o fluxo é.' },
+    { title: 'Duas etapas viram código', text: 'Consultar e decidir têm regra escrita e saem do modelo. Sobram três fatores de 95%: o fluxo termina em 86%, e a decisão financeira deixa de depender de um sorteio.' },
+    { title: 'Verificação onde há o que conferir', text: 'Depois de extrair e de responder, o código confere o que dá para conferir e manda tentar de novo com o erro na mão; essas duas etapas sobem para 97%. Entender continua sem verificador, porque intenção não se confere com código. O fluxo termina em 89%, e uns 4% dos pedidos vão para uma pessoa em vez de seguir errados.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 380" role="img" aria-label="Cinco caixas em fila: Entender, Extrair, Consultar, Decidir, Responder. Abaixo de cada uma, uma barra com o acerto acumulado. No primeiro desenho, todas no modelo, as barras caem de 95% a 77%. No segundo, Consultar e Decidir passam a ser código (caixas escuras, com a palavra código embaixo) e as barras ficam em 95%, 90%, 90%, 90% e 86%. No terceiro, Extrair e Responder ganham uma verificação logo abaixo, Entender fica sem, e as barras ficam em 95%, 92%, 92%, 92% e 89%, com uma nota de que cerca de 4% dos pedidos vão para uma pessoa.">
+    <defs>
+      <marker id="dg-arrow-confiabilidade" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="16" y="24" width="112" height="44" rx="6" />
+    <text class="dg-text" x="72" y="51" text-anchor="middle">Entender</text>
+    <path class="dg-line" d="M128 46 L148 46" marker-end="url(#dg-arrow-confiabilidade)" />
+    <rect class="dg-box" x="150" y="24" width="112" height="44" rx="6" />
+    <text class="dg-text" x="206" y="51" text-anchor="middle">Extrair</text>
+    <path class="dg-line" d="M262 46 L282 46" marker-end="url(#dg-arrow-confiabilidade)" />
+    <rect class="dg-box" x="284" y="24" width="112" height="44" rx="6" />
+    <text class="dg-text" x="340" y="51" text-anchor="middle">Consultar</text>
+    <path class="dg-line" d="M396 46 L416 46" marker-end="url(#dg-arrow-confiabilidade)" />
+    <rect class="dg-box" x="418" y="24" width="112" height="44" rx="6" />
+    <text class="dg-text" x="474" y="51" text-anchor="middle">Decidir</text>
+    <path class="dg-line" d="M530 46 L550 46" marker-end="url(#dg-arrow-confiabilidade)" />
+    <rect class="dg-box" x="552" y="24" width="112" height="44" rx="6" />
+    <text class="dg-text" x="608" y="51" text-anchor="middle">Responder</text>
+    <g data-from="2">
+      <rect class="dg-box dg-box--solid" x="284" y="24" width="112" height="44" rx="6" />
+      <text class="dg-text dg-text--on" x="340" y="51" text-anchor="middle">Consultar</text>
+      <text class="dg-text dg-text--soft" x="340" y="100" text-anchor="middle">código</text>
+      <rect class="dg-box dg-box--solid" x="418" y="24" width="112" height="44" rx="6" />
+      <text class="dg-text dg-text--on" x="474" y="51" text-anchor="middle">Decidir</text>
+      <text class="dg-text dg-text--soft" x="474" y="100" text-anchor="middle">código</text>
+    </g>
+    <g data-from="3">
+      <rect class="dg-box dg-box--ghost" x="150" y="80" width="112" height="30" rx="6" />
+      <text class="dg-text dg-text--soft" x="206" y="100" text-anchor="middle">verifica</text>
+      <rect class="dg-box dg-box--ghost" x="552" y="80" width="112" height="30" rx="6" />
+      <text class="dg-text dg-text--soft" x="608" y="100" text-anchor="middle">verifica</text>
+    </g>
+    <path class="dg-line dg-line--thick" d="M16 300 L664 300" />
+    <text class="dg-text dg-text--soft" x="16" y="324">acerto acumulado até cada etapa</text>
+    <g data-to="1">
+      <rect class="dg-box dg-box--solid" x="42" y="148" width="60" height="152" />
+      <text class="dg-text" x="72" y="140" text-anchor="middle">95%</text>
+      <rect class="dg-box dg-box--solid" x="176" y="155.6" width="60" height="144.4" />
+      <text class="dg-text" x="206" y="147.6" text-anchor="middle">90%</text>
+      <rect class="dg-box dg-box--solid" x="310" y="162.8" width="60" height="137.2" />
+      <text class="dg-text" x="340" y="154.8" text-anchor="middle">86%</text>
+      <rect class="dg-box dg-box--solid" x="444" y="169.7" width="60" height="130.3" />
+      <text class="dg-text" x="474" y="161.7" text-anchor="middle">81%</text>
+      <rect class="dg-box dg-box--solid" x="578" y="176.2" width="60" height="123.8" />
+      <text class="dg-text" x="608" y="168.2" text-anchor="middle">77%</text>
+    </g>
+    <g data-from="2" data-to="2">
+      <rect class="dg-box dg-box--solid" x="42" y="148" width="60" height="152" />
+      <text class="dg-text" x="72" y="140" text-anchor="middle">95%</text>
+      <rect class="dg-box dg-box--solid" x="176" y="155.6" width="60" height="144.4" />
+      <text class="dg-text" x="206" y="147.6" text-anchor="middle">90%</text>
+      <rect class="dg-box dg-box--solid" x="310" y="155.6" width="60" height="144.4" />
+      <text class="dg-text" x="340" y="147.6" text-anchor="middle">90%</text>
+      <rect class="dg-box dg-box--solid" x="444" y="155.6" width="60" height="144.4" />
+      <text class="dg-text" x="474" y="147.6" text-anchor="middle">90%</text>
+      <rect class="dg-box dg-box--solid" x="578" y="162.8" width="60" height="137.2" />
+      <text class="dg-text" x="608" y="154.8" text-anchor="middle">86%</text>
+    </g>
+    <g data-from="3">
+      <rect class="dg-box dg-box--solid" x="42" y="148" width="60" height="152" />
+      <text class="dg-text" x="72" y="140" text-anchor="middle">95%</text>
+      <rect class="dg-box dg-box--solid" x="176" y="152.56" width="60" height="147.44" />
+      <text class="dg-text" x="206" y="144.56" text-anchor="middle">92%</text>
+      <rect class="dg-box dg-box--solid" x="310" y="152.56" width="60" height="147.44" />
+      <text class="dg-text" x="340" y="144.56" text-anchor="middle">92%</text>
+      <rect class="dg-box dg-box--solid" x="444" y="152.56" width="60" height="147.44" />
+      <text class="dg-text" x="474" y="144.56" text-anchor="middle">92%</text>
+      <rect class="dg-box dg-box--solid" x="578" y="157" width="60" height="143" />
+      <text class="dg-text" x="608" y="149" text-anchor="middle">89%</text>
+      <text class="dg-text dg-text--soft" x="16" y="356">cerca de 4% dos pedidos vão para uma pessoa, em vez de seguir errados</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+Trocar o modelo por código tem preço, e ele precisa entrar na decisão. A ferramenta composta resolve o caso que alguém previu; o pedido que não cabe na regra (o cliente que quer reembolso parcial de um kit, a política que tem exceção para cliente antigo) deixa de ser resolvido de forma criativa e precisa de uma saída explícita, normalmente uma pessoa. E a regra passa a morar em dois lugares se a política de devolução também estiver escrita no prompt para o modelo explicar ao cliente; quando uma muda e a outra não, o modelo explica uma política e o código aplica outra. A regra mora no código, e o modelo recebe do código o resultado e o motivo, não a política para interpretar.
+
+## Verificação entre etapas: quem diz que errou
+
+A segunda alavanca é pegar o erro entre uma etapa e a seguinte, antes que ele viaje. A melhor verificação é determinística: código que confere a saída do modelo contra algo que o sistema já sabe.
+
+No reembolso, duas das três etapas que ficaram no modelo têm o que conferir; a da intenção não tem, e o exemplo vai tratá-la assim. A extração devolve um número de pedido: ele existe, é deste cliente, contém o item citado? A resposta redigida cita um valor e um prazo: são os mesmos que o código calculou? Contém um link: é um link do próprio site? Nenhuma dessas conferências usa modelo, todas custam uma consulta ou uma comparação, e cada uma pega uma classe inteira de erro. O LinkedIn relatou, em 2024, um exemplo vizinho, de código determinístico que conserta a saída em vez de conferi-la: um leitor tolerante escrito pelo time levou as saídas fora do formato pedido de uns 10% para uns 0,01%, como contado em [O sistema composto](/blog/o-sistema-composto/).
+
+O caso público mais completo de verificação entre etapas é o da migração de testes da Airbnb, [contada por Charles Covey-Brandt em abril de 2025](https://airbnb.tech/?p=366). O time precisava converter quase 3,5 mil arquivos de teste de uma biblioteca para outra. Modelou o fluxo como uma máquina de estados: cada arquivo passava por etapas (reescrever, fazer os testes passarem, corrigir o lint, corrigir os erros do compilador de TypeScript) e só avançava quando a validação da etapa passava. Quando falhava, segundo a [cobertura da InfoQ](https://www.infoq.com/news/2025/03/airbnb-llm-test-migration/), o modelo recebia os erros encontrados e era instruído a corrigi-los, até não sobrar erro ou acabar o número máximo de tentativas, que nos arquivos simples e médios foi de até 10. Em quatro horas, 75% dos arquivos estavam migrados. Mais quatro dias de um ciclo de amostrar falhas, ajustar e rodar de novo levaram a 97%; a cauda chegou a 50 a 100 tentativas por arquivo, e menos de 100 arquivos foram terminados à mão. O texto da Airbnb conclui que a via mais eficaz foi a força bruta, repetir com o erro na mão, e que escolher os arquivos certos para pôr no contexto importou mais do que lapidar o prompt.
+
+Esse caso é o ideal, e vale dizer por quê. Teste, lint e compilador são verificadores determinísticos de cobertura alta numa migração de teste (a Airbnb diz ter preservado a intenção dos testes originais; essa validação é dela, não um fato independente). Nem toda etapa de produto tem um verificador tão bom: dá para conferir que o pedido existe, não dá para conferir com código que a intenção do cliente foi entendida. Por isso a pergunta útil sobre cada etapa não é "tem verificação?", e sim **que fração dos erros dela a verificação pega**. Chame essa fração de cobertura do verificador.
+
+### O teto é do verificador
+
+Com a cobertura no lugar, a conta fica completa. Suponha, para o reembolso com as cinco etapas no modelo, que a verificação pegue 80% dos erros de cada etapa que tem o que conferir (todas menos a de entender a intenção) e que a nova tentativa, com o erro na mão, acerte metade das vezes (a seção seguinte explica por que não mais). Numa etapa verificada: 95% certo de primeira, mais 5% × 80% × 50% = 2% recuperado, total de 97%; 2% pegos e não recuperados vão para uma pessoa; 1% (os erros que o verificador não viu) segue errado sem aviso. Na etapa da intenção, sem verificador, os 5% de erro seguem todos sem aviso.
+
+| Cinco etapas no modelo | Sem verificação | Com verificação nas quatro etapas conferíveis e uma nova tentativa |
+|---|---|---|
+| Certo de ponta a ponta | uns 77% | uns 84% |
+| Vai para uma pessoa | 0% | uns 8% |
+| Errado sem ninguém saber | uns 23% | uns 8% |
+| Acerto do que foi entregue ao cliente | uns 77% | uns 91% |
+
+A tabela tem três lições. A primeira é a do rendimento (respostas certas sobre todas as que entraram, e não só sobre as que passaram), que o [primeiro artigo da série](/blog/da-curva-ao-chao/) apresentou: o acerto do que sai subiu de 77% para 91%, mas parte da subida veio de segurar pedidos, não de acertá-los, e a fila de atendimento ganhou uns 8% dos pedidos. Reporte as quatro linhas, não só a última.
+
+A segunda é a mais importante: **o erro que o verificador não vê é o piso do fluxo.** Com 1% por etapa verificada passando sem ser visto, e a etapa da intenção sem verificador nenhum, nem infinitas tentativas levam o fluxo acima de 0,95 × 0,99⁴ ≈ 91%. Mais tentativas aproximam o fluxo do teto; só um verificador melhor sobe o teto, e a etapa sem verificador, sozinha, já tira quase quatro pontos dele (com as cinco verificadas, o teto seria 0,99⁵ ≈ 95%). O investimento rende mais em cobertura do verificador do que em tentativas.
+
+A terceira é o argumento a favor do código, de novo: com consultar e decidir em código e verificação na extração e na resposta, o fluxo acerta uns 89%, manda uns 4% para uma pessoa e deixa passar uns 7% sem aviso. Uns três quartos desse erro silencioso vêm agora da etapa da intenção, que é exatamente onde o próximo esforço rende: uma pergunta de confirmação ao cliente ("entendi que você quer devolver o fone do pedido 4417, certo?") transforma a etapa que não se confere por código numa etapa que a própria pessoa confere. Menos fatores e melhores conferências, juntos.
+
+E quando não há verificador determinístico? A alternativa é um modelo avaliando a saída de outro, o juiz, que custa uma chamada a mais por etapa e tem a própria taxa de erro. Ele faz sentido quando é calibrado contra rótulos humanos, o que é assunto do artigo "Evals como CI e portão de liberação". Na minha leitura, um juiz do mesmo modelo, com o mesmo contexto, tende a errar nos mesmos casos que o gerador, pelo motivo da seção sobre independência: os erros se concentram nos casos difíceis, e o caso difícil é difícil para os dois. Juiz de outro modelo, com critério escrito e binário, é o ponto de partida mais defensável.
+
+## Retentativa com limite
+
+A retentativa de que este artigo trata não é a de transporte. Aquela repete porque o fornecedor devolveu 429 ou estourou o prazo, e o desenho dela (uma camada só, com orçamento e disjuntor) está no caso das [aplicações com LLM](/blog/aplicacao-com-llm-em-producao/). Esta repete porque a resposta chegou, dentro do prazo, e estava errada. Ela só existe se alguém disse que estava errada: sem verificador, não há o que repetir, só um novo sorteio cobrado de novo.
+
+### A nova tentativa não é um sorteio novo
+
+A conta otimista diz que, se a etapa acerta 95% e a nova tentativa é independente, duas tentativas erram juntas só 0,25% das vezes. A evidência diz que não é assim. O τ-bench, um conjunto de avaliação de agentes de atendimento publicado em 2024 por pesquisadores da Sierra, empresa que vende agentes de atendimento, criou uma métrica para isso, o [pass^k](https://arxiv.org/abs/2406.12045): a chance de o agente acertar a mesma tarefa em todas as k tentativas. No domínio de varejo, o gpt-4o, entre os modelos mais capazes da época, acertava 61,2% das tarefas numa tentativa; acertar a mesma tarefa em oito tentativas seguidas [caía para uns 25%](https://sierra.ai/blog/benchmarking-ai-agents). Se as tentativas fossem independentes, seria 0,612 elevado a 8, uns 2%. Os 25% dizem que sucesso e fracasso se agrupam por tarefa: o agente acerta de forma consistente as tarefas que sabe resolver e erra de forma consistente as que não sabe. É um marco de 2024, com modelos já superados, e o número não vale hoje; o método e a lição valem.
+
+A lição para a retentativa: **repetir a mesma entrada recupera bem menos do que a independência promete**, porque a tentativa que falhou caiu, com boa chance, num caso que o modelo erra sempre. Por isso a premissa de 50% de recuperação da seção anterior, e não 95%. O pass^k mede consistência (todas as tentativas certas), não recuperação (pelo menos uma certa), e os 50% são uma hipótese de trabalho, não um número tirado dele; a direção é a mesma, porque tentativas na mesma tarefa são correlacionadas, e o valor da sua etapa só a sua medição diz. Se a nova tentativa fosse um sorteio independente, o fluxo de cinco etapas com verificação iria a uns 91%; com recuperação de metade, fica em 84%.
+
+O que torna a nova tentativa diferente da primeira é **mudar a entrada**: devolver ao modelo o erro concreto que o verificador achou ("o pedido 4417 não pertence a este cliente; os pedidos dele nos últimos 30 dias são estes"), como fazia a Airbnb com os erros do compilador. A Anthropic relatou o mesmo efeito no sistema de pesquisa com vários agentes, em [junho de 2025](https://www.anthropic.com/engineering/multi-agent-research-system): avisar o agente de que uma ferramenta está falhando e deixá-lo se adaptar funcionou surpreendentemente bem. Uma retentativa com o mesmo prompt e a mesma entrada é a forma mais cara de descobrir que o caso é difícil.
+
+### Os quatro tetos
+
+Uma etapa que repete sem limite é um laço com cartão de crédito. O guia da Anthropic recomenda [condições de parada, como um número máximo de iterações](https://www.anthropic.com/engineering/building-effective-agents), e o guia de agentes da OpenAI descreve o laço do agente rodando até uma condição de saída ou um número máximo de turnos. Na prática, um fluxo com modelo precisa de quatro tetos, todos por execução, e não por chamada:
+
+- **Tentativas por etapa.** Duas ou três são um ponto de partida razoável, se a nova tentativa leva o erro na mão. A Airbnb usou até 10 iterações na maior parte dos arquivos e de 50 a 100 na cauda, numa migração feita uma vez, com uma pessoa olhando; um fluxo de produto que roda o dia inteiro não tem essa folga.
+- **Etapas por execução**, para o agente que decide quantos passos dar. O limite precisa estar acima do caso difícil legítimo e abaixo do laço.
+- **Tokens ou dinheiro por execução**, conferido antes de cada chamada. É o teto que protege a fatura quando os outros dois foram mal calibrados.
+- **Tempo de relógio por execução**, porque o cliente espera e porque uma execução de horas segura recursos.
+
+As camadas de repetição se multiplicam, como o artigo sobre [retry e backoff](/blog/falhas-retry-dlq-e-backpressure/) mostrou com três camadas virando 27 chamadas. Aqui a pilha pode ter quatro camadas: o agente que decide tentar de novo, a etapa que repete por verificação, o gateway que repete por erro de transporte e o SDK que repete por conta própria. Três tentativas por verificação vezes três do gateway são nove chamadas cobradas por uma etapa. Uma camada só repete transporte, uma camada só repete conteúdo, e o teto de dinheiro por execução vale para as duas somadas.
+
+E o que acontece quando um teto é atingido precisa estar escrito: a execução para, registra onde e por quê, e vai para uma pessoa ou para um caminho sem o modelo. O guia da OpenAI põe "exceder os limites de falha" como o primeiro dos [dois gatilhos de intervenção humana](https://cdn.openai.com/business-guides-and-resources/a-practical-guide-to-building-agents.pdf), com o exemplo do agente que não entende a intenção do cliente depois de várias tentativas.
+
+## Estado durável: retomar de onde parou
+
+Um fluxo de cinco etapas falha na última, ao enviar a resposta, depois de a etapa de decisão já ter acionado o estorno. O desenho ingênuo começa de novo da primeira. Num sistema clássico, isso só custaria tempo, porque as etapas anteriores dariam o mesmo resultado. Com o modelo, recomeçar custa os tokens das etapas anteriores outra vez e, pior, **pode produzir decisões diferentes**: a etapa 1 pode entender outra intenção na segunda vez, e o fluxo que já tinha avançado num caminho segue por outro. E o estorno, que já tinha sido feito, pode ser acionado de novo.
+
+A Anthropic escreveu sobre isso no relato do sistema de pesquisa: agentes guardam estado e os erros se acumulam, pequenas falhas de sistema podem ser [catastróficas para agentes](https://www.anthropic.com/engineering/multi-agent-research-system), e reiniciar do zero é caro e frustrante para o usuário; por isso o time construiu sistemas que retomam de onde o agente estava quando o erro aconteceu, combinando a adaptação do modelo com salvaguardas determinísticas como retentativa e pontos de controle regulares. A máquina de estados da Airbnb é a mesma ideia em escala menor: cada arquivo sabia em que etapa estava, e reexecutar um arquivo ou uma etapa não refazia as outras.
+
+Em alto nível, o desenho tem três peças, todas clássicas:
+
+- **Cada execução tem um registro**, com a etapa atual, as tentativas e a saída de cada etapa concluída. A saída do modelo é gravada, não regerada: na retomada, a etapa 1 não roda de novo, a resposta dela é lida do registro. É o mesmo princípio do registro de decisão do [primeiro artigo](/blog/da-curva-ao-chao/), aplicado ao meio do fluxo.
+- **Cada etapa com efeito fora do sistema é idempotente**, com uma chave do tipo identificador da execução mais o nome da etapa, para que o estorno repetido não estorne duas vezes. A mecânica, inclusive a janela que sobra quando o efeito mora num sistema de terceiros, está em [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/).
+- **Quem conduz a execução sobrevive à queda de quem a executava.** Uma fila com o registro no banco resolve isso para fluxos curtos; para fluxos longos, com espera de horas ou dias por uma pessoa, um motor de execução durável guarda o histórico e retoma sozinho. O que esses motores fazem e quando pagam o que custam está em [Coreografia ou orquestração](/blog/coreografia-ou-orquestracao/).
+
+Há uma complicação que o clássico não tinha: atualizar o código ou o prompt com execuções em andamento. Uma execução que começou com a versão 12 das instruções e retoma com a 13 mistura dois comportamentos no mesmo pedido. A Anthropic conta que usa *rainbow deployments* (manter as versões antigas no ar enquanto houver execução usando cada uma) para não interromper agentes em andamento. Para um fluxo de minutos, gravar a versão das instruções e do modelo no registro da execução e terminar cada execução na versão em que começou é um ponto de partida suficiente.
+
+## Humano no loop, só onde o risco pede
+
+Toda etapa que vai para uma pessoa é uma etapa com acerto alto, latência alta e custo alto. A tentação, depois de ver a conta dos 77%, é pôr uma aprovação humana no fim do fluxo, para tudo. O Technology Radar da Thoughtworks pôs esse reflexo no anel de cautela em novembro de 2026, com o nome de [human-in-the-loop theater](https://www.thoughtworks.com/radar/techniques/human-in-the-loop-theater) (o teatro do humano no circuito): a pessoa aprova o que não consegue avaliar, e a aprovação vira um lugar onde a responsabilidade some, porque ninguém de fato é dono da decisão. Uma pessoa que aprova duzentos reembolsos por dia lendo o resumo do próprio modelo não é uma verificação; é um carimbo, com o nome de alguém.
+
+A alternativa que o mesmo Radar pôs no anel de teste (*Trial*) é a [supervisão por nível de risco](https://www.thoughtworks.com/radar/techniques/risk-tiered-human-oversight): o mais arriscado e difícil de desfazer fica com humanos, o risco intermediário passa por revisão, e o de baixo risco segue automático. O texto do Radar trata de mudanças de código feitas por agentes; o princípio serve igual para o reembolso. O guia da OpenAI chega ao mesmo lugar pelo outro gatilho: ação sensível, irreversível ou de valor alto (cancelar pedido, autorizar reembolso grande, fazer pagamento) pede supervisão humana até a confiança no agente crescer.
+
+No reembolso, isso desenha três faixas. Reembolso de valor baixo, dentro da política que o código já conferiu: automático, com amostragem semanal. Valor alto, ou fora da política, ou cliente com histórico de contestação: a pessoa decide, com o pedido, o histórico e a decisão sugerida na tela. Qualquer execução que bateu num teto, ou que o verificador segurou: a pessoa resolve o caso, e o caso vira exemplo para o conjunto de avaliação. Repare que a aprovação acontece fora do modelo, no código, numa tela que o modelo não controla, como em [Quando um agente age pelo usuário](/blog/agente-pelo-usuario-delegacao-escopo-e-auditoria/). Como graduar a autonomia de um agente pelo dano que ele pode causar, inclusive quando ele é enganado por um texto que leu, é o artigo "Segurança por arquitetura: trifeta letal e autonomia por risco", desta série.
+
+## Quando usar e quando evitar
+
+**Mais etapas valem** quando cada etapa nova torna a tarefa tão mais fácil que o acerto dela compensa o fator a mais, e quando a saída de cada etapa pode ser conferida antes de seguir. Um fluxo dividido em saídas conferíveis é o melhor dos dois mundos: cada chamada é simples, e o erro é pego onde nasce.
+
+**Evite etapas** que existem por organização, sem verificação entre elas: multiplicam sem devolver. Evite também o agente que escolhe livremente quantos passos dar quando o caminho tem sequência conhecida; a sequência com regra é um fluxo fixo em código, com o modelo nas pontas que precisam de linguagem.
+
+**Troque a etapa do modelo por código** quando existe uma regra escrita que alguém da operação consegue ditar (prazo, valor, estado, permissão, ordem de passos). **Mantenha no modelo** o que é linguagem livre, entrada ou saída, e aceite a taxa, com meta e medição.
+
+**Ponha uma pessoa** onde o erro é caro e difícil de desfazer, e onde ela tem como avaliar. Em todo o resto, a pessoa entra por amostragem, não por aprovação.
+
+## Como falha em produção
+
+**A etapa avaliada com gabarito.** Cada etapa passa no próprio conjunto de avaliação, montado com entradas ideais, e o fluxo erra mais que o produto dos acertos. Defesa: avaliar cada etapa com a entrada que a anterior entrega em produção, tirada do traço, e medir o fluxo de ponta a ponta.
+
+**A retentativa que é só um sorteio.** A etapa falhou na verificação e é chamada de novo com o mesmo prompt e a mesma entrada. Paga a chamada e cai no mesmo caso difícil. Defesa: toda nova tentativa leva o erro concreto do verificador, e o número de tentativas é pequeno.
+
+**As camadas que se multiplicam.** O agente tenta de novo, a etapa tenta de novo, o gateway tenta de novo, o SDK tenta de novo. A fatura de um dia ruim é o produto das quatro. Defesa: uma camada por tipo de repetição e um teto de dinheiro por execução, somando todas.
+
+**O laço sem teto.** O agente repete a mesma ferramenta, ou alterna entre duas, até o tempo ou o dinheiro acabarem. Defesa: limite de etapas e de custo por execução, com destino escrito para quem bate no limite.
+
+**O recomeço que decide diferente.** A falha ao enviar a resposta reinicia o fluxo, a etapa 1 entende outra coisa na segunda vez, e o estorno é acionado de novo. Defesa: registro da execução com a saída de cada etapa, retomada a partir dele e efeitos idempotentes.
+
+**A regra em dois lugares.** A política está no código que decide e no prompt que explica; alguém atualiza um. O cliente lê uma política e recebe outra. Defesa: o código decide e entrega ao modelo o resultado e o motivo; o prompt não carrega a regra.
+
+**O verificador que só segura.** A cobertura sobe, o acerto do que sai sobe, e a fila de atendimento cresce em silêncio até alguém perguntar por que o tempo de resposta triplicou. Defesa: rendimento e tamanho da fila humana no mesmo painel que o acerto.
+
+**A aprovação de tudo.** Uma pessoa aprova cada reembolso lendo o resumo do modelo; com o volume, a aprovação tende a virar rotina sem leitura. Defesa: supervisão por faixa de risco, com a pessoa decidindo poucos casos com informação suficiente, e amostragem no resto.
+
+## Do tamanho do seu problema
+
+Premissas hipotéticas para ter números: **20 mil pedidos de reembolso por mês**, cada chamada ao modelo com uns **3 mil tokens de entrada** (instruções, mensagem, dados do pedido) e **300 de saída**. Na [tabela da Anthropic consultada em 19 de dezembro de 2026](https://platform.claude.com/docs/en/about-claude/pricing), uma chamada custa uns US$ 0,009 no Sonnet 5.5 (US$ 2 por milhão de entrada, US$ 10 de saída) e uns US$ 0,00045 no Haiku 5.5 (US$ 0,10 e US$ 0,50). Sem cache de prompt, para isolar o efeito do desenho.
+
+| Desenho | Chamadas ao modelo por mês | Sonnet 5.5 | Haiku 5.5 | Vai para uma pessoa | Errado sem aviso |
+|---|---|---|---|---|---|
+| Cinco etapas no modelo, sem verificação | 100 mil | uns US$ 900 | uns US$ 45 | 0 | uns 4.500 pedidos |
+| Cinco etapas, verificação nas quatro conferíveis e uma nova tentativa | uns 103 mil | uns US$ 930 | uns US$ 46 | uns 1.550 pedidos | uns 1.600 |
+| Três etapas no modelo, duas em código, verificação na extração e na resposta | uns 62 mil | uns US$ 550 | uns US$ 28 | uns 800 pedidos | uns 1.330 |
+
+As taxas de erro vêm da seção sobre o teto do verificador (premissas de 95% por etapa, 80% de cobertura onde há o que conferir, nenhuma na etapa da intenção e metade de recuperação), e servem para ordem de grandeza, não para previsão. As colunas de erro valem para os dois modelos só se o acerto por etapa for o mesmo nos dois; é uma hipótese, e o modelo menor pode acertar menos, o que sobe as duas colunas de gente. Por isso a comparação justa é o custo por tarefa concluída, que a própria [página de preços da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) recomenda, e não o preço por chamada. Três coisas saem da tabela.
+
+A primeira: **as retentativas quase não pesam na fatura.** Repetir 4% das chamadas das etapas verificadas acrescenta uns 3% à conta. O argumento contra a retentativa sem limite não é o custo médio, é o laço do pior caso, e é por isso que o teto é por execução.
+
+A segunda, e a menos intuitiva: **a fila humana pesa mais do que parece.** Se cada caso escalado toma uns cinco minutos de alguém do atendimento (outra suposição), 1.550 casos são umas 130 horas por mês; 800 casos, umas 65 horas. Com o Sonnet, as 130 horas de gente custam mais que a fatura inteira do modelo sempre que a hora do atendimento passa de uns US$ 7 (930 ÷ 130); com o Haiku, basta passar de uns 35 centavos de dólar. Quem decide qual linha pesa é o custo-hora do seu atendimento, e a conta é sua; o que a tabela mostra é que a decisão de desenho que mais economiza pode não ser o modelo, e sim a etapa que sai do modelo e para de gerar escalonamento.
+
+A terceira: tirar duas etapas do modelo melhora as três colunas que importam ao mesmo tempo (custo, fila e erro silencioso). É raro um trade-off que não troca nada; este quase não troca, desde que a regra exista.
+
+**A opção mais simples,** que resolve esse volume: o fluxo como código comum, com as etapas em sequência; uma tabela no Postgres com uma linha por execução (etapa atual, tentativas, saída de cada etapa, versão das instruções e do modelo); um processo que pega execuções pendentes, como em [Fila no Postgres](/blog/fila-no-postgres/); chave de idempotência no estorno; três tetos configurados (tentativas, tokens, tempo); e uma tela de fila para o atendimento, ordenada pelo motivo do escalonamento. Nenhum serviço novo.
+
+**A opção de escala:** um motor de execução durável gerenciado, quando os fluxos passam a esperar horas por uma pessoa, a ter dezenas de etapas ou a ser escritos por vários times. Na AWS, o Step Functions no modo padrão cobra [US$ 0,025 por mil transições de estado](https://aws.amazon.com/step-functions/pricing/), com 4 mil grátis por mês, e cada retentativa conta como transição (região US East, N. Virginia, preços de 19 de dezembro de 2026); com umas dez transições por pedido, o exemplo custaria uns US$ 5 por mês. O preço da licença é irrelevante nesse volume; o custo real é o acoplamento a um modelo de programação e a operação de mais uma peça.
+
+**Os sinais de troca:**
+
+- Execuções que esperam por uma pessoa ou por um sistema externo por mais de alguns minutos.
+- Fluxos com mais de uma dezena de etapas, ou agentes que decidem os próprios passos.
+- Um segundo time escrevendo fluxos com modelo e reinventando a tabela de execuções.
+- Alguém perguntando "onde está o pedido 4417?" e a resposta exigindo ler log.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho com uma cadeia de etapas, eu faria cinco perguntas, nesta ordem.
+
+A primeira é **qual é o acerto de ponta a ponta, e como foi medido**. Se a resposta é o acerto de uma etapa, ou uma média das etapas, a conta não foi feita. Se foi feita por multiplicação, ótimo como régua; a medição em entradas reais é o que decide.
+
+A segunda é **qual etapa tem regra**. Para cada etapa no modelo, peça a alguém da operação para ditar a regra. Se a regra sai em três frases, a etapa vira código, e o modelo fica com a linguagem.
+
+A terceira é **o que confere cada etapa que sobrou, e qual fração dos erros essa conferência pega**. Uma etapa sem verificador é um fator que só se descobre na amostra. A cobertura do verificador é o teto do fluxo, e é onde o investimento rende mais.
+
+A quarta é **quais são os tetos, e para onde vai quem bate neles**. Tentativas, etapas, dinheiro e tempo por execução, com um destino escrito. Quem desenha a retentativa sem o destino desenhou metade.
+
+A quinta é **onde a pessoa entra, e o que ela tem para decidir**. Só onde o erro é caro e irreversível, com informação suficiente para avaliar. Uma aprovação que a pessoa não consegue fazer de verdade não aumenta o acerto, só muda quem assina o erro.
+
+E uma pergunta atravessa as cinco: **que garantia este bloco reconstrói?** A resposta deste artigo é o acerto de ponta a ponta quando as etapas se multiplicam, reconstruído com ferramentas que você já conhece de disponibilidade: dependências em série, orçamento repartido, verificação de saúde, retentativa com teto, registro durável e intervenção humana só onde o orçamento não cobre. O que muda é o que se mede. O que fica é a aritmética.
+
+## Para aprofundar
+
+- [Building AI agents for 131 million customers](https://building.nu.com/building-ai-agents-for-127-million-customers/), Nubank, março de 2026. A ferramenta composta e a regra de não dar ao modelo o que é determinístico.
+- [Is there a Half-Life for the Success Rates of AI Agents?](https://www.tobyord.com/writing/half-life), Toby Ord, maio de 2025, com a atualização de fevereiro de 2026. A conta multiplicativa aplicada a agentes, e onde ela para.
+- [How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system), Anthropic, junho de 2025. Erros que se acumulam, retomada de onde parou e implantação sem interromper agentes em andamento.
+- [Accelerating Large-Scale Test Migration with LLMs](https://airbnb.tech/?p=366), Airbnb, abril de 2025. Máquina de estados, validação entre etapas e retentativa com o erro na mão.
+- [A practical guide to building agents](https://cdn.openai.com/business-guides-and-resources/a-practical-guide-to-building-agents.pdf), OpenAI, 2025. Os dois gatilhos de intervenção humana.
+- [Building effective agents](https://www.anthropic.com/engineering/building-effective-agents), Anthropic, dezembro de 2024. Encadear para facilitar cada chamada, verificação entre etapas e condições de parada.
+- [τ-bench](https://arxiv.org/abs/2406.12045), Yao e outros, 2024. Marco histórico da métrica pass^k, que mede consistência em tentativas repetidas.
+- [O custo de cada nove](/blog/o-custo-de-cada-nove/), [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/) e [Coreografia ou orquestração](/blog/coreografia-ou-orquestracao/), neste blog. A conta em série, o efeito que não se repete e os motores que retomam de onde pararam.
