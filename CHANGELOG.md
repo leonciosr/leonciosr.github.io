@@ -5,6 +5,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Artigo em rascunho com revisão crítica da série Engenharia Staff+ Hoje: impacto e negócio (custo, risco e retorno como linguagem da decisão técnica, com exemplo de custo de incidente, payback e VPL de premissas à vista e a página para a diretoria); perguntas para o autor no dossiê.
 - Artigo em rascunho com revisão crítica da série Engenharia Staff+ Hoje: formar quem chega quando a IA escreve o primeiro rascunho (os estudos de Stanford, IZA, Burning Glass e FGV Ibre com os seus limites, a escada de aprendizado redesenhada de propósito e o custo de formar), sem casos do autor; perguntas para ele no dossiê.
 - Artigo em rascunho com revisão crítica da série Engenharia Staff+ Hoje: priorização e ambiguidade (dar forma ao problema vago, custo do atraso, WSJF e RICE com os seus limites, dizer não e a lista do que não vamos fazer), sem casos do autor; perguntas para ele no dossiê.
 - Artigo em rascunho com revisão crítica da série Engenharia Staff+ Hoje: influência sem autoridade (de onde vem a influência, a conversa antes da reunião, discordar e se comprometer, escalar junto e onde a influência vira manipulação), sem casos do autor; perguntas para ele no dossiê.

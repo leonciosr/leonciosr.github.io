@@ -52,6 +52,7 @@ items:
   - title: Impacto e negócio
     level: Staff
     summary: Custo, risco e retorno como linguagem da decisão técnica.
+    slug: impacto-e-negocio
   - title: Multiplicar o time
     level: Staff
     summary: Mentoria, padrões e compartilhar conhecimento sem medo de perder espaço.
