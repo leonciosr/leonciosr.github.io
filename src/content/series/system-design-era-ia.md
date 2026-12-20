@@ -23,6 +23,7 @@ items:
   - title: Gateway e roteamento de modelos
     level: S+
     summary: Um ponto de controle para custo, dados pessoais e troca de fornecedor, e o gargalo que ele cria.
+    slug: gateway-e-roteamento-de-modelos
   - title: 'Cache semântico: quando parecido não é igual'
     level: S+
     summary: Taxa de acerto contra a resposta certa para a pergunta errada.

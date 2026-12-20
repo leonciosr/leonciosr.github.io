@@ -1,0 +1,303 @@
+---
+title: 'Gateway e roteamento de modelos: o ponto de controle e o gargalo que ele cria'
+description: 'O gateway de modelos vale pela política que centraliza (quem chama, quanto gasta, que dado sai, o que fica registrado), não pelo tráfego que concentra. O que Uber, Grab, DoorDash e Wealthsimple puseram nele, o gargalo e o acoplamento que ele cria, e como provar que o roteador para o modelo barato economiza sem piorar a resposta.'
+date: 2026-12-19
+tags: ['System Design', 'IA', 'Arquitetura', 'Custo']
+series: system-design-era-ia
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Volte à plataforma de reservas para pousadas do [mapa do sistema composto](/blog/o-sistema-composto/), seis meses depois (o cenário continua hipotético). O assistente do hóspede deu certo, e o modelo virou matéria-prima de outros times. O time de conteúdo gera, toda noite, um resumo das avaliações de cada pousada. O time de anúncios traduz as descrições para inglês e espanhol. Cada time chama o fornecedor com a própria chave de API, guardada onde achou melhor, e dois deles já usam um segundo fornecedor porque "o modelo de lá traduz melhor".
+
+Numa mesma semana, chegam cinco perguntas que ninguém consegue responder com segurança:
+
+- O financeiro quer saber quanto cada produto gastou com modelos no mês. A fatura do fornecedor vem por chave, e uma chave é compartilhada por dois times.
+- O resumo noturno das avaliações disparou milhares de chamadas às duas da manhã de uma sexta, estourou o limite de requisições e tokens por minuto da conta (o limite de taxa), e o assistente do hóspede passou a devolver erro para quem fazia check-in tarde.
+- Um hóspede escreveu o CPF e o número do cartão na conversa. O encarregado de dados pergunta para quais fornecedores esse texto foi, e onde ele ficou registrado.
+- O fornecedor principal anunciou a aposentadoria do modelo em uso. Três times usam esse modelo, cada um com o identificador escrito num lugar diferente do código.
+- E a pergunta mais cara: o financeiro leu que mandar as perguntas simples para um modelo menor corta a fatura em várias vezes, e quer saber por que isso ainda não foi feito.
+
+As quatro primeiras pedem um gateway de modelos. A quinta pede um roteador. Produtos de gateway citados adiante (Kong e Portkey, por exemplo) vendem os dois no mesmo pacote, e é por isso que este artigo os trata juntos; mas são decisões diferentes, com riscos diferentes. A tese:
+
+**O gateway de modelos vale pela política que centraliza, não pelo tráfego que concentra. Centralize a política (quem chama, quanto pode gastar, que dado pode sair e para onde, o que fica registrado) e trate o caminho como detalhe: uma biblioteca no processo enquanto der, um serviço quando um número pedir, e um caminho de emergência decidido antes de ele cair. O roteador é outra coisa: um classificador com taxa de erro. A economia que ele promete só existe na fatia que a avaliação confirma, com o tráfego de hoje. E, na minha leitura, o primeiro roteamento a fazer é por funcionalidade, decidido em configuração, antes do roteamento por pergunta, decidido em tempo de execução.**
+
+## O que já está em outro artigo
+
+A diferença entre o API gateway clássico (a porta de entrada, entre clientes e seus serviços) e o gateway de modelos (a porta de saída, entre a aplicação e os fornecedores) está no [mapa do sistema composto](/blog/o-sistema-composto/), junto com a divisão hipotética de rotas das pousadas que este texto retoma. A mecânica de falha de uma chamada (retentativa numa camada só, orçamento de retentativas, disjuntor com meio-aberto) e os quatro custos escondidos do fornecedor alternativo (cache frio, limite de rampa, prompt afinado para outro modelo e operador novo de dado pessoal) estão no caso da [aplicação com LLM em produção](/blog/aplicacao-com-llm-em-producao/); aqui eles aparecem só como referência. Comprar ou construir um gateway de borda, com o mercado de dezembro de 2026, está em [API Gateway: quando vale a pena](/blog/api-gateway-quando-vale-a-pena/). O limite de gasto por time na mecânica de cada fornecedor está em [Governança que roda no pipeline](/blog/governanca-no-pipeline-e-finops/), e o log que vira o maior acervo de dado pessoal da empresa, em [LGPD na arquitetura real, parte 2](/blog/lgpd-na-arquitetura-real-parte-2/). Por que etapas em série multiplicam a falha está em [Confiabilidade composta](/blog/confiabilidade-composta/).
+
+## O que quatro empresas puseram no gateway
+
+O padrão tem pelo menos três anos de relatos públicos, e o interessante é menos o que cada empresa fez e mais o que se repete.
+
+A **Wealthsimple**, fintech canadense, construiu o seu em 2023, logo depois de o ChatGPT chegar às empresas. Segundo a [cobertura da InfoQ](https://www.infoq.com/news/2024/11/qcon-sf-genai-productivity) da palestra de Mandy Gu na QCon de São Francisco, em novembro de 2024, a primeira versão era só um intermediário (um *proxy*) que repassava as chamadas aos modelos comerciais, com uma trilha de auditoria: o que foi enviado e por quem. A retirada automática de dados pessoais veio depois, ainda em 2023. O número que mais ensina é outro: na época da palestra, uns 80% do uso de modelos na empresa passavam pelo gateway. O gateway governa o que passa por ele; o resto, uns 20%, ficava fora dele, e a fonte não diz onde.
+
+A **Uber** [descreveu o dela](https://www.uber.com/blog/genai-gateway/) em julho de 2024; o desenho (serviço em Go com a interface da OpenAI, redator de dados pessoais, uns 30 times) já está resumido no [mapa do sistema composto](/blog/o-sistema-composto/). Três detalhes interessam aqui: cada caso de uso passa por revisão do time de segurança antes de ganhar acesso; o serviço existe em parte para atender times em Java e Go, não só em Python; e o próprio texto admite que o redator custa latência e qualidade do resultado, sem dar número.
+
+A **Grab**, de transporte e entregas no Sudeste Asiático, publicou o seu [em fevereiro de 2025](https://engineering.grab.com/grab-ai-gateway), e é o relato mais honesto sobre o preço. O gateway é um conjunto de proxies reversos que repassam a requisição como ela veio (para que as bibliotecas-cliente dos fornecedores, os SDKs, continuem funcionando) e, ao lado, uma API unificada no formato da OpenAI. Cada pessoa pede uma chave curta de exploração, que só funciona em homologação e tem limite apertado, ou uma chave de serviço para produção. O custo de cada requisição é calculado quando a resposta chega e vai para o *data lake* (o armazém central de dados analíticos da empresa) com o corpo da requisição e da resposta. Três problemas aparecem no texto sem rodeios: os limites são por chave e contam requisições, não tokens (limite por token e por custo ainda estava por introduzir); trabalho em lote às vezes derrubou a disponibilidade de serviços online; e casos-limite do proxy reverso quebraram recursos dos SDKs, o que levou o time a rodar testes de integração com cada SDK antes de cada implantação. Mais de 300 casos de uso, mais de 3 mil pessoas pediram chave.
+
+A **DoorDash** contou a sua plataforma na [QCon AI de Boston](https://infoq.com/presentations/doordash-genai-platform-architecture), em junho de 2026 (o vídeo saiu na InfoQ em outubro). O gateway de modelos dá uma API e um SDK únicos para todos os fornecedores, faz da troca de modelo uma mudança de configuração, tem fallback para quando a cota acaba (um endpoint em outra nuvem para o mesmo modelo), registra toda requisição e resposta e separa o gasto por espaço de trabalho de cada time. As verificações de entrada e saída (os *guardrails*) existem como ganchos antes e depois da chamada, mas são opcionais. A frase que fica: portabilidade virou requisito, empurrada por três coisas que o time não controlava (aposentadoria de modelos, falta de cota e pressão de custo). Mais de 5 mil usuários internos.
+
+O que se repete nos quatro, em três anos, é a lista de trabalhos:
+
+| Trabalho | Por que precisa ser central | Quem mostrou |
+|---|---|---|
+| Identidade e chave | A chave do fornecedor sai do código dos times; cada time recebe uma chave interna que pode ser revogada | Grab (chaves), Uber (autenticação) |
+| Cota e orçamento por time | O limite de taxa e o teto de gasto do fornecedor são da conta inteira; sem divisão, um time derruba os outros | Grab, DoorDash, Uber |
+| Dado pessoal | Retirar o que é evitável e saber para que fornecedor e região cada texto foi | Uber, Wealthsimple |
+| Registro e custo | Atribuir gasto a time e produto; auditar o que foi enviado | Todos |
+| Interface e troca de fornecedor | O identificador do modelo num lugar só; trocar é configuração | DoorDash, Grab, Uber |
+| Fallback e capacidade | Outro endpoint quando a cota ou o fornecedor acaba | DoorDash, Grab |
+
+E o que nenhum dos quatro conta é quanto custa manter isso de pé. É a parte que este artigo tenta pôr na mesa.
+
+## Política igual para todas as chamadas, e nada além disso
+
+Olhe a lista de novo: todos os trabalhos são **política que vale igual para qualquer chamada**, de qualquer time. Quem pode chamar, quanto pode gastar, que dado pode sair, para onde, o que fica registrado. Nenhum depende do que o produto está tentando fazer. É isso que define o que entra no gateway e, mais importante, o que não entra.
+
+Não entram as instruções do produto, o estado da conversa, a escolha de que trechos buscar, a regra que decide se a pousada aceita cachorro. A regra de manter o gateway sem estado de conversa e sem lógica de produto já aparece no caso da [aplicação com LLM](/blog/aplicacao-com-llm-em-producao/); aqui o critério é operacional, e vem logo abaixo. O mesmo escorregão que o [artigo sobre API gateway](/blog/api-gateway-quando-vale-a-pena/) descreve na borda ("é só um `if` na política do gateway") acontece aqui com mais tentação, porque o gateway de modelos vê o texto inteiro e parece o lugar natural para "só acrescentar uma instrução". Seis meses depois, parte do comportamento do assistente mora num arquivo de configuração de outro time, fora do conjunto de avaliação do produto. A regra que eu usaria: se mudar a configuração do gateway muda a resposta de um produto específico, a configuração está no lugar errado.
+
+O roteamento é o caso de fronteira, e a resposta depende de qual roteamento. A tabela que diz "a tradução de anúncios usa o modelo X" é política: o gateway guarda e aplica. A decisão de mandar esta pergunta específica do hóspede para o modelo pequeno é do produto: depende de avaliação, de conhecer o domínio e de aceitar uma taxa de erro, e quem aceita essa taxa é o dono do produto, não o time de plataforma. O gateway pode executar o classificador; quem decide que ele está bom é quem responde pela resposta.
+
+## O gargalo: o que o ponto de controle custa
+
+Um ponto por onde tudo passa compra controle com três moedas: disponibilidade, latência e acoplamento. Elas não pesam igual.
+
+### Disponibilidade: a queda que não é do fornecedor
+
+O caso público usado aqui é de um gateway vendido como serviço, não de um interno, mas a lição transfere inteira. Em [17 e 19 de fevereiro de 2026](https://openrouter.ai/blog/announcements/openrouter-outages-on-february-17-and-19-2026/), o OpenRouter, que dá acesso a modelos de muitos fornecedores por uma API única, teve 38 e 35 minutos de falha, parcial no começo. Nenhum fornecedor de modelo tinha caído. O que caiu foi um cache externo que o OpenRouter usava para conferir as chaves de API: ele perdeu as conexões com o banco, voltou com todas as entradas invalidadas, e a enxurrada de consultas derrubou o banco. No primeiro dia, uns 20% das requisições falharam por 13 minutos, depois 80% a 90% até a recuperação; no segundo, a falha foi quase total por meia hora. No primeiro dia havia também um ataque de negação de serviço em curso, e o time atribuiu a queda a ele; só a segunda, sem ataque, mostrou a causa real. É uma lição de diagnóstico de brinde: a explicação que chega primeiro nem sempre é a mudança causadora.
+
+Dois detalhes do relato servem para qualquer gateway. O primeiro: **a autenticação estava no caminho crítico**, com um cache sem plano para quando ele mesmo some. O conserto anunciado foi um disjuntor no cache, repovoamento controlado (para não repetir a enxurrada) e um cache de reserva. O segundo: **o código de erro mentiu**. Durante a falha, a API devolveu 401 "usuário não encontrado", que diz ao cliente "a sua chave está errada", e o próprio relato registra que isso causou confusão real; a correção foi passar a devolver 503. Um cliente com fallback bem feito trata 503 como "tente outro caminho" e 401 como "pare, a configuração está errada". O gateway que erra o código desliga o fallback de quem confia nele.
+
+A conta da disponibilidade é a de qualquer peça em série, a mesma de [Confiabilidade composta](/blog/confiabilidade-composta/). Com números hipotéticos: se o fornecedor entrega 99,9% num mês e o gateway, 99,95%, o caminho entrega uns 99,85%. Em 30 dias, a indisponibilidade esperada sobe de uns 43 para uns 65 minutos. Vinte e poucos minutos por mês parece pouco, até você lembrar que, antes do gateway, a queda de um fornecedor derrubava um produto; com o gateway, a queda do gateway derruba todos ao mesmo tempo. O raio de impacto (quanto do sistema cai junto quando uma peça cai) passou a ser a empresa inteira. A conta é pessimista num ponto: se o gateway trouxer um fornecedor alternativo testado, e as falhas dos dois não forem correlacionadas, o termo do fornecedor melhora, com os custos de fallback descritos no caso da [aplicação com LLM](/blog/aplicacao-com-llm-em-producao/). É por isso que DoorDash e Grab põem o fallback no gateway. [Células e raio de impacto](/blog/celulas-e-raio-de-impacto/) trata desse desenho em geral; aqui, a versão curta é que o gateway precisa de um objetivo de disponibilidade mais alto que o de qualquer produto atrás dele, e de um dono com plantão.
+
+### Latência: o custo que menos importa
+
+Um salto de rede a mais custa milissegundos; a primeira palavra de um modelo leva segundos. A conta dá para fazer com os seus números, e a latência do salto em si tende a ficar pequena perto do modelo; [Orçamento de tokens](/blog/orcamento-de-tokens/), desta série, mostra onde o tempo de fato vai. O que soma latência de verdade é o que o gateway faz em cada chamada: um redator de dados pessoais com modelo é uma chamada inteira a mais (a Uber admite o custo sem dar número), um guardrail com modelo é outra, e um roteador com modelo, mais uma. Cada uma dessas peças precisa entrar no orçamento do caminho, e o gateway é o lugar onde elas se acumulam sem que nenhum time de produto veja.
+
+O *streaming* (a resposta chegando aos pedaços) traz problemas próprios de proxy. Um intermediário que acumula a resposta antes de repassar apaga a vantagem do streaming; um prazo de conexão ociosa curto corta a resposta longa no meio; e, quando o cliente desconecta no meio, o gateway precisa registrar os tokens que o fornecedor de fato cobrou, não os que chegaram à tela.
+
+### Acoplamento: a interface que nivela por baixo
+
+Este é o custo que mais demora a aparecer. Uber e Grab oferecem uma interface unificada e escolheram a forma da API da OpenAI; a DoorDash descreve uma API e um SDK únicos, sem dizer o formato. A vantagem é óbvia: trocar de fornecedor vira trocar uma linha de configuração. O preço é que a interface comum só expõe o que é comum. O que um fornecedor tem e o outro não (o jeito de marcar o prefixo para o cache de prompt, os parâmetros de raciocínio, as ferramentas que rodam no servidor do fornecedor, os campos de uso que separam tokens lidos do cache dos gravados) chega atrasado, chega pela metade ou não chega. Na minha leitura, é por isso que a Grab manteve a passagem direta ao lado da API unificada, e pagou com os casos-limite que quebravam os SDKs.
+
+Não há resposta limpa. Interface unificada compra a troca de fornecedor e cobra em recursos; passagem direta compra os recursos e cobra na troca. A pergunta que decide é **quantas vezes por ano você de fato troca de fornecedor, contra quanto vale o recurso exclusivo que você perde**. Se o cache de prompt corta a fatura em um terço, como no caso da [aplicação com LLM](/blog/aplicacao-com-llm-em-producao/), um gateway que não o repassa direito custa mais do que a portabilidade economiza.
+
+## Centralize a política, não necessariamente o tráfego
+
+A resposta ao gargalo não é desistir do controle. É separar duas coisas que os produtos vendem juntas: **onde a política é decidida** e **por onde a chamada passa**. É a mesma separação entre plano de controle (onde se decide a configuração) e plano de dados (por onde o tráfego passa) que [O plano de controle que cai junto](/blog/plano-de-controle-que-cai-junto/) discute em geral.
+
+<StepDiagram
+  caption="O gateway como política central com caminho flexível. A política é decidida num lugar só; a chamada pode passar por uma biblioteca no processo ou por um serviço; e o caminho de emergência existe antes da queda."
+  steps={[
+    { title: 'Cada time por si', text: 'Três produtos chamam dois fornecedores, cada um com a própria chave, o próprio limite e o próprio registro, quando há. Ninguém responde quanto cada produto gastou nem para onde foi o texto do hóspede.' },
+    { title: 'Um gateway no caminho', text: 'Toda chamada passa pelo gateway. No primeiro dia, ele pode ser uma biblioteca dentro de cada aplicação; vira serviço quando o segundo time em outra linguagem, o segundo fornecedor ou a auditoria pedirem.' },
+    { title: 'A política vem de um lugar só', text: 'Chaves dos fornecedores, cota de cada time, lista de fornecedores e regiões permitidos e a tabela de qual funcionalidade usa qual modelo ficam num plano de controle. O gateway aplica; não decide.' },
+    { title: 'Registro sem o corpo', text: 'Cada chamada registra time, funcionalidade, modelo, versão, tokens, custo e duração. O texto da pergunta e da resposta fica fora do registro por padrão, e entra só onde alguém decidiu que precisa, com prazo.' },
+    { title: 'O caminho de emergência', text: 'Se o gateway cai, um produto crítico pode chamar o fornecedor direto, com a última política em cache e registro local. Quem pode ligar esse caminho, e por quanto tempo, foi decidido antes do incidente.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 420" role="img" aria-label="Arquitetura de um gateway de modelos. À esquerda, três produtos: Assistente, Resumos e Tradução. À direita, Fornecedor A e Fornecedor B. No meio, o Gateway de modelos, biblioteca ou serviço, por onde passam as setas dos produtos para os fornecedores. Acima do gateway, o Plano de controle, com política, chaves, cotas e rotas, ligado ao gateway por uma seta tracejada. Abaixo, o Registro por chamada, com tokens, custo e versão, sem o corpo. Uma linha tracejada grossa sai do Assistente, passa por cima do plano de controle e chega ao Fornecedor A: o caminho direto de emergência.">
+    <defs>
+      <marker id="dg-arrow-gateway-rot" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="20" y="150" width="150" height="44" rx="6" />
+    <text class="dg-text" x="95" y="177" text-anchor="middle">Assistente</text>
+    <rect class="dg-box" x="20" y="220" width="150" height="44" rx="6" />
+    <text class="dg-text" x="95" y="247" text-anchor="middle">Resumos</text>
+    <rect class="dg-box" x="20" y="290" width="150" height="44" rx="6" />
+    <text class="dg-text" x="95" y="317" text-anchor="middle">Tradução</text>
+    <rect class="dg-box" x="510" y="180" width="150" height="44" rx="6" />
+    <text class="dg-text" x="585" y="207" text-anchor="middle">Fornecedor A</text>
+    <rect class="dg-box" x="510" y="260" width="150" height="44" rx="6" />
+    <text class="dg-text" x="585" y="287" text-anchor="middle">Fornecedor B</text>
+    <g data-to="1">
+      <path class="dg-line" d="M170 172 L508 200" marker-end="url(#dg-arrow-gateway-rot)" />
+      <path class="dg-line" d="M170 242 L508 206" marker-end="url(#dg-arrow-gateway-rot)" />
+      <path class="dg-line" d="M170 312 L508 284" marker-end="url(#dg-arrow-gateway-rot)" />
+    </g>
+    <g data-from="2">
+      <path class="dg-line" d="M170 172 L258 226" marker-end="url(#dg-arrow-gateway-rot)" />
+      <path class="dg-line" d="M170 242 L258 242" marker-end="url(#dg-arrow-gateway-rot)" />
+      <path class="dg-line" d="M170 312 L258 258" marker-end="url(#dg-arrow-gateway-rot)" />
+      <rect class="dg-box dg-box--solid" x="260" y="200" width="170" height="84" rx="6" />
+      <text class="dg-text dg-text--on" x="345" y="236" text-anchor="middle">Gateway de modelos</text>
+      <text class="dg-text dg-text--on" x="345" y="259" text-anchor="middle">biblioteca ou serviço</text>
+      <path class="dg-line" d="M430 228 L508 204" marker-end="url(#dg-arrow-gateway-rot)" />
+      <path class="dg-line" d="M430 256 L508 280" marker-end="url(#dg-arrow-gateway-rot)" />
+    </g>
+    <g data-from="3">
+      <rect class="dg-box dg-box--ghost" x="215" y="20" width="260" height="60" rx="6" />
+      <text class="dg-text" x="345" y="45" text-anchor="middle">Plano de controle</text>
+      <text class="dg-text dg-text--soft" x="345" y="67" text-anchor="middle">política, chaves, cotas, rotas</text>
+      <path class="dg-line dg-line--dashed" d="M345 80 L345 198" marker-end="url(#dg-arrow-gateway-rot)" />
+    </g>
+    <g data-from="4">
+      <path class="dg-line dg-line--dashed" d="M345 284 L345 336" marker-end="url(#dg-arrow-gateway-rot)" />
+      <rect class="dg-box dg-box--ghost" x="215" y="338" width="260" height="60" rx="6" />
+      <text class="dg-text" x="345" y="363" text-anchor="middle">Registro por chamada</text>
+      <text class="dg-text dg-text--soft" x="345" y="385" text-anchor="middle">tokens, custo, versão, sem corpo</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line dg-line--dashed dg-line--thick" d="M95 148 L95 8 L640 8 L640 178" marker-end="url(#dg-arrow-gateway-rot)" />
+      <text class="dg-text dg-text--soft" x="628" y="44" text-anchor="end">caminho de</text>
+      <text class="dg-text dg-text--soft" x="628" y="64" text-anchor="end">emergência</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O desenho tem três escolhas que vão contra o reflexo de "pôr um proxy na frente".
+
+**O gateway pode começar como biblioteca.** A política (chaves, cotas, tabela de rotas, lista de fornecedores permitidos) mora num lugar central; quem a aplica pode ser uma biblioteca dentro de cada aplicação, que lê a política, chama o fornecedor e escreve o registro. Não há salto de rede a mais nem serviço novo para cair. O que a biblioteca não faz bem é a cota compartilhada entre muitas instâncias: um teto de tokens por minuto para um time com vinte réplicas precisa de um contador comum, e aí entra o Redis que você provavelmente já tem, com os cuidados de [Rate limiter distribuído](/blog/rate-limiter-distribuido/). A biblioteca deixa de servir quando o segundo time escreve em outra linguagem (a Uber cita suporte a Java e Go, além de Python, como parte do valor do serviço), quando a chave do fornecedor não pode mais estar na máquina de cada time, ou quando a auditoria exige que nenhuma chamada saia sem passar por um ponto que você controla.
+
+**O serviço não guarda estado de conversa.** É a regra que o caso da [aplicação com LLM](/blog/aplicacao-com-llm-em-producao/) propõe, e eu a manteria como recomendação: sem estado, o gateway escala como qualquer proxy, e a queda de uma instância não perde conversa de ninguém. A DoorDash ilustra o preço: diz que o gateway de agentes dela é sem estado por enquanto, com sessão e histórico nas mãos dos times de produto, e admite que ainda não resolveu os agentes de longa duração e as conexões que precisam sobreviver a uma reconexão.
+
+**O caminho de emergência é decidido antes.** Para o produto que não pode cair (o assistente do hóspede, no exemplo), existe um modo em que a aplicação chama o fornecedor direto, com a última política conhecida em cache e registro local que é enviado depois. É a [estabilidade estática](/blog/estabilidade-estatica/) aplicada ao gateway: o caminho que funciona sem o plano de controle já existe e já foi exercitado. A decisão difícil é de governança, não de código: quem pode ligar esse caminho, por quanto tempo, e o que acontece com a cota e o registro enquanto ele está ligado. Com chave de fornecedor guardada só no gateway, esse caminho não existe; com chave em toda máquina, o gateway vira sugestão. O meio-termo é uma chave de emergência por produto crítico, com teto de gasto próprio no fornecedor, guardada num cofre de segredos e com uso alertado.
+
+## Modelo de fronteira para tudo, ou roteamento
+
+Agora a quinta pergunta, a do financeiro. O Technology Radar da Thoughtworks pôs [o uso do modelo de fronteira para tudo](https://www.thoughtworks.com/radar/techniques/blanket-frontier-model-usage) no anel de cautela em novembro de 2026. O texto fala de agentes de programação (exploração, edições simples, resumos), mas o argumento vale para qualquer carga: tarefas rotineiras vão bem em modelos menores, mais baratos e mais rápidos. O mesmo texto traz duas ressalvas que a manchete não traz. Cada modelo tem o próprio cache de prompt, então trocar de modelo a cada requisição joga fora o cache; melhor trocar em fronteiras naturais, como uma sessão nova ou a passagem do planejamento para a execução. Com roteamento por pergunta, isso significa que o prefixo fixo precisa estar quente nos dois modelos; no volume das pousadas, o Sonnet 5.5 ainda recebe uns 7 pedidos por minuto, bem dentro dos 5 minutos de validade do cache, mas as contas abaixo supõem cache quente nos dois. E o modelo mais capaz às vezes termina a tarefa com menos tokens, então a economia precisa ser medida, não presumida. A própria [página de preços da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) recomenda comparar o custo por tarefa concluída, não por token.
+
+A diferença que está em jogo é grande. Na tabela consultada em 19 de dezembro de 2026, o Haiku 5.5 custa vinte vezes menos que o Sonnet 5.5 por token, na entrada e na saída. Com as premissas das pousadas (uns 1.500 tokens fixos em cache, 500 variáveis e 300 de saída por pergunta), uma pergunta custa uns US$ 0,0042 no Sonnet 5.5 e uns US$ 0,00022 no Haiku 5.5. Há três jeitos de decidir qual dos dois responde, e eles diferem em onde mora o erro.
+
+### Por regra: a funcionalidade escolhe o modelo
+
+O roteamento mais barato não olha a pergunta. Olha a funcionalidade. A tradução de anúncios usa o modelo pequeno; o resumo noturno de avaliações também, e vai pela API de lotes; o assistente do hóspede usa o intermediário. Cada escolha é uma linha na tabela de rotas do gateway, e cada uma foi decidida rodando o conjunto de avaliação daquela funcionalidade nos dois modelos. Não há classificador em tempo de execução, não há latência a mais, e o erro possível é um só, conhecido e medido antes: a funcionalidade inteira com o modelo errado.
+
+Uma conta hipotética, com os preços da mesma tabela. Imagine umas 6.700 pousadas com um resumo de avaliações por noite: uns 200 mil resumos por mês, cada um com 4.000 tokens de entrada (as avaliações) e 400 de saída. Ninguém espera o resumo na tela, então ele vai pela API de lotes, a metade do preço de lista. No Sonnet 5.5, um resumo custa uns US$ 0,006, uns US$ 1.200 por mês; no Haiku 5.5, uns US$ 0,0003, uns US$ 60. Se o conjunto de avaliação dos resumos mostrar o Haiku dentro do combinado, a economia de uns US$ 1.140 por mês sai de uma avaliação e de uma linha na tabela de rotas, sem taxa de erro por pergunta para vigiar.
+
+O limite da regra aparece no assistente, que carrega o volume. Por funcionalidade, ele vai inteiro para um modelo: ou o Sonnet 5.5 (uns US$ 12.500 por mês, economia zero) ou o Haiku 5.5 (uns US$ 650, se ele passar na avaliação inteira, o que o [mapa do sistema composto](/blog/o-sistema-composto/) já discutiu). A regra só escolhe um dos extremos; o meio-termo só existe com um classificador.
+
+A regra é o que eu faria primeiro, e o que mais se parece com o que a DoorDash descreve: começar pelo modelo de fronteira para ter a qualidade de referência e descer para o menor, ou para um modelo de pesos abertos (que você pode baixar e hospedar), quando latência ou custo apertam. A equipe relata queda de custo de uns 20 vezes num punhado de casos migrados para pesos abertos, número da própria empresa; o relato não descreve como a qualidade foi conferida antes da migração. A regra também cobre o caso que o [mapa do sistema composto](/blog/o-sistema-composto/) já mostrou: "qual o status da minha reserva" vai para uma consulta ao banco e nunca chega a modelo nenhum.
+
+### Por classificador: a pergunta escolhe o modelo
+
+Dentro de uma mesma funcionalidade, as perguntas variam. "A pousada tem estacionamento?" e "posso remarcar para o feriado se a pousada mudou a política de cancelamento depois da minha reserva?" chegam pelo mesmo assistente. O classificador olha cada pergunta e decide o modelo. É o que as pousadas fariam para chegar à divisão hipotética do mapa: 30% das perguntas para o código, 60% para o Haiku 5.5 e 10% para o Sonnet 5.5.
+
+Uma referência pública é o [RouteLLM](https://lmsys.org/blog/2024-07-01-routellm/), da LMSYS, de julho de 2024: roteadores treinados com as preferências humanas do Chatbot Arena (a plataforma em que pessoas comparam às cegas as respostas de dois modelos) para escolher entre um modelo forte e um fraco. Os autores relataram, em três benchmarks, corte de custo de mais de 85% no MT Bench, 45% no MMLU e 35% no GSM8K, mantendo 95% do desempenho do modelo forte. Dois detalhes do mesmo texto valem mais que a manchete. A linha de base contra a qual o ganho é medido é o roteamento aleatório, não uma regra simples bem escolhida. E no MMLU, um conjunto de perguntas diferente das que treinaram o roteador, os roteadores treinados só com os dados do Arena ficaram perto do aleatório, e só funcionaram depois de acrescentar exemplos do próprio domínio. Traduzindo para produção: **o roteador aprende a distribuição de perguntas em que foi treinado**, e a sua não é a do Chatbot Arena.
+
+Os produtos de nuvem vendem a mesma ideia pronta. O roteamento inteligente de prompts do Amazon Bedrock prometeu [até 30% de economia](https://aws.amazon.com/bedrock/intelligent-prompt-routing/) no lançamento, em dezembro de 2024, e o post de disponibilidade geral relatou uns 60% num teste interno, com os modelos da época; os números são do fornecedor, que no mesmo texto manda testar na sua carga. O padrão é real; o tamanho do benefício é de quem vende.
+
+### Em cascata: o modelo pequeno tenta primeiro
+
+A cascata inverte a ordem: toda pergunta vai primeiro ao modelo pequeno, um verificador julga a resposta, e só a que não passa sobe para o modelo maior. O marco é o [FrugalGPT](https://arxiv.org/abs/2305.05176), de 2023, de Lingjiao Chen, Matei Zaharia e James Zou, que relatou igualar o GPT-4 com até 98% menos custo nos benchmarks do artigo; um resultado de 2023, com os modelos e preços de 2023, que vale como origem da ideia.
+
+A cascata troca o erro do classificador (decidir antes de ver a resposta) pelo erro do verificador (julgar a resposta depois de gerada), e cobra em latência: a pergunta difícil paga duas gerações e um julgamento antes de o hóspede ver a primeira palavra. Com *streaming* (a resposta aparecendo na tela aos pedaços), piora: ou você segura a resposta do modelo pequeno até o verificador aprovar e perde a vantagem do streaming, ou mostra e corre o risco de ter de trocar uma resposta que o hóspede já começou a ler. Por isso, na minha leitura, a cascata serve melhor ao trabalho que ninguém está esperando na tela (o resumo noturno, a classificação em lote) do que ao assistente.
+
+| Jeito de rotear | Onde mora o erro | Latência a mais | Quando serve |
+|---|---|---|---|
+| Regra por funcionalidade | Na escolha da funcionalidade inteira, medida antes | Nenhuma | Sempre, primeiro |
+| Classificador por pergunta | Na pergunta difícil mandada ao modelo pequeno, em silêncio | Uma classificação: quase nada se for regra ou modelo pequeno local; uma chamada curta se for modelo de fornecedor, como na conta das pousadas | Volume alto, perguntas variadas, avaliação por rota |
+| Cascata | No verificador que aprova resposta ruim | Duas gerações e um julgamento na pergunta difícil | Trabalho sem ninguém esperando na tela |
+
+## Como provar que o roteador economiza sem piorar
+
+O roteador por pergunta é um classificador, e o erro dele tem uma propriedade traiçoeira: ele é silencioso. A pergunta difícil que vai para o modelo pequeno não devolve erro. Devolve uma resposta pior, com a mesma confiança. As métricas de infraestrutura não mudam, a fatura melhora, e a qualidade cai numa fatia que ninguém está olhando.
+
+A avaliação de um roteador tem quatro partes, e as duas últimas são as que o RouteLLM e o FrugalGPT, medidos em benchmark, não cobrem.
+
+**Um conjunto rotulado pelo caminho certo.** Perguntas reais, cada uma respondida pelos dois modelos e julgada (por pessoas ou por um juiz calibrado contra pessoas, como discute "Evals como CI e portão de liberação", desta série). O rótulo não é "difícil" ou "fácil"; é "o modelo pequeno acerta esta?". Com isso, cada limiar do roteador vira um ponto num gráfico de custo contra acerto.
+
+**Linhas de base honestas.** Compare com três: tudo no modelo grande (o teto de qualidade), tudo no pequeno (o piso de custo) e a regra mais simples que você escreveria numa tarde (por tamanho da pergunta, por intenção do botão clicado). Se o roteador não ganha da regra simples com margem, ele é complexidade sem retorno. O RouteLLM se compara com o aleatório; você deve se comparar com a sua melhor regra.
+
+**O custo do erro em cada direção.** Mandar pergunta fácil para o modelo grande custa dinheiro; mandar pergunta difícil para o pequeno custa qualidade. As duas não valem o mesmo, e quem decide quanto vale cada uma é o produto. Faça a conta com as pousadas. Na divisão hipotética, 1,8 milhão de perguntas por mês vão para o Haiku 5.5. Suponha que a avaliação mostre que 5% delas são perguntas que o Haiku responde mal: são **90 mil respostas piores por mês**, invisíveis no painel. Para pegar a maior parte delas, o limiar do roteador precisa ficar mais conservador e mandar, digamos, mais 15% do tráfego total ao Sonnet 5.5 (o classificador não acerta só as difíceis; leva junto fáceis que ele confunde). São 450 mil perguntas a mais no modelo caro, uns US$ 1.800 a mais por mês, e o roteado sobe de uns US$ 1.700 para uns US$ 3.500. Ainda é pouco mais de um quarto dos US$ 12.500 do Sonnet para tudo. A economia real do roteador não é a da manchete; é a que sobra depois de você comprar de volta a qualidade que ele tirou.
+
+**A prova com o tráfego de hoje.** Um preprint de [novembro de 2026](https://arxiv.org/abs/2611.20417), de Minxuan Hu e coautores, testou o que acontece depois da aprovação. Em 19 famílias de tarefas do RouterBench (um conjunto público de testes para roteadores), o roteador mais barato que passava na auditoria era implantado em 91,82% das oportunidades e quebrava o contrato de qualidade, em perguntas novas, em 32,22% das implantações. É um preprint, sem revisão por pares, com tarefas de benchmark; mas a direção do achado é a que se espera de qualquer classificador: passar no conjunto de ontem não garante a pergunta de amanhã. As pousadas lançam pacotes com passeio incluso, as perguntas sobre eles nunca foram vistas pelo roteador, e caem no modelo pequeno.
+
+A defesa barata é uma **avaliação sombra** contínua: uma fração pequena das perguntas que o roteador mandou ao modelo pequeno é respondida também pelo grande, fora do caminho do hóspede, e um juiz compara as duas. Com 1% das perguntas do Haiku nas pousadas, são até 18 mil por mês (menos no cenário conservador, em que o Haiku recebe menos): uns US$ 76 de Sonnet 5.5 para as respostas sombra e, com um juiz de preço parecido com o do Sonnet 5.5 (uns 2.500 tokens de entrada e 100 de saída por comparação), uns US$ 108. Dois cuidados mudam a conta. O juiz não deve ser da mesma família de uma das duas respostas, porque tende a favorecer a resposta que se parece com a dele; e a resposta do modelo grande é referência, não verdade. Por isso o juiz precisa ser calibrado contra pessoas, com uma amostra rotulada todo mês, como discute "Evals como CI e portão de liberação", desta série. Em tokens, a sombra custa menos de US$ 200 por mês; o custo maior são as horas de quem rotula a amostra e calibra o juiz. É o preço de saber se a economia de uns US$ 9.000 por mês (os US$ 12.500 do Sonnet para tudo menos os US$ 3.500 do roteado conservador) ainda vale. Junto dela, a **distribuição das rotas por dia** entra no painel: se a fatia que vai ao modelo pequeno muda de patamar sem nenhuma mudança sua, o tráfego mudou, e o roteador precisa ser avaliado de novo. O que medir para pegar essa degradação que não aparece no painel de infraestrutura é o assunto de "Degradação silenciosa e observabilidade", desta série.
+
+## Quando usar e quando evitar
+
+**Use um gateway como ponto de política** quando houver mais de um time ou mais de um fornecedor chamando modelos, ou quando alguém precisar responder para onde foi o texto de um cliente. **Evite** pôr no gateway instruções de produto, estado de conversa ou qualquer configuração que mude a resposta de um produto específico.
+
+**Use uma biblioteca no processo** enquanto os times escreverem na mesma linguagem e a chave do fornecedor puder ficar no cofre de cada aplicação. **Use um serviço** quando a segunda linguagem, a auditoria ou a centralização das chaves pedirem. **Evite** o serviço sem dono com plantão e sem objetivo de disponibilidade mais alto que o dos produtos atrás dele.
+
+**Use interface unificada** quando você troca de fornecedor com frequência ou tem muitos. **Evite** quando um recurso exclusivo do seu fornecedor principal (cache de prompt, parâmetros de raciocínio) vale mais que a portabilidade; ofereça a passagem direta ao lado.
+
+**Use roteamento por funcionalidade** sempre: é configuração avaliada, sem custo de execução. **Use classificador por pergunta** quando o volume faz a diferença de preço pesar, as perguntas de uma funcionalidade variam muito e você tem conjunto rotulado por rota e avaliação sombra. **Evite** quando não houver avaliação: um roteador sem conjunto rotulado é uma troca de qualidade por custo que ninguém mediu. **Use cascata** em trabalho sem ninguém esperando na tela; **evite** no caminho interativo com streaming.
+
+## Como falha em produção
+
+**O gateway cai e leva todos os produtos.** É o modo de falha que define o gateway, e o do OpenRouter mostra que ele pode vir do que está no caminho crítico (autenticação, cache de chaves, banco de configuração), não do proxy em si. Defesa: tudo o que o gateway consulta em cada chamada tem cópia local que sobrevive à queda da fonte; duas zonas no mínimo; objetivo de disponibilidade próprio; e o caminho de emergência dos produtos críticos exercitado num [game day](/blog/game-day-e-teste-de-recuperacao/), não descoberto no incidente.
+
+**O erro que desliga o fallback do cliente.** O gateway devolve 401 ou 400 numa falha interna, e o cliente, corretamente, para de tentar e não desce de degrau. Defesa: falha do gateway é 5xx, sempre; erro de configuração do cliente é 4xx; e a diferença tem teste.
+
+**O fallback para um modelo com outro comportamento.** O gateway troca sozinho para o modelo alternativo quando o principal cai, e o alternativo responde com outro tom, ignora parte das instruções ou devolve o formato um pouco diferente. Nada dá erro; o guardrail de saída recusa mais, e o hóspede recebe respostas piores durante a queda. Os quatro custos dessa troca estão no caso da [aplicação com LLM](/blog/aplicacao-com-llm-em-producao/). O que é deste artigo: o alternativo é decisão do produto, que o avaliou com as próprias instruções, e não da tabela do gateway, que só sabe que os dois modelos aceitam o mesmo formato de requisição. A mesma armadilha aparece quando o fornecedor aposenta o modelo e o gateway redireciona para o sucessor, assunto de "O modelo é uma dependência versionada", desta série.
+
+**A cota mal dimensionada.** Três versões do mesmo erro. A cota em requisições, não em tokens, que a Grab admite ter e que deixa passar justamente o time que manda prompts enormes. A cota sem reserva para o tráfego interativo, que deixa o lote da madrugada consumir o limite de taxa da conta inteira, como o resumo noturno das pousadas (e como a Grab relata do lote contra os serviços online). E o orçamento mensal que bloqueia o time inteiro ao estourar, incluindo o produto que estava no meio do atendimento. A cota em tokens tem dois detalhes que quebram na prática: o gateway só conhece os tokens de saída depois da chamada, então precisa reservar o pior caso (o teto de saída da requisição) e acertar a diferença no fim; e o mesmo texto vira contagens diferentes em modelos diferentes (a [página de preços da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) registra uns 30% mais tokens nos modelos a partir do 4.7), então a cota trocada de modelo muda de tamanho sem ninguém mexer nela. Defesa: cota em tokens, com reserva e acerto; limites separados para interativo e lote (a mecânica por espaço de trabalho de cada fornecedor está em [Governança que roda no pipeline](/blog/governanca-no-pipeline-e-finops/) e a justiça entre clientes, em [O vizinho barulhento](/blog/vizinho-barulhento/)); e orçamento que alerta em 50% e 80% e desce de degrau ao estourar, em vez de virar uma tela de erro.
+
+**O log com dado pessoal.** O gateway vê todo o texto, e o registro de cada chamada é o lugar mais fácil de guardar tudo. Os produtos divergem no padrão: o AI Gateway da Cloudflare, segundo a [documentação de logs](https://developers.cloudflare.com/ai-gateway/observability/logging/), vem com o registro ligado por padrão em cada gateway, e o registro pode incluir prompt e resposta; a documentação oferece cabeçalhos por requisição para não guardar o corpo; o LiteLLM, segundo a [documentação dele](https://docs.litellm.ai/docs/proxy/ui_logs), não guarda o conteúdo a menos que alguém ligue. A Grab guarda o corpo no data lake de propósito, para auditoria. Nenhuma das escolhas é errada em si; errado é não saber qual é a sua. O CPF que o hóspede escreveu vai parar no registro do gateway, sem prazo, acessível a quem tem acesso à ferramenta de observabilidade. Defesa: registro sem corpo por padrão, corpo só onde a auditoria exige e com prazo de retenção, e a retirada de dado pessoal antes do registro, não só antes do fornecedor. O resto da história, com o pedido de eliminação que ninguém consegue cumprir, está em [LGPD na arquitetura real, parte 2](/blog/lgpd-na-arquitetura-real-parte-2/).
+
+**O redator que piora a resposta.** A retirada de dado pessoal troca "Maria" por um marcador, e o modelo, sem saber que o marcador é uma pessoa, escreve uma resposta estranha ou perde a referência. A Uber registra o custo de qualidade sem dar o número. Defesa: o conjunto de avaliação roda com o redator ligado, porque é assim que a produção roda.
+
+**O uso que passa por fora.** O time com prazo apertado cria uma chave direto no fornecedor "só para testar", e ela vai para produção. Os 80% da Wealthsimple são um número bom para um gateway, e dizem que uns 20% do uso ficavam fora dele. Defesa: as chaves da organização no fornecedor só são criadas pelo time de plataforma, e a fatura do fornecedor é conferida contra o registro do gateway todo mês; a diferença entre as duas é o tamanho do uso por fora.
+
+**O gateway que vira produto do time de plataforma.** Cada time pede um recurso ([cache semântico](/blog/cache-semantico/), guardrail de um tipo, um fornecedor novo), o time de plataforma atende, e o gateway acumula comportamento que ninguém avalia por produto. A Grab cita a pressão constante por recursos e modelos novos como um dos custos do gateway. Defesa: a fronteira da seção de política, escrita, e cada recurso novo avaliado contra a pergunta "isso vale igual para todas as chamadas?".
+
+## Do tamanho do seu problema
+
+Preços de lista consultados em 19 de dezembro de 2026, com as premissas das pousadas do [mapa do sistema composto](/blog/o-sistema-composto/): uma pergunta custa uns US$ 0,0042 no Sonnet 5.5 com cache e uns US$ 0,00022 no Haiku 5.5, na [tabela da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing). Trate como ordem de grandeza.
+
+**A opção mais simples: um gateway caseiro.** Uma biblioteca interna com uma função só por onde passa toda chamada a modelo, mais uma tabela no banco. A função recebe o time, a funcionalidade e o texto; lê a tabela de rotas (que funcionalidade usa que modelo e qual o alternativo); confere a cota do time; aplica prazo e uma camada de retentativa; chama o fornecedor; e grava uma linha com time, funcionalidade, modelo, versão, tokens lidos do cache, gravados e não cacheados, custo e duração, sem o corpo. A retirada de dado pessoal começa pelo que tem formato (CPF, cartão, telefone), que uma expressão regular pega; nome próprio no texto livre não, e isso precisa estar escrito. Na minha estimativa, cabe em algumas centenas de linhas e alguns dias de uma pessoa. Licença: zero. Serviço novo para operar: nenhum. Para as pousadas, com três times e dois fornecedores, resolve as quatro primeiras perguntas da abertura.
+
+**O degrau do meio: um proxy aberto hospedado por você.** Quando a segunda linguagem ou a centralização das chaves pedirem um serviço, um proxy aberto como o LiteLLM dá interface unificada, orçamento por time e registro sem você escrever. O custo passa a ser de máquina, de plantão e de cadeia de suprimentos: em março de 2026, duas versões maliciosas do LiteLLM ficaram uns 40 minutos no PyPI, como conta [Confiança zero entre serviços](/blog/confianca-zero-entre-servicos/), e o componente que guarda todas as chaves merece versão fixada e conferida.
+
+**O gerenciado.** O AI Gateway da Cloudflare tem o núcleo (painel, cache, limite de taxa) gratuito, segundo a [página de preços](https://developers.cloudflare.com/ai-gateway/reference/pricing/); se você pagar os fornecedores pelo faturamento unificado dela, há uma taxa de 5% sobre os créditos: uns US$ 85 por mês sobre os US$ 1.700 do roteado, uns US$ 625 sobre os US$ 12.500 do Sonnet para tudo. As nuvens têm a sua versão (o Azure API Management, por exemplo, tem [política de limite por tokens](https://learn.microsoft.com/azure/api-management/genai-gateway-capabilities) por consumidor e balanceamento com disjuntor entre backends de modelo), cobrada dentro do serviço de gateway de cada uma.
+
+**A plataforma comercial.** Kong AI Gateway (o mesmo Kong de borda, com plugins de proxy, retirada de dado pessoal e limite por tokens; as fontes divergem sobre quais desses recursos exigem a edição comercial, então confira no repositório), Portkey (comprada pela Palo Alto Networks em maio de 2026 e hoje parte da plataforma de segurança de IA dela) e equivalentes. Preço sob consulta. O custo dominante deixa de ser a licença e passa a ser o time de plataforma que mantém o gateway como produto interno.
+
+| Opção (dez/2026) | Serve quando | Custo além dos tokens | O que você opera |
+|---|---|---|---|
+| Biblioteca caseira | Poucos times, mesma linguagem, um ou dois fornecedores | Dias de uma pessoa | Uma função e uma tabela |
+| Proxy aberto hospedado | Várias linguagens, chaves centralizadas | Máquinas e plantão | Um serviço crítico e as atualizações dele |
+| Gerenciado (borda ou nuvem) | Sem time para operar, tráfego já na nuvem dele | Núcleo grátis a uns 5% da fatura, conforme o produto | Configuração e a dependência de mais um terceiro |
+| Plataforma comercial | Dezenas de times, auditoria e segurança exigentes | Licença sob consulta e time de plataforma | Um produto interno |
+
+E o roteamento, com os números da seção anterior:
+
+| Roteamento das pousadas (3 milhões de perguntas por mês) | Por mês, ordem de grandeza |
+|---|---|
+| Resumos noturnos pela API de lotes (200 mil por mês): Sonnet 5.5 contra Haiku 5.5, regra por funcionalidade | uns US$ 1.200 contra uns US$ 60 |
+| Assistente, tudo no Sonnet 5.5 | uns US$ 12.500 |
+| Regra mais classificador: 30% código, 60% Haiku 5.5, 10% Sonnet 5.5 | uns US$ 1.700 |
+| O mesmo, com limiar conservador (mais 15% do tráfego no Sonnet 5.5) | uns US$ 3.500 |
+| Avaliação sombra de 1% das perguntas do Haiku 5.5 (limite superior, só tokens) | menos de US$ 200, mais as horas de quem calibra o juiz |
+
+**Os sinais de troca:**
+
+- **De nada para a biblioteca:** o segundo time chamando modelos, ou a primeira pergunta "quanto gastamos com isso" sem resposta.
+- **Da biblioteca para o serviço:** o segundo time em outra linguagem, a chave do fornecedor que não pode mais estar em cada aplicação, ou a auditoria que exige um ponto de saída único.
+- **Do serviço caseiro para o produto:** quando o time de plataforma passa mais tempo acompanhando as APIs novas dos fornecedores do que atendendo os times internos.
+- **Da regra por funcionalidade para o classificador:** quando a fatura de uma funcionalidade pesa e a revisão de amostras mostra que uma fatia reconhecível das perguntas dela o modelo pequeno acerta.
+- **De volta ao modelo grande:** quando a avaliação sombra mostra a fatia do modelo pequeno errando acima do combinado, e a conta de comprar a qualidade de volta come a economia.
+
+Se o reflexo diante da lista acima foi começar pela plataforma comercial com roteamento semântico para três times, [A bazuca e o carro básico](/blog/a-bazuca-e-o-carro-basico/) trata justamente do impulso de comprar a ferramenta de escala antes do problema de escala; com modelos, o impulso tem um agravante, porque a ferramenta de escala também é um intermediário que vê todo o texto dos seus clientes.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho que propõe um gateway de modelos, eu começaria por **que política precisa ser igual para todas as chamadas**. A lista certa é curta: identidade, cota, dado pessoal, fornecedores e regiões permitidos, registro. Tudo o que aparecer além disso precisa de um argumento de por que não é do produto.
+
+A segunda pergunta é **o que acontece quando o gateway cai**. Não "ele não cai": quais produtos caem juntos, qual deles tem caminho de emergência, quem liga esse caminho e quando ele foi exercitado pela última vez. Peça também o objetivo de disponibilidade do gateway; se for igual ao dos produtos, está baixo.
+
+A terceira é **o que a interface unificada tira de você**. Liste os recursos do fornecedor principal que o produto usa ou vai usar, e confira se o gateway os repassa. Se o cache de prompt chega pela metade, a portabilidade está saindo cara.
+
+A quarta, para o roteador, é **qual é a linha de base e qual é o custo de errar em cada direção**. Um roteador apresentado com "economiza 85%" e sem comparação com a regra mais simples, sem conjunto rotulado pelo caminho certo e sem avaliação sombra é uma aposta. E a decisão de aceitar a taxa de erro do roteador é de quem responde pela resposta, não de quem opera o gateway.
+
+A quinta é **o que passa por fora**. Compare a fatura dos fornecedores com o registro do gateway. A diferença é o tamanho da política que você acha que aplica e não aplica.
+
+As cinco perguntas da abertura das pousadas pareciam pedir uma peça só, e pediam duas. O gateway respondeu às quatro primeiras com política, que vale igual para todo mundo e pode morar numa biblioteca antes de virar serviço. O roteador responde à quinta com uma aposta, que só vira economia quando alguém mede, todo mês, o que ela custou em qualidade.
+
+## Para aprofundar
+
+- [DoorDash GenAI Platform Architecture](https://infoq.com/presentations/doordash-genai-platform-architecture), Swaroop Chitlur e Siddharth Kodwani, QCon AI Boston, junho de 2026 (vídeo na InfoQ em outubro). Gateway de modelos e de agentes, portabilidade como requisito e guardrails opcionais.
+- [When the Cheapest Feasible Router Fails](https://arxiv.org/abs/2611.20417), Hu e outros, novembro de 2026 (preprint). Por que o roteador aprovado quebra o contrato com tráfego novo.
+- [Dynamic Model Routing and Cascading for Efficient LLM Inference: A Survey](https://arxiv.org/abs/2603.04445), Moslem e Kelleher, TMLR, 2026. O mapa dos jeitos de rotear e a generalização como problema em aberto.
+- [Blanket frontier model usage](https://www.thoughtworks.com/radar/techniques/blanket-frontier-model-usage), Thoughtworks Technology Radar, novembro de 2026. O argumento para rotear e as ressalvas de cache e de medir.
+- [OpenRouter Outages on February 17 and 19, 2026](https://openrouter.ai/blog/announcements/openrouter-outages-on-february-17-and-19-2026/), OpenRouter. O gateway que cai pela autenticação e o código de erro que confunde.
+- [Grab AI Gateway](https://engineering.grab.com/grab-ai-gateway), Grab, fevereiro de 2025. O relato mais franco sobre o preço de manter um gateway interno.
+- [GenAI Gateway](https://www.uber.com/blog/genai-gateway/), Uber, julho de 2024. Interface única, retirada de dado pessoal e auditoria, num dos primeiros relatos públicos.
+- [RouteLLM](https://lmsys.org/blog/2024-07-01-routellm/), LMSYS, julho de 2024, e [FrugalGPT](https://arxiv.org/abs/2305.05176), 2023. Marcos do roteamento e da cascata, com os limites de cada um.
+- [O sistema composto](/blog/o-sistema-composto/), [Confiabilidade composta](/blog/confiabilidade-composta/), [Orçamento de tokens](/blog/orcamento-de-tokens/) e [Aplicação com LLM em produção](/blog/aplicacao-com-llm-em-producao/), neste site. O mapa, a conta da falha em série, o custo e a latência como requisito e a mecânica de retentativa, disjuntor e fallback.
