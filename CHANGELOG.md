@@ -5,6 +5,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Artigo em rascunho com revisão crítica da série System Design na Era da IA: o sistema composto (mapa em passos de guardrails, cache, roteador, contexto com permissão, gateway de modelos e observabilidade; o que cada peça tira do modelo, a ordem entre elas e o custo do dia 1 contra a escala com preços de dezembro de 2026), com dossiê e perguntas ao autor.
 - Artigo em rascunho com revisão crítica que abre a série System Design na Era da IA: da curva ao chão (InfoQ e Technology Radar como bússola, com as discordâncias à mostra; o que do System Design clássico continua valendo; o acerto do modelo como requisito não funcional, medido como disponibilidade), com dossiê e perguntas ao autor.
 - Artigo em rascunho com revisão crítica da série Engenharia Staff+ Hoje: carreira Staff+ e Principal (níveis como tamanho do problema confiado, arquétipos para ler a empresa, o pêndulo entre gestão e técnica, pacote de promoção e o que fazer quando a empresa não tem trilha staff), sem casos do autor; perguntas para ele no dossiê. Fecha o roteiro da série.
 - Artigo em rascunho com revisão crítica da série Engenharia Staff+ Hoje: multiplicar o time (mentoria, coaching e patrocínio, revisão de código que ensina, fator ônibus medido com tabela de conhecimento e por que esconder conhecimento sai caro), sem casos do autor; perguntas para ele no dossiê.

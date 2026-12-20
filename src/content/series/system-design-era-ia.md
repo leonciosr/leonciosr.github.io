@@ -11,6 +11,7 @@ items:
   - title: 'O sistema composto: mapa de uma aplicação com IA'
     level: S
     summary: Gateway, roteador, contexto, guardrails, modelo, cache e observabilidade no mesmo fluxo.
+    slug: o-sistema-composto
   - title: Confiabilidade composta
     level: S+
     summary: Por que 95% por etapa vira 77% em cinco etapas, e quando trocar a etapa do modelo por código.
