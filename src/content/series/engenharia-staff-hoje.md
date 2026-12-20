@@ -69,6 +69,7 @@ items:
   - title: Carreira Staff+ e Principal
     level: Staff
     summary: Escopo, arquétipos, patrocínio e como o papel muda.
+    slug: carreira-staff-e-principal
 cover: ../../assets/series/engenharia-staff-hoje.jpeg
 draft: true
 ---
