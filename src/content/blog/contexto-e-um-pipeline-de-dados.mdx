@@ -1,0 +1,364 @@
+---
+title: 'Contexto é um pipeline de dados: RAG, frescor e permissão'
+description: 'O contexto que o modelo lê é uma cópia derivada dos seus dados e herda as obrigações de toda cópia: frescor medido, permissão na consulta ao índice e eliminação que alcança todas as cópias. Quando mandar tudo e quando buscar.'
+date: 2026-12-19
+tags: ['System Design', 'IA', 'Bancos de Dados', 'Segurança']
+series: system-design-era-ia
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Volte à plataforma de reservas para pousadas, o exemplo hipotético de [O sistema composto](/blog/o-sistema-composto/). O produto quer um segundo assistente, para as equipes das pousadas (o dono e a recepção), que responde sobre três fontes. O **manual da plataforma** ("como funciona o repasse quando o hóspede paga parcelado?"): uns 1.500 artigos e páginas de ajuda, iguais para todas as pousadas. Os **documentos da própria pousada** ("qual a comissão do nosso contrato?"): contrato, procedimentos internos, tarifário. E os **chamados de suporte resolvidos** ("já tivemos problema com reembolso de pré-pagamento?"): uns 300 mil na plataforma, com nome, telefone e às vezes o CPF dos hóspedes no texto. Cada equipe vê só os chamados da sua pousada; o histórico de todas é do time de suporte interno.
+
+O protótipo sai em duas semanas: tudo vira trecho, tudo vai para um índice de vetores (cada trecho vira uma lista de números que representa o sentido do texto), a pergunta busca os vinte trechos mais parecidos e o modelo responde. No primeiro mês com equipes de verdade, quatro histórias (inventadas, mas cada uma com mecanismo real) chegam ao time:
+
+- A recepcionista da Pousada Mar Azul pergunta sobre a política de cancelamento de grupos e recebe uma resposta que cita uma cláusula do contrato da Pousada Serra Verde. O filtro por pousada existia, aplicado depois da busca, e um caminho de código o pulava.
+- O manual mudou o prazo de repasse na segunda-feira. Até quinta, o assistente respondeu o prazo antigo, porque a reindexação era um job noturno que falhava em silêncio desde terça.
+- Uma hóspede pediu, pela LGPD (a lei brasileira de proteção de dados), a eliminação dos dados dela. O registro sumiu do banco. Duas semanas depois, o assistente citou o nome e o telefone dela, a partir de um chamado que continuava no índice.
+- O dono pergunta sobre "no-show" (o hóspede que não aparece) e ouve que o manual não trata do assunto. O artigo existe. A busca por significado trouxe vinte trechos sobre cancelamento, e o termo exato, que estava no título do artigo certo, não pesou em nada.
+
+Nenhuma das quatro é um problema do modelo. São problemas de uma cópia de dados: o que entrou nela, quando, quem pode lê-la, quando ela some e como se acha o que está dentro. A tese deste artigo:
+
+**O contexto que o modelo lê é uma cópia derivada dos seus dados, como um índice de busca ou uma réplica de leitura, e herda as obrigações de toda cópia: frescor com número e alerta, permissão aplicada na consulta ao índice e não no prompt, e eliminação que alcança todo lugar para onde o texto foi. Tratar a recuperação como engenharia de prompt otimiza o texto; tratar como pipeline de dados otimiza o que decide a resposta. E a primeira decisão do pipeline é se a busca precisa existir: o contexto montado por código a partir do escopo de quem pergunta elimina duas classes de erro (a busca que não traz o trecho e o filtro de índice esquecido) e deixa só uma consulta comum, que se testa como qualquer outra. E a recuperação se mede à parte da resposta, com um conjunto que inclui vazamento e frescor.**
+
+O lugar do contexto no caminho de uma pergunta está no [mapa do sistema composto](/blog/o-sistema-composto/); o contexto que um agente de código lê do repositório é outro assunto, de [Contexto como produto](/blog/contexto-como-produto/). Aqui o assunto é o pipeline inteiro, num produto.
+
+## RAG, em uma página
+
+RAG é a sigla em inglês para geração aumentada por recuperação. O termo vem de um [artigo de Patrick Lewis e outros](https://arxiv.org/abs/2005.11401), de 2020, que juntava um modelo de linguagem a um índice de vetores da Wikipédia; é um marco histórico, cujo desenho envolvia treino. O nome ficou para uma ideia mais simples, sem treino: antes de chamar o modelo, buscar nos seus dados os trechos relevantes para a pergunta e pô-los no prompt, para que a resposta se apoie neles e não no que o modelo aprendeu no treino.
+
+Dito assim, parece uma etapa. Não é. Para existir um trecho para buscar, alguém extraiu o texto da fonte, dividiu, gerou a representação que a busca usa, gravou no índice com quem pode vê-lo e de que versão veio, e mantém tudo igual à fonte enquanto ela muda. É um pipeline de dados com escrita (da fonte ao índice) e leitura (da pergunta ao contexto), e cada etapa falha sem dar erro. Hamel Husain e Shreya Shankar, no [FAQ de avaliações que mantêm](https://hamel.dev/blog/posts/evals-faq/) (atualizado em novembro de 2026), resumem a discussão sobre o fim do RAG: a pergunta não é se usar recuperação, é como recuperar bem.
+
+## Mandar tudo ou buscar: o trade-off que vem antes do pipeline
+
+Em dezembro de 2026, mandar tudo é uma opção de verdade. Na [tabela da Anthropic consultada em 19 de dezembro de 2026](https://platform.claude.com/docs/en/about-claude/pricing), os modelos a partir da geração 4.6, exceto o Haiku 5.5, aceitam 1 milhão de tokens (token é o pedaço de palavra que o modelo lê e cobra) pelo mesmo preço por token de uma requisição pequena. Em setembro de 2024, ao [apresentar a recuperação contextual](https://www.anthropic.com/news/contextual-retrieval), a própria Anthropic dava a regra prática: se a base de conhecimento tem menos de 200 mil tokens, umas 500 páginas, ponha a base inteira no prompt e dispense o RAG. É um conselho de 2024, mas a lógica envelheceu bem: uma busca que nunca roda nunca erra.
+
+Mandar tudo tem três custos, e nenhum é o limite da janela.
+
+**Dinheiro por pergunta.** A API não guarda estado: cada pergunta paga a base inteira de novo. O cache de prompt (o fornecedor reaproveita o começo da requisição que já processou) derruba o preço, se alguém perguntou nos últimos 5 minutos e a base não mudou; a conta está em [Orçamento de tokens](/blog/orcamento-de-tokens/).
+
+**Latência.** O modelo lê a entrada inteira antes da primeira palavra. O cache encurta essa leitura, mas os dois fornecedores não dão número.
+
+**Atenção.** É o custo que o preço não mostra. Em 2023, o artigo [Lost in the Middle](https://arxiv.org/abs/2307.03172), de Nelson Liu e outros, mostrou que os modelos usavam melhor o começo e o fim do contexto do que o meio; é um marco, com modelos já superados. O efeito geral continua medido: em julho de 2025, o relatório [Context Rot](https://www.trychroma.com/research/context-rot), da Chroma (que vende banco de vetores, o que vale registrar), testou 18 modelos e viu o desempenho cair com o tamanho da entrada mesmo em tarefas simples. Num teste de memória de conversas, o LongMemEval, os modelos acertaram bem mais com um prompt focado de uns 300 tokens do que com o histórico de uns 113 mil. A Anthropic, em [Effective context engineering](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) (setembro de 2025), conclui que o contexto é um recurso finito, com retorno decrescente; o nome do efeito, *context rot*, já apareceu em [O sistema composto](/blog/o-sistema-composto/).
+
+A recuperação seletiva inverte os três: paga só os trechos escolhidos, chega mais cedo à primeira palavra e põe na frente do modelo pouco texto, quase todo relevante. O preço é o pipeline, e um erro novo: a busca que não traz o trecho certo. O modelo não sabe que faltou alguma coisa e responde com o que tem, com a mesma confiança.
+
+O ponto que muda o desenho é que **a escolha não é uma por produto; é uma por fonte**. No assistente das pousadas, as três fontes pedem três respostas diferentes:
+
+| Fonte | Tamanho (hipotético) | Tem escopo? | Escolha |
+|---|---|---|---|
+| Documentos da pousada | uns 20 mil tokens por pousada | Sim: a pousada de quem pergunta | Inteiros, montados por código |
+| Manual da plataforma | uns 600 mil tokens | Não: vale para todas | Recuperação |
+| Chamados resolvidos | uns 150 milhões de tokens (uns 75 mil por pousada) | Sim, e com dado pessoal | Recuperação com filtro e eliminação |
+
+Os documentos da pousada cabem com folga, e o escopo deles é conhecido antes de qualquer busca: a pousada da sessão. Uma consulta comum, `WHERE pousada_id = ...` com o papel de quem pergunta, entrega o conjunto inteiro, e nenhum trecho de outra pousada entra por erro de busca, porque não existe busca. O erro que sobra é esquecer o `WHERE`, e esse se testa como qualquer consulta. A troca custa tokens, e a seção "Do tamanho do seu problema" faz a conta. O manual não tem escopo e é grande demais para mandar inteiro: é o lugar clássico da busca. Os chamados somam muito, mas o escopo de uma pousada é pequeno: uns 150 chamados de uns 500 tokens, uns 75 mil tokens, que cabem na janela. Mandá-los inteiros custaria uns US$ 4.500 por mês no Sonnet, contra uns US$ 480 da recuperação, e o time de suporte interno, que consulta o histórico de todas, não tem escopo pequeno. Aqui o que manda buscar é o preço e o escopo largo do suporte, não a janela. E, como têm dono e dado pessoal, os chamados pedem o pipeline inteiro.
+
+Há uma terceira via, que a Anthropic descreve no mesmo texto de 2025: dar ao modelo uma ferramenta de busca e deixar que ele decida o que procurar quando precisar (*just in time*, na expressão dela). Cada busca é uma ida e volta ao modelo, e a primeira palavra demora mais. Para o pipeline, a diferença é menor do que parece: a ferramenta consulta o mesmo índice, e o filtro de permissão precisa estar dentro dela, não na instrução que diz ao modelo o que ele pode procurar.
+
+## O pipeline, etapa por etapa
+
+O diagrama abaixo mostra as duas metades. À esquerda, a escrita: da fonte ao índice, rodando quando a fonte muda. À direita, a leitura: da pergunta ao contexto montado, rodando a cada pergunta. O índice é o ponto de encontro, e é nele que as obrigações de cópia moram.
+
+<StepDiagram
+  caption="O pipeline de contexto do assistente das pousadas. A escrita roda quando a fonte muda; a leitura, a cada pergunta. O filtro de permissão está dentro da consulta ao índice, e cada trecho carrega dono, papel, versão e data até o contexto montado."
+  steps={[
+    { title: 'Fontes e ingestão', text: 'Cada mudança numa fonte (artigo do manual publicado, chamado encerrado, chamado apagado) vira um evento. A ingestão relê o documento na fonte, extrai o texto e guarda com ele quem pode ver, a versão e a data.' },
+    { title: 'Divisão em trechos', text: 'O documento é dividido por estrutura (seções, perguntas e respostas) com um teto de tamanho. Cada trecho leva o título do documento e da seção, para não perder o assunto quando for lido sozinho.' },
+    { title: 'Índice', text: 'Cada trecho vira um vetor, para a busca por significado, e entra também no índice de texto, para a busca por palavra. Os metadados de permissão e de versão ficam na mesma linha, consultáveis no mesmo filtro.' },
+    { title: 'Recuperação com filtro', text: 'A pergunta chega com a pousada e o papel de quem pergunta. As duas buscas rodam com o filtro de permissão dentro da consulta e devolvem candidatos que esse usuário pode ver, e nenhum outro.' },
+    { title: 'Reordenação', text: 'Um modelo de reordenação lê a pergunta junto com cada candidato e reordena a lista. Dos 100 melhores candidatos, ficam os 20 que entram no contexto.' },
+    { title: 'Contexto montado', text: 'Os trechos entram no prompt dentro de um orçamento de tokens, em ordem pensada, cada um com a fonte e a data visíveis. O registro de cada pergunta (o traço) guarda quais trechos, de que versão, com que filtro.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 430" role="img" aria-label="Duas colunas. À esquerda, a escrita, de cima para baixo: Fontes (manual, documentos, chamados), Ingestão (por evento, com versão e dono), Divisão em trechos (por estrutura, com título e seção) e Índice (vetor, texto e permissão). À direita, a leitura, de cima para baixo: Pergunta com identidade (pousada e papel de quem pergunta), Recuperação com filtro (híbrida, filtro dentro da consulta), Reordenação (100 candidatos, 20 ficam) e Contexto montado (orçamento, ordem, fonte e data). Uma seta sai do Índice, sobe pelo meio do desenho e entra na Recuperação com filtro. Do Contexto montado, uma seta desce até o Modelo, em caixa tracejada.">
+    <defs>
+      <marker id="dg-arrow-contexto-pipeline" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <text class="dg-text dg-text--soft" x="170" y="14" text-anchor="middle">escrita: quando a fonte muda</text>
+    <rect class="dg-box" x="20" y="24" width="300" height="56" rx="6" />
+    <text class="dg-text" x="170" y="48" text-anchor="middle">Fontes</text>
+    <text class="dg-text dg-text--soft" x="170" y="69" text-anchor="middle">manual, documentos, chamados</text>
+    <path class="dg-line" d="M170 80 L170 100" marker-end="url(#dg-arrow-contexto-pipeline)" />
+    <rect class="dg-box" x="20" y="102" width="300" height="56" rx="6" />
+    <text class="dg-text" x="170" y="126" text-anchor="middle">Ingestão</text>
+    <text class="dg-text dg-text--soft" x="170" y="147" text-anchor="middle">por evento, com versão e dono</text>
+    <g data-from="2">
+      <path class="dg-line" d="M170 158 L170 178" marker-end="url(#dg-arrow-contexto-pipeline)" />
+      <rect class="dg-box" x="20" y="180" width="300" height="56" rx="6" />
+      <text class="dg-text" x="170" y="204" text-anchor="middle">Divisão em trechos</text>
+      <text class="dg-text dg-text--soft" x="170" y="225" text-anchor="middle">por estrutura, com título e seção</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line" d="M170 236 L170 256" marker-end="url(#dg-arrow-contexto-pipeline)" />
+      <rect class="dg-box dg-box--solid" x="20" y="258" width="300" height="56" rx="6" />
+      <text class="dg-text dg-text--on" x="170" y="282" text-anchor="middle">Índice</text>
+      <text class="dg-text dg-text--on" x="170" y="303" text-anchor="middle">vetor, texto e permissão</text>
+    </g>
+    <g data-from="4">
+      <text class="dg-text dg-text--soft" x="510" y="14" text-anchor="middle">leitura: a cada pergunta</text>
+      <rect class="dg-box" x="360" y="24" width="300" height="56" rx="6" />
+      <text class="dg-text" x="510" y="48" text-anchor="middle">Pergunta com identidade</text>
+      <text class="dg-text dg-text--soft" x="510" y="69" text-anchor="middle">pousada e papel de quem pergunta</text>
+      <path class="dg-line" d="M510 80 L510 100" marker-end="url(#dg-arrow-contexto-pipeline)" />
+      <rect class="dg-box" x="360" y="102" width="300" height="56" rx="6" />
+      <text class="dg-text" x="510" y="126" text-anchor="middle">Recuperação com filtro</text>
+      <text class="dg-text dg-text--soft" x="510" y="147" text-anchor="middle">híbrida, filtro dentro da consulta</text>
+      <path class="dg-line dg-line--thick" d="M320 286 L340 286 L340 130 L358 130" marker-end="url(#dg-arrow-contexto-pipeline)" />
+    </g>
+    <g data-from="5">
+      <path class="dg-line" d="M510 158 L510 178" marker-end="url(#dg-arrow-contexto-pipeline)" />
+      <rect class="dg-box" x="360" y="180" width="300" height="56" rx="6" />
+      <text class="dg-text" x="510" y="204" text-anchor="middle">Reordenação</text>
+      <text class="dg-text dg-text--soft" x="510" y="225" text-anchor="middle">100 candidatos, 20 ficam</text>
+    </g>
+    <g data-from="6">
+      <path class="dg-line" d="M510 236 L510 256" marker-end="url(#dg-arrow-contexto-pipeline)" />
+      <rect class="dg-box" x="360" y="258" width="300" height="56" rx="6" />
+      <text class="dg-text" x="510" y="282" text-anchor="middle">Contexto montado</text>
+      <text class="dg-text dg-text--soft" x="510" y="303" text-anchor="middle">orçamento, ordem, fonte e data</text>
+      <path class="dg-line" d="M510 314 L510 352" marker-end="url(#dg-arrow-contexto-pipeline)" />
+      <rect class="dg-box dg-box--ghost" x="360" y="354" width="300" height="56" rx="6" />
+      <text class="dg-text" x="510" y="387" text-anchor="middle">Modelo</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+### Ingestão: o texto que chega é metade da resposta
+
+A ingestão parece a etapa chata e decide a qualidade de todo o resto. Tem dois trabalhos.
+
+**Extrair o texto certo.** O que sai do extrator é o que a busca vai achar: uma tabela de tarifas lida linha por linha, sem o cabeçalho, vira números soltos que nenhuma pergunta encontra. E o extrator é porta de entrada para texto que ninguém viu: a OWASP, no risco [LLM08:2025 Vector and Embedding Weaknesses](https://genai.owasp.org/llmrisk/llm082025-vector-and-embedding-weaknesses/), descreve um currículo com texto branco sobre fundo branco instruindo o sistema de triagem a recomendar o candidato. O texto escondido vira trecho e chega ao modelo como conteúdo. A defesa começa aqui (extrair revelando texto oculto, aceitar fontes conhecidas) e termina no desenho de segurança, assunto de "Segurança por arquitetura: trifeta letal e autonomia por risco", desta série.
+
+**Guardar o que não é texto, e de onde veio.** Cada documento chega ao índice com os metadados de que as etapas seguintes precisam: identificador na fonte, pousada dona, papéis que podem ler (o contrato, só o dono; os procedimentos, a equipe inteira), versão, vigência, data da última mudança. É a linhagem: do trecho ao documento, do documento à fonte. Trecho sem dono não tem como ser filtrado; trecho sem identificador da fonte não tem como ser apagado nem explicado. Se a ingestão não grava esses campos, nenhuma etapa adiante os recria. E há uma pergunta antes de gravar: esse dado precisa estar na cópia? No assistente das pousadas, o CPF e o telefone do hóspede não ajudam a achar a solução de um chamado; mascará-los na ingestão, trocando-os por um identificador do chamado que permite voltar à fonte, reduz o que a eliminação precisa alcançar e segue a minimização de [LGPD na arquitetura real, parte 1](/blog/lgpd-na-arquitetura-real-parte-1/). O mascaramento falha em texto livre (um telefone escrito por extenso passa), então reduz o risco e não substitui o evento de eliminação.
+
+### Divisão em trechos: tamanho, estrutura e sobreposição
+
+A busca devolve trechos (*chunks*), e o tamanho deles é uma troca direta. Trecho grande se entende sozinho, mas dilui o significado: o vetor de um trecho de 2 mil tokens sobre três assuntos fica no meio do caminho entre os três. Trecho pequeno é preciso, mas "o prazo é de 30 dias", sem a frase anterior, não diz prazo de quê. Corta-se por tamanho (a cada N tokens, simples e cego à ideia), por estrutura (títulos, seções, pares de pergunta e resposta) ou por significado (onde o assunto muda, medido por vetores ou por um modelo, com custo e ganho discutível).
+
+A evidência pública é mais modesta que o folclore. Em julho de 2024, a Chroma [comparou estratégias de divisão](https://www.trychroma.com/research/evaluating-chunking) medindo, token a token, quanto do texto relevante vinha na busca (recall) e quanto do texto trazido era relevante (precisão), com 5 trechos recuperados em cada caso. Um divisor recursivo simples, que tenta cortar em parágrafos e frases antes de cortar no meio, com 200 tokens e sem sobreposição, teve recall de 88,1% e precisão de 7,0%. O padrão que a OpenAI usava no produto Assistants na época, 800 tokens com 400 de sobreposição, teve recall quase igual (87,9%) e precisão de 1,4%: os mesmos 5 trechos, quatro vezes maiores, trazem cinco vezes menos texto útil por token pago. A sobreposição não é inútil: com um modelo de vetores menor, a própria Chroma viu o recall cair sem ela. O conjunto é pequeno e sintético, avisam os autores.
+
+No mesmo ano, um preprint de [Renyi Qu e coautores](https://arxiv.org/abs/2410.13070) concluiu que a divisão por significado não trazia ganho consistente que justificasse o custo. Dois estudos pequenos, para o mesmo lado: o divisor simples bem configurado é uma linha de base forte, e a sofisticação precisa vencê-lo no seu conjunto de avaliação antes de entrar.
+
+Nos números públicos citados aqui, o maior ganho veio de **devolver ao trecho o contexto que o corte tirou**, e não de trocar o algoritmo de corte. São estudos diferentes, com métricas diferentes: um indício, não uma comparação. A versão barata dessa ideia é prefixar o título do documento e o da seção ao texto antes de gerar o vetor; não há medida pública só dela que este texto conheça, então vale testar no seu conjunto: "Contrato da Pousada Mar Azul, cláusula 7, cancelamento de grupos: o prazo é de 30 dias" é encontrável; "o prazo é de 30 dias" não.
+
+A Anthropic levou a ideia adiante na recuperação contextual de 2024: um modelo escreve, para cada trecho, uma ou duas frases situando-o no documento, e esse texto entra junto no vetor e no índice de palavras. Na avaliação deles, medida como a fração de trechos relevantes que ficavam fora dos 20 primeiros, isso cortou as falhas de recuperação em 35%; somado à busca por palavras, em 49%; com reordenação, em 67% (de 5,7% para 1,9%). São números do fornecedor, em conjuntos escolhidos por ele: valem como ordem de grandeza. E o contexto gerado custa (uns US$ 1 por milhão de tokens de documento, a preços de 2024) a cada reindexação.
+
+No assistente das pousadas, eu começaria por estrutura com teto: o manual já tem títulos e seções; o chamado tem um formato natural (problema, conversa, solução) que vale cortar assim; o teto de uns 400 tokens, título e seção incluídos, segura as seções gigantes. Sobreposição, só se o conjunto de avaliação mostrar ganho.
+
+### Busca por significado, por palavra e as duas juntas
+
+A **busca vetorial** compara significados. Um modelo de *embeddings* transforma cada trecho num vetor, de modo que textos de sentido parecido fiquem perto; a pergunta vira vetor do mesmo jeito, e a busca devolve os trechos mais próximos. Ela acha "o hóspede não apareceu e não avisou" quando o manual diz "ausência sem cancelamento".
+
+A **busca lexical** compara palavras. O padrão é o BM25, a fórmula clássica de busca por palavras, explicada em [Busca e autocompletar](/blog/busca-e-autocompletar/). Ela acha o que a busca vetorial borra: o termo exato ("no-show"), o código ("cláusula 7.2"), o número do chamado, o nome do produto, a sigla interna. A quarta história da abertura é exatamente isso: o vetor de "no-show" ficou perto de tudo o que fala de cancelamento, e o artigo cujo título era "No-show" não teve vantagem nenhuma.
+
+A **busca híbrida** roda as duas e funde as listas. O jeito mais simples é o *Reciprocal Rank Fusion* (fusão pela posição recíproca): cada documento ganha pontos pela posição em cada lista, e a soma decide, sem precisar que as notas das duas buscas estejam na mesma escala. O [README do pgvector](https://github.com/pgvector/pgvector) recomenda isso: a busca textual do próprio Postgres ao lado do vetor, fundida por essa técnica ou por um modelo de reordenação. Para quem tem siglas, códigos e nomes próprios na base, a busca híbrida é o padrão, não a otimização.
+
+### Reordenação: ler a pergunta junto com o trecho
+
+As duas buscas comparam representações separadas da pergunta e do trecho. Um **modelo de reordenação** (*reranker*, em geral do tipo *cross-encoder*) lê os dois juntos e dá nota à relevância de cada par: mais preciso, muito mais caro por item, por isso aplicado a poucos candidatos. A Anthropic reordenou 150 para ficar com 20, o que levou as falhas dela de 2,9% para 1,9%. Aqui, as buscas trazem os 100 melhores e a reordenação escolhe 20, por um motivo de cobrança.
+
+O preço é uma chamada a mais antes da primeira palavra. Em dinheiro, o Rerank 4 Pro da Cohere sai a US$ 0,0025 por busca na [listagem do OpenRouter](https://openrouter.ai/cohere/rerank-4-pro) consultada em 19 de dezembro de 2026; a página de preços da Cohere não traz o valor, e o OpenRouter lista US$ 0,0025 pela Cohere e US$ 0,00275 pelo Azure. A unidade engana: a [Cohere define](https://cohere.com/pricing) uma busca como uma consulta com até 100 documentos, e documento acima de 500 tokens (contando a consulta) é partido e cobrado em pedaços. Daí os 100 candidatos e o teto de 400 tokens por trecho, título incluído: 30 mil perguntas por mês dão uns US$ 75; com 150 candidatos ou trechos grandes, a conta dobra ou quadruplica. Em latência, o p95 (o tempo abaixo do qual ficam 95% das chamadas) só a sua medição diz. A reordenação é a primeira peça que eu cortaria num orçamento de latência apertado, e a última num orçamento de acerto apertado.
+
+### Montagem: ordem, orçamento e a fonte visível
+
+O contexto montado é o que o modelo lê, e três decisões cabem aqui.
+
+**O orçamento.** Mais trechos aumentam a chance de o certo estar lá e diluem a atenção. A Anthropic testou 5, 10 e 20 e ficou com 20 no conjunto dela; o seu número sai do seu conjunto de avaliação, como o caso das [aplicações com LLM](/blog/aplicacao-com-llm-em-producao/) propõe.
+
+**A ordem.** O efeito do meio sugere o mais relevante nas pontas, e o cache de prompt pede o que muda (os trechos) depois do que é fixo (as instruções). As duas regras convivem: instruções primeiro, trechos depois, o melhor no fim, perto da pergunta. É hipótese para testar, não lei.
+
+**A fonte e a data, visíveis.** Cada trecho entra com título, seção e vigência, e a resposta cita a fonte. Uma resposta que diz "segundo o manual, versão de 9 de dezembro" transforma o erro de frescor num erro que a recepcionista vê.
+
+## Frescor: o atraso tem número
+
+A segunda história da abertura (o prazo de repasse velho por três dias) é o defeito clássico de qualquer cópia derivada. As três regras de [Busca e autocompletar](/blog/busca-e-autocompletar/) valem inteiras: a mudança sai da fonte sem se perder, por outbox (gravar o evento na mesma transação da mudança) ou CDC (capturar as mudanças pelo log do banco), como em [Publicar sem perder](/blog/outbox-e-cdc/); o consumidor, ao saber que o documento 42 mudou, **relê o documento na fonte** em vez de aplicar o pedaço que veio no evento; e o atraso de ponta a ponta, do commit ao trecho buscável, é uma métrica com alerta. O job noturno da abertura não tinha nada disso.
+
+O pipeline de contexto acrescenta três problemas que o índice de busca comum não tinha.
+
+**Gerar o vetor custa, e o documento muda aos pedaços.** Reprocessar o documento inteiro a cada edição é simples e desperdiça. A saída é guardar, por trecho, um hash do texto e outro dos metadados: se o texto mudou, só aquele trecho é vetorizado de novo; se só a permissão mudou, o índice recebe os metadados e o vetor fica. A Notion faz isso (o caso está adiante), e a técnica cabe num Postgres: uma coluna de hash por trecho e uma comparação antes de chamar o modelo de vetores.
+
+**O modelo de vetores também é uma versão.** Vetores de modelos diferentes não se comparam: trocar o modelo exige reindexar tudo, e o [mapa do sistema composto](/blog/o-sistema-composto/) mostrou o que acontece quando alguém esquece. O desenho que evita a janela quebrada é o de qualquer reindexação sem parada: índice novo ao lado, alimentado pelos mesmos eventos enquanto o histórico é reprocessado, e a leitura virada quando o conjunto de avaliação aprovar. Esse desenho é deste artigo; a Notion, que trocou de modelo numa migração, conta só que migrou os conjuntos de índice um por vez, validando cada um. Grave o modelo e a versão do vetor em cada trecho. O prazo de aposentadoria do modelo de vetores é assunto de [O modelo é uma dependência versionada](/blog/o-modelo-e-uma-dependencia-versionada/), desta série.
+
+**O documento tem vigência, não só versão.** O tarifário de alta temporada vale de dezembro a fevereiro. O trecho atualizado, mas fora de vigência, é tão errado quanto o velho. Vigência é metadado do trecho e entra no filtro da consulta, do mesmo jeito que a permissão.
+
+E a métrica que fecha o assunto: atraso de indexação medido por amostra (um documento de teste alterado a cada hora, e o tempo até a busca devolvê-lo na versão nova), com alerta. Quanto atraso é aceitável é decisão de produto: o manual tolera uma hora; o procedimento que a pousada acabou de corrigir, talvez minutos.
+
+## Apagar de verdade
+
+A terceira história (o telefone da hóspede citado duas semanas depois da eliminação) é a mais séria, porque pode configurar o descumprimento de um direito do titular previsto na LGPD (a eliminação tem exceções, como a guarda por obrigação legal, que a série sobre LGPD detalha), e não um defeito de qualidade. E ela acontece pelo motivo que [LGPD na arquitetura real, parte 1](/blog/lgpd-na-arquitetura-real-parte-1/) descreve em geral: o dado foi copiado para lugares que ninguém listou.
+
+No pipeline de contexto, um chamado com dado pessoal chega, sem esforço, a estes lugares:
+
+- **o texto dos trechos e os vetores no índice**; vetor não é anonimização para quem conhece o modelo que o gerou: um trabalho de 2023, citado em [LGPD na arquitetura real, parte 2](/blog/lgpd-na-arquitetura-real-parte-2/), recuperou exatamente cerca de 92% de textos curtos a partir dos vetores, e a OWASP lista a inversão de embeddings entre os riscos do LLM08;
+- **o índice de palavras**, se for outro sistema, e **os backups** do banco onde o índice mora;
+- **o cache de respostas**, inclusive o semântico, que guarda a resposta pronta que citou o telefone;
+- **o histórico de conversas e a memória** do assistente, que guardam a resposta e, às vezes, o próprio trecho;
+- **os resumos derivados**, como um "resumo dos problemas recorrentes da pousada" gerado toda semana a partir dos chamados;
+- **o registro de prompts e respostas** no gateway de modelos ou na ferramenta de observabilidade;
+- **o conjunto de avaliação**, se alguém montou casos a partir de conversas reais.
+
+Apagar a linha no banco de origem não toca em nenhum deles. O desenho que toca tem três peças.
+
+**A linhagem é a chave.** Todo derivado (trecho, vetor, resposta em cache, resumo, caso de avaliação) guarda o identificador do documento de origem. Sem essa coluna, a eliminação vira busca por texto em sistemas que não foram feitos para isso.
+
+**A eliminação é um evento, e todas as cópias o consomem.** O caminho que leva a mudança ao índice leva a remoção: o chamado apagado gera um evento; o índice apaga os trechos; o cache invalida as respostas que citaram o documento; os resumos são refeitos. O Slack, ao [descrever a segurança do Slack AI](https://slack.engineering/how-we-built-slack-ai-to-be-secure-and-private/) em abril de 2024 (texto atualizado em 2025), conta que os resumos derivados são invalidados quando a mensagem de origem é removida por uma regra de prevenção de vazamento. O que não consome o evento (o backup) segue a lógica de impedir a volta, da parte 1 da série de LGPD: a restauração reaplica as eliminações registradas antes de reabrir o índice.
+
+**O `DELETE` no índice tem detalhe de motor.** No pgvector, a linha apagada sai da consulta na hora, mas o espaço e as entradas mortas do índice HNSW (o grafo de vizinhança que acelera a busca) só são limpos pelo `VACUUM`, a rotina de limpeza do Postgres, que o próprio README avisa ser lento nesses índices, sugerindo reconstruir o índice antes. Num motor de vetores dedicado, vale perguntar se a remoção é imediata ou uma marcação que uma compactação efetiva depois. Em qualquer caso, "apagado da busca" e "apagado do disco" são momentos diferentes, e o prazo que você promete precisa cobrir o segundo.
+
+A prova que este texto propõe é um **canário de eliminação**: um documento falso com um marcador único (um telefone inventado, uma frase impossível), ingerido como qualquer chamado, consultado até aparecer nas respostas, apagado na fonte e procurado em todas as cópias depois do prazo combinado. Rodado toda semana, transforma "a eliminação funciona" numa afirmação com evidência. É uma proposta, não um caso público: os relatos públicos de pipelines vetoriais citados aqui não descrevem a eliminação de ponta a ponta.
+
+## Permissão: na recuperação, não no prompt
+
+A primeira história da abertura (o contrato da Serra Verde na resposta à Mar Azul) tem uma causa possível em qualquer sistema com dado de mais de um dono: a permissão estava num lugar que podia ser pulado. Instrução no prompt não é controle de acesso, como o [mapa do sistema composto](/blog/o-sistema-composto/) já disse. Filtro depois da busca é controle frágil: o caso das [aplicações com LLM](/blog/aplicacao-com-llm-em-producao/) mostrou que ele devolve menos trechos que o pedido e que um bug nele vaza texto. A regra é a de qualquer listagem com permissão: **quem não pode ver um documento não pode recebê-lo da consulta**, nem como candidato.
+
+### Três desenhos, do mais forte ao mais flexível
+
+**Escopo montado por código, sem busca.** O dos documentos da pousada: o conjunto vem de uma consulta comum, por pousada e papel, e não há índice compartilhado em que errar. É o mais forte, e só serve quando o escopo é pequeno o bastante para mandar inteiro.
+
+**Índice separado por dono.** Uma partição, tabela ou índice por pousada. O README do pgvector recomenda particionar por cliente, porque os vetores de um afetam o recall e a velocidade do outro; a OWASP recomenda separar os dados por nível de acesso. O vazamento passa a exigir um erro de roteamento, mais fácil de testar que um erro de filtro. O preço é operacional: milhares de partições para criar, reindexar na troca do modelo de vetores e monitorar.
+
+**Índice compartilhado com a permissão no filtro da consulta.** Cada trecho carrega os metadados de acesso, e a consulta vetorial e a de palavras incluem o filtro no `WHERE`. É o mais flexível e o mais fácil de errar, por dois motivos. O primeiro é desempenho: o filtro por uma pousada entre 2 mil deixa passar 0,05% das linhas, e o índice aproximado, que olha um número fixo de candidatos e filtra depois, pode devolver nada; a armadilha e a busca iterativa que a resolve estão em [Postgres para quase tudo](/blog/postgres-para-quase-tudo/). Com uns 150 chamados por pousada, há saída mais simples: filtrar por um índice comum em `pousada_id` e calcular a distância exata em algumas centenas de trechos. O segundo é o de qualquer filtro: um caminho de código que esquece de passá-lo. A defesa é estrutural: a função de busca recebe a identidade de quem pergunta como argumento obrigatório e monta o filtro sozinha, e não existe outra porta para o índice.
+
+O Slack descreve o mesmo princípio no texto já citado, de 2024: o Slack AI usa a lista de controle de acesso de quem pede no momento de buscar os dados, reaproveitando as bibliotecas de acesso que o produto já tinha. A permissão é a do produto, aplicada no mesmo lugar em que o produto a aplica.
+
+### A permissão do índice envelhece
+
+O metadado de acesso no trecho é uma cópia da permissão, e cópias atrasam: a recepcionista que saiu na segunda continua com acesso pelo índice até a mudança de papel chegar a ele. É o *New Enemy Problem* de [Autorização em sistemas distribuídos](/blog/autorizacao-distribuida-rbac-abac-e-zanzibar/): a permissão revogada que continua valendo numa cópia. Duas defesas se somam. A mudança de permissão é um evento do pipeline, e barato: com o hash de metadados, atualiza o trecho sem gerar vetor. E, para o que é sensível, os 20 trechos escolhidos são conferidos contra a fonte da verdade da autorização antes de entrar no contexto, passo que a [documentação do OpenFGA](https://openfga.dev/docs/interacting/search-with-permissions) sugere como opcional e que, para dado pessoal, deveria ser obrigatório.
+
+### O que vaza fora da recuperação
+
+A permissão certa na consulta não fecha os outros caminhos:
+
+- **O cache.** Uma resposta guardada com a chave da pergunta, e não de quem perguntou, devolve o contrato da Mar Azul para a próxima pessoa que perguntar algo parecido. A regra do escopo na chave está no mapa do sistema composto; a calibração do cache por semelhança, em [Cache semântico: quando parecido não é igual](/blog/cache-semantico/), desta série.
+- **O derivado.** Um resumo gerado a partir de cinco documentos só pode ser lido por quem pode ler os cinco. A permissão de um derivado é a interseção das permissões das fontes, e um resumo "da pousada" que usou um documento só do dono não pode ir para a recepção.
+- **A conversa compartilhada.** Se dono e recepcionista veem o mesmo histórico, a resposta dada ao dono (com a comissão do contrato) fica visível para quem não podia vê-la. A permissão da resposta é a do leitor menos privilegiado da conversa.
+- **O vetor.** Um índice exportado "porque são só números" é uma cópia do texto.
+
+### O filtro é fiel à permissão que existe, inclusive à ruim
+
+Há uma última armadilha, e ela é a mais desconfortável: o filtro perfeito expõe exatamente o que as permissões já permitiam, e as permissões não foram pensadas para alguém que lê tudo de uma vez. Uma pasta compartilhada "com a empresa toda" por descuido, anos atrás, nunca foi problema porque ninguém a achava. Um assistente que busca em tudo o que você pode ler acha.
+
+A Microsoft trata disso abertamente na [preparação para o Copilot no SharePoint](https://learn.microsoft.com/en-us/sharepoint/get-ready-copilot-sharepoint-advanced-management) (atualizada em novembro de 2026): o Copilot respeita as permissões existentes, o compartilhamento padrão do SharePoint é o mais permissivo, e o roteiro começa por relatórios que acham sites compartilhados demais, restringe o acesso por grupo e oferece a *Restricted Content Discovery*, que tira um site da busca do Copilot sem mudar quem pode abri-lo. É fonte de fornecedor, mas o ponto vale para qualquer um: antes de ligar a busca sobre uma fonte, alguém precisa auditar quem vê o quê nela.
+
+## Memória de conversa: mais um índice, escrito pelo modelo
+
+O histórico de uma conversa e a memória entre conversas são contexto também, e entram no mesmo raciocínio. A diferença é quem escreve: no índice de chamados, a ingestão escreve; na memória, o próprio modelo decide o que guardar ("a pousada prefere avisos por WhatsApp", "o dono já perguntou sobre o repasse de dezembro").
+
+Três propriedades da memória pedem desenho explícito. **Escopo:** a memória da recepcionista não pode aparecer para o dono de outra pousada, e a chave de armazenamento carrega o escopo, como a do cache. **Validade:** a [ferramenta de memória da Anthropic](https://platform.claude.com/docs/en/agents-and-tools/tool-use/memory-tool) guarda os arquivos do lado de quem usa, e a documentação recomenda apagar o que não é acessado há muito tempo e filtrar dado sensível antes de gravar. **Origem:** o que o modelo grava pode ter vindo de um documento envenenado, e uma instrução maliciosa que vira memória volta em todas as conversas seguintes. E o LongMemEval vale aqui: o histórico inteiro rendeu menos que um recorte focado, então memória também se recupera, não se despeja. Na eliminação, a memória é mais uma linha da lista de cópias, e talvez a mais fácil de esquecer.
+
+## Avaliar a recuperação separada da resposta
+
+Quando a resposta sai errada, há duas perguntas diferentes: o trecho certo chegou ao modelo? E, se chegou, o modelo o usou bem? Medir só a resposta mistura as duas e não diz onde mexer. Husain e Shankar, no FAQ citado, tratam os dois componentes com avaliações diferentes e mandam depurar a recuperação primeiro, com as métricas clássicas de busca.
+
+As métricas de recuperação são velhas conhecidas de quem já fez busca:
+
+- **Recall@k:** dos trechos que respondem à pergunta, quantos estão entre os k primeiros. É a mais importante para RAG, porque o trecho que não veio não pode ser usado. A Anthropic mediu a falha como 1 menos o recall@20.
+- **Precisão@k:** dos k trechos trazidos, quantos são relevantes. Mede o desperdício de tokens e o ruído que dilui a atenção.
+- **MRR** (*mean reciprocal rank*, a posição recíproca média): em que posição aparece o primeiro trecho relevante. Importa quando poucos trechos entram no contexto.
+
+Elas exigem um conjunto rotulado: perguntas com os trechos (ou documentos) que as respondem marcados. Para o assistente das pousadas, o conjunto teria quatro grupos.
+
+- **Perguntas reais**, tiradas do registro, com os documentos certos marcados por quem conhece o manual. Umas 100 a 200 dão um começo útil, sabendo que grupo pequeno tem margem larga.
+- **Perguntas geradas a partir dos documentos**, que o FAQ recomenda para escapar da rotulagem manual: um modelo lê um trecho e escreve a pergunta que ele responde. A pergunta gerada tende a usar as palavras do trecho e, na minha leitura, favorece a busca por palavras; misture com as reais.
+- **Perguntas de vazamento**, a parte que mais protege: perguntas feitas como recepcionista da Mar Azul sobre assuntos que só existem nos documentos da Serra Verde, ou como recepcionista sobre a comissão do contrato. A resposta esperada da recuperação é **nenhum trecho**, e o critério é zero, não uma taxa.
+- **Perguntas de frescor e de eliminação**: um documento alterado no conjunto de teste e a pergunta que só a versão nova responde; o canário apagado e a pergunta que o encontraria.
+
+Esse conjunto roda a cada mudança no pipeline (divisor, modelo de vetores, peso da busca por palavras, reordenador, número de trechos), e uma mudança que sobe o recall e traz um trecho da pousada errada não passa. Como ele vira, com a avaliação da resposta, o portão de liberação do pipeline é o assunto de [Evals como CI e portão de liberação](/blog/evals-como-ci/), desta série.
+
+## Casos públicos
+
+Dois relatos públicos valem pelo que ensinam, cada um com a sua ressalva. Os do Slack e da Microsoft já apareceram na seção de permissão.
+
+**LinkedIn: o chamado como grafo, não como texto.** Um [preprint de abril de 2024](https://arxiv.org/abs/2404.17723), de Zhentao Xu e colegas do LinkedIn, descreve o atendimento ao cliente com RAG sobre chamados antigos. Em vez de cortar cada chamado em trechos, o time montou um grafo com a estrutura interna de cada chamado (problema, passos, solução) e as relações entre eles. Contra a linha de base do próprio time, o MRR subiu 77,6%, e, depois de uns seis meses em uso, a mediana do tempo de resolução caiu 28,6%. São números da empresa, num preprint, e ensinam que a forma do dado decide a busca antes de qualquer ajuste do índice. Para as pousadas, uma adaptação barata, que é proposta deste texto e não reproduz o grafo nem o ganho medido, é cortar o chamado em problema, conversa e solução e indexar o par problema e solução como unidade; confirme no seu conjunto de avaliação.
+
+**Notion: o pipeline como o produto.** Depois de lançar a busca com IA, em novembro de 2023, a Notion tinha uma lista de espera de milhões de espaços de trabalho, colocava algumas centenas por dia e viu os índices chegarem perto da capacidade um mês depois, segundo o [relato de fevereiro de 2026](https://www.notion.com/blog/two-years-of-vector-search-at-notion). Refatiar os índices saía caro, porque o banco de vetores rodava em servidores cobrados por tempo ligado; ela preferiu abrir um conjunto novo de índices, que chama de "geração", para cada leva que entrava. Em maio de 2024 foi para um serviço cobrado por uso e, depois, para o turbopuffer (um banco de vetores cobrado por uso), com reindexação completa e troca do modelo de vetores no caminho, virando uma geração por vez e validando a correção antes da seguinte. Junto veio o pipeline incremental da seção de frescor. A Notion relata 70% menos dados processados, 60% a menos no gasto com o motor de busca, mediana de consulta de 70 a 100 ms para 50 a 70 ms e uma redução projetada de mais de 90% no custo de gerar vetores, ainda em implantação. O relato não conta como a permissão é filtrada na consulta nem como a eliminação funciona, e não discute o preço de depender de um fornecedor novo. Para um time duas ordens de grandeza menor, o que se leva é o hash por trecho, o metadado de permissão separado do vetor e a troca de índice um conjunto por vez, que cabem numa tabela do Postgres.
+
+## Quando usar e quando evitar
+
+**Mande o conteúdo inteiro, montado por código,** quando a fonte tem escopo conhecido antes da pergunta (a pousada, o cliente, o caso) e cabe com folga no contexto. **Evite** quando o custo por pergunta, sem cache quente, passar do valor do acerto que ele compra.
+
+**Use busca híbrida** desde o começo se a base tem termos exatos, códigos, siglas ou nomes próprios. **Use reordenação** quando a avaliação mostrar o trecho certo entre os 100 candidatos e não entre os 20 primeiros. **Evite** divisão por significado, sobreposição grande e contexto gerado por modelo em cada trecho antes de o conjunto de avaliação mostrar que a versão simples não basta.
+
+**Evite dar ao modelo a ferramenta de busca** no caminho em que a primeira palavra precisa sair em poucos segundos, e nunca deixe o filtro de permissão a cargo da instrução da ferramenta. **Prefira particionar a filtrar** quando o dado é sensível e os donos são poucos o bastante. E **não ligue a busca sobre uma fonte** cujas permissões ninguém auditou.
+
+## Como falha em produção
+
+Os cenários são hipotéticos, no mundo das pousadas, e quase todos já apareceram no texto; aqui ficam juntos, com o sinal que denuncia cada um.
+
+| Falha | Sinal | Defesa |
+|---|---|---|
+| Filtro de permissão depois da busca, pulado por um caminho de código | Pergunta de vazamento devolvendo trecho | Identidade como argumento obrigatório da função de busca; critério zero na avaliação |
+| Filtro seletivo que devolve vazio | Poucos trechos por pergunta, "não encontrei" sem erro | Busca iterativa ou distância exata no escopo; trechos por pergunta no painel |
+| Reindexação em lote que para | Atraso de indexação crescendo | Ingestão por evento; documento de teste alterado a cada hora; data da fonte na resposta |
+| Atualização parcial que apaga o vetor ou o texto | Trechos sem vetor, recall caindo | Reler a fonte e reescrever o derivado, ou separar metadados de texto |
+| Modelo de vetores trocado no meio | Recall caindo sem erro | Modelo e versão do vetor em cada trecho; índice novo ao lado |
+| Eliminação que para no banco | Canário encontrado depois do prazo | Linhagem em todo derivado; eliminação como evento |
+| Permissão esquecida que vira acesso | Resposta com dado que ninguém devia achar | Auditar a fonte antes de indexar |
+| Documento que dá ordens | Resposta seguindo instrução que ninguém deu | Fontes conhecidas e extração que revela texto oculto |
+| Avaliação só da resposta | Semanas ajustando o prompt sem melhora | Recall@k e precisão@k no mesmo painel e portão |
+
+A atualização parcial tem precedente público: a Figma viu o vetor sumir numa atualização parcial, caso contado em [Séries temporais, busca e grafo](/blog/series-temporais-busca-e-grafo/). Para o documento que dá ordens, a defesa de fundo é tirar do modelo o poder de causar o estrago, assunto de "Segurança por arquitetura: trifeta letal e autonomia por risco", desta série.
+
+## Do tamanho do seu problema
+
+As premissas hipotéticas: 2 mil pousadas; **30 mil perguntas por mês** das equipes; manual de uns 600 mil tokens; documentos de uns 20 mil tokens por pousada; uns 300 mil chamados de uns 500 tokens, somando uns 150 milhões de tokens (uns 150 chamados por pousada, em média). Preços de lista consultados em 19 de dezembro de 2026: [Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) (Sonnet 5.5 a US$ 2 por milhão de tokens de entrada, US$ 0,10 de leitura de cache e US$ 2,50 de escrita de 5 minutos; Haiku 5.5 a US$ 0,10 por milhão até 100 mil tokens de prompt e US$ 0,50 acima, com leitura de cache a US$ 0,01 e US$ 0,05), [OpenAI](https://developers.openai.com/api/docs/pricing) para vetores (`text-embedding-3-small` a US$ 0,02 por milhão de tokens) e a [listagem do Rerank 4 Pro](https://openrouter.ai/cohere/rerank-4-pro) (US$ 0,0025 por busca de até 100 documentos, preço de revendedor). A infraestrutura vem da tabela de [Postgres para quase tudo](/blog/postgres-para-quase-tudo/), tirada dos arquivos da AWS de 10 e 11 de dezembro de 2026. As contas são só da parte de contexto; instruções e resposta são iguais em todas as linhas. Trate tudo como ordem de grandeza.
+
+| Contexto por pergunta (30 mil por mês) | Sonnet 5.5 | Haiku 5.5 |
+|---|---|---|
+| Manual inteiro, 600 mil tokens, cache sempre quente | uns US$ 1.800 | uns US$ 900 (acima de 100 mil tokens, a faixa cara) |
+| Manual inteiro, sem cache | uns US$ 36.000 | uns US$ 9.000 |
+| Documentos da pousada inteiros, 20 mil tokens, sem cache | uns US$ 1.200 | uns US$ 60 |
+| 20 trechos recuperados, uns 8 mil tokens | uns US$ 480 | uns US$ 24 |
+| Reordenação de 100 candidatos por pergunta | mais uns US$ 75 | mais uns US$ 75 |
+
+O cache sempre quente do manual é uma hipótese otimista (mil perguntas por dia mantêm o prefixo vivo no horário comercial; cada mudança do manual e cada manhã pagam uma escrita de uns US$ 1,50 no Sonnet). O documento da pousada não fica no cache, porque cada pousada pergunta, em média, uma vez a cada dois dias (pior caso: perguntas em rajada reaproveitam o cache de 5 minutos). Três coisas saem da tabela.
+
+A primeira: **o manual inteiro custa mais de três vezes a recuperação no Sonnet, no melhor caso e com reordenação**, e paga ainda a leitura de 600 mil tokens antes da primeira palavra e o efeito do contexto longo. Para essa fonte, a busca ganha nas três frentes.
+
+A segunda, menos óbvia: **mandar os documentos da pousada inteiros custa uns US$ 720 a mais por mês no Sonnet** do que buscar dentro deles. É o preço de tirar a busca dos documentos que mais importam para cada pousada e de trocar o filtro de índice por uma consulta comum. Com o Haiku 5.5, a diferença cai para uns US$ 36, e a diferença de custo deixa de pesar; com o Sonnet, é uma decisão de produto, e a resposta pode ser "inteiro para o dono, que pergunta sobre o contrato; busca dentro do escopo para o resto".
+
+A terceira: **o pipeline em si é barato.** Vetorizar o manual e os chamados (uns 150 milhões de tokens) custa uns US$ 3 por reindexação completa com o modelo pequeno da OpenAI, uns US$ 20 com o grande. São uns 376 mil trechos de 400 tokens; com vetores de 1.536 dimensões, o índice HNSW fica em uns 3 GiB pela regra de uns 7,6 GiB por milhão de [Postgres para quase tudo](/blog/postgres-para-quase-tudo/), e na metade com o tipo `halfvec`, que guarda cada número em 16 bits. Indexar também os documentos das pousadas soma uns 100 mil trechos e leva o índice a uns 3,6 GiB; dar a cada trecho contexto escrito por modelo, como na recuperação contextual, custaria uns US$ 50 por reindexação com o Haiku 5.5 (uns 1.000 tokens de entrada e 75 de saída por trecho, sem cache; a conta de 2024 da Anthropic, US$ 1,02 por milhão de tokens de documento, daria uns US$ 150). E rende nos documentos longos (manual, contratos), não no chamado de 500 tokens, que já é um trecho. O caro do pipeline é a engenharia de frescor, permissão e eliminação, que é trabalho de gente.
+
+**A opção mais simples, para esse volume:** o Postgres que você já tem. Uma tabela de trechos com texto, vetor (pgvector), coluna de busca textual, documento de origem, pousada, papéis, versão, vigência, modelo do vetor e hash. Busca híbrida com fusão pela posição recíproca. Para as equipes, filtro por pousada com distância exata; para o time de suporte interno, que busca em tudo, o índice HNSW com a busca iterativa ligada. Ingestão por outbox ou pelo log do banco, uma fila na própria base como em [Fila no Postgres](/blog/fila-no-postgres/), consumidor que relê a fonte, e a eliminação pelo mesmo caminho. Um conjunto de umas 300 perguntas, com as 200 reais e os outros três grupos e um script que calcula recall@20 e o critério zero de vazamento. Infraestrutura além do que já existe: perto de zero, ou uns US$ 186 por mês se a busca for para uma réplica de leitura (`db.r7g.large` numa zona de disponibilidade só, sem réplica de troca automática, us-east-1); reordenação, uns US$ 75, se a avaliação a justificar.
+
+**A opção de escala:** quando os trechos passam de dezenas de milhões ou os donos passam de dezenas de milhares (ordem de grandeza, um julgamento a revisar com a sua medição), um serviço de vetores dedicado (o Pinecone começa em US$ 50 por mês mais uso, na mesma tabela) ou o motor de busca que a empresa já opera, com vetores e BM25 no mesmo lugar (um OpenSearch de produção com três nós, uns US$ 426 por mês); e um time que trate o pipeline como produto, com dono, plantão e o atraso de indexação no painel. O custo dominante passa a ser esse time.
+
+**Os sinais de troca:**
+
+- **De documentos inteiros para busca dentro do escopo:** o escopo passa de algumas dezenas de milhares de tokens, ou a diferença na conta deixa de valer o acerto que compra.
+- **De busca vetorial pura para híbrida:** a primeira pergunta com termo exato que não acha o documento que tem o termo no título. Na prática, desde o primeiro dia.
+- **Do índice comum para o aproximado:** a distância exata sobre o escopo filtrado passa do orçamento de latência.
+- **Do Postgres para um serviço dedicado:** os sinais de [Postgres para quase tudo](/blog/postgres-para-quase-tudo/): o índice não cabe na memória que você aceita pagar, a reconstrução trava a troca do modelo de vetores, ou o filtro seletivo continua devolvendo pouco. "Começamos a usar IA" não é sinal.
+- **Do lote para o evento:** a primeira vez que alguém pergunta "por que o assistente ainda diz o prazo antigo?".
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de um produto com recuperação de contexto, eu começaria por uma tabela, não pelo diagrama: uma linha por fonte de dado que o modelo vai ler, com cinco colunas.
+
+A primeira é **tamanho e escopo**. A fonte cabe inteira, e o escopo de quem pergunta é conhecido antes da busca? Se sim, a fonte não precisa de busca, e cada fonte que sai da busca leva junto duas classes de erro: a busca que não traz o trecho e o filtro de índice esquecido.
+
+A segunda é **quem pode ver, e onde isso é aplicado**. A resposta certa aponta uma linha de código dentro da função de busca e diz como a mudança de permissão chega ao índice. "O prompt manda usar só os documentos do usuário" não é resposta. E alguém auditou as permissões da fonte antes de ela virar busca?
+
+A terceira é **o atraso aceitável, e como ele é medido**: um número por fonte, combinado com o produto, e a métrica que o confere. "Reindexamos toda noite" quer dizer até um dia de atraso, e ninguém sabe quando a noite falhou.
+
+A quarta é **para onde o texto vai, e como ele sai**: a lista de cópias, a linhagem que liga cada uma à fonte e a prova de que a eliminação chega a todas. Minha hipótese, sem dado que a prove: é a coluna que mais fica em branco, porque quem desenha o RAG pensa em qualidade de resposta, e a eliminação é requisito de outra área.
+
+A quinta é **como se sabe que a busca trouxe o trecho certo**: recall e precisão num conjunto rotulado, com perguntas de vazamento e de frescor, rodado a cada mudança, separado da nota da resposta.
+
+As quatro histórias da abertura não pediam um modelo melhor nem um prompt mais cuidadoso. Pediam o que se pede de qualquer cópia de dados: saber o que entrou, quando, quem pode ler, quando sai e se a busca acha o que deveria. O contexto é a cópia que o modelo lê, e merece o mesmo rigor das outras.
+
+## Para aprofundar
+
+- [Two years of vector search at Notion](https://www.notion.com/blog/two-years-of-vector-search-at-notion), Notion, fevereiro de 2026. O pipeline incremental, as gerações de índice e a permissão separada do vetor.
+- [AI Evals FAQ](https://hamel.dev/blog/posts/evals-faq/), Hamel Husain e Shreya Shankar, atualizado em novembro de 2026. Recuperação avaliada separada da geração.
+- [Get ready for Microsoft Copilot with SharePoint Advanced Management](https://learn.microsoft.com/en-us/sharepoint/get-ready-copilot-sharepoint-advanced-management), Microsoft, atualizado em novembro de 2026. O roteiro de quem descobriu que o filtro é fiel à permissão ruim.
+- [LLM08:2025 Vector and Embedding Weaknesses](https://genai.owasp.org/llmrisk/llm082025-vector-and-embedding-weaknesses/), OWASP. Vazamento entre contextos, inversão de vetores e envenenamento da base.
+- [Effective context engineering for AI agents](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents), Anthropic, setembro de 2025. Contexto como recurso finito, *context rot* e recuperação na hora contra recuperação prévia.
+- [Context Rot](https://www.trychroma.com/research/context-rot), Chroma, julho de 2025. Dezoito modelos piorando com o tamanho da entrada, inclusive em tarefa simples.
+- [How we built Slack AI to be secure and private](https://slack.engineering/how-we-built-slack-ai-to-be-secure-and-private/), Slack, abril de 2024, atualizado em 2025. A permissão de quem pede aplicada na busca e os derivados invalidados.
+- [Introducing Contextual Retrieval](https://www.anthropic.com/news/contextual-retrieval), Anthropic, setembro de 2024. Contexto no trecho, busca híbrida e reordenação, com números do próprio fornecedor.
+- [Evaluating Chunking Strategies for Retrieval](https://www.trychroma.com/research/evaluating-chunking), Chroma, julho de 2024, e o [preprint do LinkedIn](https://arxiv.org/abs/2404.17723), 2024. A divisão simples como linha de base e a forma do dado decidindo a busca.
+- Nesta série: [O sistema composto](/blog/o-sistema-composto/), [Orçamento de tokens](/blog/orcamento-de-tokens/), [Cache semântico](/blog/cache-semantico/) e [Evals como CI](/blog/evals-como-ci/). Neste blog: [Postgres para quase tudo](/blog/postgres-para-quase-tudo/), [Busca e autocompletar](/blog/busca-e-autocompletar/) e [LGPD na arquitetura real, parte 2](/blog/lgpd-na-arquitetura-real-parte-2/).

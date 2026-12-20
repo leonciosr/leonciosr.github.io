@@ -31,6 +31,7 @@ items:
   - title: 'Contexto é um pipeline de dados: RAG, frescor e permissão'
     level: S+
     summary: Ingestão, chunking, recuperação e quem pode ver qual documento.
+    slug: contexto-e-um-pipeline-de-dados
   - title: Evals como CI e portão de liberação
     level: S+
     summary: Análise de erro, juiz calibrado e o portão no pipeline.
