@@ -1,0 +1,350 @@
+---
+title: 'Degradação silenciosa e observabilidade: quando o problema não aparece no painel'
+description: 'O erro de um modelo não se anuncia e pode nem aparecer na média: mora numa fatia do tráfego. Os sinais que existiam e os que faltaram no postmortem da Anthropic de 2025, o que medir em produção, alerta sobre acerto com intervalo, o que guardar do conteúdo sob a LGPD e como reproduzir uma resposta errada.'
+date: 2026-12-19
+tags: ['System Design', 'IA', 'Observabilidade', 'LGPD']
+series: system-design-era-ia
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Volte ao assistente de hóspedes da plataforma de pousadas, o exemplo hipotético que atravessa esta série desde [O sistema composto](/blog/o-sistema-composto/). Ele já tem gateway, roteador, contexto com permissão, guardrails, um portão de avaliação no CI e um traço por pergunta. Agora imagine uma quinta-feira de novembro, com umas 100 mil perguntas por dia.
+
+Para economizar, o time passa um quarto das conversas para um segundo grupo de servidores do gateway, numa configuração nova que fala com o mesmo modelo por outro caminho. O portão de avaliação passou, porque rodou contra a configuração antiga, que é a do ambiente de CI. Ninguém percebeu que, no grupo novo, um limite de tamanho do contexto ficou com o valor errado: quando a pergunta precisa de muitos trechos, os últimos são cortados antes de chegar ao modelo. E os últimos, pela ordem da montagem, são as regras específicas da pousada (animais, crianças, horário de check-in). Como a conversa fica presa ao grupo em que começou, quem caiu no grupo novo recebe todas as respostas dele.
+
+O painel da semana seguinte é o melhor do trimestre. Respostas com sucesso: 99,9%. O tempo até a primeira palavra caiu uns 8% no p95 (o tempo que 95% das respostas não ultrapassam), e o custo por conversa caiu uns 6%, porque menos contexto é menos token. A amostra que o juiz avalia toda noite marca 93,4% de acerto contra a meta de 95%, e a reunião de terça conclui que é ruído. Dez dias depois, três pousadas ligam no mesmo dia: hóspedes chegaram com cachorro dizendo que o assistente garantiu que podia. O assistente não tinha a regra da pousada no contexto, respondeu com a política geral da plataforma e soou seguro.
+
+A pergunta da reunião seguinte não é "por que o acerto caiu um ponto e meio". É esta: **quantos hóspedes, em quais pousadas, desde quando, e por que nenhum alarme tocou?** A resposta honesta é que o sistema tinha os dados para ver o problema no segundo dia e nenhuma das perguntas certas estava ligada a eles.
+
+Essa história é inventada, mas tem uma versão real, contada pelo próprio fornecedor de modelo, e o artigo vai usá-la como espinha. A tese:
+
+**A degradação de um sistema com modelo não aparece no painel porque o erro não se anuncia e pode nem aparecer na média: ele mora numa fatia do tráfego e, quando a sessão é presa a um caminho, se concentra em poucas pessoas.**
+
+A fatia pode ser um servidor, uma rota, uma versão ou uma classe de pergunta. Achá-la pede três instrumentos que se corrigem: sinais baratos sobre 100% do tráfego, sempre fatiados, que acham a fatia pequena; um juiz calibrado sobre uma amostra, que mede o tamanho do estrago com intervalo; e uma pessoa lendo conversas toda semana, que acha a falha que ninguém nomeou. Os três só funcionam se cada resposta carregar as versões que a produziram e se o conteúdo for guardado por decisão (pouco, por pouco tempo, com acesso separado): o que você não guarda você não reproduz, e o que guarda demais vira passivo.
+
+## O que já está em outro artigo
+
+Por que o acerto vira requisito não funcional, com meta, orçamento e dono, está em [Da curva ao chão](/blog/da-curva-ao-chao/). O juiz calibrado, a correção do número que ele devolve, a margem de uma amostra e a avaliação noturna sobre a produção estão em [Evals como CI](/blog/evals-como-ci/); aqui eles viram alerta. O primeiro defeito do postmortem da Anthropic já foi contado em [Aplicação com LLM em produção](/blog/aplicacao-com-llm-em-producao/), junto com uma lista curta de sinais sem rótulo; este artigo lê os três defeitos pelos sinais e aprofunda cada sinal. O evento largo e o mascaramento no Collector, do lado clássico, estão em [OpenTelemetry e eventos largos](/blog/opentelemetry-e-eventos-largos/). Os demais irmãos aparecem onde são usados.
+
+## O 200 que não diz nada
+
+O monitoramento clássico funciona porque a falha se anuncia. Um 500 é um 500, um tempo esgotado é um tempo esgotado, e o próprio tráfego mede a saúde do serviço sem custo extra. Com um modelo no caminho, essa propriedade some de três jeitos, e vale separá-los porque cada um pede uma resposta diferente.
+
+**O erro não se anuncia.** A resposta errada volta com 200, no tempo normal, com o formato certo e o tom confiante. Nada no protocolo distingue "o hóspede pode levar o cachorro" verdadeiro do falso. Para saber, alguém (uma regra, outro modelo, uma pessoa) precisa ler a resposta e compará-la com o que deveria ter sido dito.
+
+**A degradação pode melhorar o painel.** Na história da abertura, o defeito deixou as respostas mais baratas e mais rápidas. Isso não é coincidência do exemplo: falhas de qualidade podem encurtar o trabalho. Contexto cortado é menos token de entrada; uma recusa educada ("não encontrei essa informação, fale com a pousada") é curta e sai rápido; uma resposta que pula a ferramenta de consulta à reserva economiza uma ida ao banco. Quem olha custo e latência como sinais de saúde pode estar comemorando o defeito.
+
+**A falha é uma taxa, não um evento.** O postmortem da Anthropic diz, ao explicar por que as avaliações não pegaram a degradação, que o modelo [frequentemente se recupera bem de erros isolados](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues). Um token errado no meio da resposta nem sempre estraga a resposta; uma resposta ruim no meio da conversa nem sempre estraga a conversa. A falha aparece como uma mudança de proporção, e proporção só se mede com amostra.
+
+E há um quarto efeito, o que mais engana: **a média dilui a fatia.** Faça a conta com o primeiro defeito do postmortem, que começou atingindo 0,8% das requisições do Sonnet 4. Suponha, só para a conta, que metade das respostas afetadas ficasse ruim e que o acerto normal fosse de 95%. A média geral cairia de 95% para uns 94,6%, menos de meio ponto, invisível em qualquer amostra diária de tamanho razoável. Dentro da fatia, o acerto seria de uns 50%. O mesmo postmortem dá o outro lado da moeda: como o roteamento era grudento (quem caía num servidor errado tendia a continuar nele), uns 30% dos usuários do Claude Code que fizeram requisições no período tiveram ao menos uma mensagem mal roteada. Uma fração pequena das requisições pode ser uma fração grande das pessoas, e o contrário também: uma fração pequena das pessoas pode ter uma experiência péssima enquanto a média está ótima.
+
+O resto do artigo é a consequência dessas quatro observações: medir acerto por amostra, fatiar tudo pelo que pode quebrar sozinho, olhar para pessoas e conversas e não só para respostas, e desconfiar do painel que melhorou sem ninguém ter feito nada para isso.
+
+## Agosto de 2025, lido pelos sinais
+
+O caso público mais completo de degradação silenciosa é de um fornecedor de modelo, e isso já é uma lição: se acontece com quem tem acesso aos pesos, aos servidores e a uma equipe inteira de avaliação, acontece com quem só chama a API. O [postmortem](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues), publicado em 17 de setembro de 2025, descreve três defeitos de infraestrutura que se sobrepuseram.
+
+O primeiro começou em 5 de agosto: parte das requisições do Sonnet 4 ia para servidores preparados para a janela de contexto de 1 milhão de tokens. A fração inicial era de 0,8% das requisições; em 29 de agosto, uma mudança de rotina no balanceamento de carga aumentou a fração e, na pior hora, em 31 de agosto, foram 16%. A correção saiu em 4 de setembro e terminou de chegar à API própria e ao Vertex AI do Google em 16 de setembro, e ao Bedrock da AWS em 18. Cada plataforma teve a sua dose: no Bedrock, o pico foi de 0,18% das requisições do Sonnet 4; no Vertex, menos de 0,0004%.
+
+O segundo começou em 25 de agosto: uma configuração errada nos servidores de TPU (o chip de aceleração do Google) corrompia a escolha de tokens. Os sintomas eram visíveis para quem lia: caracteres tailandeses ou chineses em resposta a perguntas em inglês, erros de sintaxe óbvios em código. Atingiu Opus 4.1 e Opus 4 de 25 a 28 de agosto e o Sonnet 4 até 2 de setembro, quando a mudança foi revertida.
+
+O terceiro também entrou em 25 de agosto, com um código que deveria melhorar a escolha de tokens e acionou um defeito no compilador XLA (o que traduz o código para o chip) para TPU, numa operação de seleção aproximada dos tokens mais prováveis. Foi confirmado no Haiku 3.5, revertido ali em 4 de setembro; no Opus 3, revertido em 12 de setembro, depois que relatos de usuários bateram com o defeito; no Sonnet 4, onde a equipe não conseguiu reproduzi-lo, a mudança também foi revertida, por precaução.
+
+<StepDiagram
+  caption="Os três defeitos do postmortem da Anthropic, de agosto a setembro de 2025, com as datas que o próprio texto dá. A faixa cheia no primeiro defeito vai de 29 de agosto, quando a mudança de balanceamento aumentou a fração afetada, até a correção, em 4 de setembro (pico de 16% na pior hora, em 31 de agosto). Os relatos de usuários existiam desde o começo de agosto, com um pico em 29 de agosto e, em 12 de setembro, relatos sobre o Opus 3 que levaram à reversão; as avaliações não capturaram a degradação. O que faltou está na última linha, e cada caixa corresponde a uma seção deste artigo."
+  steps={[
+    { title: 'Os três defeitos', text: 'Roteamento errado do Sonnet 4 a partir de 5 de agosto; saída corrompida em servidores de TPU de 25 de agosto a 2 de setembro; seleção de tokens mal compilada a partir de 25 de agosto, revertida entre 4 e 12 de setembro. Sobrepostos, com sintomas diferentes em cada plataforma.' },
+    { title: 'Os sinais que existiam', text: 'Relatos de usuários desde o começo de agosto, difíceis de separar da variação normal; um pico de relatos negativos em 29 de agosto, o mesmo dia da mudança de balanceamento; benchmarks, avaliações de segurança, verificações pontuais e canário faziam parte do processo; as avaliações não capturaram a degradação.' },
+    { title: 'Os sinais que faltaram', text: 'Avaliação rodando sobre a produção real; taxa fatiada por servidor e por plataforma; a ligação entre o pico de reclamações e a mudança daquele dia; acesso às conversas problemáticas para reproduzir, limitado pela privacidade; e um detector barato de alfabeto inesperado em toda resposta.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 340" role="img" aria-label="Linha do tempo de 1º de agosto a 17 de setembro de 2025. Três barras horizontais: a primeira, Roteamento errado, de 0,8% a 16%, vai de 5 de agosto a 16 de setembro, com um trecho cheio de 29 de agosto a 4 de setembro; a segunda, Saída corrompida (TPU), de 25 de agosto a 2 de setembro; a terceira, Seleção de tokens mal compilada, de 25 de agosto a 12 de setembro. Acima, uma linha tracejada de relatos de usuários desde o começo de agosto, com um ponto em 29 de agosto marcado pico de reclamações e outro em 12 de setembro marcado relatos do Opus 3, e a frase avaliações não capturaram. Abaixo do eixo, quatro caixas tracejadas com o que faltou: avaliação na produção real, taxa por servidor, reclamação ligada à mudança, conversa para reproduzir.">
+    <rect class="dg-box" x="106" y="80" width="488" height="24" rx="4" />
+    <rect class="dg-box dg-box--solid" x="385" y="80" width="69" height="24" />
+    <text class="dg-text" x="114" y="97">1. Roteamento errado, de 0,8% a 16%</text>
+    <rect class="dg-box" x="338" y="120" width="93" height="24" rx="4" />
+    <text class="dg-text" x="330" y="137" text-anchor="end">2. Saída corrompida (TPU)</text>
+    <rect class="dg-box" x="338" y="160" width="209" height="24" rx="4" />
+    <text class="dg-text" x="330" y="177" text-anchor="end">3. Seleção de tokens mal compilada</text>
+    <path class="dg-line" d="M60 205 L640 205" />
+    <path class="dg-line" d="M106 200 L106 210 M338 200 L338 210 M385 200 L385 230 M454 200 L454 210 M547 200 L547 210 M605 200 L605 210" />
+    <text class="dg-text dg-text--soft" x="106" y="226" text-anchor="middle">5 ago</text>
+    <text class="dg-text dg-text--soft" x="338" y="226" text-anchor="middle">25 ago</text>
+    <text class="dg-text dg-text--soft" x="385" y="244" text-anchor="middle">29 ago</text>
+    <text class="dg-text dg-text--soft" x="454" y="226" text-anchor="middle">4 set</text>
+    <text class="dg-text dg-text--soft" x="547" y="226" text-anchor="middle">12 set</text>
+    <text class="dg-text dg-text--soft" x="605" y="226" text-anchor="middle">17 set</text>
+    <g data-from="2">
+      <text class="dg-text" x="60" y="28">Relatos desde o começo de agosto</text>
+      <path class="dg-line dg-line--dashed" d="M60 40 L594 40" />
+      <circle class="dg-box dg-box--solid" cx="385" cy="40" r="5" />
+      <circle class="dg-box dg-box--solid" cx="547" cy="40" r="5" />
+      <text class="dg-text" x="395" y="28">pico de reclamações</text>
+      <text class="dg-text dg-text--soft" x="547" y="64" text-anchor="middle">relatos do Opus 3</text>
+      <text class="dg-text dg-text--soft" x="60" y="64">Avaliações não capturaram</text>
+    </g>
+    <g data-from="3">
+      <text class="dg-text" x="20" y="262">Sinais que faltaram</text>
+      <rect class="dg-box dg-box--ghost" x="20" y="266" width="150" height="56" rx="6" />
+      <text class="dg-text" x="95" y="290" text-anchor="middle">Avaliação na</text>
+      <text class="dg-text" x="95" y="310" text-anchor="middle">produção real</text>
+      <rect class="dg-box dg-box--ghost" x="180" y="266" width="150" height="56" rx="6" />
+      <text class="dg-text" x="255" y="290" text-anchor="middle">Taxa por servidor</text>
+      <text class="dg-text" x="255" y="310" text-anchor="middle">e plataforma</text>
+      <rect class="dg-box dg-box--ghost" x="340" y="266" width="150" height="56" rx="6" />
+      <text class="dg-text" x="415" y="290" text-anchor="middle">Reclamação</text>
+      <text class="dg-text" x="415" y="310" text-anchor="middle">ligada à mudança</text>
+      <rect class="dg-box dg-box--ghost" x="500" y="266" width="150" height="56" rx="6" />
+      <text class="dg-text" x="575" y="290" text-anchor="middle">Conversa para</text>
+      <text class="dg-text" x="575" y="310" text-anchor="middle">reproduzir</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+O que interessa aqui não é o defeito, é a leitura de sinais. A seção do postmortem sobre por que a detecção foi difícil dá, com franqueza rara, várias razões; dá para agrupá-las em quatro.
+
+**Os sinais que existiam.** Havia relatos de usuários desde o começo de agosto, que a empresa diz terem sido difíceis de distinguir da variação normal. Havia um pico de relatos negativos em 29 de agosto, o dia da mudança de balanceamento. Havia o processo de validação de sempre: benchmarks, avaliações de segurança, métricas de desempenho, verificações pontuais feitas por pessoas e liberação primeiro para um grupo pequeno, o canário. E havia canais de retorno: o polegar para baixo nos aplicativos e o comando `/bug` no Claude Code. Nada disso estava desligado. O que o texto afirma é que as avaliações que rodavam não capturaram a degradação (próximo ponto); sobre o canário e as verificações pontuais, ele só descreve o processo.
+
+**As avaliações não enxergavam o defeito.** O texto diz que as avaliações que rodavam simplesmente não capturaram a degradação que os usuários relatavam, e admite ter dependido demais de avaliações ruidosas. Ruidosa, aqui, quer dizer o que [Evals como CI](/blog/evals-como-ci/#quantos-casos-provam-o-quê) chamou de margem: um instrumento cuja variação natural é maior que o efeito procurado não distingue implementação certa de implementação quebrada. Uma das correções anunciadas é justamente ter avaliações que separem as duas com mais confiança, rodando continuamente nos sistemas de produção reais.
+
+**Os sintomas mudavam por plataforma.** Cada defeito produzia sintomas diferentes, em plataformas diferentes, em taxas diferentes; os relatos se contradiziam e não apontavam para uma causa. É o retrato do que acontece quando a métrica não é fatiada pelo eixo que quebrou: quem olha o agregado vê ruído, e quem olhasse a taxa por servidor, por plataforma e por modelo veria três degraus com data.
+
+**A privacidade limitava a reprodução.** Os controles internos de privacidade e segurança limitam quando e como as pessoas engenheiras acessam as conversas, sobretudo as que não foram enviadas como retorno pelos próprios usuários. O texto é claro sobre o preço: a mesma regra que protege os usuários impediu a equipe de examinar as interações problemáticas necessárias para achar e reproduzir os defeitos. A correção prometida é ferramenta para depurar o retorno enviado pela comunidade sem abrir mão da privacidade, não acesso mais largo.
+
+E há um detalhe no segundo defeito que vale um parágrafo. Resposta em inglês com caracteres tailandeses é o tipo de falha que uma regra de três linhas pega em toda resposta, em minutos: o alfabeto da resposta não bate com o da pergunta. Entre as correções do postmortem está exatamente isso, testes de detecção de caracteres inesperados no processo de liberação. A falha mais visível dos três defeitos era a mais barata de detectar e esteve em produção por oito dias no Sonnet 4 (o texto não diz quando foi percebida). Até a falha mais gritante de que se tem relato público, as palavras sem sentido que o ChatGPT produziu em [fevereiro de 2024](https://status.openai.com/incidents/ssg8fh7sfyz3) por um defeito na escolha de tokens, ficou umas 16 horas e meia aberta na página de status. O sinal mais barato do sistema é o que se escreve antes do incidente.
+
+Repare também no 29 de agosto. O pico de reclamações aconteceu no dia de uma mudança de rotina, e o texto diz que a equipe não ligou uma coisa à outra de imediato. Isso não é falha de pessoa, é falha de instrumento: se cada sinal de qualidade já viesse com a versão da configuração que o produziu, e se a lista de mudanças do dia estivesse ao lado do gráfico, a ligação seria uma consulta, não uma intuição. É o mesmo argumento de [Atribuir em minutos](/blog/atribuir-em-minutos-deploy-feature-flag-e-telemetria/), com uma diferença: lá o sinal é erro e latência, aqui é uma taxa estimada.
+
+Na minha leitura, o caso resume uma regra prática: o tempo até a detecção depende menos da gravidade do defeito do que do barulho que ele faz. A falha ruidosa é percebida logo, e um detector determinístico a pega antes das pessoas; a falha sutil leva semanas, e só uma taxa fatiada com amostra a encontra.
+
+## Quatro fontes de sinal, e o que cada uma enxerga
+
+Nenhuma fonte de sinal resolve sozinha. Elas diferem em cobertura (todo o tráfego ou uma amostra), em custo e, principalmente, no tipo de falha que enxergam.
+
+| Fonte | Cobertura | Custo | Enxerga | Não enxerga |
+|---|---|---|---|---|
+| Verificações determinísticas | 100% | Quase zero | Formato, alfabeto, tamanho, link fora da lista, resposta cortada, ferramenta com erro | Resposta plausível e errada |
+| Sinal implícito do usuário | 100% | Baixo | Mudança de comportamento das pessoas, por fatia, em horas | Por que mudou; falha que agrada |
+| Juiz calibrado em amostra | Uma amostra por dia | Tokens e calibração | A taxa de cada falha nomeada, com intervalo | Falha que ninguém nomeou; fatia rara |
+| Leitura por uma pessoa | Dezenas por semana | Horas de especialista | Falha nova, o "parece estranho" | Tamanho e tendência |
+
+As verificações determinísticas são as que [Evals como CI](/blog/evals-como-ci/) mandou para o código em vez do juiz, agora rodando sobre cada resposta de produção. Para o assistente das pousadas: o alfabeto e o idioma da resposta batem com os da pergunta; a resposta cita uma fonte; os links estão na lista permitida; a resposta não foi cortada pelo limite de tokens (o motivo de parada, que a API devolve, diz isso); as chamadas de ferramenta não voltaram com erro; a fração de recusas ("não encontrei essa informação") por hora. Cada uma vira um contador por fatia, e uma mudança súbita de patamar em qualquer uma delas é o alarme mais barato e mais rápido que o sistema tem.
+
+O juiz e a leitura humana estão em [Evals como CI](/blog/evals-como-ci/#depois-do-merge-a-avaliação-continua): verificações em todo traço, juiz caro numa amostra à noite, leitura de 10 a 20 conversas por semana, de preferência as estranhas. O que este artigo acrescenta é para onde apontar a amostra e a leitura (para as fatias em que os sinais baratos se mexeram) e como transformar o número do juiz num alerta. Antes, a fonte mais mal usada das quatro.
+
+### Sinal implícito: o termômetro que não pode virar meta
+
+Sinal implícito é o que o usuário faz, não o que ele diz. Para o assistente das pousadas, cinco valem a pena, cada um com uma definição operacional, porque sem definição cada painel conta uma coisa diferente:
+
+- **Reformulação:** uma nova pergunta na mesma conversa, poucos minutos depois da resposta, muito parecida com a anterior (por similaridade de vetores ou por sobreposição de palavras). É o hóspede dizendo "você não entendeu". A definição é uma estimativa e tem falso positivo (a pergunta de acompanhamento legítima), o que importa menos do que parece, porque o uso é comparar fatias com a mesma definição.
+- **Abandono:** a conversa termina logo depois de uma resposta, sem a ação que a pergunta pedia. Só faz sentido onde existe ação: quem perguntou sobre o horário de check-in não precisa fazer nada depois.
+- **Polegar:** o botão de nota. É o único explícito da lista, e o mais enviesado: em geral poucas pessoas clicam (meça a taxa no seu produto), e quem clica não representa quem não clica.
+- **Escalonamento humano:** o pedido de atendente, a ligação para a pousada depois da conversa, o chamado de suporte aberto no mesmo dia. É o sinal mais caro para o negócio e o mais confiável como indício de que a resposta falhou.
+- **Ação concluída:** a reserva alterada, o pedido de berço registrado, o link da política aberto. É o sinal positivo, e o que mostra o valor que a resposta entregou.
+
+Três armadilhas acompanham esses sinais. A primeira é o **confundidor**: o sinal muda por motivos que não têm nada a ver com a qualidade. O botão de polegar mudou de lugar no aplicativo, começou a alta temporada, entrou um lote de pousadas novas com políticas confusas. Por isso o sinal implícito funciona melhor como comparação entre fatias no mesmo período (o grupo novo de servidores contra o antigo, a versão nova das instruções contra a anterior) do que como número absoluto contra o mês passado.
+
+A segunda é a **escassez**. Se 1% das respostas recebe polegar, 100 mil perguntas por dia dão uns mil polegares, e uma fatia de 1% do tráfego recebe uns dez. O polegar sozinho não vê fatia pequena. A reformulação e o escalonamento, que existem em toda conversa, veem.
+
+A terceira é a mais séria: **o sinal implícito mede o que agrada, e o que agrada não é o que está certo**. O hóspede gosta de ouvir que pode levar o cachorro. A OpenAI viveu isso em escala em abril de 2025, com uma atualização do GPT-4o que deixou o modelo bajulador: segundo o [texto em que a empresa expandiu o que deixou passar](https://openai.com/index/expanding-on-sycophancy/), as avaliações offline pareciam boas e os testes A/B indicavam que os usuários que experimentaram o modelo gostaram dele. Entre as mudanças da atualização estava um sinal de recompensa no treino baseado no polegar dos usuários, que a empresa avalia ter enfraquecido o sinal principal que segurava a bajulação. Entre as correções, ela se comprometeu a bloquear liberações também por sinal qualitativo, como a impressão de testadores especialistas de que o comportamento parecia estranho. Um sinal implícito usado como termômetro é útil; usado como meta (de um time, de um experimento A/B, de um processo de otimização das instruções), ele empurra o sistema para a resposta agradável, e o critério escrito do que é uma resposta errada passa a ser o único contrapeso. Uma pesquisa sobre o GitHub Copilot, de 2022 e depois publicada na Communications of the ACM, achou que a [taxa de aceitação das sugestões](https://arxiv.org/abs/2205.06537) foi a medida de uso que mais se correlacionou com a produtividade percebida, e os próprios autores sugerem usá-la para monitoramento grosso. É o lugar certo do sinal implícito: tendência e comparação, não veredito.
+
+### Métricas por categoria e por versão
+
+A fatia é o que transforma ruído em diagnóstico, então a primeira decisão de desenho é quais eixos toda métrica de qualidade carrega. Para o assistente das pousadas, os eixos que podem quebrar sozinhos:
+
+- **A classe da pergunta**, que o roteador já calcula (cancelamento, animais, check-in, reserva, outros). A meta de acerto é por classe, como [Da curva ao chão](/blog/da-curva-ao-chao/#o-acerto-vira-requisito-não-funcional) defendeu, então o alerta também é.
+- **A versão do pacote que respondeu**: modelo, versão das instruções, versão do índice de contexto, parâmetros. Uma mudança em qualquer um é uma versão nova, e a comparação "antes e depois" só existe se cada resposta souber a sua.
+- **O modelo que de fato respondeu**, que nem sempre é o que foi pedido: um apelido de modelo pode passar a apontar para outra versão, e o fallback do gateway pode ter respondido.
+- **O caminho de infraestrutura**: fornecedor, região, grupo de servidores, degrau (modelo, cache, fallback). Foi o eixo que faltou na história da abertura e no postmortem.
+- **O idioma e o canal** (aplicativo, site, WhatsApp), que mudam a forma das perguntas.
+
+A pousada, que é o cliente, vai no evento, não no rótulo da métrica, pelo motivo de cardinalidade que [Observabilidade por tenant](/blog/observabilidade-por-tenant/) explica; a pergunta "quais pousadas estão mal agora" é uma consulta sobre eventos, não um painel com seis mil linhas.
+
+### Deriva de entrada: quando o produto não mudou e as perguntas mudaram
+
+Às vezes nenhuma versão mudou e o acerto cai mesmo assim, porque o que mudou foram as perguntas. A plataforma lança pacotes com passeio incluso, começa o Carnaval e chegam hóspedes estrangeiros escrevendo em espanhol, uma pousada passa a aceitar animais só de pequeno porte e as perguntas ficam mais específicas. Isso se chama deriva de entrada: a distribuição do que chega se afasta da distribuição para a qual o sistema foi avaliado.
+
+Deriva não é erro, é um aviso de onde olhar e de que o conjunto de avaliação está envelhecendo. As medidas baratas são a participação de cada classe do roteador por semana, a fração de perguntas que o roteador classifica com confiança baixa ou manda para "outros", o tamanho e o idioma das perguntas, e, com um pouco mais de trabalho, a fração de perguntas cujo vetor está longe de todos os grupos conhecidos (a distância ao centro do grupo mais próximo, calculada com os mesmos vetores que a busca de contexto já gera). Quando a fatia "longe de tudo" cresce, a leitura semanal da pessoa começa por ela, e o que ela achar vira caso novo no conjunto de avaliação.
+
+## Fatias, não médias: achar a fatia pequena
+
+A divisão de trabalho entre as quatro fontes fica clara com números. Continue no assistente das pousadas, com 100 mil perguntas por dia, e imagine um defeito do tamanho do primeiro defeito do postmortem: 0,8% do tráfego, umas 800 perguntas por dia, preso a um caminho de infraestrutura.
+
+O juiz avalia uma amostra de 500 respostas por dia, sorteadas do tráfego inteiro. Na fatia quebrada caem umas 4 delas. Com 4 respostas por dia, o juiz não tem como enxergar a fatia, nem que o acerto ali fosse zero. Ele foi desenhado para medir o tamanho de falhas nomeadas no agregado e por classe, não para achar a fatia rara.
+
+A reformulação existe em toda conversa. Suponha, com números hipotéticos, que a taxa normal seja de 8% e que na fatia quebrada suba para 20%. Com 800 perguntas por dia na fatia, a margem de uma taxa de 8% é de uns 1,9 ponto para cada lado; 20% está a mais de dez pontos de distância. Fatiada pelo caminho de infraestrutura, a reformulação acende no primeiro dia. Agregada, ela sobe de 8% para uns 8,1%, abaixo de qualquer ruído.
+
+Daí a ordem de uso: **o sinal barato sobre 100% do tráfego, fatiado, acha a fatia; o juiz, apontado para ela, mede o tamanho; a pessoa, lendo vinte conversas dela, diz o que está errado.** Achada a fatia, uma amostra dirigida de 200 respostas só daquele caminho, julgada na hora, transforma "a reformulação subiu" em "o acerto ali está entre tanto e tanto".
+
+E meça também por conversa e por pessoa, não só por resposta. Com sessão presa a um caminho, a pergunta que importa para o negócio é "que fração dos hóspedes teve ao menos uma resposta ruim esta semana", e ela pode ser muito maior que a fração das respostas, como mostram os 30% de usuários do Claude Code com ao menos uma mensagem mal roteada.
+
+## Alerta sobre acerto estimado, com intervalo
+
+[Da curva ao chão](/blog/da-curva-ao-chao/#do-tamanho-do-seu-problema) definiu o orçamento de acerto: com meta de 95%, os 5% restantes são as respostas ruins que o negócio aceita, e uma piora de um ponto gasta um quinto do orçamento do mês. O que falta é a regra que dispara o alarme quando o orçamento está sendo queimado. A dificuldade é que, ao contrário da disponibilidade, a taxa de acerto não é contada, é estimada de uma amostra, e toda estimativa tem margem. Um alerta que compara o número da amostra com a meta dispara por ruído toda semana; um alerta que espera o número "ficar claro" nunca dispara.
+
+A regra que resolve é alertar quando o **intervalo inteiro** fica abaixo da meta: não "o acerto medido está abaixo de 95%", mas "mesmo no melhor caso compatível com a amostra, está abaixo". Para taxas perto de 100% e amostras de centenas, o [intervalo de Wilson](/blog/evals-como-ci/#quantos-casos-provam-o-quê) é o mais adequado e cabe numa fórmula de planilha. Com a amostra diária de 500 respostas do assistente:
+
+| Situação | Medido | Intervalo de 95% (Wilson) | O alerta |
+|---|---|---|---|
+| Um dia, 500 respostas | 91% | de 88,2% a 93,2% | Dispara: o melhor caso já está abaixo da meta |
+| Um dia, 500 respostas | 94% | de 91,6% a 95,8% | Não dispara: 95% ainda é compatível |
+| Sete dias a 94%, 3.500 respostas | 94% | de 93,2% a 94,7% | Dispara na janela semanal |
+
+A segunda e a terceira linhas são o mesmo sistema com a mesma piora, de um ponto, vista em duas janelas. É a lógica do alerta por taxa de queima em duas janelas que [Métricas e alertas](/blog/metricas-e-alertas/) descreve para disponibilidade, adaptada a uma taxa que custa dinheiro para medir: a janela curta pega a queda grande depressa, a janela longa pega a queda pequena com confiança. A história da abertura, com 93,4% numa amostra diária, cai na segunda linha no primeiro dia e na terceira em menos de uma semana; a reunião de terça tinha razão em chamar o número do dia de ruído e não tinha um alarme para a semana.
+
+Três ajustes tornam a regra honesta. O primeiro é a **correção do juiz**: a taxa que o juiz devolve não é a taxa real, porque ele erra nas duas direções, e [Evals como CI](/blog/evals-como-ci/#o-número-que-o-juiz-devolve-precisa-de-correção) mostra como corrigir com a taxa de detecção e de alarme falso medidas na calibração; a correção alarga o intervalo, e o alerta deve usar o intervalo corrigido. O segundo é **estratificar por classe**: se cancelamento é 5% das perguntas, 500 sorteios dão 25 respostas de cancelamento por dia, que não medem nada; a amostra sobre-representa as classes com meta própria (100 por dia de cancelamento, por exemplo) e reconstrói a taxa geral com os pesos certos. O terceiro é **separar quem é acordado**. Um pico nas verificações determinísticas (alfabeto errado, respostas cortadas, ferramentas com erro) é incidente e chama o plantão. Um intervalo de acerto abaixo da meta numa classe é um chamado para o dia seguinte, com dono no produto. Um sinal implícito que mudou de patamar numa fatia é um pedido de leitura dirigida e de amostra extra do juiz.
+
+O custo disso é pequeno perto do que protege. Com o juiz no Sonnet 5.5 pela API de lotes (a avaliação noturna não tem ninguém esperando), uns 2.500 tokens de entrada e 100 de saída por julgamento custam uns US$ 0,003 cada na [tabela da Anthropic de 19 de dezembro de 2026](https://platform.claude.com/docs/en/about-claude/pricing). As 500 respostas por dia, umas 15 mil por mês, saem por uns US$ 45 por mês; a calibração do juiz e as duas horas semanais de leitura custam mais que os tokens.
+
+## Traços: o que cada resposta precisa carregar
+
+Tudo o que veio antes depende de uma coisa: cada resposta precisa saber de onde veio. A fatia por versão, a ligação com a mudança do dia, a nota do juiz que chega à noite e o polegar que chega uma hora depois só se juntam se houver um identificador comum e as versões gravadas no momento da resposta.
+
+Para os nomes dos campos, as convenções de IA generativa do OpenTelemetry (o padrão aberto de telemetria) cobrem quase tudo. Em dezembro de 2026 elas moram num [repositório próprio](https://github.com/open-telemetry/semantic-conventions-genai), tiveram a primeira versão marcada (`v0.1.0`) em 21 de novembro de 2026 e continuam com status de desenvolvimento em todos os documentos: use, sabendo que nomes podem mudar. Os atributos que interessam a este artigo:
+
+- `gen_ai.request.model` e `gen_ai.response.model`: o modelo pedido e o que respondeu. A diferença entre os dois é um sinal em si.
+- `gen_ai.prompt.name` e `gen_ai.prompt.version`: o nome e a versão do modelo de instruções usado. É o atributo que torna a comparação "antes e depois da mudança das instruções" uma consulta.
+- `gen_ai.conversation.id` e `gen_ai.response.id`: a conversa e a resposta, as chaves para juntar o que chega depois.
+- `gen_ai.response.finish_reasons`, os tokens de cada tipo e os tempos, que [Orçamento de tokens](/blog/orcamento-de-tokens/#medir-em-produção) detalhou.
+- `gen_ai.request.seed`, quando o fornecedor aceita semente (o número que fixa o sorteio de palavras do modelo).
+
+E um evento menos conhecido: `gen_ai.evaluation.result`, com o nome da avaliação, o rótulo e o valor, ligado ao span avaliado (o span é o trecho de um traço: uma etapa, com início e fim) ou, quando o span não está mais à mão, ao `gen_ai.response.id`. É o encaixe do juiz noturno no traço da tarde: o resultado da avaliação vira um evento da mesma resposta, e o acerto pode ser fatiado por qualquer atributo que a resposta tinha. O polegar e a reformulação podem seguir o mesmo caminho, como eventos seus ligados à mesma resposta.
+
+Os atributos que as convenções não têm, e que o seu traço precisa ter, são os da sua aplicação: a versão do pacote inteiro, a versão do índice de contexto e os identificadores dos trechos recuperados, o caminho de infraestrutura (fornecedor, região, grupo de servidores, degrau), a classe do roteador e o resultado de cada verificação determinística. Como transformar isso num evento largo por resposta, consultável por qualquer combinação, está em [OpenTelemetry e eventos largos](/blog/opentelemetry-e-eventos-largos/).
+
+Um cuidado com a amostragem de traços. A amostragem na cauda, que [a fatura de observabilidade](/blog/fatura-de-observabilidade-cardinalidade-e-amostragem/) recomenda para guardar os traços de erro e descartar a maioria dos normais, não guarda nada aqui: a resposta errada é um 200 normal. A regra de retenção precisa usar os sinais de qualidade como critério (guardar toda resposta com reformulação, escalonamento, polegar para baixo ou verificação falhada, mais uma fração sorteada das demais), e as métricas por fatia precisam ser calculadas sobre 100% antes da amostragem, senão a fatia rara desaparece justamente na etapa que deveria preservá-la.
+
+## O que guardar do conteúdo, e por quanto tempo
+
+Aqui está o trade-off que dá nome à seção: **privacidade do usuário contra capacidade de reproduzir o erro**. O postmortem da Anthropic mostrou os dois lados no mesmo parágrafo. Sem o texto da conversa, não se reproduz; com o texto de todas as conversas guardado e aberto, cada pessoa com acesso à ferramenta de observabilidade tem acesso ao que os hóspedes escreveram sobre si, os filhos, a saúde do cachorro e o cartão de crédito.
+
+As convenções do OpenTelemetry tomaram posição. As instruções, as mensagens do usuário e as respostas do modelo são tratadas como sensíveis e grandes; as instrumentações [não devem capturá-las por padrão](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/README.md#capturing-instructions-inputs-and-outputs) e precisam oferecer uma opção explícita para ligar. O documento descreve três padrões: não gravar o conteúdo (o padrão); gravar o conteúdo nos atributos do span, indicado para quando o volume é administrável e a privacidade não se aplica ou o armazenamento já está em conformidade, como em pré-produção; e **guardar o conteúdo fora, num armazenamento próprio, e gravar no span só a referência**, o padrão recomendado em produção, porque permite controle de acesso separado. Os atributos de referência existem para isso (`gen_ai.input.messages_ref`, `gen_ai.output.messages_ref` e outros).
+
+A LGPD empurra para a mesma direção, com quatro pontos que viram desenho. O princípio da [necessidade](https://www.planalto.gov.br/ccivil_03/_ato2015-2018/2018/lei/l13709.htm) (art. 6º, III) limita o tratamento ao mínimo necessário para a finalidade, e "guardar porque um dia pode servir" não é finalidade. O art. 16 manda eliminar os dados ao fim do tratamento, com hipóteses estreitas de conservação, uma delas o uso exclusivo do controlador com os dados anonimizados. O art. 12 tira da lei só o dado anonimizado de verdade, e mascarar nome e CPF com um token reversível é pseudonimizar, que continua sendo dado pessoal, como [a parte 1 da série de LGPD](/blog/lgpd-na-arquitetura-real-parte-1/) detalha. E o consentimento, quando é a base, pode ser revogado a qualquer momento (art. 8º, §5º), o que obriga a amostra consentida a ter caminho de eliminação, inclusive de dentro do conjunto de avaliação. A base legal de cada camada é decisão do encarregado de dados, não da engenharia; o que segue é um desenho para levar à conversa com ele, não um parecer.
+
+O desenho que concilia os dois lados é guardar em camadas, cada uma com finalidade, acesso e prazo:
+
+| Camada | O que contém | Quem acessa | Prazo (exemplo) |
+|---|---|---|---|
+| Metadados da resposta | Versões, tokens, tempos, classe, caminho, sinais, resultados das verificações e do juiz; nenhum texto | O time inteiro | 13 meses, para comparar uma alta temporada com a anterior |
+| Conteúdo mascarado, por referência | Pergunta e resposta com dados pessoais mascarados, trechos de contexto por identificador | Poucas pessoas, com registro de quem leu, quando e para quê | 30 dias |
+| Amostra consentida | A conversa inteira que o hóspede enviou ao tocar em "enviar esta conversa para melhorar o assistente" | Time de qualidade | 12 meses, com revogação |
+| Conjunto de avaliação | Casos curados a partir das camadas anteriores, reescritos para não identificar ninguém | Produto e engenharia | Enquanto for útil, revisado a cada rodada |
+
+Os prazos são exemplos. O que não é exemplo é a regra que liga a segunda camada ao resto do artigo: **o prazo do conteúdo precisa cobrir o tempo de detecção mais o tempo de investigação**. Se o conteúdo vive 30 dias e o defeito é notado na quinta semana, não há o que reproduzir. O postmortem da Anthropic levou semanas do primeiro relato à correção; um time com 7 dias de conteúdo e detecção por reclamação de cliente vai investigar no escuro. Encurtar o prazo do conteúdo sem encurtar o tempo de detecção troca privacidade por cegueira; a saída é investir nos sinais que detectam cedo, não alongar o prazo.
+
+O mascaramento tem dois limites que convém dizer em voz alta. O primeiro é o texto livre: um detector de dados pessoais pega CPF e telefone com regra, pega nomes com um modelo, e deixa passar "a minha filha que usa cadeira de rodas" e o endereço escrito de um jeito incomum. O conteúdo mascarado continua sendo tratado como pessoal. O segundo é que **a entrada mascarada não é a entrada original**: trocar o nome do hóspede por um marcador muda o prompt, e um defeito que dependia do texto exato pode não se reproduzir com a versão mascarada. É por isso que a amostra consentida, com a conversa inteira, vale mais do que o volume dela sugere. O aviso ao lado do botão precisa dizer para quê a conversa será usada (melhorar o assistente, com leitura por pessoas do time), por quanto tempo fica guardada e como revogar. E o botão não deve aparecer só logo depois da resposta ruim: a LGPD define consentimento como manifestação livre, informada e inequívoca para uma finalidade determinada (art. 5º, XII), e um pedido feito só a quem acabou de se irritar dificilmente é a melhor forma de obtê-lo. Ele fica disponível em toda resposta e no histórico da conversa, com o mesmo texto.
+
+E o fornecedor também guarda. O que a API retém, por quanto tempo e para quê depende do contrato e do plano; a conta da sua retenção inclui a dele, como [LGPD na arquitetura real, parte 2](/blog/lgpd-na-arquitetura-real-parte-2/#ia-o-prompt-é-mais-uma-cópia) mostrou para o prompt como mais uma cópia.
+
+## Como reproduzir uma resposta errada
+
+Reproduzir um erro de software comum é rodar a mesma entrada no mesmo código. Com um modelo hospedado, as duas metades da frase falham: a entrada é maior do que parece, e o código não é seu.
+
+A entrada completa de uma resposta é um pacote, o mesmo que [O modelo é uma dependência versionada](/blog/o-modelo-e-uma-dependencia-versionada/#o-artefato-que-se-fixa) manda fixar e testar junto antes de liberar; aqui ele é gravado depois, resposta por resposta, e o traço precisa guardar cada peça (o conteúdo, por referência):
+
+- **O modelo pedido e o que respondeu**, e a versão da API.
+- **As instruções**: nome e versão, e o texto renderizado daquela versão.
+- **O contexto montado**: os identificadores dos trechos, a versão do índice e a ordem em que entraram; ou, mais simples e mais caro, o prompt final inteiro, por referência.
+- **As ferramentas**: as definições oferecidas e cada chamada com o resultado, na ordem, porque o resultado de uma consulta à reserva às 14h não é o mesmo às 18h.
+- **O histórico da conversa** que entrou naquele turno, inclusive se foi resumido.
+- **Os parâmetros**: limite de tokens, nível de esforço ou de raciocínio e, onde ainda existem, temperatura e afins.
+- **A semente, quando existe**, e o caminho de infraestrutura: fornecedor, região, grupo de servidores, horário.
+
+A semente merece um parágrafo, porque é onde a intuição de quem vem do software determinístico mais falha. Na OpenAI, o parâmetro `seed` está em beta e a [referência da API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) promete só o melhor esforço: o determinismo não é garantido, e o campo `system_fingerprint` da resposta existe para avisar quando a configuração do servidor mudou. Na Anthropic, não há semente, e a versão `2026-10-21` da API [removeu `temperature`, `top_p` e `top_k`](https://platform.claude.com/docs/en/about-claude/model-deprecations), que passam a devolver erro 400. E mesmo onde tudo é fixável, a variação continua, porque depende da carga do servidor, como [Da curva ao chão](/blog/da-curva-ao-chao/#o-que-o-clássico-recebia-de-graça) mostrou com o experimento das mil respostas da Thinking Machines. Num modelo hospedado, você não controla nem a carga nem as rotinas de cálculo.
+
+A consequência é que **reproduzir vira estatística**. Rode o pacote 20 vezes; "reproduziu em 7 de 20" é um resultado, e diz que a falha tem uns 35% de chance naquela entrada. "Não reproduziu em 20" com o mesmo pacote é informação também, mas não absolvição: o defeito pode ter sido do caminho de infraestrutura, e esse caminho não está no seu laboratório. O terceiro defeito da Anthropic é o exemplo: a equipe não conseguiu reproduzi-lo no Sonnet 4 e reverteu a mudança mesmo assim, por precaução. E o defeito do fornecedor, depois de corrigido, não se reproduz nunca mais; a resposta original guardada é a única evidência de que ele existiu.
+
+Com o pacote em mãos, a investigação é a bissecção de sempre, uma peça por vez: a mesma entrada com o modelo anterior, com as instruções anteriores, com o contexto montado pela versão anterior do índice, pelo caminho de infraestrutura antigo. Na história da abertura, a mesma pergunta pelos dois grupos de servidores teria mostrado, na primeira hora, que só um deles cortava os trechos. Achada a causa, a conversa vira um caso de regressão no conjunto de avaliação, reescrito para não identificar o hóspede, e o portão do CI passa a rodar também contra a configuração do grupo novo.
+
+## O postmortem de qualidade, sem culpa
+
+Sem culpa é a tradução corrente de *blameless*: a análise procura a causa no sistema e no processo, não um responsável. O processo de incidente é o de sempre, e [Incidentes graves e postmortems sem teatro](/blog/incidentes-graves-e-postmortems-sem-teatro/) o detalha. Um incidente de qualidade muda quatro coisas nele.
+
+**O impacto é estimado, não contado.** Num incidente de disponibilidade, o número de requisições com erro está no log. Num de qualidade, "quantos hóspedes receberam resposta errada sobre animais" exige julgar, depois do fato, as respostas guardadas do período, com intervalo. Isso só é possível se o conteúdo ainda existir, o que amarra a retenção da seção anterior ao postmortem: o prazo do conteúdo é também o prazo para saber o tamanho do estrago e para avisar quem foi afetado.
+
+**A mudança causadora pode ser de rotina.** No postmortem da Anthropic, a piora do primeiro defeito veio de uma mudança de balanceamento de carga; na história da abertura, de uma economia de infraestrutura. Nenhuma delas mexeu no modelo; na história da abertura, foi justamente por isso que a mudança não passou pelo portão de avaliação. O nome certo é **mudança causadora**, e a pergunta do postmortem não é quem a fez (alguém fez, com bom motivo, seguindo o processo), é por que o processo não submeteu aquela mudança ao portão e por que nenhum sinal a ligou às reclamações.
+
+**O tempo que importa é do primeiro sinal até a ação.** A linha do tempo de um postmortem de qualidade tem duas colunas: quando o sinal existia (o primeiro relato, a primeira mudança de patamar numa fatia) e quando alguém agiu. A distância entre as duas é a métrica que as ações precisam encurtar, e, no caso da Anthropic, as semanas entre os primeiros relatos e a correção superam o tempo da própria distribuição da correção.
+
+**As ações viram travas.** "Vamos acompanhar a qualidade mais de perto" é promessa; "toda mudança no gateway roda o conjunto de avaliação contra a configuração nova" e "a reformulação por grupo de servidores tem alerta" são travas, como a detecção de caracteres inesperados que a Anthropic acrescentou à liberação. O postmortem dela serve de modelo também no tom: diz o que a empresa deveria ter visto antes, o que a privacidade custou e o que não vai fazer (o texto afirma que a empresa nunca reduz a qualidade do modelo por demanda, horário ou carga, respondendo à suspeita que os relatos contraditórios alimentaram). Num incidente de qualidade, o que o usuário desconfia que aconteceu também precisa de resposta.
+
+## Quando usar e quando evitar
+
+**Use sinais implícitos com fatias** desde o primeiro dia em que a saída chega a clientes sem revisão humana: reformulação e escalonamento por versão e por caminho custam uma consulta. **Evite** transformá-los em meta de time ou em recompensa de otimização sem um critério escrito para a resposta errada ao lado.
+
+**Use o juiz em amostra com alerta por intervalo** quando houver meta de acerto escrita e juiz calibrado. **Evite** alerta sobre o número cru do juiz, sem intervalo e sem correção: ele dispara por ruído, e o time aprende a ignorá-lo.
+
+**Use conteúdo por referência, em camadas, com prazo** sempre que o texto tiver dado pessoal, o que no atendimento a hóspedes é sempre. **Evite** gravar o conteúdo nos atributos do traço em produção e evite a ferramenta de observabilidade como depósito de conversas sem prazo.
+
+**Evite**, no começo, plataforma de observabilidade de IA antes de saber quais perguntas você faria a ela. A seção "Do tamanho do seu problema" mostra o tamanho da versão sem plataforma.
+
+## Como falha em produção
+
+Seis falhas já apareceram acima, cada uma com a sua defesa: o painel que melhora sozinho, a média que esconde a fatia, o polegar como meta, a amostragem que descarta o erro, o conteúdo que vence antes da detecção e o "não reproduziu" fechado como não defeito. Quatro ainda não:
+
+**O juiz que deriva junto.** O juiz é um modelo, e o fornecedor também o atualiza. Se o modelo do juiz muda na mesma semana que o do produto, a régua mexe junto com o que ela mede. Defesa: versão do juiz fixada, registrada em cada avaliação, e recalibração antes de trocá-lo.
+
+**O log que guarda tudo para sempre.** A depuração ligou a captura de conteúdo no traço, ninguém desligou, e o fornecedor de observabilidade tem dois anos de conversas com dados de hóspedes. Defesa: captura de conteúdo desligada por padrão, conteúdo por referência em armazenamento próprio, prazo aplicado pelo armazenamento e não pela boa vontade.
+
+**O portão que só olha a configuração do CI.** A mudança de infraestrutura não passa pelo portão porque "não mexe no modelo". Defesa: qualquer mudança no caminho da resposta (gateway, índice, parâmetros, região) é versão nova e roda o conjunto de avaliação contra a configuração que vai para produção.
+
+**O alerta que dispara sozinho.** O intervalo de Wilson supõe respostas independentes, e elas não são: com sessão presa a um caminho e pousadas como grupos, o tamanho efetivo da amostra é menor e o intervalo sai otimista. E olhar o intervalo todo dia, sobre janelas que se sobrepõem, produz um falso alarme de vez em quando mesmo com o sistema na meta. Defesa: amostrar por conversa e não por resposta, exigir que a janela longa confirme antes de abrir chamado, e contar os falsos alarmes do trimestre.
+
+## Do tamanho do seu problema
+
+**A opção mais simples** resolve o assistente de [O sistema composto](/blog/o-sistema-composto/#do-tamanho-do-seu-problema) no dia 1, com mil perguntas por dia (umas 30 mil por mês):
+
+- **Logs estruturados numa tabela do banco que você já tem**: uma linha por resposta com os metadados da primeira camada (versões, tokens, tempos, classe, caminho, resultados das verificações), e uma segunda tabela, com papel de acesso restrito e exclusão automática em 30 dias, para o conteúdo mascarado.
+- **As verificações determinísticas no código**, gravando o resultado na mesma linha.
+- **Uma métrica de sinal implícito**, a reformulação por conversa, calculada por uma consulta semanal e comparada entre versões. Uma métrica só, bem definida, vale mais que cinco mal definidas.
+- **Uma pessoa lendo 20 a 30 conversas por semana**, começando pelas que tiveram reformulação, escalonamento ou polegar para baixo, com uma planilha de falhas encontradas.
+- **O botão "enviar esta conversa"**, que alimenta a amostra consentida.
+
+Custo: nenhuma fatura nova, nenhum serviço novo para operar, umas duas horas por semana de alguém que conhece as pousadas. O juiz noturno pode esperar a primeira meta de acerto escrita; com o volume do dia 1, a leitura humana cobre a amostra que um juiz cobriria.
+
+**A opção de escala**, para cem mil perguntas por dia (uns 3 milhões por mês) e mais de um time chamando modelos, é uma plataforma de observabilidade de IA: ferramentas como Langfuse, LangSmith, Datadog LLM Observability e Arize Phoenix fazem traço, anotação humana, juiz e painel por versão no mesmo lugar. As unidades de cobrança não se comparam entre elas, e os preços mudam; os números abaixo são de 19 de dezembro de 2026, com cinco registros por pergunta (o traço e quatro etapas), ordem de grandeza:
+
+| Opção (lista, 19/12/2026) | Como cobra | 3 milhões de perguntas por mês, tudo guardado |
+|---|---|---|
+| [Langfuse](https://langfuse.com/pricing) Core ou Pro, hospedado | US$ 29 ou US$ 199 por mês com 100 mil unidades; excedente de US$ 8 a US$ 6 por 100 mil, por faixa; acesso a 90 dias (Core) ou 3 anos (Pro) | uns US$ 1.050 a US$ 1.250 por mês |
+| [Datadog LLM Observability](https://www.datadoghq.com/pricing/?product=llm-observability) (hoje "Agent Observability" na tabela), Pro anual | US$ 160 por mês com 100 mil spans; US$ 3,50 por 10 mil extras (US$ 5 sob demanda); traço retido 15 dias | uns US$ 5.400 por mês |
+| [LangSmith](https://www.langchain.com/pricing) Plus | US$ 39 por assento, 10 mil traços base por mês; retenção base de 14 dias, estendida de 180; o preço do traço extra não aparece na página | não calculável pela página |
+| Langfuse ou Phoenix auto-hospedados | Sem licença por volume; infraestrutura e pessoas para operar | o custo do banco, do armazenamento e de quem cuida |
+
+Duas observações mudam a conta. Guardar o traço completo de 10% das perguntas (sorteadas e mais as que tiveram sinal ruim) e calcular as métricas por fatia sobre 100% no seu próprio armazenamento leva o Langfuse Core a uns US$ 140 por mês e o Datadog a uns US$ 650, sem perder a fatia rara, porque ela é achada pela métrica e não pelo traço guardado. E o juiz noturno, com 500 respostas por dia pela API de lotes, fica nos uns US$ 45 por mês calculados acima: a linha cara da escala não é a ferramenta nem os tokens, são as horas de quem calibra o juiz e lê as conversas.
+
+**Os sinais de troca** da tabela no banco para uma plataforma:
+
+- Mais de um produto ou time chama modelos e precisa da mesma visão.
+- A pergunta "quantos hóspedes foram afetados por isso" leva mais de um dia para responder.
+- O suporte ou o time de produto precisa ler traços sem pedir a alguém de engenharia.
+- O volume de linhas de conteúdo por mês começa a pesar no banco de produção, ou a retenção por campo precisa de auditoria que a tabela não dá.
+- A anotação humana passou de uma pessoa para várias, e a concordância entre elas precisa ser medida.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho de um sistema com modelo em produção, eu faria seis perguntas antes de olhar qualquer painel.
+
+A primeira é **que fatia você enxergaria se 1% do tráfego quebrasse por inteiro amanhã**. Se a resposta é "o acerto geral cairia meio ponto", o sistema não enxerga; os eixos que podem quebrar sozinhos (versão, modelo que respondeu, caminho de infraestrutura, classe) precisam estar em toda métrica de qualidade.
+
+A segunda é **quanto tempo vai do primeiro sinal até alguém agir, e quem é chamado**. Verificação determinística que estoura é incidente; intervalo de acerto abaixo da meta é chamado com dono no produto; sinal implícito que mudou numa fatia é leitura dirigida. Se tudo vai para o mesmo canal, nada vai.
+
+A terceira é **se o prazo do conteúdo cobre o tempo de detecção**. É a pergunta que junta privacidade e reprodução numa conta só, e a resposta certa não é "guardar mais"; é detectar mais cedo e guardar menos, com uma amostra consentida para o que precisa de texto inteiro.
+
+A quarta é **se cada resposta carrega o pacote que a produziu**. Sem versão das instruções, do índice e do caminho, a comparação "antes e depois" é palpite, e a mudança causadora é encontrada por quem lembrar dela.
+
+A quinta é **quem é dono do significado de cada sinal implícito, e se algum deles virou meta**. Sinal que vira meta deixa de medir, e o caso da bajulação mostrou que isso pode acontecer dentro do próprio treino.
+
+E a sexta é o trade-off da série inteira dito em termos de orçamento: **eval offline contra sinal de produção**. Os dois não competem; respondem perguntas diferentes. O portão antes da liberação protege contra o que você já sabe que pode quebrar; o sinal de produção acha o que você não sabia, inclusive o que quebrou fora do seu código. O erro, na minha leitura, é gastar todo o orçamento de avaliação no portão porque ele é o que se parece com teste, e descobrir a falha de agosto em setembro, pela reclamação da pousada.
+
+## Para aprofundar
+
+- [A postmortem of three recent issues](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues), Anthropic, setembro de 2025. Os três defeitos, por que as avaliações não pegaram, o custo da privacidade na reprodução e a avaliação contínua sobre a produção.
+- [Expanding on what we missed with sycophancy](https://openai.com/index/expanding-on-sycophancy/), OpenAI, maio de 2025. Testes A/B que gostaram, o polegar como recompensa e a decisão de bloquear liberações por sinal qualitativo.
+- [Semantic conventions for generative AI](https://github.com/open-telemetry/semantic-conventions-genai), OpenTelemetry, em desenvolvimento (v0.1.0 em novembro de 2026). Atributos de modelo, instruções e conversa, o evento de resultado de avaliação e os três padrões de captura de conteúdo.
+- [Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/), Horace He e Thinking Machines Lab, setembro de 2025. Por que a mesma entrada dá respostas diferentes a temperatura zero, e o que custa evitar.
+- [AI Evals: Everything You Need to Know](https://hamel.dev/blog/posts/evals-faq/), Hamel Husain e Shreya Shankar, 2026. Análise de erro, juiz calibrado e a avaliação assíncrona sobre traços de produção.
+- [Lei Geral de Proteção de Dados (Lei 13.709/2018)](https://www.planalto.gov.br/ccivil_03/_ato2015-2018/2018/lei/l13709.htm). Necessidade (art. 6º, III), consentimento revogável (art. 8º, §5º), anonimização (art. 12) e eliminação (art. 16).
+- [Productivity Assessment of Neural Code Completion](https://arxiv.org/abs/2205.06537), Ziegler e outros, 2022 (marco anterior à onda atual; publicado em 2024 na CACM como "Measuring GitHub Copilot's Impact on Productivity"). A taxa de aceitação como sinal implícito útil para monitoramento grosso.

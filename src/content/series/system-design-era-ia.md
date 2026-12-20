@@ -42,6 +42,7 @@ items:
   - title: Degradação silenciosa e observabilidade
     level: S+
     summary: Quando o problema não aparece no painel, e o que medir em produção.
+    slug: degradacao-silenciosa-e-observabilidade
   - title: 'Segurança por arquitetura: trifeta letal e autonomia por risco'
     level: Staff
     summary: Dados privados, conteúdo não confiável e saída para fora, e como cortar uma das pernas.
