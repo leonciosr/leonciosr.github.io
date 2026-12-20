@@ -57,6 +57,7 @@ items:
   - title: Multiplicar o time
     level: Staff
     summary: Mentoria, padrões e compartilhar conhecimento sem medo de perder espaço.
+    slug: multiplicar-o-time
   - title: Formar quem chega quando a IA escreve o primeiro rascunho
     level: Staff
     summary: Com menos vagas de entrada e a IA fazendo a tarefa que ensinava, o staff que não reconstrói a escada fica sem os próximos seniores.
