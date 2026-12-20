@@ -7,6 +7,7 @@ items:
   - title: 'Da curva ao chão: o que mudou e por que o clássico não basta'
     level: S
     summary: Componente probabilístico contra garantias determinísticas, e o que continua valendo.
+    slug: da-curva-ao-chao
   - title: 'O sistema composto: mapa de uma aplicação com IA'
     level: S
     summary: Gateway, roteador, contexto, guardrails, modelo, cache e observabilidade no mesmo fluxo.
