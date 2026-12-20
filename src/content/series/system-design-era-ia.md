@@ -39,6 +39,7 @@ items:
   - title: O modelo é uma dependência versionada
     level: S+
     summary: Fixar versão, atualizar sempre e o modelo que vai ser aposentado.
+    slug: o-modelo-e-uma-dependencia-versionada
   - title: Degradação silenciosa e observabilidade
     level: S+
     summary: Quando o problema não aparece no painel, e o que medir em produção.
