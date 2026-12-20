@@ -1,0 +1,286 @@
+---
+title: 'Cache semântico: quando parecido não é igual'
+description: 'Como o cache semântico decide que duas perguntas são a mesma, por que o limiar de similaridade é uma decisão de produto e não de infraestrutura, o que a chave precisa carregar para não responder à pessoa errada ou no dia errado, e como medir o falso positivo antes e depois de ligar.'
+date: 2026-12-19
+tags: ['System Design', 'IA', 'Custo', 'Segurança']
+series: system-design-era-ia
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Volte à plataforma de pousadas, o exemplo hipotético desta série. O assistente de hóspedes já tem roteador, contexto com permissão, guardrails, um traço por pergunta e um orçamento de tokens escrito. Agora imagine que alguém do time abre o traço de um mês e conta: uma fatia grande das perguntas é a mesma coisa dita de jeitos diferentes. "Que horas é o check-in?", "a partir de que horas posso entrar no quarto?", "check in é que horas", "chego ao meio-dia, o quarto já vai estar pronto?". O gateway que o time usa tem uma opção de cache semântico, a documentação mostra um limiar de exemplo, e a promessa é óbvia: responder essas perguntas em dezenas de milissegundos, sem pagar o modelo.
+
+Na primeira semana com o cache ligado, quatro coisas acontecem.
+
+- Um hóspede pergunta "dá para fazer o check-out depois das 14h?" e recebe a resposta guardada para "dá para fazer o check-in antes das 14h?". As duas frases diferem em uma palavra e pedem respostas diferentes.
+- Outro pergunta "aceitam pet de grande porte?" e recebe "sim, aceitamos pets", guardada para "aceitam pet?". A pousada aceita até 10 kg.
+- Um hóspede da Pousada A pergunta o horário do café e recebe o da Pousada B, que alguém perguntou antes com as mesmas palavras. O texto era idêntico; a resposta, não.
+- A Pousada A muda a política de animais na segunda-feira. O cache continua respondendo a antiga até a entrada expirar, e ninguém sabe dizer quando isso vai acontecer.
+
+Nenhum desses erros apareceu em painel: todos tiveram resposta 200, rápida e barata. A tese:
+
+**O cache semântico não é um cache: é um classificador que responde no lugar do modelo. O limiar de similaridade é a decisão de produto sobre quantas respostas erradas por mil o negócio aceita, e ela muda por tipo de pergunta.** Dois tipos de erro (a pessoa errada e o momento errado) nenhuma similaridade enxerga; eles se resolvem na chave, não no limiar. Por isso a ordem é cache exato primeiro, depois um catálogo de respostas por intenção, e só então o cache semântico livre, ligado em modo sombra e medido por faixa de limiar contra o custo do erro.
+
+## O que já está em outro artigo
+
+[O sistema composto](/blog/o-sistema-composto/) mostra os três caches de uma aplicação com modelo, onde o cache fica no fluxo (o guardrail de saída, a verificação da resposta antes de ela sair, roda antes de gravar, para que uma resposta recusada nunca volte) e a regra de que resposta que depende da reserva ou da data de hoje não entra, ou entra com validade curta e a versão da reserva na chave. Aqui desço um nível: como "parecido" é decidido, por que erra e como provar que erra pouco.
+
+Uma distinção, porque os nomes confundem. O **cache de prompt**, tratado em [Orçamento de tokens](/blog/orcamento-de-tokens/), é do fornecedor: ele reaproveita o começo já processado da requisição, o modelo gera a resposta do zero e o resultado é o mesmo que seria sem cache. Ele não pode responder a pergunta errada. O **cache semântico** é de resposta: ele pula o modelo e devolve uma resposta pronta, gerada para outra pergunta. Só o segundo é assunto deste artigo.
+
+## Como funciona, e o número que não quer dizer nada
+
+O mecanismo tem três passos, e Chip Huyen os descreve na [visão geral de plataforma de IA generativa](https://huyenchip.com/2024/07/25/genai-platform.html) que ela publicou em 2024. Primeiro, a pergunta vira um vetor: um modelo de *embedding* (um modelo pequeno que transforma texto numa lista de algumas centenas ou milhares de números, de modo que textos de sentido próximo fiquem com listas próximas) gera a representação da pergunta. Segundo, uma busca de vizinho mais próximo procura, entre os vetores das perguntas já respondidas, o mais parecido, e mede quão parecido ele é. Uma medida comum é a **similaridade de cosseno**, que olha o ângulo entre os dois vetores: 1 é a mesma direção, 0 é nenhuma relação. Terceiro, se a similaridade passa de um **limiar** escolhido, o cache devolve a resposta guardada daquele vizinho; se não passa, a pergunta segue para o modelo e a resposta nova é guardada junto com o vetor.
+
+Parece um cache com uma chave mais tolerante. Não é. Num cache comum, a chave é igual ou não é, e a correção vem de graça: se a chave é a mesma, o valor guardado é o valor certo (desde que não esteja velho). No semântico, a chave nunca é igual, e a correção passa a depender de três coisas que podem falhar sozinhas, como a própria Chip Huyen resume: a qualidade do vetor, a busca e a confiabilidade da medida de similaridade, além de um limiar que, nas palavras dela, exige muita tentativa e erro. É por isso que ela chama o valor do cache semântico de mais duvidoso que o das outras técnicas.
+
+Antes de discutir qual limiar usar, um aviso prático que custa caro quando ignorado: **o número do limiar não se transporta entre ferramentas.** Olhe o que cada uma chama de limiar em dezembro de 2026:
+
+| Ferramenta | Nome do parâmetro | O que mede | Valor de exemplo na documentação | Mais estrito é |
+|---|---|---|---|---|
+| [Azure API Management](https://learn.microsoft.com/en-us/azure/api-management/llm-semantic-cache-lookup-policy) | `score-threshold` | pontuação, de 0 a 1 (menor exige mais semelhança) | 0,05 (e alerta acima de 0,2) | menor |
+| [RedisVL](https://redis.io/docs/latest/develop/ai/redisvl/0.26.0/api/cache/index.json), biblioteca do Redis | `distance_threshold` | distância de cosseno, de 0 a 2 | 0,1 (padrão) | menor |
+| [LiteLLM](https://docs.litellm.ai/docs/proxy/caching_semantic), gateway de código aberto | `similarity_threshold` | similaridade | 0,8 | maior |
+| [Estudo bancário da InfoQ](https://www.infoq.com/articles/reducing-false-positives-retrieval-augmented-generation) | limiar | similaridade de cosseno | 0,7 (ponto de partida) | maior |
+
+Num produto, 0,1 é estrito; no outro, aceitaria quase tudo. E mesmo com a mesma unidade, o número só significa algo junto com o modelo de vetor, porque cada modelo espalha os textos de um jeito. O estudo da InfoQ mostra isso de forma brutal: com o mesmo limiar de 0,7, o erro foi de 19,3% a 99% conforme o modelo de vetor, como a seção sobre o estudo conta. O limiar da documentação é um exemplo escrito por quem não conhece as suas perguntas.
+
+## Por que parecido não é igual
+
+O vetor aprende proximidade de assunto; a resposta depende de detalhes que mudam pouco o assunto e tudo no sentido. Os erros se agrupam em seis famílias, e só quatro têm a ver com o limiar.
+
+**Granularidade.** "Check-in antes das 14h" e "check-out depois das 14h"; no banco, cartão de crédito e cartão de débito. Conceitos vizinhos, respostas diferentes; é o primeiro erro que sobra no estudo bancário depois de todos os ajustes.
+
+**Intenção.** Perguntar se dá para pular a parcela deste mês pede permissão; perguntar o que acontece quando a parcela atrasa pede consequência. O estudo da InfoQ registra um par assim entre os erros residuais (os exemplos do estudo estão em inglês; aqui e adiante, eles aparecem traduzidos e adaptados). Na pousada, "qual a multa se eu cancelar?" quer um valor; "posso cancelar sem multa?" quer um sim ou não com prazo.
+
+**Qualificador perdido.** "Aceitam pet?" e "aceitam pet de grande porte?". No estudo, uma pergunta sobre comprar ações depois do fechamento do pregão casou com a pergunta genérica sobre comprar ações, porque o detalhe que decide a resposta é uma parte pequena do texto, e o vetor da frase inteira o trata como ruído.
+
+**Negação.** "O café está incluso na diária?" e "o café não está incluso na diária?" (a segunda, escrita por quem desconfia que não está) podem ficar muito próximas no espaço de vetores. Um [trabalho apresentado no ECAI 2025](https://arxiv.org/abs/2504.00584v2) estudou isso nos modelos de vetor de uso geral e concluiu que eles tratam com frequência pares negados como semanticamente parecidos. Para quem pergunta, o "não" é a pergunta inteira.
+
+**Escopo.** "Que horas é o café?" na Pousada A e na Pousada B. O texto é idêntico, a similaridade é 1, e a resposta é diferente. Nenhum limiar, por mais estrito, separa essas duas perguntas, porque a diferença não está no texto.
+
+**Tempo.** "Ainda dá para cancelar sem multa?" tem uma resposta hoje e outra depois que o prazo vence. "A piscina está aberta?" muda com a manutenção. Similaridade 1 de novo, e resposta errada de novo.
+
+As quatro primeiras famílias são erros do vetor, e o limiar tem algum poder sobre elas. As duas últimas são invisíveis para qualquer vetor: escopo e tempo precisam estar **na chave**, como filtros que a busca aplica antes de comparar, ou a pergunta nem pode entrar no cache. Apertar o limiar para corrigir um vazamento entre pousadas derruba a taxa de acerto e não corrige o vazamento.
+
+## O estudo que mediu o tamanho do erro
+
+Um caso público com números por modelo vale ser lido com calma. Em novembro de 2025, Elakkiya Daivam publicou na InfoQ um [estudo de caso de cache semântico num sistema de perguntas frequentes de banco](https://www.infoq.com/articles/reducing-false-positives-retrieval-augmented-generation). O cache em produção devolvia respostas erradas com confiança alta. Um cliente que dizia não querer mais a conta empresarial recebeu as instruções de cancelamento de pagamento automático, com confiança de 84,9%; outro que não queria mais o cartão recebeu as de encerramento de conta de investimentos, com 88,7%.
+
+O desenho do experimento: 100 perguntas frequentes reais de bancos, em 10 domínios (pagamento, empréstimo, contestação, contas, investimento, caixa eletrônico e outros), cada uma reescrita de 10 jeitos (formal, informal, gíria, com erro de digitação), num total de 1.000 perguntas. Sete modelos de vetor de código aberto, um cache de pergunta contra pergunta e quatro rodadas. O artigo não define a métrica de falso positivo formalmente; pelo texto, é a fração das respostas servidas pelo cache que estavam erradas.
+
+**Primeira rodada: cache que se enche sozinho, limiar 0,7.** É o desenho ingênuo: o cache começa vazio, cada pergunta nova vai ao modelo e é guardada, e as seguintes casam com as anteriores. O melhor modelo errou 19,3% das respostas servidas pelo cache, com 60,8% de acerto de cache. Dois modelos chegaram a 99% de erro, com 99,9% de acerto de cache: quase tudo parecia parecido com quase tudo, e o cache respondia quase tudo errado. Repare na combinação, porque ela é o argumento deste artigo: **a taxa de acerto mais alta da tabela era a do pior cache.**
+
+**Segunda rodada: limiar ajustado por modelo.** Subindo o limiar de cada modelo (0,8; 0,9; até 0,93), o erro caiu para a faixa de 13,4% a 27,2%, e o acerto de cache caiu junto, para 53% a 69,8%. A conclusão do autor é que ajustar o limiar sozinho não é um caminho viável para a precisão que produção exige (precisão aqui é a fração dos acertos de cache que estavam certos). É o trade-off do título em estado puro.
+
+**Terceira rodada: cache pré-carregado.** Em vez de deixar o cache se encher com o que o modelo respondeu, o time carregou as 100 respostas oficiais e mais 300 *distratores*, perguntas vizinhas de propósito (do mesmo tema, quase iguais, ou de outro domínio com palavras em comum). A ideia é contraintuitiva e boa. O mecanismo, na minha leitura (o estudo dá o resultado, não esta explicação), é que, com vizinhos parecidos no cache, a pergunta do usuário tende a encontrar como mais próxima a resposta certa, e não uma resposta errada que só estava ali sozinha. O erro caiu para 5,8% a 18,3%, e o acerto de cache subiu para 68,4% a 84,9%.
+
+**Quarta rodada: filtro de qualidade.** Perguntas curtas demais (o estudo cita exemplos de uma palavra só, como cancelar ou empréstimo seguidos de interrogação), vagas ou com erros de digitação e de gramática foram filtradas antes de entrar no cache; o artigo não detalha o que acontece com elas depois. Todos os modelos menos um ficaram abaixo de 6% de erro; o melhor, 3,8%, com 77,6% de acerto de cache num limiar de 0,93, e a consulta ao cache custando de 7 a 45 milissegundos numa GPU modesta, com o modelo de vetor rodando na mesma máquina. O próprio artigo diz que, para orientação financeira crítica, abaixo de 2% seria a margem desejável, e propõe camadas seguintes (reordenação com um modelo que compara as duas perguntas lado a lado, modelos ajustados ao domínio, regras de validação por domínio) sem resultado medido.
+
+Três leituras para levar. A primeira: um estudo, num domínio, com perguntas e distratores feitos pelos autores e sem números de produção. E um mundo fechado: pelo desenho descrito, toda pergunta de teste tem a resposta certa guardada no cache. O estudo não mede a pergunta que não está no catálogo e que a busca empurra para a intenção mais próxima, que é o risco real de um catálogo e o motivo de ele precisar de uma saída "nenhuma" medida à parte. Serve como ordem de grandeza e como relato de método, não como promessa para o seu caso. A segunda: 3,8% são 38 respostas erradas a cada mil servidas pelo cache; se é muito depende do custo do erro, assunto da seção seguinte. A terceira é a que mais importa para o desenho: **o que funcionou deixou de ser um cache automático.** Um conjunto de cem respostas oficiais, curadas, com vizinhos fabricados para afiar a fronteira entre elas, é um catálogo de intenções consultado por similaridade, medido num cenário em que a resposta certa sempre existia. Eugene Yan, num [texto de 2023 sobre padrões de sistemas com modelo](https://eugeneyan.com/writing/llm-patterns/), já recomendava procurar um jeito seguro de cachear em vez de depender só de similaridade, com o exemplo de pedir o resumo de Missão Impossível 2 e receber o de Missão Impossível 3. O estudo de 2025 aponta na mesma direção, com a ressalva do mundo fechado.
+
+## O limiar é uma decisão de produto
+
+No diagrama, cada ponto é um par de perguntas rotulado à mão, posicionado pela similaridade entre as duas.
+
+<StepDiagram
+  caption="Pares hipotéticos, para mostrar a mecânica. O limiar não separa as duas fileiras; ele escolhe quanto de cada erro aceitar."
+  steps={[
+    { title: 'Os pares rotulados', text: 'Pares que pedem a mesma resposta tendem a ficar mais à direita, e pares que pedem respostas diferentes, mais à esquerda. Mas as fileiras se sobrepõem: há pares diferentes com similaridade alta e pares iguais com similaridade média.' },
+    { title: 'Limiar permissivo, 0,7', text: 'Tudo à direita da linha vira acerto de cache. O cache aproveita os 11 pares que pedem a mesma resposta e serve a resposta errada em 7 dos 10 pares que pedem respostas diferentes. A taxa de acerto é ótima; o produto, não.' },
+    { title: 'Limiar estrito, 0,9', text: 'Agora só passam 6 dos 11 pares iguais, e 1 dos 10 diferentes. O erro caiu muito, e metade da economia foi junto. Para tirar o último erro seria preciso passar de 0,96, e então sobrariam 2 dos 11 pares iguais.' },
+    { title: 'O par que nenhum limiar resolve', text: 'O ponto que sobra, em 0,96, é a pergunta com e sem multa: quase o mesmo texto, respostas opostas. A saída não é mexer no limiar, é tirar a categoria inteira do cache, porque o custo de errar ali é alto demais para qualquer economia.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 300" role="img" aria-label="Eixo horizontal de similaridade de 0,6 a 1,0. Na fileira de cima, 11 pontos cheios, pares que pedem a mesma resposta, entre 0,74 e 0,98. Na fileira de baixo, 10 pontos vazados, pares que pedem respostas diferentes, entre 0,62 e 0,96. Uma linha tracejada vertical marca o limiar em 0,9, com a contagem: aproveita 6 de 11 pares iguais, erra 1 de 10 pares diferentes. O ponto vazado em 0,96 está rotulado com multa e sem multa.">
+    <text class="dg-text" x="40" y="74">Pedem a mesma resposta</text>
+    <circle class="dg-box dg-box--solid" cx="250" cy="96" r="7" />
+    <circle class="dg-box dg-box--solid" cx="325" cy="96" r="7" />
+    <circle class="dg-box dg-box--solid" cx="385" cy="96" r="7" />
+    <circle class="dg-box dg-box--solid" cx="430" cy="96" r="7" />
+    <circle class="dg-box dg-box--solid" cx="460" cy="96" r="7" />
+    <circle class="dg-box dg-box--solid" cx="500" cy="96" r="7" />
+    <circle class="dg-box dg-box--solid" cx="520" cy="96" r="7" />
+    <circle class="dg-box dg-box--solid" cx="537" cy="96" r="7" />
+    <circle class="dg-box dg-box--solid" cx="565" cy="96" r="7" />
+    <circle class="dg-box dg-box--solid" cx="595" cy="96" r="7" />
+    <circle class="dg-box dg-box--solid" cx="612" cy="96" r="7" />
+    <text class="dg-text" x="40" y="134">Pedem respostas diferentes</text>
+    <circle class="dg-box" cx="70" cy="156" r="7" />
+    <circle class="dg-box" cx="130" cy="156" r="7" />
+    <circle class="dg-box" cx="175" cy="156" r="7" />
+    <circle class="dg-box" cx="220" cy="156" r="7" />
+    <circle class="dg-box" cx="265" cy="156" r="7" />
+    <circle class="dg-box" cx="310" cy="156" r="7" />
+    <circle class="dg-box" cx="355" cy="156" r="7" />
+    <circle class="dg-box" cx="400" cy="156" r="7" />
+    <circle class="dg-box" cx="445" cy="156" r="7" />
+    <circle class="dg-box" cx="585" cy="156" r="7" />
+    <path class="dg-line" d="M40 206 L640 206" />
+    <text class="dg-text dg-text--soft" x="40" y="228" text-anchor="middle">0,6</text>
+    <text class="dg-text dg-text--soft" x="190" y="228" text-anchor="middle">0,7</text>
+    <text class="dg-text dg-text--soft" x="340" y="228" text-anchor="middle">0,8</text>
+    <text class="dg-text dg-text--soft" x="490" y="228" text-anchor="middle">0,9</text>
+    <text class="dg-text dg-text--soft" x="640" y="228" text-anchor="middle">1,0</text>
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--dashed" d="M190 48 L190 206" />
+      <text class="dg-text" x="190" y="38" text-anchor="middle">limiar 0,7</text>
+      <text class="dg-text" x="40" y="262">aproveita 11 de 11 pares iguais</text>
+      <text class="dg-text" x="40" y="286">erra 7 de 10 pares diferentes</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line dg-line--dashed" d="M490 48 L490 206" />
+      <text class="dg-text" x="490" y="38" text-anchor="middle">limiar 0,9</text>
+      <text class="dg-text" x="40" y="262">aproveita 6 de 11 pares iguais</text>
+      <text class="dg-text" x="40" y="286">erra 1 de 10 pares diferentes</text>
+    </g>
+    <g data-from="4">
+      <circle class="dg-line dg-line--thick" cx="585" cy="156" r="12" />
+      <text class="dg-text dg-text--soft" x="640" y="262" text-anchor="end">com multa × sem multa</text>
+      <path class="dg-line" d="M585 168 L585 246" />
+    </g>
+  </svg>
+</StepDiagram>
+
+**O limiar não separa as fileiras, ele escolhe quanto de cada erro aceitar.** O falso negativo (mandar ao modelo uma pergunta que o cache poderia ter respondido) custa uma chamada, o que aconteceria sem cache. O falso positivo (servir a resposta de outra pergunta) custa uma resposta errada. Quem sabe quanto vale cada um é o produto, não a infraestrutura.
+
+Dá para pôr número nisso. Cada acerto correto economiza uma chamada; cada acerto errado custa uma resposta errada. O cache se paga, em dinheiro, enquanto a fração de acertos errados ficar abaixo da razão entre os dois. Com os números das pousadas usados nos artigos anteriores (uns US$ 0,0042 por pergunta no Sonnet 5.5 com cache de prompt, pela [tabela da Anthropic](https://platform.claude.com/docs/en/about-claude/pricing) consultada em 19 de dezembro de 2026) e um custo hipotético de US$ 5 por resposta errada (um atendimento humano para desfazer a confusão), a conta é 0,0042 ÷ 5, ou 0,084%: **um erro a cada 1.190 acertos de cache, no máximo.** O melhor resultado do estudo bancário, 3,8%, fica 45 vezes acima disso.
+
+Três consequências saem dessa conta.
+
+**O limiar certo muda por categoria de pergunta.** Para "qual o horário do café", uma resposta errada custa um hóspede que pergunta de novo ou confere na recepção; se esse custo for de alguns centavos, o equilíbrio sobe para alguns por cento, e um cache com 3% de erro pode valer a pena. Para "posso cancelar sem multa", o custo do erro é uma reclamação, um estorno ou um processo, e nenhum limiar paga. Um limiar global é uma média de decisões que deveriam ser diferentes.
+
+**Quanto mais barato o modelo, menos o cache semântico se paga em dinheiro.** No Haiku 5.5, a pergunta custa uns US$ 0,00022, e o equilíbrio com o mesmo custo de erro cai para 0,0044%, um erro a cada 22.700 acertos. O roteamento entre modelos, assunto de [Gateway e roteamento de modelos](/blog/gateway-e-roteamento-de-modelos/), nesta série, corrói o argumento econômico do cache semântico. O que sobra é a latência: um acerto pode voltar em dezenas de milissegundos (7 a 45 no estudo bancário, com o vetor numa GPU local; com o vetor vindo de uma API, some a ida e volta de rede, que se mede), contra segundos do modelo. Se a latência é o motivo, escreva isso e meça o valor dela: é outro argumento.
+
+**A economia é menor do que parece.** Na escala do artigo do sistema composto, três milhões de perguntas por mês, uma taxa de acerto hipotética de 30% economizaria uns US$ 3.780 por mês com tudo no Sonnet 5.5. Com o tráfego já roteado (uns US$ 1.700 por mês no total, segundo aquele artigo, ou uns US$ 0,00057 por pergunta), os mesmos 30% economizam uns US$ 510. E, se as perguntas repetidas forem justamente as simples, que o roteador já mandou ao modelo barato ou ao código (uma hipótese a medir no traço), a economia real fica abaixo disso. Compare com o custo de operar e vigiar mais uma peça que pode responder errado.
+
+O estado da arte em pesquisa ataca o limiar global de frente. O [vCache](https://arxiv.org/abs/2502.03771), de um grupo que inclui Matei Zaharia e Joseph Gonzalez, aceito no ICLR 2026, aprende um limiar para cada entrada do cache, em produção, de modo a cumprir uma taxa de erro escolhida pelo usuário; os autores relatam até 12,5 vezes mais acerto e até 26 vezes menos erro que um limiar fixo. É a direção certa (taxa de erro como requisito, limiar como consequência), com números dos próprios autores.
+
+## Antes do semântico: igualdade e intenção
+
+Se o cache semântico é um classificador, a pergunta é se você precisa de um tão aberto. Duas peças mais simples pegam parte do mesmo tráfego com erro muito menor.
+
+**O cache exato, com a entrada normalizada.** Minúsculas, sem acento, sem espaços e pontuação extras, e a chave é um hash disso mais o escopo e as versões. "Check-in é que horas?" e "check in e que horas" viram a mesma chave. Ele nunca serve a resposta de outra pergunta: o erro que sobra é o de resposta velha, que a validade e a versão resolvem. Botões de sugestão geram entrada literal, e o cache exato acerta todos.
+
+**O catálogo de intenções.** Em vez de guardar o que o modelo respondeu para perguntas passadas, o time escreve e versiona as respostas oficiais para as perguntas frequentes de cada pousada, e um classificador decide se a pergunta do hóspede é uma delas, com a opção explícita "nenhuma" (a fronteira entre "está no catálogo" e "não está" entra no conjunto de pares rotulados, junto com as outras). O classificador pode ser a mesma busca por similaridade, mas contra um conjunto pequeno, curado e com vizinhos difíceis incluídos de propósito, que é o desenho da terceira rodada do estudo bancário. A resposta servida é a oficial, revisada, não a improvisação do modelo para outra pessoa, e com dezenas ou centenas de entradas dá para avaliar cada fronteira. E a resposta pode ser montada: o texto vem do catálogo, o horário do café vem do cadastro da pousada no banco, de modo que a mudança de horário não exige invalidar nada.
+
+O catálogo tem um preço: alguém precisa escrever e manter as respostas, e ele só cobre o que foi previsto. É o desenho que Eugene Yan sugere, com chaves por identificador ou por entrada restrita; a flexibilidade que se perde é o preço de acertar com segurança. Na minha leitura, num assistente de atendimento como o das pousadas, o catálogo com cache exato na frente captura a parte do tráfego repetido que tem valor, desde que a saída "nenhuma" seja medida tão a sério quanto as respostas, e o cache semântico livre fica disputando a cauda, onde as perguntas são mais variadas e os erros, mais caros.
+
+## A chave: escopo, versões e validade
+
+Quando o cache semântico entra, a busca por similaridade é só metade da chave. A outra metade são filtros exatos aplicados antes da comparação, e cada um corresponde a uma das famílias de erro que o vetor não enxerga.
+
+**Escopo de quem pergunta.** Na pousada, o mínimo é a pousada; se a resposta usa qualquer dado do hóspede, é o hóspede, e então não vale cachear. Em produtos com papéis, entra o nível de permissão: a resposta para o gerente da pousada, que vê a ocupação, não pode voltar para um hóspede. O padrão de três ferramentas é perigoso: a referência do [RedisVL](https://redis.io/docs/latest/develop/ai/redisvl/0.26.0/api/cache/index.json) diz que, sem expressão de filtro, a busca percorre o cache inteiro; o [LiteLLM](https://docs.litellm.ai/docs/proxy/caching_semantic) avisa que, por padrão, todos os usuários atrás da mesma chave virtual (a chave de API que o gateway emite por time ou projeto) dividem o mesmo balde, e que a resposta gerada para um deles, inclusive chamadas de ferramenta, pode ser servida a outro; o [Azure API Management](https://learn.microsoft.com/en-us/azure/api-management/llm-semantic-cache-lookup-policy) recomenda o elemento `vary-by` com o identificador do usuário ou do grupo para controlar o acesso entre usuários. Nos três, isolar é uma configuração que alguém precisa lembrar de fazer. A técnica de [Além do banco](/blog/alem-do-banco-cache-fila-busca-e-arquivos/) vale aqui sem mudança: o escopo entra por um cliente embrulhado que o lê do contexto da requisição e falha alto sem ele, não por cada chamada.
+
+**Versões.** Quatro versões mudam a resposta certa: a do modelo que gerou a resposta, a das instruções, a da base de conhecimento (a política da pousada) e a do próprio modelo de vetor. A última engana: vetores de modelos ou versões diferentes não são comparáveis, então trocar o modelo de vetor é migrar o índice inteiro, não mudar uma configuração.
+
+**Validade.** O prazo de expiração (TTL, de *time to live*) é a rede de segurança para o que a versão não pega. Ele é escolhido pelo dado mais volátil que a resposta usa: horário de check-in pode durar dias; "a piscina está aberta" dura horas, se durar. O RedisVL vem sem TTL por padrão; um cache semântico sem validade guarda para sempre a resposta gerada no primeiro dia.
+
+**Conversa.** Uma pergunta só é cacheável se ela se sustenta sozinha. "E para gato?" depende das mensagens anteriores, e a frase sozinha casa com qualquer coisa sobre gatos. A documentação do LiteLLM avisa que o cache semântico foi feito para perguntas de uma rodada só e que, em conversas e agentes, repete respostas velhas; a política do Azure tem um parâmetro para pular o cache depois de um número de mensagens. A regra simples é cachear só a primeira pergunta da conversa, ou uma versão reescrita e autossuficiente dela, nunca o turno com histórico.
+
+## Invalidação: o problema que volta
+
+No cache semântico, você não sabe quais entradas dependem da política que mudou: a de animais pode estar em respostas a perguntas que nem citam animais ("posso levar meu filho e o cachorro?").
+
+Três desenhos resolvem, em ordem de preferência. O primeiro é **pôr a versão na chave**: cada pousada tem um número de versão da base, que entra como filtro; publicar uma mudança incrementa o número, e as entradas antigas ficam inalcançáveis na hora e expiram depois pelo TTL. É a técnica da geração por cliente de [Além do banco](/blog/alem-do-banco-cache-fila-busca-e-arquivos/), e ela troca "apagar tudo agora" por "tornar inalcançável agora". O segundo é **guardar as fontes da resposta**: cada entrada registra quais documentos e versões a produziram, e a mudança de um documento apaga as entradas que o citam. É mais preciso e exige que o contexto saiba de onde veio cada trecho, o que [Contexto é um pipeline de dados](/blog/contexto-e-um-pipeline-de-dados/), nesta série, defende por outros motivos. O terceiro é **não guardar a parte volátil**: com o catálogo de intenções, o texto é estável e o dado que muda vem do banco na hora de montar a resposta.
+
+Dois gatilhos de invalidação total precisam estar escritos: a troca do modelo de vetor (reconstruir o índice) e a troca do modelo gerador ou das instruções (parar de servir as entradas antigas, aprovadas na avaliação de outra versão). E há uma invalidação que não é técnica: se a resposta guardada contém dado pessoal, ela é dado pessoal, e o pedido de exclusão do titular precisa alcançá-la, como [LGPD na arquitetura real](/blog/lgpd-na-arquitetura-real-parte-1/) discute para os outros lugares onde o dado se copia.
+
+## O vazamento entre usuários
+
+Além do escopo esquecido, há dois vazamentos menos óbvios.
+
+O primeiro é o **canal de tempo**. Um acerto de cache volta mais rápido que uma chamada ao modelo, e essa diferença é observável por quem pergunta. Se o cache é compartilhado entre usuários, alguém pode descobrir se outra pessoa já fez uma pergunta parecida medindo quanto a resposta demora. Isso foi medido para o cache de prompt dos fornecedores: uma [auditoria publicada no ICML 2025](https://arxiv.org/abs/2502.07776) achou cache em 8 de 17 fornecedores de API, 7 deles com o cache compartilhado globalmente entre clientes, detectável pelo tempo de resposta (depois da divulgação, ao menos cinco fornecedores mudaram algo, entre eles a API de vetores da OpenAI, que corrigiu o compartilhamento global). E um [trabalho aceito na IEEE TIFS](https://arxiv.org/abs/2409.20002) descreve ataques de tempo contra o cache semântico, além do cache interno do modelo, para inferir perguntas de outros usuários. Saber que alguém perguntou o horário do café não revela nada; saber que alguém perguntou como contestar uma cobrança, num banco, pode revelar. Os próprios autores recomendam anonimizar o conteúdo sensível antes da busca por similaridade; a defesa estrutural é a mesma do escopo: não compartilhar o cache entre quem não deveria saber da existência do outro.
+
+O segundo é o **envenenamento**. Se um usuário consegue, por injeção de instrução, uma resposta adulterada para uma pergunta comum, e ela é guardada, todos os que perguntarem algo parecido a recebem, sem nova verificação. O sistema composto já pôs o guardrail de saída antes da gravação; o cache semântico pede mais um cuidado, que é decidir **quem pode escrever** no cache. No catálogo de intenções, só o time escreve. No cache livre, uma regra razoável é gravar apenas respostas que passaram nas verificações e que vieram de perguntas sem texto colado, links ou instruções, e nunca gravar a resposta de uma conversa que o guardrail de entrada marcou como suspeita. O desenho completo de defesa contra conteúdo não confiável é assunto de "Segurança por arquitetura: trifeta letal e autonomia por risco", nesta série.
+
+## Como avaliar antes de ligar
+
+Avaliar um cache semântico é medir a precisão por faixa de similaridade, num conjunto de pares rotulados, contra o equilíbrio de cada categoria.
+
+O conjunto se monta em três fontes. A primeira são pares reais: para uma amostra de perguntas do traço, busque o vizinho mais parecido entre as perguntas anteriores do mesmo escopo e registre a similaridade. A segunda são pares difíceis fabricados de propósito, um para cada família de erro: troca de conceito vizinho (check-in e check-out), negação, qualificador acrescentado, mesma frase em outra pousada. A terceira são as reclamações e correções que já existem no atendimento. Cada par recebe um rótulo binário, dado por alguém que conhece o produto: **estas duas perguntas podem receber a mesma resposta, sim ou não?** Binário, porque "parcialmente" não ajuda a decidir; é a mesma recomendação que Hamel Husain e Shreya Shankar fazem, no [guia de perguntas frequentes sobre avaliação](https://hamel.dev/blog/posts/evals-faq/), para avaliar modelos em geral, assunto de "Evals como CI e portão de liberação", nesta série.
+
+Depois, agrupe os pares em faixas de similaridade e calcule, em cada faixa, a fração que pode receber a mesma resposta. Um exemplo hipotético:
+
+| Faixa de similaridade | Pares rotulados | Podem ter a mesma resposta | Precisão da faixa |
+|---|---|---|---|
+| 0,95 a 1,00 | 200 | 199 | 99,5% |
+| 0,90 a 0,95 | 200 | 188 | 94% |
+| 0,85 a 0,90 | 200 | 150 | 75% |
+| 0,80 a 0,85 | 200 | 96 | 48% |
+
+Uma armadilha de leitura é olhar a precisão acumulada. Com o limiar em 0,90, a precisão de tudo o que passa é (199 + 188) ÷ 400, uns 97%, e isso parece bom. Mas a decisão de incluir a faixa de 0,90 a 0,95 é uma decisão marginal: os acertos que ela acrescenta erram 6% das vezes. **Decida faixa a faixa: inclua uma faixa só se a precisão dela, e não a média, estiver acima do equilíbrio da categoria.** Com US$ 5 por erro, o equilíbrio é 99,916% de precisão, e nenhuma faixa da tabela passa, nem a de 99,5%; numa categoria em que o erro custasse uns US$ 0,05, o equilíbrio seria 91,6%, e passariam as duas primeiras faixas. E pondere pelo tráfego real, porque em produção as faixas não têm o mesmo volume: se a maior parte das perguntas cai entre 0,85 e 0,95, é ali que mora tanto a economia quanto o erro.
+
+Se você rotulou n acertos e não achou nenhum erro, o limite superior de 95% de confiança para a taxa de erro é, aproximadamente, 3 ÷ n (a regra dos três, *rule of three*, da estatística; não confundir com a regra de três da proporção). Duzentos pares sem erro numa faixa dizem que o erro é menor que 1,5%, não que é zero, e só se os 200 forem uma amostra aleatória dos acertos reais da faixa: pares fabricados servem para achar tipos de erro, não para estimar taxa. Para afirmar que ele está abaixo de 0,084%, o equilíbrio do Sonnet 5.5 calculado acima, seriam uns 3.600 acertos rotulados sem nenhum erro. É por isso que, para as categorias caras, a resposta prática é não cachear, e não rotular mais.
+
+## Como medir em produção
+
+Ligar o cache começa em **modo sombra**: para cada pergunta, o sistema consulta o cache, registra o que ele teria respondido e com que similaridade, e responde com o modelo como antes. Em uma ou duas semanas, você tem a taxa de acerto que o cache teria, a distribuição de similaridade do tráfego real e milhares de pares "resposta do cache contra resposta do modelo", que um juiz automático (um modelo usado como avaliador, conferido contra rótulos humanos numa amostra) compara. Só isso diz qual seria o falso positivo do seu tráfego.
+
+Depois de ligado, cinco medidas entram no traço de cada pergunta e no painel:
+
+- **Acerto por categoria e por escopo**, com a similaridade de cada acerto.
+- **Falso positivo medido por amostragem contínua.** Uma fração dos acertos também vai ao modelo, em segundo plano, e as duas respostas são comparadas. Com 900 mil acertos por mês, amostrar 1% são 9 mil comparações, uns US$ 38 por mês no Sonnet 5.5 mais o juiz: barato perto do que está em jogo.
+- **Sinal do usuário depois de um acerto**: reformulação, pedido de atendente ou nota negativa logo depois de uma resposta do cache, comparados com o mesmo sinal depois do modelo.
+- **Idade da entrada no momento do acerto**, que mostra quanto do servido é anterior à última mudança de política.
+- **Economia líquida**: chamadas evitadas menos vetor, busca e amostragem. O vetor é barato (o `text-embedding-3-small` da OpenAI custa [US$ 0,02 por milhão de tokens](https://developers.openai.com/api/docs/models/text-embedding-3-small), consultado em 19 de dezembro de 2026; três milhões de perguntas de uns 40 tokens dão uns US$ 2,40 por mês), mas a busca acrescenta latência em toda pergunta, inclusive nas que erram o cache.
+
+E duas peças de operação antes do primeiro incidente. Um **interruptor** por categoria, que desliga o cache sem deploy: diante da política antiga sendo servida, desliga-se agora e investiga-se depois. E um **limite de taxa depois do cache**, que a própria documentação do Azure recomenda: se o cache cai ou é esvaziado, o tráfego que ele absorvia corre ao modelo de uma vez, o mesmo estouro de manada contado em [Postmortems de Redis que ensinam](/blog/redis-postmortems-que-ensinam/).
+
+## Quando usar e quando evitar
+
+**Use o cache semântico** para perguntas de uma rodada só, repetidas em volume, com resposta pública num escopo claro e estável por dias, custo de erro baixo e conhecido, precisão por faixa medida em modo sombra acima do equilíbrio, e só depois do cache exato e do catálogo.
+
+**Use o catálogo de intenções** quando as perguntas frequentes forem poucas dezenas ou centenas, a resposta precisar ser a oficial e revisada, e o dado volátil puder vir do banco na hora.
+
+**Use só o cache exato** no primeiro dia, e em qualquer produto onde a entrada costuma vir de botões, sugestões ou formulários.
+
+**Evite cache de resposta, de qualquer tipo,** quando a resposta depender de dado da pessoa (a reserva, o saldo, o pedido), da data de hoje, de permissão, de uma ação (cancelar, pagar, alterar), ou quando a conversa tiver histórico. E evite o cache semântico livre em domínios onde uma palavra muda a resposta e o erro custa caro: saúde, dinheiro, jurídico, segurança.
+
+## Como falha em produção
+
+As falhas deste cache já apareceram nas seções anteriores; o que falta é como cada uma se mostra, porque nenhuma derruba nada. O limiar copiado aparece como taxa de acerto alta ou baixa demais já no primeiro dia. O balde compartilhado aparece como o hóspede que recebeu informação de outra pousada. A política velha, como divergência entre a resposta e a página da pousada, notada por quem atende. A conversa repetida, como a mesma resposta duas vezes seguidas no traço. O envenenamento, como uma resposta estranha que se repete para muitas pessoas. O cache que cai, como pico de chamadas ao modelo e na fatura. No exemplo das pousadas, a maior parte delas chegaria primeiro pelo atendimento, não por um alerta, e é um motivo para ligar o sinal do usuário depois de um acerto antes de ligar o cache.
+
+Duas merecem destaque porque nenhuma seção anterior as encena. **A troca silenciosa do modelo de vetor:** alguém atualiza o modelo para uma versão melhor sem reconstruir o índice, vetores novos são comparados com antigos, as similaridades mudam de escala e o cache muda de comportamento sem nenhum alerta. **A taxa de acerto como métrica de sucesso:** o painel mostra acerto alto, o time comemora a economia e ninguém mede o erro; a primeira rodada do estudo bancário é o retrato disso.
+
+## Do tamanho do seu problema
+
+As contas usam as premissas hipotéticas das pousadas dos artigos anteriores e preços de lista consultados em 19 de dezembro de 2026. São ordem de grandeza.
+
+**O dia 1, mil perguntas por dia.** Nenhum cache de resposta. O cache de prompt já está ligado, e o traço dirá, em algumas semanas, se há repetição que valha cachear. Com o Sonnet 5.5 nesse volume, a fatura inteira é de uns US$ 125 por mês; um cache de resposta que acerte 30% economizaria uns US$ 38, menos do que custa uma tarde de alguém investigando uma resposta errada.
+
+**O primeiro passo, quando a repetição aparecer.** Uma tabela no Postgres que você já tem: a chave é o hash da pergunta normalizada mais a pousada e as versões, com uma coluna de expiração. Custo de infraestrutura: nenhum. Junto dela, o catálogo de intenções. Se o classificador do catálogo for por similaridade, ele cabe no mesmo Postgres com o [pgvector](https://github.com/pgvector/pgvector), como [Postgres para quase tudo](/blog/postgres-para-quase-tudo/) mostra: com centenas de entradas a busca é trivial, e a pousada entra como filtro `WHERE` (o pgvector documenta que índices aproximados com filtro podem devolver menos linhas do que o pedido; a varredura iterativa, ligada por padrão na versão 1.0, existe para isso). Vetorizar trinta mil perguntas por mês custa uns dois centavos de dólar.
+
+**A escala, quando o modo sombra justificar.** Um cache semântico livre para a cauda: o recurso do gateway (Azure API Management e LiteLLM têm; o AI Gateway da Cloudflare, em dezembro de 2026, [só faz cache exato](https://developers.cloudflare.com/ai-gateway/features/caching/) e anuncia o semântico como futuro), uma biblioteca como o RedisVL ou o GPTCache (este com a última versão publicada em agosto de 2024), um serviço gerenciado ou um banco vetorial dedicado. Como régua de preço de banco vetorial, a [Pinecone](https://www.pinecone.io/pricing/) cobra mínimo de US$ 50 por mês no plano Standard e de US$ 500 no Enterprise. Na conta das pousadas, a licença é a parte barata. O custo de verdade é a amostragem, o conjunto de pares, o interruptor e mais um armazenamento com dado de cliente para operar. E os números de economia que os fornecedores publicam são de quem vende: nas documentações citadas aqui, nenhuma traz o falso positivo medido em produção, e as mais honestas (as do Azure e do LiteLLM) são as que trazem os avisos mais duros.
+
+**Os sinais de troca:**
+
+- **De nada para o cache exato:** o traço mostra a mesma pergunta normalizada, no mesmo escopo, repetindo em volume que aparece na fatura.
+- **Do cache exato para o catálogo:** as perguntas frequentes que importam têm dezenas de formulações e o cache exato pega uma fração pequena delas.
+- **Do catálogo para o semântico livre:** o modo sombra mostra uma cauda grande de perguntas repetidas fora do catálogo, com precisão por faixa acima do equilíbrio da categoria, e a economia líquida passa do custo de operar.
+- **Do pgvector para um armazenamento dedicado:** a latência da busca começa a pesar no orçamento de latência do caminho, ou o volume de entradas e de escrita passa a disputar recursos com o banco transacional. Antes disso, não.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho que propõe cache semântico, eu começaria por **quanto custa uma resposta errada, categoria por categoria**, escrito no documento por alguém de produto. Sem ele, o limiar é palpite; com ele, é conta, e algumas categorias saem do cache antes de qualquer teste.
+
+A segunda pergunta é **onde estão o escopo e o tempo**. Para cada categoria que entra no cache, aponte o filtro que impede a resposta de outra pessoa e a versão ou o prazo que impede a resposta de outro dia. Se a resposta for "o limiar é alto", o desenho confundiu as duas classes de erro.
+
+A terceira é **por que não um catálogo**. Se as perguntas que repetem cabem numa lista que o time consegue escrever, a resposta oficial ganha da reaproveitada; o cache livre precisa justificar a cauda.
+
+A quarta é **como vamos saber que está errando**. Modo sombra antes, amostragem contínua depois, interruptor por categoria, limite de taxa atrás. Se o plano só mede taxa de acerto, ele mede a coisa errada.
+
+A quinta é **quem é dono do limiar**. Ele muda com o modelo de vetor, o modelo gerador, a base e o perfil de perguntas. Um parâmetro que decide quantas respostas erradas o produto aceita merece versão, dono e o mesmo portão de avaliação que o prompt tem.
+
+O cache comum era correto por construção: chave igual, valor certo. O semântico troca essa garantia por uma probabilidade, e o limiar é o lugar onde o time escreve, com número, quantas vezes por mil aceita responder a pergunta errada. Escrever esse número é desconfortável. Não escrever é deixar que o valor de exemplo da documentação decida por você.
+
+## Para aprofundar
+
+- [Reducing False Positives in RAG Semantic Caching: a Banking Case Study](https://www.infoq.com/articles/reducing-false-positives-retrieval-augmented-generation), Elakkiya Daivam, InfoQ, novembro de 2025 (RAG, no título, é a busca de trechos para pôr no prompt). As quatro rodadas, com tabela por modelo.
+- [vCache: Verified Semantic Prompt Caching](https://arxiv.org/abs/2502.03771), Schroeder, Zaharia, Gonzalez e outros, ICLR 2026. Limiar aprendido por entrada com taxa de erro como requisito.
+- [Política `llm-semantic-cache-lookup`](https://learn.microsoft.com/en-us/azure/api-management/llm-semantic-cache-lookup-policy), Microsoft Learn, atualizada em agosto de 2026, e [Semantic caching](https://docs.litellm.ai/docs/proxy/caching_semantic), LiteLLM. Os avisos mais diretos sobre escopo, conversa e resposta errada.
+- [Auditing Prompt Caching in Language Model APIs](https://arxiv.org/abs/2502.07776), Gu e outros, ICML 2025, e [The Early Bird Catches the Leak](https://arxiv.org/abs/2409.20002), Song e outros, IEEE TIFS. O canal de tempo de caches compartilhados.
+- [Building A Generative AI Platform](https://huyenchip.com/2024/07/25/genai-platform.html), Chip Huyen, julho de 2024. O mecanismo e o ceticismo, numa visão de conjunto.
+- [Patterns for Building LLM-based Systems & Products](https://eugeneyan.com/writing/llm-patterns/), Eugene Yan, julho de 2023. Marco histórico do "cachear com segurança", que envelheceu bem.
+- [O sistema composto](/blog/o-sistema-composto/) e [Orçamento de tokens](/blog/orcamento-de-tokens/), nesta série. O cache no fluxo e o cache de prompt.
+- [Além do banco: cache, fila, busca e arquivos](/blog/alem-do-banco-cache-fila-busca-e-arquivos/) e [Postgres para quase tudo](/blog/postgres-para-quase-tudo/), neste blog. Chave com escopo e pgvector.

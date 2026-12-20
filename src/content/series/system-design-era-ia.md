@@ -27,6 +27,7 @@ items:
   - title: 'Cache semântico: quando parecido não é igual'
     level: S+
     summary: Taxa de acerto contra a resposta certa para a pergunta errada.
+    slug: cache-semantico
   - title: 'Contexto é um pipeline de dados: RAG, frescor e permissão'
     level: S+
     summary: Ingestão, chunking, recuperação e quem pode ver qual documento.
