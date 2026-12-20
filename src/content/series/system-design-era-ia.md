@@ -34,6 +34,7 @@ items:
   - title: Evals como CI e portão de liberação
     level: S+
     summary: Análise de erro, juiz calibrado e o portão no pipeline.
+    slug: evals-como-ci
   - title: O modelo é uma dependência versionada
     level: S+
     summary: Fixar versão, atualizar sempre e o modelo que vai ser aposentado.

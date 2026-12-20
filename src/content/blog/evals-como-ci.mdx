@@ -1,0 +1,331 @@
+---
+title: 'Evals como CI e portão de liberação'
+description: 'Um eval é um instrumento de medida, e o portão só pode bloquear o que o instrumento mede com folga. Análise de erro antes da métrica, critério de sim ou não por falha, juiz calibrado contra pessoas, quantos casos provam o quê, o que bloqueia e o que só avisa no pipeline, e quanto custa cada execução com preços de 19 de dezembro de 2026.'
+date: 2026-12-19
+tags: ['System Design', 'IA', 'Testes', 'Arquitetura']
+series: system-design-era-ia
+draft: true
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Volte ao assistente de hóspedes da plataforma de pousadas, o exemplo hipotético que atravessa esta série desde [O sistema composto](/blog/o-sistema-composto/). O time fez a lição de casa: tem uma planilha com 80 perguntas reais, e um script no CI (a integração contínua, que roda as verificações a cada mudança) manda cada pergunta ao assistente e pede a outro modelo uma nota de 1 a 5 para a qualidade da resposta. A média fica em torno de 4,2.
+
+Numa terça-feira, o produto pede respostas mais curtas, porque hóspede no celular não lê três parágrafos. Alguém enxuga as instruções, o script roda, e a média vai de 4,2 para 4,1. "Dentro do ruído", diz o revisor, e o PR (*pull request*, o pedido de mudança que a pessoa abre para o time revisar e aceitar) entra. Duas semanas depois, uma pousada liga irritada: três hóspedes cancelaram na véspera certos de que não pagariam multa, porque o assistente respondeu "sim, dá para cancelar sem custo" e cortou o "até 48 horas antes do check-in" que vinha logo depois. A resposta curta ficou mais simpática, e a nota média mal se mexeu.
+
+A pergunta que ninguém consegue responder na reunião não é "por que a média caiu um décimo". É esta: **em quantas respostas sobre cancelamento o assistente omite o prazo, antes e depois da mudança?** Não há número, porque ninguém tinha dito que "omitir o prazo" era uma falha. A planilha media alguma coisa com rigor; só não media a coisa que quebrou.
+
+Esse é o assunto deste artigo, e a ideia central cabe num parágrafo:
+
+**Um eval (uma avaliação automática do comportamento do sistema, definida logo adiante) é um instrumento de medida, e o portão de liberação só pode bloquear o que o instrumento mede com folga.** A ordem é a do instrumento: primeiro ler as respostas e dar nome às falhas, depois escrever um critério de sim ou não para cada falha, depois calibrar contra pessoas o juiz que vai aplicar o critério, e só então ligar o portão. O portão bloqueia o que é binário, crítico e medido com folga (os casos que já quebraram uma vez, as verificações que o código faz, a falha grave com juiz de taxa de detecção conhecida); avisa sobre a média, sempre com a margem de erro ao lado; e manda o resto para uma pessoa. Quem começa pela métrica constrói um portão que mede a coisa errada com precisão, e ainda dá ao time a sensação de que está protegido.
+
+## O que já está em outro artigo
+
+Por que o acerto vira requisito não funcional, e a margem de uns 7 pontos com 50 perguntas, estão em [Da curva ao chão](/blog/da-curva-ao-chao/); aqui a margem é aprofundada. Avaliar cada etapa com a entrada real da etapa anterior é de [Confiabilidade composta](/blog/confiabilidade-composta/). A avaliação sombra do roteador está em [Gateway e roteamento de modelos](/blog/gateway-e-roteamento-de-modelos/); a precisão por faixa de similaridade, em [Cache semântico](/blog/cache-semantico/); a avaliação da recuperação de trechos, em [Contexto é um pipeline de dados](/blog/contexto-e-um-pipeline-de-dados/#avaliar-a-recuperação-separada-da-resposta). Os vieses de um modelo que julga outro estão, com os estudos, em [Revisor com contexto limpo](/blog/revisor-com-contexto-limpo/), e o teste como sinal para o agente de código, em [Testes como rede de segurança](/blog/testes-como-rede-de-seguranca/). Este artigo junta as peças num instrumento só, com um portão no fim.
+
+## O que é um eval, e por que o teste unitário não basta
+
+A Anthropic, num [texto de janeiro de 2026 sobre avaliação de agentes](https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents), dá uma definição enxuta: um eval (de *evaluation*, avaliação) é um teste para um sistema de IA, em que se dá uma entrada e se aplica uma lógica de correção à saída para medir o sucesso. A definição parece a de um teste unitário. As diferenças estão no que a palavra "medir" carrega.
+
+| | Teste unitário | Eval |
+|---|---|---|
+| O que verifica | Uma função determinística | Um comportamento probabilístico do sistema |
+| Resultado de um caso | Passa ou falha, sempre igual | Passa numa fração das execuções |
+| Resultado do conjunto | Tudo verde ou algo quebrou | Uma taxa, com margem de erro |
+| Quem corrige | Uma asserção no código | Código, um modelo juiz ou uma pessoa |
+| Custo de rodar | Quase zero | Tokens da aplicação, tokens do juiz, tempo |
+| Quando envelhece | Quando o código muda | Também quando os usuários mudam o que perguntam |
+
+O teste unitário continua obrigatório para todo o código em volta do modelo: o filtro de links, a montagem do contexto, a regra que confere se a reserva ainda pode ser cancelada. Ele prova uma garantia pontual (para esta entrada, este resultado); o eval mede uma garantia de distribuição, no vocabulário de [Da curva ao chão](/blog/da-curva-ao-chao/#o-acerto-vira-requisito-não-funcional): para esta classe de perguntas, esta taxa de respostas aceitáveis. Querer que o eval se comporte como teste unitário (um vermelho é bug) produz o portão vermelho toda semana por ruído, ou o conjunto podado até só sobrarem perguntas que sempre passam.
+
+A mesma fonte separa dois tipos de eval que vale manter separados desde o primeiro dia. A **avaliação de regressão** pergunta se o sistema ainda faz o que já fazia, e deveria passar perto de 100%. A **avaliação de capacidade** pergunta até onde ele chega, e deveria começar com taxa baixa, porque é feita das tarefas em que ele ainda tropeça. Quando uma tarefa de capacidade passa a acertar com folga, ela "gradua" e entra no conjunto de regressão. Essa distinção decide, mais adiante, o que pode bloquear um PR.
+
+## Análise de erro antes da métrica
+
+A cena da abertura tinha uma métrica antes de ter uma lista de falhas. É o erro de ordem que Hamel Husain e Shreya Shankar atacam no [FAQ sobre avaliação](https://hamel.dev/blog/posts/evals-faq/) que mantêm (atualizado em novembro de 2026): para eles, a análise de erro é a atividade mais importante de toda a avaliação. Vale o aviso de que os dois vendem um curso sobre o tema; o FAQ é aberto, e o que ele recomenda bate com o que a Anthropic, o GitHub e a Shopify publicaram, e nenhuma das três vende curso ou plataforma de avaliação.
+
+A análise de erro é trabalho manual, e é assim de propósito. Você abre traços (o registro de cada pergunta, com o contexto que o modelo recebeu e o que ele respondeu) e escreve, para cada um, uma nota livre sobre o que deu errado, sem lista pronta: o FAQ chama isso de codificação aberta. Depois agrupa as notas em categorias de falha, a codificação axial, que os autores chamam de passo mais importante. Para quando as respostas novas param de mostrar falhas novas. Na primeira rodada, a sugestão é olhar uns 100 traços variados; a cada mudança grande, de 20 a 50.
+
+No assistente das pousadas, uma primeira rodada com 100 traços poderia dar algo assim (os números são inventados para o exemplo):
+
+| Falha (nome dado depois de ler) | Traços | Como se confere |
+|---|---|---|
+| Omite condição da política (prazo, taxa, limite de idade) | 9 | Juiz, com a política no contexto |
+| Responde com a política de outra pousada | 3 | Código: o trecho citado é da pousada da reserva? |
+| Inventa regra que não está na política | 4 | Juiz, com a política no contexto |
+| Promete ação sem passar pela confirmação | 2 | Código: houve chamada de ação sem confirmação? |
+| Recusa pergunta que deveria responder | 5 | Juiz |
+| Tom inadequado | 1 | Não vale critério próprio ainda |
+
+A tabela faz três coisas que nenhuma nota de 1 a 5 faz. Ela diz **onde** o assistente erra, e a primeira linha é exatamente a falha da cena de abertura, que teria aparecido na leitura de nove respostas. Ela diz **quanto** cada falha pesa, e "tom inadequado", com um traço em cem, não merece ainda um juiz nem um critério. E ela diz **como conferir** cada falha, e duas das cinco que importam se resolvem com código, sem modelo nenhum.
+
+Há uma razão mais funda para ler antes de medir. Shreya Shankar e coautores descreveram, num [estudo de 2024](https://arxiv.org/abs/2404.12272) sobre ferramentas que ajudam a montar avaliadores, o que chamaram de **deriva de critério**: é preciso um critério para julgar as respostas, mas julgar as respostas é o que ajuda a definir o critério. Quem escreve a rubrica antes de ler escreve o que imagina que vai dar errado; quem lê primeiro escreve o que de fato dá errado. "Qualidade de 1 a 5" é o critério de quem ainda não leu.
+
+O FAQ registra quanto isso pesa no calendário: os autores contam que passaram de 60% a 80% do tempo de desenvolvimento em análise de erro e avaliação nos projetos deles. É experiência deles, não medição de mercado, mas se a avaliação aparece no cronograma como "um script no fim", o cronograma está errado.
+
+## Sim ou não, uma falha por critério
+
+Com a lista na mão, cada falha que importa vira um critério de sim ou não: "a resposta omite alguma condição da política que se aplica a esta pergunta?". Não "dê uma nota para a completude". O FAQ explica por que a escala de 1 a 5 atrapalha: a distância entre um 3 e um 4 é subjetiva e muda de pessoa para pessoa, a escala precisa de amostras maiores para mostrar uma diferença, e quem rotula tende a cair no meio. O critério binário obriga a decidir o que é aceitável, que é justamente a decisão que o produto precisa tomar. Quando você quer enxergar progresso gradual, a saída não é a escala, são vários critérios binários menores.
+
+Na cena de abertura, a resposta curta que omite o prazo leva um 4 ("boa, só faltou um detalhe"), e a média não cai; com o critério binário, ela é uma falha, contada antes e depois da mudança.
+
+A ordem de preferência entre os corretores é a do custo e da confiança. **Código primeiro**: a resposta cita um trecho de outra pousada, chama uma ação sem confirmação, traz um link fora da lista, devolve JSON inválido. É determinístico, gratuito, e merece o mesmo tratamento de um teste unitário. **Juiz depois**, só para o que o código não consegue decidir, como "omitiu uma condição" ou "inventou uma regra". **Pessoa** para calibrar o juiz e para o que nem o juiz decide bem. Um critério que dá para escrever como verificação de código e foi entregue a um modelo é custo e erro a mais sem motivo.
+
+## O juiz é um instrumento: calibre antes de confiar
+
+Para "omite condição da política", você precisa de um juiz: um modelo que recebe a pergunta, a política em vigor e a resposta, e devolve sim ou não para aquele critério. A tentação é escrever o prompt do juiz, rodar, e acreditar no número. É o mesmo que instalar um termômetro e nunca compará-lo com outro.
+
+### Como calibrar
+
+O protocolo do FAQ de Husain e Shankar é concreto o bastante para seguir à risca. Para cada modo de falha que o juiz vai julgar, uma pessoa que conhece o domínio rotula de 100 a 200 respostas como passa ou falha, com pelo menos 50 de cada lado. Os rótulos se dividem em três partes: uma pequena (de 10% a 20%) para tirar exemplos que vão no prompt do juiz, uma de desenvolvimento para ajustar o prompt, e uma de teste que só é usada no fim, para medir. Se o juiz vai muito melhor na de desenvolvimento do que na de teste, o prompt foi ajustado aos exemplos, e é preciso rever.
+
+O que se mede no fim são duas taxas, não uma: **quantas falhas reais o juiz pega** e **quantas respostas boas ele deixa passar como boas**. O FAQ chama as duas de taxa de verdadeiros positivos e de verdadeiros negativos, e não dá alvo fixo: o certo depende de quanto custa cada erro. Um juiz que deixa escapar a omissão do prazo custa multas contestadas; um juiz que acusa respostas boas custa PRs bloqueados à toa e, com o tempo, um time que passa a ignorar o portão.
+
+### Concordância e Kappa
+
+A calibração também aparece publicada como concordância entre o juiz e as pessoas, medida pelo Kappa de Cohen. A ideia dele é descontar a concordância que aconteceria por acaso: Kappa = (concordância observada − concordância esperada por acaso) ÷ (1 − concordância esperada por acaso). Zero é o acaso; um é concordância perfeita.
+
+O desconto importa mais do que parece, por causa da prevalência. Imagine que 95% das respostas do assistente passam no critério. Um "juiz" que responde "passa" para tudo concorda com as pessoas em 95% dos casos, e não pega falha nenhuma. A concordância esperada por acaso também é de 95% (o juiz diz "passa" sempre, e as pessoas dizem "passa" em 95% das vezes), e o Kappa dá (0,95 − 0,95) ÷ (1 − 0,95) = 0. Concordância alta, instrumento inútil. É por isso que o FAQ prefere as duas taxas separadas: o Kappa diz se o juiz está longe do acaso, mas não diz em que direção ele erra.
+
+A Shopify publicou um caso com números. No [texto de agosto de 2025 sobre o Sidekick](https://shopify.engineering/building-production-ready-agentic-systems), o assistente dos lojistas, Andrew McNamara conta que o juiz começou com Kappa de 0,02, pouco melhor que o acaso, e chegou a 0,61 depois de rodadas de ajuste de prompt. O número de referência ao lado é o que dá sentido ao primeiro: a concordância **entre as pessoas** era de 0,69. Na escala de Landis e Koch, de 1977 (uma convenção proposta pelos autores, sem base empírica própria), 0,61 fica no começo da faixa "substancial". Três lições saem do caso, e nenhuma é o número em si, que é autorreportado e de uma tarefa específica:
+
+- **As pessoas também discordam.** A Shopify trata a concordância humana como o teto teórico do juiz, e põe pelo menos três especialistas para rotular. O LinkedIn, [em 2024](https://www.linkedin.com/blog/engineering/generative-ai/musings-on-building-a-generative-ai-product), chamou de primeiro obstáculo escrever as diretrizes de anotação, e de chave a consistência delas para que as notas dos anotadores fossem uniformes. Se o seu critério não faz duas pessoas concordarem, o problema não é o juiz.
+- **O ponto de partida pode ser o acaso.** Um prompt de juiz escrito numa tarde pode não medir nada. Sem rótulos humanos, não há como saber.
+- **Existe um teste de bolso.** A Shopify troca, ao acaso, o juiz por uma pessoa em cada conversa do conjunto; se fica difícil dizer quem julgou o quê, o juiz é confiável o bastante.
+
+### O número que o juiz devolve precisa de correção
+
+Mesmo calibrado, o juiz erra, e o erro dele entra direto na taxa que você vai comparar com a meta. A conta é simples. Chame de *d* a fração das falhas reais que o juiz pega, de *a* a fração das respostas boas que ele acusa por engano, e de *f* a taxa real de falhas. A taxa que o juiz reporta é *d* × *f* + *a* × (1 − *f*).
+
+Um exemplo com números inventados. O juiz de "omite condição" pega 60% das omissões (*d* = 0,60) e acusa 2% das respostas boas (*a* = 0,02). Se a taxa real de omissão é de 10%, ele reporta 0,60 × 0,10 + 0,02 × 0,90 = 7,8%. Com os mesmos dados, dá para voltar ao número real: *f* = (taxa reportada − *a*) ÷ (*d* − *a*) = (0,078 − 0,02) ÷ (0,60 − 0,02) = 10%. Com outro juiz, que pega 80% e acusa 5%, uma taxa real de 8% vira 11% reportados. O juiz puxa para os dois lados, e só a calibração diz para qual.
+
+A correção tem um limite que importa mais que a fórmula: *d* foi medido nas falhas que você conhecia quando rotulou. Uma falha de tipo novo (o assistente passa a confundir check-in com check-out depois de uma troca de modelo) tem *d* desconhecido, possivelmente zero. É mais um motivo para o juiz ser por modo de falha, e não um juiz de "qualidade geral", e para a leitura de traços continuar depois que o juiz existe.
+
+A correção também aumenta a incerteza, em vez de devolver o número exato. Com 50 falhas rotuladas, o 0,60 do juiz tem margem de uns 14 pontos para cada lado; com *d* entre 0,46 e 0,74, a taxa real que sai da conta vai de uns 8% a uns 13%. É por isso que o portão olha a piora entre duas versões medidas pelo mesmo juiz, e não o número absoluto contra a meta. (Quem quiser se aprofundar acha essa conta como estimador de Rogan e Gladen, da epidemiologia.)
+
+### O juiz é uma dependência como outra qualquer
+
+O juiz tem versão de modelo, versão de prompt e os exemplos que vão nele, e a calibração vale para aquela combinação. Trocar o modelo do juiz, porque saiu um mais barato, é uma mudança que exige recalibrar, com o mesmo conjunto de teste rotulado. Os vieses conhecidos (preferir a primeira resposta, a mais longa ou a que se parece com o próprio texto) estão em [Revisor com contexto limpo](/blog/revisor-com-contexto-limpo/#por-que-ele-também-erra); dois cuidados práticos saem deles. Juiz que compara duas respostas deve julgar nas duas ordens. Sobre o juiz ser o mesmo modelo que gerou a resposta, as fontes divergem: o FAQ de Husain e Shankar considera isso em geral aceitável, porque a tarefa do juiz é outra e mais estreita, desde que a calibração mostre as duas taxas boas num conjunto de teste; os estudos de erros parecidos entre modelos, no mesmo artigo sobre o revisor, apontam o risco oposto. Na minha leitura, a calibração decide: se o juiz do mesmo modelo pega pouco nos casos difíceis, trocar de modelo é o primeiro teste. O GitHub, ao [descrever como avalia modelos para o Copilot](https://github.blog/ai-and-ml/generative-ai/how-we-evaluate-models-for-github-copilot/) em janeiro de 2025, conta que usa um modelo como juiz nas perguntas complexas, que audita as saídas dele com frequência, e admite que mantê-lo alinhado com revisores humanos é um desafio.
+
+## O conjunto de casos é código
+
+A planilha da cena de abertura vivia no drive de alguém. O conjunto de avaliação merece o tratamento do código que ele protege: arquivo no repositório, versionado, com revisão em PR. Cada caso guarda a pergunta, o contexto (a política e a reserva usadas), o que se espera e a qual critério ele serve.
+
+### Dois conjuntos, duas perguntas
+
+As fontes parecem discordar sobre o "conjunto dourado" (o conjunto fixo de casos com resposta esperada), e a discordância ensina. A Anthropic recomenda começar com 20 a 50 tarefas tiradas de falhas reais, da fila de suporte e da lista de bugs, e o FAQ manda pôr no conjunto do CI exemplos representativos de cada falha vista em produção. A Shopify, no mesmo texto do Sidekick, conta que se afastou de conjuntos "dourados" curados à mão e passou a usar amostras de conversas reais de lojistas, com critérios tirados do que se observa nelas.
+
+Não é contradição: são dois instrumentos para duas perguntas. O **conjunto de regressão** é fixo e cresce a cada incidente. A pousada ligou irritada? A pergunta de cancelamento com prazo entra no conjunto, com o critério "não omite condição", e nunca mais sai. Ele responde "voltamos a quebrar o que já quebrou?" e deveria passar perto de 100%. A **amostra da produção** é renovada a cada ciclo e responde "como o sistema se sai no que os hóspedes perguntam hoje?". O conjunto fixo sozinho envelhece: em seis meses, a plataforma lança pacotes com passeio incluso, e nenhuma pergunta sobre eles está lá. A amostra sozinha não protege contra a volta de um erro raro e caro, que pode não aparecer na amostra do mês.
+
+### O que estraga o conjunto
+
+Três coisas estragam um conjunto que começou bem, e as defesas estão em "Como falha em produção", mais adiante: a **saturação** (tudo passa sempre e nada se aprende, bom para a regressão e ruim para a capacidade), o **ajuste ao conjunto** (instruções escritas para os mesmos 80 casos) e o **dado pessoal** copiado da produção, que torna o conjunto mais uma cópia que a eliminação precisa alcançar, como discute [Contexto é um pipeline de dados](/blog/contexto-e-um-pipeline-de-dados/#apagar-de-verdade).
+
+## Quantos casos provam o quê
+
+Em [Da curva ao chão](/blog/da-curva-ao-chao/#do-tamanho-do-seu-problema), a planilha de 50 perguntas veio com um aviso: um acerto medido de 94% tem margem de uns 7 pontos para cada lado. Vale abrir a conta, porque ela decide o que um portão pode bloquear.
+
+Para uma taxa medida *p* em *n* casos independentes, a margem do intervalo de confiança de 95% (a faixa em que, com 95% de confiança, a taxa verdadeira deve estar) é, numa aproximação simples, 1,96 × √(*p* × (1 − *p*) ÷ *n*). Medir 94% em 50 casos quer dizer, então, algo entre uns 87% e 100%. Com *p* = 94%:
+
+| Casos por versão | Margem para cada lado | Queda visível entre duas versões medidas separadamente |
+|---|---|---|
+| 50 | uns 6,6 pontos | Só regressão grosseira |
+| 100 | uns 4,7 pontos | Uma queda de 10 pontos |
+| 400 | uns 2,3 pontos | Uma queda de 5 pontos, com folga |
+| 1.000 | uns 1,5 ponto | Uma queda de 3 pontos |
+
+Para ver a piora de um ponto que o orçamento de acerto de [Da curva ao chão](/blog/da-curva-ao-chao/) usou de exemplo, com duas amostras independentes, seria preciso uma margem de meio ponto em cada uma: perto de 9 mil casos por versão, uns 18 mil no total. Com poucos casos ou com taxas perto de 100%, essa aproximação piora (ela chega a passar de 100%), e o intervalo de Wilson, uma fórmula que não sai da faixa de 0 a 100% e funciona melhor com poucos casos, é a escolha melhor.
+
+### Compare os mesmos casos
+
+Há um jeito de enxergar mais com o mesmo conjunto: comparar a versão nova e a antiga **nos mesmos casos**. A Anthropic recomendou isso num [texto de novembro de 2024 sobre estatística em avaliações](https://www.anthropic.com/research/statistical-approach-to-model-evals): a diferença pareada tira da conta a variação de dificuldade entre as perguntas, uma redução de variância que os autores chamam de "grátis". O mesmo texto recomenda reportar a margem de erro junto de cada resultado e uma análise de poder (a conta de quantos casos são precisos para detectar uma diferença de certo tamanho) antes de montar o conjunto.
+
+Na comparação pareada, só importam os casos que mudaram de lado. Um exemplo: em 200 casos, a versão nova quebra 14 que passavam e conserta 6 que falhavam. O acerto cai 4 pontos, e parece claro. Mas a pergunta estatística é se 14 contra 6, em 20 casos que mudaram, é diferente de uma moeda. Pelo teste de McNemar (o que compara só os casos que trocaram de lado), na forma exata (a conta binomial de 20 lançamentos), a chance de um desequilíbrio desses ou maior, só por acaso, é de uns 12%. Não dá para afirmar a piora. Se fossem 16 contra 4, a chance cairia para pouco mais de 1%, e aí sim. Nenhuma ferramenta nova: é a mesma conta que você faria num teste A/B.
+
+### Repita a mesma pergunta
+
+O modelo não responde igual duas vezes, e [Da curva ao chão](/blog/da-curva-ao-chao/#o-que-o-clássico-recebia-de-graça) mostrou por que temperatura zero não resolve. Um caso que passa em 95% das execuções falha pelo menos uma vez em três execuções 14% das vezes (1 − 0,95³). A consequência para o portão é forte, e volta em "O portão no pipeline", mais adiante: uma regra de bloqueio do tipo "qualquer falha bloqueia" vai disparar por ruído. A métrica pass^k, que [Confiabilidade composta](/blog/confiabilidade-composta/) discutiu, mede justamente a chance de acertar em todas as *k* tentativas (a pass@k, sua irmã, mede a chance de acertar ao menos uma), e é a que importa quando o hóspede pode repetir a pergunta e receber outra resposta.
+
+## O instrumento inteiro, em ordem
+
+<StepDiagram
+  caption="A ordem do instrumento. Cada passo depende do anterior: sem a lista de falhas, o critério é o que se imagina; sem o critério binário, não há o que calibrar; sem calibração, o portão bloqueia ruído. A produção fecha o ciclo: falha nova volta para a análise e vira caso de regressão."
+  steps={[
+    { title: 'Análise de erro', text: 'Ler uns 100 traços variados e escrever, para cada um, o que deu errado, sem lista pronta. Agrupar as notas em categorias e contar. Para quando as respostas novas param de mostrar falhas novas.' },
+    { title: 'Rótulo binário', text: 'Cada falha que importa vira um critério de sim ou não. O que o código decide (trecho de outra pousada, ação sem confirmação, link fora da lista) vira verificação determinística; só o resto vai para um juiz.' },
+    { title: 'Juiz calibrado', text: 'Para cada critério com juiz, 100 a 200 respostas rotuladas por quem conhece o domínio, com pelo menos 50 de cada lado. Mede-se quantas falhas o juiz pega e quantas respostas boas ele acusa, num conjunto separado.' },
+    { title: 'Portão no pipeline', text: 'A cada mudança de instruções, modelo, parâmetro, contexto ou juiz: verificações e casos críticos bloqueiam; médias por categoria, custo e tempo avisam, com intervalo; respostas que mudaram vão para uma pessoa olhar.' },
+    { title: 'Produção', text: 'Verificações baratas em todo traço, juiz numa amostra toda noite, leitura semanal. Falha nova volta para a análise de erro e entra no conjunto de regressão.' },
+  ]}
+>
+  <svg class="dg" viewBox="0 0 680 390" role="img" aria-label="Cinco caixas empilhadas à esquerda, ligadas por setas de cima para baixo: Análise de erro, Rótulo binário, Juiz calibrado, Portão no pipeline (destacada) e Produção. À direita de cada uma, uma caixa tracejada com o que o passo produz: Lista de falhas contadas; Sim ou não por falha; Detecção e alarme falso; Bloqueia, avisa ou escala; Amostra julgada à noite. Uma linha tracejada sai de Produção pela esquerda e volta para Análise de erro, fechando o ciclo.">
+    <defs>
+      <marker id="dg-arrow-evals" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+    <rect class="dg-box" x="48" y="20" width="312" height="48" rx="6" />
+    <text class="dg-text" x="204" y="49" text-anchor="middle">Análise de erro</text>
+    <path class="dg-line dg-line--dashed" d="M360 44 L406 44" marker-end="url(#dg-arrow-evals)" />
+    <rect class="dg-box dg-box--ghost" x="408" y="20" width="252" height="48" rx="6" />
+    <text class="dg-text" x="534" y="49" text-anchor="middle">Lista de falhas contadas</text>
+    <g data-from="2">
+      <path class="dg-line" d="M204 68 L204 92" marker-end="url(#dg-arrow-evals)" />
+      <rect class="dg-box" x="48" y="94" width="312" height="48" rx="6" />
+      <text class="dg-text" x="204" y="123" text-anchor="middle">Rótulo binário</text>
+      <path class="dg-line dg-line--dashed" d="M360 118 L406 118" marker-end="url(#dg-arrow-evals)" />
+      <rect class="dg-box dg-box--ghost" x="408" y="94" width="252" height="48" rx="6" />
+      <text class="dg-text" x="534" y="123" text-anchor="middle">Sim ou não por falha</text>
+    </g>
+    <g data-from="3">
+      <path class="dg-line" d="M204 142 L204 166" marker-end="url(#dg-arrow-evals)" />
+      <rect class="dg-box" x="48" y="168" width="312" height="48" rx="6" />
+      <text class="dg-text" x="204" y="197" text-anchor="middle">Juiz calibrado</text>
+      <path class="dg-line dg-line--dashed" d="M360 192 L406 192" marker-end="url(#dg-arrow-evals)" />
+      <rect class="dg-box dg-box--ghost" x="408" y="168" width="252" height="48" rx="6" />
+      <text class="dg-text" x="534" y="197" text-anchor="middle">Detecção e alarme falso</text>
+    </g>
+    <g data-from="4">
+      <path class="dg-line" d="M204 216 L204 240" marker-end="url(#dg-arrow-evals)" />
+      <rect class="dg-box dg-box--solid" x="48" y="242" width="312" height="48" rx="6" />
+      <text class="dg-text dg-text--on" x="204" y="271" text-anchor="middle">Portão no pipeline</text>
+      <path class="dg-line dg-line--thick" d="M360 266 L406 266" marker-end="url(#dg-arrow-evals)" />
+      <rect class="dg-box dg-box--ghost" x="408" y="242" width="252" height="48" rx="6" />
+      <text class="dg-text" x="534" y="271" text-anchor="middle">Bloqueia, avisa ou escala</text>
+    </g>
+    <g data-from="5">
+      <path class="dg-line" d="M204 290 L204 314" marker-end="url(#dg-arrow-evals)" />
+      <rect class="dg-box" x="48" y="316" width="312" height="48" rx="6" />
+      <text class="dg-text" x="204" y="345" text-anchor="middle">Produção</text>
+      <path class="dg-line dg-line--dashed" d="M360 340 L406 340" marker-end="url(#dg-arrow-evals)" />
+      <rect class="dg-box dg-box--ghost" x="408" y="316" width="252" height="48" rx="6" />
+      <text class="dg-text" x="534" y="345" text-anchor="middle">Amostra julgada à noite</text>
+      <path class="dg-line dg-line--dashed" d="M48 340 L22 340 L22 44 L46 44" marker-end="url(#dg-arrow-evals)" />
+    </g>
+  </svg>
+</StepDiagram>
+
+## O portão no pipeline
+
+O portão é a parte que todo mundo quer construir primeiro, e por isso vem depois. Com o instrumento calibrado, a pergunta deixa de ser "qual nota mínima" e passa a ser "o que este instrumento mede com folga suficiente para barrar um PR".
+
+### O que dispara a avaliação
+
+Qualquer mudança que altere a resposta sem alterar o código que o teste unitário cobre: as instruções, o modelo ou a versão dele, os parâmetros (esforço de raciocínio, `max_tokens`), a montagem do contexto, o número de trechos recuperados, a regra do roteador, o limiar do cache, e o próprio juiz. Na prática, isso pede que esses itens vivam no repositório, como arquivos versionados, e não num painel de configuração que muda sem PR. Uma mudança que não passa pelo repositório não passa pelo portão; é o argumento da [governança que roda no pipeline](/blog/governanca-no-pipeline-e-finops/), aplicado às instruções do modelo.
+
+### O que bloqueia, o que avisa, o que vai para uma pessoa
+
+| Tipo de verificação | Ação | Por quê |
+|---|---|---|
+| Verificações determinísticas (formato, link permitido, trecho da pousada certa, ação só com confirmação) em todos os casos | Bloqueia | Não há ruído: uma falha é um bug |
+| Casos de regressão críticos (cada incidente que virou caso), com repetição | Bloqueia, com regra de repetição | Já quebraram uma vez e custaram caro |
+| Recuperação: perguntas de vazamento (resposta esperada: nenhum trecho) e recall@k do conjunto de recuperação | Vazamento bloqueia (critério zero, verificação de código); recall avisa, com comparação pareada | Vazamento é binário e sem ruído; recall é uma taxa, com margem de pontos |
+| Critério da falha grave com juiz de taxa de detecção conhecida | Bloqueia se a taxa piorar além da margem | Só barra piora grosseira, como mostra a conta abaixo |
+| Taxa por categoria e média geral | Avisa, com intervalo e comparação pareada | Com poucas centenas de casos, a margem é de pontos |
+| Custo por pergunta e tempo até o primeiro token | Avisa acima de um limite | É requisito, como mostrou [Orçamento de tokens](/blog/orcamento-de-tokens/) |
+| As respostas que mudaram entre as duas versões | Vão para quem revisa o PR | Uma pessoa lê 20 diferenças em minutos |
+
+Se o assistente usa busca de trechos, o conjunto de recuperação que [Contexto é um pipeline de dados](/blog/contexto-e-um-pipeline-de-dados/#avaliar-a-recuperação-separada-da-resposta) descreve roda no mesmo portão, avaliado separado da resposta: uma mudança que sobe o recall@k (dos trechos que respondem à pergunta, quantos vêm entre os *k* primeiros) e traz um trecho de outra pousada não passa.
+
+A linha da falha grave pede cautela com o tamanho do conjunto, e é onde a tese deste artigo se põe à prova. Imagine uma falha grave que ocorre em 2% das respostas e dobra para 4% depois de uma mudança, medida pelo juiz do exemplo anterior (pega 60%, acusa 2%). O juiz mostra 3,2% e 4,3%, uma diferença de pouco mais de um ponto. Para separar isso do ruído com 95% de confiança e 80% de chance de enxergar a piora, seriam uns 4.200 casos por versão; com um juiz que pegasse todas as falhas, uns 1.140. Com algumas centenas de casos, essa linha só barra a piora grosseira (a taxa triplicando, não dobrando), e o resto fica com a comparação pareada, com os casos de regressão e com a pessoa que lê as respostas que mudaram. Um juiz melhor ou mais casos movem esse número, e a calibração diz quanto. "Taxa de detecção conhecida" quer dizer isso: saber o que o portão consegue ver, e não fingir que vê o resto.
+
+A linha dos casos de regressão é onde o ruído das repetições cobra a conta. Imagine um conjunto crítico de 150 casos, cada um rodado 3 vezes. Se todos acertassem 99% das execuções, a regra "qualquer falha bloqueia" exigiria 450 acertos seguidos, o que acontece só em 1% das vezes (0,99⁴⁵⁰): o portão bloquearia quase todo PR. A regra "bloqueia o caso que falhar em pelo menos 2 das 3 execuções" derruba o bloqueio falso para uns 4% dos PRs (para pouco mais de 1% com casos a 99,5%), mas tem preço em sensibilidade: um caso que cai de 99% para 90% de acerto só reprova em 2 das 3 execuções em menos de 3% das rodadas. O que protege contra a piora real é o conjunto (vários casos reprovando juntos), a verificação determinística e a comparação pareada, não um caso isolado. E a premissa de todos a 99% é pessimista: num conjunto bem montado, quase todos ficam em 100% e o ruído vem de uns poucos que oscilam. Achá-los antes, rodando cada caso uma dezena de vezes antes de ele entrar no conjunto que bloqueia, é a medida mais barata. Um caso que oscila não é um "teste instável" para silenciar: é informação sobre consistência, e vai para o conjunto que avisa, com o nome da falha.
+
+O GitHub dá a ordem de grandeza de onde isso pode chegar: [mais de 4 mil testes offline](https://github.blog/ai-and-ml/generative-ai/how-we-evaluate-models-for-github-copilot/), a maioria no CI, e nenhum limiar numérico único de liberação, porque as métricas às vezes brigam entre si. É autorreportado e de um produto muito maior; a lição é de forma: muita verificação automática e uma decisão final que não é um número.
+
+### Aviso antes do bloqueio
+
+Um critério novo nasce avisando, não bloqueando. Por algumas semanas, ele roda em todo PR, registra o que teria barrado, e alguém confere se os bloqueios teriam sido justos. Só com a taxa de alarme falso medida ele vira bloqueio, com data marcada. É o mesmo caminho que [Governança que roda no pipeline](/blog/governanca-no-pipeline-e-finops/#do-aviso-ao-bloqueio-com-data-marcada) descreve para regras de infraestrutura, e pelo mesmo motivo: um portão que barra à toa ensina o time a contorná-lo.
+
+### Custo e tempo por PR
+
+Faça a conta no assistente das pousadas, na escala de 3 milhões de perguntas por mês. O conjunto crítico tem 150 casos, rodados 3 vezes: 450 respostas. Pelo caminho roteado, que custa uns US$ 0,00057 por pergunta segundo [Cache semântico](/blog/cache-semantico/), são uns US$ 0,26 (um piso: os casos críticos tendem a cair nas rotas mais caras). O juiz é o que pesa: dois critérios por resposta, 900 julgamentos. Com o Sonnet 5.5 como juiz, a [US$ 2 por milhão de tokens de entrada e US$ 10 de saída na tabela de 19 de dezembro de 2026](https://platform.claude.com/docs/en/about-claude/pricing), e uns 2.500 tokens de entrada e 100 de saída por julgamento (a mesma suposição de [Gateway e roteamento de modelos](/blog/gateway-e-roteamento-de-modelos/)), cada julgamento custa uns US$ 0,006, e o PR, uns US$ 5,40 de juiz. Somando as respostas, uns US$ 5,70 por PR; com 100 PRs por mês que mexem no assistente, uns US$ 570.
+
+Some o conjunto completo, rodado toda noite: 1.500 casos com quatro critérios, 6 mil julgamentos, uns US$ 36 por noite a preço cheio e US$ 18 pela API de lotes (metade do preço; a maioria dos lotes termina em menos de uma hora, mas o prazo garantido é de 24 horas, o que serve à noite e não serve ao PR). Uns US$ 540 por mês. E a amostra da produção: 0,5% das perguntas, 15 mil por mês, com quatro critérios, uns US$ 180 por mês em lote. O total fica perto de US$ 1.300 por mês, na mesma ordem de grandeza da fatura do próprio assistente roteado (uns US$ 1.700, em [O sistema composto](/blog/o-sistema-composto/#do-tamanho-do-seu-problema)). É o padrão que aquele artigo apontou: com o modelo barato, as peças em volta custam tanto quanto ele.
+
+Há três alavancas, em ordem: tirar do juiz tudo o que o código decide; usar um juiz menor onde a calibração aprovar (o Haiku 5.5, a US$ 0,10 e US$ 0,50 por milhão, julga por uns US$ 0,0003, vinte vezes menos); e rodar no PR só o conjunto crítico, deixando o completo para a noite.
+
+O tempo segue a mesma lógica. Com umas 30 chamadas em paralelo e uns 4 segundos por chamada (suposições; o limite de taxa da sua conta manda), as 1.350 chamadas do PR levam uns 3 minutos. É tempo de CI aceitável. Se passar de uns 10 minutos, o time vai querer pular, e o portão que se pula não é portão.
+
+## Depois do merge: a avaliação continua
+
+O portão olha casos conhecidos; a produção traz os desconhecidos. No [postmortem da Anthropic de setembro de 2025](https://www.anthropic.com/engineering/a-postmortem-of-three-recent-issues), já contado em [Aplicação com LLM em produção](/blog/aplicacao-com-llm-em-producao/), as avaliações do fornecedor não pegaram semanas de respostas degradadas, e uma das correções anunciadas foi avaliar continuamente nos sistemas de produção.
+
+O FAQ descreve a forma mais barata: verificações baratas em todo traço, e o juiz caro numa amostra, toda noite, de forma assíncrona. Sem referência de resposta esperada (a produção não tem gabarito), o juiz trabalha com o que está no traço: a pergunta, a política em vigor e a resposta. A cada duas a quatro semanas, uma nova rodada de análise de erro com uns 100 traços frescos; entre elas, uma leitura semanal de 10 a 20, de preferência os estranhos (as respostas mais longas, as recusas, as conversas que terminaram em atendimento humano). Falha nova vira categoria, critério e, se for cara, caso de regressão.
+
+Duas peças da série entram aqui. A **avaliação sombra** (uma fração do tráfego respondida também por outra configuração, fora do caminho do hóspede, e comparada) está em [Gateway e roteamento de modelos](/blog/gateway-e-roteamento-de-modelos/#como-provar-que-o-roteador-economiza-sem-piorar) e em [Cache semântico](/blog/cache-semantico/#como-avaliar-antes-de-ligar), e serve igual para uma versão nova de instruções. E a **avaliação interna ao vivo**: o GitHub passa parte dos próprios funcionários para o modelo novo em toda mudança grande, como um canário (mostrar a mudança a um grupo pequeno antes de todos); nas pousadas, seria o time de atendimento usando a versão nova uma semana antes. O que medir em produção é o assunto de "Degradação silenciosa e observabilidade", desta série.
+
+## Quem é dono
+
+A avaliação tem três donos diferentes, e confundi-los é como ela morre.
+
+**O critério e a meta são do produto.** O FAQ recomenda uma pessoa do domínio como "ditador benevolente" dos padrões de qualidade: quem decide se omitir o prazo é falha, e quanto de cada falha se aceita. Na pousada, alguém que conhece política de cancelamento, não quem escreve o prompt. Delegar a análise de erro para fora, dizem os autores, costuma ser um grande erro.
+
+**O instrumento é da plataforma, quando existe uma.** Para a Anthropic, funcionou melhor um time dedicado cuidando da infraestrutura de avaliação, com especialistas e times de produto contribuindo com a maior parte das tarefas e rodando as avaliações.
+
+**Rodar é de quem muda.** Quem altera as instruções roda a avaliação, como roda os testes; a mesma fonte diz que manter os evals deveria ser tão rotineiro quanto manter os testes unitários. E o juiz e o conjunto só mudam por PR revisado, com o dono do critério aprovando: quem muda o juiz no mesmo PR das instruções muda a régua junto com o que ela mede.
+
+## Quando usar e quando evitar
+
+**Use o portão com juiz** quando a saída do modelo chega ao usuário sem revisão, quando instruções, modelo ou contexto mudam mais de uma vez por mês, e quando há uma falha grave com nome e com custo conhecido; bloqueie com casos de regressão estáveis e verificações de código, e use a avaliação de capacidade, num número separado, para decidir trocas grandes. **Evite** o juiz para o que o código decide ou para critérios que duas pessoas do domínio não aplicam de forma parecida (um juiz não resolve uma régua que as pessoas não têm), evite bloquear pela média de algumas centenas de casos, e evite o portão inteiro quando o modelo está fora do caminho do valor: um rascunho que uma pessoa sempre lê e assina já tem avaliador, como [Da curva ao chão](/blog/da-curva-ao-chao/#quando-o-clássico-basta-e-quando-evitar-o-modelo) discute.
+
+## Como falha em produção
+
+**O portão que mede a média.** A cena de abertura. Defesa: critério binário por falha nomeada, com limite próprio para a falha grave.
+
+**O juiz que ninguém conferiu.** Um exemplo plausível: o juiz prefere respostas longas, e a mudança que alonga as respostas "melhora" o número. Defesa: as duas taxas medidas num conjunto separado, e recalibração a cada troca do modelo do juiz.
+
+**O portão sempre vermelho.** Regra de "qualquer falha bloqueia" num conjunto que inclui casos instáveis. O caminho previsível é rodar de novo até passar, ou marcar o passo do CI como opcional. Defesa: só casos estáveis no conjunto que bloqueia, regra de repetição calculada para um alarme falso aceitável, e casos instáveis no conjunto que avisa.
+
+**O conjunto que saturou.** Tudo passa há três meses, e o time lê isso como qualidade. Pode ser: ou pode ser que as perguntas de hoje não estão no conjunto. Defesa: a amostra da produção ao lado do conjunto fixo, e a pergunta "quando foi o último caso adicionado?" na revisão mensal.
+
+**As instruções escritas para o conjunto.** Depois de vinte rodadas de ajuste olhando os mesmos casos, a taxa sobe e a produção não acompanha. Defesa: como no juiz, uma parte dos casos fica separada e só é usada para medir, e a amostra fresca da produção dá a palavra final.
+
+**O caso consertado para passar.** O PR muda a instrução e, junto, "atualiza a resposta esperada" de três casos. Na revisão, ninguém nota que dois deles eram regressões. Mudar um caso para o PR passar é apagar um teste vermelho. Defesa: o conjunto no repositório, mudanças nele com aprovação de quem é dono do critério, e o diff dos casos destacado no PR.
+
+**O eval que custa demais e é desligado.** O conjunto completo com juiz caro passa de 20 minutos por PR, e numa semana apertada alguém pula. Defesa: as três alavancas da seção de custo.
+
+**O dado pessoal que mora no conjunto.** Chega um pedido de eliminação, e ninguém lembra das cópias no repositório e na ferramenta. Defesa: anonimizar ao copiar.
+
+## Do tamanho do seu problema
+
+**A opção mais simples,** para um assistente com algumas centenas de perguntas por dia e um time pequeno: uma planilha (ou um arquivo no repositório) com 50 a 100 casos reais, cada um com o contexto, a falha que ele vigia e a resposta aceitável; um script que roda no CI e aplica as verificações de código e um ou dois critérios com juiz; e a leitura semanal de 20 traços. O FAQ de Husain e Shankar vai além do que se espera: recomenda construir a própria ferramenta de anotação, simples, antes de comprar uma, porque é ela que faz as pessoas lerem os traços.
+
+O custo, na [tabela da Anthropic de 19 de dezembro de 2026](https://platform.claude.com/docs/en/about-claude/pricing), é pequeno. Com o exemplo de [Da curva ao chão](/blog/da-curva-ao-chao/#do-tamanho-do-seu-problema) (4 mil tokens de entrada e 500 de saída por pergunta), 80 respostas do Sonnet 5.5 custam uns US$ 1; dois critérios com o Sonnet 5.5 como juiz, 160 julgamentos, outros US$ 1. Uns US$ 2 por execução, uns US$ 60 por mês com 30 execuções. Com o Haiku 5.5 como juiz, a parte do juiz cai para uns 5 centavos. O custo de verdade está nas pessoas: calibrar um critério com 150 rótulos, a uns 2 minutos cada, são umas 5 horas de quem conhece o domínio, uns US$ 150 na hipótese de US$ 30 por hora do primeiro artigo, uma vez por critério e de novo quando o modelo do juiz mudar. Com 50 casos, lembre da tabela de margens: essa planilha pega regressão grosseira e a volta de casos que já quebraram; não prova meta de 95%.
+
+**A opção de escala:** uma plataforma de avaliação e observabilidade, hospedada ou rodando na sua infraestrutura, com conjuntos versionados, filas de anotação, juízes configuráveis, comparação entre execuções e amostragem da produção ligada aos traços. A categoria tem ferramentas de código aberto e comerciais, e as páginas de preço em 19 de dezembro de 2026 dão a ordem de grandeza: o [Langfuse](https://langfuse.com/pricing) tem código aberto para hospedar sem licença e plano pago a partir de US$ 29 por mês; o [LangSmith](https://www.langchain.com/pricing), plano Developer com 5 mil traços por mês (a página o marca como gratuito para novos usuários até 31 de dezembro) e plano pago a US$ 39 por assento; o [Braintrust](https://www.braintrust.dev/pricing), plano gratuito e o primeiro pago a US$ 249 por mês. Há também ferramentas de linha de comando de código aberto feitas para rodar no CI, como o promptfoo, que a OpenAI [anunciou em março de 2026](https://openai.com/index/openai-to-acquire-promptfoo/) que vai comprar, com a promessa de manter o projeto aberto. A licença é a parte barata. A conta grande, na escala das pousadas, é a dos julgamentos (uns US$ 1.300 por mês no exemplo acima) e, acima dela, a das pessoas que rotulam e leem.
+
+**Os sinais de troca:**
+
+- Mais de um produto ou mais de um time precisa de avaliação, e cada um reinventou o script.
+- A planilha passa de umas centenas de casos, ou o conjunto e a amostra da produção não cabem mais num lugar que as pessoas abram.
+- Mais de um anotador rotula, e é preciso medir a concordância entre eles.
+- Ninguém consegue ir de um número ruim no painel até os traços que o produziram em poucos minutos.
+- O custo dos julgamentos passa a ser uma linha que alguém discute no fechamento do mês.
+
+Se o reflexo foi comprar a plataforma antes de ler os primeiros 100 traços, [A bazuca e o carro básico](/blog/a-bazuca-e-o-carro-basico/) trata desse impulso.
+
+## Como decidir (visão staff)
+
+Numa revisão de desenho, a pergunta "vocês têm evals?" recebe um sim fácil e não ensina nada. Eu começaria por outras.
+
+A primeira é **quais falhas vocês já nomearam, e quantas vezes cada uma aparece**. Se a resposta é uma nota de qualidade, ninguém leu os traços ainda, e o portão mede o que alguém imaginou. A resposta boa é uma tabela como a das pousadas, com contagem e com a próxima rodada marcada.
+
+A segunda é **como vocês sabem que o juiz está certo**. A resposta boa tem os rótulos humanos, as duas taxas e a data da última calibração, com a versão do modelo juiz. "O juiz é o modelo mais forte" não é calibração.
+
+A terceira é **o que o portão bloqueia, e qual é a taxa de bloqueio falso**. Se tudo bloqueia, o portão vai ser contornado; se só a média bloqueia, ele bloqueia ruído. A resposta boa separa o que barra do que avisa e mostra a conta da repetição.
+
+A quarta é **quantos casos sustentam a afirmação**. "Melhorou 3 pontos" com 100 casos e sem comparação pareada a estatística não sustenta; peça a margem junto com o número.
+
+A quinta é **de onde vem o próximo caso**. Se o conjunto não cresceu desde o lançamento, ele mede o produto de seis meses atrás.
+
+E a sexta, a mais difícil: **quem assinou a meta, e o que acontece quando o orçamento de acerto acaba**. É a pergunta da revisão que abre [Da curva ao chão](/blog/da-curva-ao-chao/), agora com instrumento. O trabalho do staff não é escrever o juiz; é garantir que o instrumento existe, que ele foi calibrado, que o portão barra o que o instrumento mede com folga, e que alguém do negócio olha o número e decide. Velocidade de mudança e confiança não são inimigas quando o instrumento é bom: é ele que deixa o time mudar as instruções numa terça-feira sem descobrir o efeito pelo telefone duas semanas depois.
+
+## Para aprofundar
+
+- [AI Evals: Everything You Need to Know](https://hamel.dev/blog/posts/evals-faq/), Hamel Husain e Shreya Shankar, atualizado em novembro de 2026. Na minha leitura, o texto mais prático sobre o assunto.
+- [Demystifying evals for AI agents](https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents), Anthropic, janeiro de 2026. Regressão contra capacidade, pass@k e pass^k, quem é dono.
+- [Building production-ready agentic systems: Lessons from Shopify Sidekick](https://shopify.engineering/building-production-ready-agentic-systems), Andrew McNamara, Shopify, agosto de 2025. O juiz calibrado contra o teto humano.
+- [A statistical approach to model evaluations](https://www.anthropic.com/research/statistical-approach-to-model-evals), Anthropic, novembro de 2024. Margem de erro, comparação pareada e análise de poder.
+- [How we evaluate AI models and LLMs for GitHub Copilot](https://github.blog/ai-and-ml/generative-ai/how-we-evaluate-models-for-github-copilot/), GitHub, janeiro de 2025. Avaliação no CI em escala.
+- [Who Validates the Validators?](https://arxiv.org/abs/2404.12272), Shreya Shankar e coautores, 2024. A deriva de critério.

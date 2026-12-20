@@ -5,6 +5,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Artigo em rascunho com revisão crítica da série System Design na Era da IA: evals como CI e portão de liberação (análise de erro antes de métrica, critérios binários, juiz calibrado contra pessoas e Kappa, margem por tamanho de amostra, comparação pareada, o que bloqueia e o que só avisa, custo por PR e avaliação em produção), com diagrama em passos, dossiê e perguntas ao autor.
 - Artigo em rascunho com revisão crítica da série System Design na Era da IA: cache semântico (o cache como classificador que responde no lugar do modelo, limiar como decisão de produto por categoria, escopo e tempo na chave, cache exato e catálogo de intenções antes do semântico livre, avaliação por faixa e vazamento entre usuários), com diagrama em passos, dossiê e perguntas ao autor.
 - Artigo em rascunho com revisão crítica da série System Design na Era da IA: gateway e roteamento de modelos (a política que o gateway centraliza, biblioteca antes de serviço, caminho de emergência, registro sem corpo, roteamento por funcionalidade e por pergunta com avaliação sombra), com diagrama em passos, casos públicos, preços de dezembro de 2026, dossiê e perguntas ao autor.
 - Artigo em rascunho com revisão crítica da série System Design na Era da IA: orçamento de tokens (anatomia da latência até a primeira palavra, pensamento oculto, custo por conversa e não por chamada, cache de prompt, lote, o preço do multiagente e o orçamento escrito como requisito com teto aplicado pelo código), com diagrama em passos, preços de dezembro de 2026, dossiê e perguntas ao autor.
@@ -71,6 +72,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - `AGENTS.md` e `CLAUDE.md` com o contexto do projeto para agentes de IA.
 
 ### Changed
+- "Confiabilidade composta": a leitura sobre juiz do mesmo modelo passa a citar o guia de Hamel Husain e Shreya Shankar, que aceita o mesmo modelo quando a calibração mostra boas as duas taxas; a calibração decide.
 - Série Trabalhando com IA: cada artigo diz que habilidade do mapa treina, com link para ele; "O arquivo de contexto é código executável" ganha os casos Nx (2025), Replit (2025) e Amazon/Kiro (2026, com a versão da reportagem e a da empresa lado a lado).
 - Roteiros das séries Trabalhando com IA, Engenharia Staff+ Hoje e System Design na Era da IA atualizados com o plano de habilidades na era da IA (plano editorial junto): entram o artigo-mapa "O que fica mais valioso quando gerar é barato", "Entender o que você entrega: dívida de compreensão" e "Formar quem chega quando a IA escreve o primeiro rascunho"; "Quando não usar IA" e "Política para times" ganham escopo novo; sai "Verificação na era da IA", que repetia a série 7; o último item da série 16 troca a previsão até 2027 pelos sinais para rever cada decisão.
 - Introdução das páginas de série e de trilha volta à largura de leitura do texto corrido (720px), em vez da largura total, para linhas mais confortáveis em tela larga.
