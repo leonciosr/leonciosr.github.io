@@ -5,6 +5,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Rascunho revisado "Segurança por arquitetura: trifeta letal e autonomia por risco" (série 16): cortar uma perna da trifeta, envenenamento de índice e cache, autonomia graduada por dano e testes partindo do ataque bem-sucedido.
 - Rascunho revisado "O modelo é uma dependência versionada" (série 16): fixar versão como empréstimo com vencimento, regras de aposentadoria dos fornecedores, migração como projeto e pesos abertos.
 - Artigo em rascunho com revisão crítica da série System Design na Era da IA: degradação silenciosa e observabilidade (o erro que mora numa fatia do tráfego, a leitura de sinais dos três defeitos de agosto e setembro de 2025, sinal implícito fatiado, juiz em amostra com intervalo, OpenTelemetry GenAI, retenção do conteúdo por decisão e LGPD, reprodução e postmortem pela mudança causadora), com linha do tempo em passos, dossiê e perguntas ao autor.
 - Artigo em rascunho com revisão crítica (duas rodadas) da série System Design na Era da IA: contexto é um pipeline de dados (mandar tudo ou buscar, ingestão, divisão em trechos, busca híbrida e reordenação, frescor, apagar de verdade, permissão aplicada na recuperação e avaliação da recuperação separada da resposta), com diagrama em passos, dossiê e perguntas ao autor.

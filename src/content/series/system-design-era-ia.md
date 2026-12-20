@@ -47,6 +47,7 @@ items:
   - title: 'Segurança por arquitetura: trifeta letal e autonomia por risco'
     level: Staff
     summary: Dados privados, conteúdo não confiável e saída para fora, e como cortar uma das pernas.
+    slug: seguranca-por-arquitetura
   - title: 'Cultura e governança: o papel do staff'
     level: Staff
     summary: Cultura de avaliação, plataforma de IA e os sinais que pedem para rever cada decisão.
