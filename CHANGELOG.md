@@ -77,6 +77,7 @@ Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
 - `AGENTS.md` e `CLAUDE.md` com o contexto do projeto para agentes de IA.
 
 ### Changed
+- Série 16: menções a artigos irmãos que estavam só pelo título viraram links, e o mapa de "Da curva ao chão" aponta para a tabela final de sinais em "Cultura e governança".
 - "Confiabilidade composta": a leitura sobre juiz do mesmo modelo passa a citar o guia de Hamel Husain e Shreya Shankar, que aceita o mesmo modelo quando a calibração mostra boas as duas taxas; a calibração decide.
 - Série Trabalhando com IA: cada artigo diz que habilidade do mapa treina, com link para ele; "O arquivo de contexto é código executável" ganha os casos Nx (2025), Replit (2025) e Amazon/Kiro (2026, com a versão da reportagem e a da empresa lado a lado).
 - Roteiros das séries Trabalhando com IA, Engenharia Staff+ Hoje e System Design na Era da IA atualizados com o plano de habilidades na era da IA (plano editorial junto): entram o artigo-mapa "O que fica mais valioso quando gerar é barato", "Entender o que você entrega: dívida de compreensão" e "Formar quem chega quando a IA escreve o primeiro rascunho"; "Quando não usar IA" e "Política para times" ganham escopo novo; sai "Verificação na era da IA", que repetia a série 7; o último item da série 16 troca a previsão até 2027 pelos sinais para rever cada decisão.
