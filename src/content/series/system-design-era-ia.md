@@ -19,6 +19,7 @@ items:
   - title: 'Orçamento de tokens: custo e latência como requisito'
     level: S+
     summary: Tempo até o primeiro token, custo por conversa e o preço do multiagente.
+    slug: orcamento-de-tokens
   - title: Gateway e roteamento de modelos
     level: S+
     summary: Um ponto de controle para custo, dados pessoais e troca de fornecedor, e o gargalo que ele cria.
