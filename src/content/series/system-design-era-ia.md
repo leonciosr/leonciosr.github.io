@@ -2,7 +2,6 @@
 title: System Design na Era da IA
 description: Como desenhar sistemas com IA no caminho do valor com a mesma robustez do System Design clássico (custo, latência, avaliação, falha e governança) e a cultura de engenharia em volta, olhando para 2027.
 cover: ../../assets/series/system-design-era-ia.jpeg
-draft: true
 items:
   - title: 'Da curva ao chão: o que mudou e por que o clássico não basta'
     level: S
@@ -40,6 +39,10 @@ items:
     level: S+
     summary: Fixar versão, atualizar sempre e o modelo que vai ser aposentado.
     slug: o-modelo-e-uma-dependencia-versionada
+  - title: 'Modelos abertos e locais vs. APIs de fronteira: economia real da inferência e soberania de dados'
+    level: Staff
+    summary: Por que modelo aberto não é grátis, roteamento econômico em camadas e quando a soberania de dados decide a arquitetura.
+    slug: modelos-abertos-e-economia-da-inferencia
   - title: Degradação silenciosa e observabilidade
     level: S+
     summary: Quando o problema não aparece no painel, e o que medir em produção.

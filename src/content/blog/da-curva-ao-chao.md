@@ -4,7 +4,7 @@ description: 'O System Design clássico continua sendo a caixa de ferramentas in
 date: 2026-12-19
 tags: ['System Design', 'IA', 'Arquitetura']
 series: system-design-era-ia
-draft: true
+cover: ../../assets/blog/da-curva-ao-chao.jpeg
 ---
 
 Imagine uma revisão de desenho (a cena é inventada). O time apresenta o assistente que vai responder dúvidas dos clientes dentro do produto. O quadro é caprichado: três réplicas atrás do balanceador, prazo de 10 segundos na chamada ao fornecedor do modelo, três tentativas com espera que dobra a cada falha, um disjuntor (*circuit breaker*: corta as chamadas a um serviço que está falhando, para ele se recuperar), cache em Redis, painel com p95 (o tempo abaixo do qual ficam 95% das respostas) e taxa de erro, meta de 99,9% de disponibilidade. Os testes estão verdes. Alguém pergunta: "Qual é a taxa de respostas erradas que a gente aceita, e quem assinou esse número?". Silêncio. Não é desleixo: nenhuma peça do quadro foi feita para responder essa pergunta, porque nenhuma peça clássica precisou.

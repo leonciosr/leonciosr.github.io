@@ -2,7 +2,6 @@
 title: Arquitetura do Tamanho Certo
 description: A ferramenta do tamanho do problema. Quanto custa de verdade, o que um sistema pequeno precisa na nuvem e o sinal de que chegou a hora de trocar.
 cover: ../../assets/series/arquitetura-do-tamanho-certo.jpeg
-draft: true
 items:
   - title: A bazuca e o carro básico
     level: S

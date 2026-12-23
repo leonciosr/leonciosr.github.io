@@ -5,7 +5,6 @@ date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Liderança']
 cover: ../../assets/blog/lideranca-tecnica-no-time.jpeg
 series: engenharia-staff-hoje
-draft: true
 ---
 
 Quando assumi a gestão de um time, a minha função era dupla: eu geria a área e também desenvolvia features. O time era pequeno: um staff e dois plenos. O staff é o mesmo engenheiro de [Conversas difíceis](/blog/conversas-dificeis/), um dos primeiros do produto. O gestor anterior não era técnico nem desenvolvia, e por isso o staff era, na prática, a referência técnica do time: o membro mais antigo e quem mais conhecia o negócio.

@@ -5,7 +5,6 @@ date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering']
 cover: ../../assets/blog/tornar-o-trabalho-visivel.jpeg
 series: engenharia-staff-hoje
-draft: true
 ---
 
 Numa ocasião, fui contar a um gestor acima de mim, que lidera outros líderes, no que eu estava trabalhando. A primeira reação dele foi perguntar: "o que é isso?". Ele não conhecia a demanda e, sem o contexto, não tinha como enxergar o impacto. Fazemos muita coisa acontecer que simplesmente não é vista. A lição que tirei é que essa parte também é minha: mostrar o problema que estou resolvendo, o que entreguei e o impacto que isso gerou.

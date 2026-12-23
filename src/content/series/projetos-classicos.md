@@ -2,7 +2,6 @@
 title: 'System Design na Prática: Projetos Clássicos'
 description: Os casos clássicos de System Design resolvidos com método, da versão inicial com pouco recurso à versão em escala, com números, modos de falha e casos reais de quem construiu.
 cover: ../../assets/series/projetos-classicos.jpeg
-draft: true
 items:
   - title: Encurtador de URL
     level: S

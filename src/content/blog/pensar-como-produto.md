@@ -5,7 +5,6 @@ date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Produto']
 cover: ../../assets/blog/pensar-como-produto.jpeg
 series: engenharia-staff-hoje
-draft: true
 ---
 
 Imagine um cenário hipotético, mas comum: um time lança o agendamento de pagamentos num aplicativo. No prazo, sem bugs graves, dashboards verdes. Três meses depois, pouca gente usa. Quem tentou abriu chamado por não entender uma mensagem de erro, ou agendou duas vezes porque o primeiro agendamento demorou a aparecer. Na retrospectiva, a engenharia diz: "entregamos o que foi pedido". É verdade.

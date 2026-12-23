@@ -5,7 +5,6 @@ date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Liderança']
 cover: ../../assets/blog/conversas-dificeis.jpeg
 series: engenharia-staff-hoje
-draft: true
 ---
 
 Quando cheguei a uma equipe como gestor, encontrei um engenheiro experiente que tinha desenvolvido muitos dos sistemas do produto. Foi um dos primeiros engenheiros dali. O sentimento de dono era muito forte, assim como o apreço pelo que tinha construído e pelo próprio código. A minha função era mista: eu geria o time e também desenvolvia. Era, ao mesmo tempo, gestor dele e par no código.

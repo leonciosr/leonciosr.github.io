@@ -4,7 +4,7 @@ description: 'Quem decide o que é uma resposta certa, o que um time de platafor
 date: 2026-12-19
 tags: ['IA', 'Staff Engineering', 'Arquitetura', 'Liderança']
 series: system-design-era-ia
-draft: true
+cover: ../../assets/blog/cultura-e-governanca-o-papel-do-staff.jpeg
 ---
 
 Volte uma última vez à plataforma de reservas para pousadas que atravessa esta série (o cenário continua hipotético). É dezembro, um ano depois do protótipo de uma tarde. A empresa tem agora três produtos com modelo no caminho: o assistente de hóspedes, do time de atendimento; a extração de cláusulas dos contratos, do time de dados; e o resumo noturno que cada dono de pousada recebe por e-mail, do time de parcerias. Um quarto time quer lançar em fevereiro um agente que lê os e-mails dos donos de pousada e responde com ações sobre as reservas.

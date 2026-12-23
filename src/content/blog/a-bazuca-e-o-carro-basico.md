@@ -5,7 +5,6 @@ date: 2026-12-11
 tags: ['System Design', 'Arquitetura', 'Custo']
 cover: ../../assets/blog/a-bazuca-e-o-carro-basico.jpeg
 series: arquitetura-do-tamanho-certo
-draft: true
 ---
 
 Dois engenheiros recebem o mesmo problema numa segunda-feira: "depois que o pedido é confirmado, precisamos avisar o cliente, atualizar o estoque e mandar o dado para o financeiro, sem travar a resposta para quem comprou". Um deles trabalha numa empresa de pagamentos com fluxo transacional intenso. O outro está montando, com mais uma pessoa, o sistema de uma rede pequena de padarias.

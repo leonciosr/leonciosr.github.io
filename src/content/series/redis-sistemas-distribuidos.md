@@ -2,7 +2,6 @@
 title: Redis em Sistemas Distribuídos
 description: Muito além do GET e do SET. Atomicidade, coordenação, filas, locks e o que o Redis promete, e não promete, quando algo falha.
 cover: ../../assets/series/redis-sistemas-distribuidos.jpeg
-draft: true
 items:
   - title: Por que um thread só é a vantagem
     level: S

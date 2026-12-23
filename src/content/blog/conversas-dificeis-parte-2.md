@@ -5,7 +5,6 @@ date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Liderança']
 cover: ../../assets/blog/conversas-dificeis-parte-2.jpeg
 series: engenharia-staff-hoje
-draft: true
 ---
 
 Na [primeira parte](/blog/conversas-dificeis/), contei o caso de um engenheiro experiente, um dos primeiros do produto, que resistia às propostas de quem chegou depois, eu incluído, e da conversa que tive com ele como gestor e colega. Ali tratei do que vale para qualquer conversa difícil: por que ela é evitada, como prepará-la, conduzi-la e escutar.

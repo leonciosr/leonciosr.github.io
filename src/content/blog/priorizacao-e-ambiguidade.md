@@ -4,7 +4,6 @@ description: 'Quando tudo chega como urgente e metade dos pedidos nem é um prob
 date: 2026-12-19
 tags: ['Carreira', 'Staff Engineering', 'Liderança']
 series: engenharia-staff-hoje
-draft: true
 ---
 
 Um exemplo hipotético de segunda-feira de uma staff engineer. Na caixa de entrada, sete coisas:

@@ -2,7 +2,6 @@
 title: Multi-tenancy em SaaS
 description: Silo, pool ou ponte, o vizinho barulhento, isolamento de dados do RLS ao banco por cliente, custo e cobrança por tenant, ciclo de vida, mudança de plano e conformidade, com casos reais de quando o isolamento falhou.
 cover: ../../assets/series/multi-tenancy-em-saas.jpeg
-draft: true
 items:
   - title: 'Tenant não é usuário: o conceito que decide o resto'
     level: S+

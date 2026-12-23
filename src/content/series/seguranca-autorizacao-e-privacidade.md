@@ -2,7 +2,6 @@
 title: Segurança, Autorização e Privacidade na Arquitetura
 description: Decisões arquiteturais de acesso, permissão distribuída (RBAC, ABAC e Zanzibar), delegação segura para agentes de IA, confiança entre serviços e dados pessoais sob a LGPD onde a exclusão é difícil.
 cover: ../../assets/series/seguranca-autorizacao-e-privacidade.jpeg
-draft: true
 items:
   - title: 'Sessão, token e o problema real de revogar acesso'
     level: S+

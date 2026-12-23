@@ -5,7 +5,6 @@ date: 2026-12-01
 tags: ['Vida']
 cover: ../../assets/blog/conecte-se-consigo-mesmo.jpeg
 coverPosition: center 60%
-draft: true
 ---
 <!--
 PROPOSTA DE RASCUNHO (escrita por IA a partir do título).

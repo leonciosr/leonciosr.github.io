@@ -4,7 +4,7 @@ description: 'Contas rápidas que decidem o desenho de um sistema: conversões, 
 date: 2026-12-11
 tags: ['System Design', 'Entrevistas', 'Performance']
 series: system-design-metodo
-draft: true
+cover: ../../assets/blog/estimativa-de-guardanapo.jpeg
 ---
 
 Uma cena comum em entrevista de System Design: a pessoa recebe o enunciado, pega a caneta e passa cinco minutos calculando usuários ativos por dia, requisições por segundo e terabytes por ano. Chega a um número grande, olha para o quadro e diz "ok, é bastante". Depois desenha exatamente o que desenharia sem conta nenhuma.

@@ -4,7 +4,7 @@ description: 'Problemas que moram entre times não têm dono natural. Como o sta
 date: 2026-12-19
 tags: ['Carreira', 'Staff Engineering', 'Liderança']
 series: engenharia-staff-hoje
-draft: true
+cover: ../../assets/blog/lideranca-tecnica-entre-times.jpeg
 ---
 
 Um exemplo hipotético. Numa empresa de comércio eletrônico, clientes reclamam que o aplicativo mostra o pedido como "entregue" enquanto o e-mail ainda diz "em separação". O time de pedidos olha o próprio serviço e está tudo certo: ele publica a mudança de status. O time de notificações também: ele consome o evento e envia o e-mail. O time do aplicativo lê o status de uma terceira fonte, um cache que alguém montou há dois anos para aliviar o banco de pedidos. Cada time tem um painel verde. O cliente tem um pedido com dois estados.

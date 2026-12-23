@@ -2,7 +2,6 @@
 title: Capacidade e Gargalos Reais em Produção
 description: Onde aplicações modernas em Node.js, Go e nuvem realmente travam sob carga. Concorrência sem teto, esgotamento de conexões, latência de cauda, teste de carga que não mente e autoscaling que reage a tempo.
 cover: ../../assets/series/capacidade-e-gargalos-em-producao.jpeg
-draft: true
 items:
   - title: 'Concorrência sem teto e backpressure na aplicação'
     level: S+
@@ -28,6 +27,10 @@ items:
     level: Staff
     summary: 'Separar saturação, contenção e dependência lenta sem sair reiniciando pod nem dobrando instância no escuro.'
     slug: diagnostico-sob-fogo
+  - title: 'Pensamento científico sob incidente: hipóteses falsificáveis e loops de segunda ordem'
+    level: Staff
+    summary: 'Cortar o espaço de busca com perguntas que refutam suspeitas e quebrar falhas metastáticas quando o remédio alimenta a queda.'
+    slug: pensamento-cientifico-e-falhas-de-segunda-ordem
 ---
 
 Quando um sistema moderno fica lento ou cai num pico de tráfego, quase nunca o culpado é falta de sintonia fina no coletor de lixo ou um algoritmo lento em memória. Na prática, o que derruba serviços em produção costuma ser mais simples e mais traiçoeiro: concorrência disparada sem limite dentro do código, pool de conexões esgotado esperando uma dependência lenta, amplificação de latência de cauda entre serviços ou um autoscaling configurado para reagir quando a fila já transbordou. Esta série pula o básico de monitoramento de infraestrutura e vai direto aos gargalos que realmente aparecem no dia a dia, como provar o limite real do sistema num teste de carga honesto e onde um engenheiro experiente olha primeiro quando a latência dispara.

@@ -4,7 +4,6 @@ description: 'Como traduzir uma decisão técnica para quem decide o dinheiro: e
 date: 2026-12-19
 tags: ['Carreira', 'Staff Engineering', 'Custo', 'Liderança']
 series: engenharia-staff-hoje
-draft: true
 ---
 
 Um exemplo hipotético, para começar. Uma staff engineer leva à diretoria a proposta de reescrever o módulo de pagamentos do checkout. Os argumentos são bons e verdadeiros: o código é acoplado, os testes são frágeis, cada mudança assusta, e o último incidente levou quarenta minutos para ser contornado. Ela pede três pessoas por quatro meses.

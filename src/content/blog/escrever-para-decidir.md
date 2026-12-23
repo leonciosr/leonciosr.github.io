@@ -5,7 +5,6 @@ date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Escrita técnica']
 cover: ../../assets/blog/escrever-para-decidir.jpeg
 series: engenharia-staff-hoje
-draft: true
 ---
 
 Uma mudança que afeta três times começa numa reunião. Cada pessoa sai com uma versão diferente do que foi combinado. Duas semanas depois, vem outra reunião para realinhar, agora com quem faltou na primeira, e a decisão volta para a mesa. Ninguém está errado. Só que ninguém escreveu.

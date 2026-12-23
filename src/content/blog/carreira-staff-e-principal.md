@@ -4,7 +4,7 @@ description: 'Acima de sênior, a carreira deixa de ser uma escada de tempo e vi
 date: 2026-12-19
 tags: ['Carreira', 'Staff Engineering', 'Liderança']
 series: engenharia-staff-hoje
-draft: true
+cover: ../../assets/blog/carreira-staff-e-principal.jpeg
 ---
 
 Imagine duas engenheiras seniores numa empresa de sessenta pessoas, ambas com seis anos de casa (o cenário é hipotético). A primeira pergunta ao gestor, na avaliação de fim de ano, quanto tempo falta para staff. Ele não sabe responder, porque a empresa não tem staff; tem uma planilha de níveis que alguém adaptou de uma empresa grande, com quatro degraus acima de sênior e ninguém em nenhum deles. A segunda não pergunta nada sobre título. Passou o ano tirando do caminho um problema que atravessava três times, escreveu a estratégia que eles passaram a seguir e formou duas pessoas que hoje operam aquilo sem ela. Na mesma avaliação, o gestor pergunta a ela se aceitaria um nível que a planilha nem descreve direito.

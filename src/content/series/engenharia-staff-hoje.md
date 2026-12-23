@@ -66,12 +66,23 @@ items:
     level: S+
     summary: De onde vem o Forward Deployed Engineer, por que as empresas de IA passaram a contratá-lo e o que o papel exige, promete e cobra.
     slug: fde-o-engenheiro-que-mora-no-problema
+  - title: 'Estratégia técnica de verdade: horizonte de 2–3 anos e fichas de inovação'
+    level: Staff
+    summary: Diagnóstico honesto, política com renúncias reais e onde gastar suas fichas de inovação sem cair em lista de desejos.
+    slug: estrategia-tecnica-e-fichas-de-inovacao
+  - title: 'Construir, comprar ou alugar na era da IA (Build, Buy ou Rent)'
+    level: Staff
+    summary: O modelo das três zonas, o custo real de três anos após a versão 1 e como lidar com a TI paralela acelerada por IA.
+    slug: construir-comprar-ou-alugar-na-era-da-ia
+  - title: 'Arquitetura sócio-técnica: Conway inversa e carga cognitiva dos times'
+    level: Staff
+    summary: Como alinhar organograma e fronteiras de código, cortar carga cognitiva estranha e desenhar times que cabem na cabeça humana.
+    slug: arquitetura-socio-tecnica-e-carga-cognitiva
   - title: Carreira Staff+ e Principal
     level: Staff
     summary: Escopo, arquétipos, patrocínio e como o papel muda.
     slug: carreira-staff-e-principal
 cover: ../../assets/series/engenharia-staff-hoje.jpeg
-draft: true
 ---
 
 Esta série é sobre o que muda na engenharia quando o código deixa de ser o gargalo: entender o problema, pensar como produto, decidir com trade-offs claros e multiplicar o impacto do time. Cada artigo parte de situações reais e termina com perguntas práticas para quem quer crescer de sênior para staff e além.

@@ -1,0 +1,104 @@
+---
+title: 'Cache, CDN e o efeito manada na expiração (cache stampede)'
+description: 'Por que o cache que salvou o sistema na média pode derrubar o banco no exato segundo em que expira — invalidação segura, CDN na borda e coalescência de requisições (singleflight).'
+date: 2026-12-22
+tags: ['Resiliência', 'Performance', 'Sistemas Distribuídos']
+series: escala-e-resiliencia
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+A página inicial de um grande e-commerce guarda a vitrine principal em cache por cinco minutos. Tudo roda tranquilo com 99% de taxa de acerto e o banco em 15% de uso. Às 12h05min00s, a chave expira. Nos próximos duzentos milissegundos, três mil requisições simultâneas chegam, veem o cache vazio e disparam **a mesma consulta pesada** direto contra o banco. Em três segundos, o banco satura, o cache não consegue ser preenchido a tempo porque as consultas expiram e o sistema entra em colapso.
+
+Esse incidente clássico tem nome: **efeito manada na expiração** (*cache stampede* ou *thundering herd*). Ele mostra por que cache não é apenas "guardar numa memória rápida": **é um compromisso explícito entre frescor, latência e proteção do banco.**
+
+Este artigo foca em cache tradicional e **rede de entrega de conteúdo (CDN)** para tráfego síncrono. Para cache por similaridade em modelos de IA, veja [Cache semântico: quando parecido não é igual](/blog/cache-semantico/).
+
+**A tese é direta: o cache protege o banco no dia comum, mas só sobrevive ao pico se tiver proteção contra expiração simultânea e um plano claro para o dia em que estiver vazio.**
+
+## As três decisões que definem um cache seguro
+
+| Decisão | Erro comum | Escolha madura |
+| --- | --- | --- |
+| **Onde o dado mora** | Ir sempre até o banco/aplicação para arquivos e páginas públicas que mudam pouco | **Rede de entrega de conteúdo (CDN)** na borda perto do usuário, absorvendo tráfego antes de chegar aos servidores centrais |
+| **Como invalidar** | Depender só de apagar chaves manualmente em dez pontos diferentes (sempre alguém esquece) | Tempo de vida curto (*TTL*) aceito pelo negócio + invalidação explícita apenas onde o atraso realmente dói |
+| **O que acontece quando expira** | Mil requisições correm juntas ao banco ao mesmo tempo | **Coalescência (*singleflight*)**, expiração antecipada probabilística ou servir valor levemente vencido enquanto atualiza em segundo plano |
+
+## Quebrando o efeito manada com coalescência (*singleflight*)
+
+<StepDiagram
+  caption="Com coalescência de requisições (singleflight), apenas uma chamada vai ao banco quando a chave expira; as demais aguardam o mesmo resultado em memória e evitam a manada."
+  steps={[
+    {
+      title: '1. Chave expira sob tráfego alto',
+      text: 'Centenas de requisições chegam juntas pedindo exatamente a mesma vitrine ou configuração popular.',
+    },
+    {
+      title: '2. Apenas a primeira conquista o voo único',
+      text: 'A camada de cache agrupa pedidos simultâneos pela mesma chave: só uma execução sai para consultar o banco.',
+    },
+    {
+      title: '3. As demais compartilham o resultado',
+      text: 'Todas recebem a resposta recém-calculada assim que o único pedido retorna — reduzindo centenas de consultas pesadas a uma só.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 230"
+    role="img"
+    aria-label="Coalescência de requisições: muitas chamadas chegam para uma chave expirada, um único coordenador deixa apenas uma consultar o banco e devolve o resultado para todas"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-cs"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="20" y="64" width="160" height="72" rx="6" />
+    <text class="dg-text" x="100" y="96" text-anchor="middle">1. Muitas chamadas</text>
+    <text class="dg-text dg-text--soft" x="100" y="116" text-anchor="middle">mesma chave fria</text>
+
+    <g data-from="2">
+      <path class="dg-line" d="M180 100 L226 100" marker-end="url(#dg-arrow-cs)" />
+      <rect class="dg-box" x="232" y="64" width="190" height="72" rx="6" />
+      <text class="dg-text" x="327" y="96" text-anchor="middle">2. Singleflight</text>
+      <text class="dg-text dg-text--soft" x="327" y="116" text-anchor="middle">só 1 busca em voo</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M422 100 L488 100" marker-end="url(#dg-arrow-cs)" />
+      <rect class="dg-box" x="494" y="64" width="162" height="72" rx="6" />
+      <text class="dg-text" x="575" y="96" text-anchor="middle">3. Banco protegido</text>
+      <text class="dg-text dg-text--soft" x="575" y="116" text-anchor="middle">1 consulta apenas</text>
+      <text class="dg-text dg-text--mono" x="340" y="182" text-anchor="middle">alternativa: servir levemente vencido enquanto atualiza em fundo</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+> **Trade-off honesto:** o cache cria uma dependência silenciosa de capacidade. Se o seu banco **não sobrevive** nem por dois minutos com o cache frio, você não tem apenas uma otimização — tem uma bomba metastática armada (veja [Pensamento científico e falhas de segunda ordem](/blog/pensamento-cientifico-e-falhas-de-segunda-ordem/)).
+
+## Do tamanho do seu problema
+
+- **Aplicação enxuta:** use CDN para ativos estáticos e respostas públicas, adicione um pequeno atraso aleatório (*jitter*) no tempo de expiração para chaves não vencerem juntas e só adicione camada distribuída (como Redis) quando o banco realmente sentir leitura repetida.
+- **Tráfego intenso:** aplique coalescência de requisições (*singleflight*) em chaves quentes, modo *servir vencido enquanto revalida* (*stale-while-revalidate*) e chaves versionadas na CDN para invalidação segura sem varredura cara.
+
+## Como decidir (visão staff)
+
+1. **Qual é o impacto real se o cache ficar 100% frio agora?** Teste em ambiente controlado antes da data crítica.
+2. **O que quebra se o dado aparecer com trinta segundos de atraso?** Quase sempre muito menos coisa do que o time imagina — e aceitar esse atraso corta metade da complexidade de invalidação.
+3. **Como você impede que um dado privado de um usuário entre na CDN pública?** Nunca confie só no caminho da URL; cabeçalhos de controle de cache e chave de isolamento precisam ser revisados como segurança.
+
+## Para aprofundar
+
+- **Cloudflare Blog** ([blog.cloudflare.com](https://blog.cloudflare.com/)): guias práticos e lições reais sobre CDN, cache na borda e proteção contra rajadas.
+- **Amazon Builders' Library** ([aws.amazon.com/builders-library/](https://aws.amazon.com/builders-library/)): estratégias de cache seguro e proteção contra sobrecarga.
+- **Em séries vizinhas:** [Cache semântico](/blog/cache-semantico/) e [Pensamento científico e falhas de segunda ordem](/blog/pensamento-cientifico-e-falhas-de-segunda-ordem/).

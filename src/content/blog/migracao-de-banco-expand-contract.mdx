@@ -1,0 +1,110 @@
+---
+title: 'Migração de banco sem parar: expand/contract'
+description: 'Como renomear coluna, mudar tipo ou reorganizar tabela numa entrega pontual em produção sem janela de manutenção nem derrubar a versão antiga que ainda está no ar.'
+date: 2026-12-22
+tags: ['Entrega Segura', 'Bancos de Dados', 'Confiabilidade']
+series: entrega-segura-em-producao
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+O erro mais comum em deploys de sistemas maduros acontece na melhor das intenções: o engenheiro precisa renomear a coluna `nome_cliente` para `nome_completo` no banco principal, junta a alteração do esquema e a alteração do código no mesmo deploy e manda para produção. Nos trinta segundos em que metade dos servidores ainda roda a versão antiga e a outra metade roda a versão nova, o sistema devolve erro 500 para metade das requisições.
+
+Este artigo trata de **mudanças pontuais de esquema numa entrega normal**. Para migrações longas que substituem subsistemas ou bancos compartilhados inteiros, veja [Escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/).
+
+**A tese é direta: em produção viva, nunca renomeie nem remova uma coluna em uso no mesmo deploy que altera o código. Separe em quatro passos pequenos onde cada etapa pode ser revertida sem dor.**
+
+## Os quatro passos do ciclo expandir e contrair
+
+<StepDiagram
+  caption="Com o padrão expandir e contrair (expand/contract), todas as etapas intermediárias funcionam simultaneamente com a versão antiga e a versão nova da aplicação."
+  steps={[
+    {
+      title: '1. Expandir (apenas adicionar)',
+      text: 'Adicione a nova coluna como opcional (aceitando nulo ou valor padrão seguro). Nada do que a versão antiga usa é alterado nem removido.',
+    },
+    {
+      title: '2. Escrever duplo e preencher histórico',
+      text: 'A aplicação nova grava nas duas colunas (antiga e nova). Em paralelo, uma rotina controlada em lotes pequenos preenche a nova coluna para os registros antigos, sem travar a tabela inteira.',
+    },
+    {
+      title: '3. Migrar leituras e conferir',
+      text: 'Depois de confirmar que as duas colunas batem 100%, mude todas as leituras para a nova coluna e pare de depender da antiga.',
+    },
+    {
+      title: '4. Contrair (remover o antigo)',
+      text: 'Em um deploy separado posterior — com certeza de que nenhuma instância antiga nem consulta externa usa a coluna — remova a coluna obsoleta e aperte restrições se necessário.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 230"
+    role="img"
+    aria-label="Quatro passos de migração de banco sem parada: expandir adicionando coluna opcional, escrever duplo e preencher em lotes, migrar leituras após batimento e contrair removendo a coluna antiga"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-ec"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="18" y="68" width="142" height="72" rx="6" />
+    <text class="dg-text" x="89" y="98" text-anchor="middle">1. Expandir</text>
+    <text class="dg-text dg-text--soft" x="89" y="120" text-anchor="middle">só adiciona</text>
+
+    <g data-from="2">
+      <path class="dg-line" d="M160 104 L184 104" marker-end="url(#dg-arrow-ec)" />
+      <rect class="dg-box" x="188" y="68" width="142" height="72" rx="6" />
+      <text class="dg-text" x="259" y="98" text-anchor="middle">2. Escrever duplo</text>
+      <text class="dg-text dg-text--soft" x="259" y="120" text-anchor="middle">+ carga em lotes</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M330 104 L354 104" marker-end="url(#dg-arrow-ec)" />
+      <rect class="dg-box" x="358" y="68" width="142" height="72" rx="6" />
+      <text class="dg-text" x="429" y="98" text-anchor="middle">3. Ler do novo</text>
+      <text class="dg-text dg-text--soft" x="429" y="120" text-anchor="middle">após conferência</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M500 104 L524 104" marker-end="url(#dg-arrow-ec)" />
+      <rect class="dg-box" x="528" y="68" width="134" height="72" rx="6" />
+      <text class="dg-text" x="595" y="98" text-anchor="middle">4. Contrair</text>
+      <text class="dg-text dg-text--soft" x="595" y="120" text-anchor="middle">remove o antigo</text>
+    </g>
+
+    <text class="dg-text dg-text--mono" x="340" y="182" text-anchor="middle">zero janela de parada · toda etapa aceita reversão limpa</text>
+  </svg>
+</StepDiagram>
+
+## Cuidados que evitam travar a tabela no meio do dia
+
+- **Nunca rode preenchimento gigante numa única transação:** milhões de linhas travam o banco, incham o log de replicação e param a produção. Fatie em lotes pequenos com pausa curta entre eles.
+- **Cuidado com índices e restrições:** em bancos relacionais como PostgreSQL, criar índice de forma bloqueante ou adicionar coluna obrigatória sem cuidado pode segurar escrita da tabela inteira. Use sempre o modo concorrente/não bloqueante e valide restrições em duas etapas.
+- **Trava de tempo de espera (*lock timeout*):** toda migração em produção deve desistir rápido se não conseguir a trava em poucos segundos — é melhor a migração falhar e tentar mais tarde do que enfileirar todo o tráfego da aplicação atrás dela.
+
+## Do tamanho do seu problema
+
+- **Tabela pequena ou produto sem tráfego noturno crítico:** ainda assim vale manter o hábito de separar adição de remoção — custa só um deploy a mais e evita sustos quando o projeto crescer.
+- **Tabelas grandes com centenas de milhões de linhas:** automatize verificação de migrações perigosas no pipeline, exija prazo curto de trava (*lock timeout*) e acompanhe atraso de réplicas durante o preenchimento em lotes.
+
+## Como decidir (visão staff)
+
+1. **Se eu reverter o código da aplicação logo depois desta migração**, a versão antiga continua subindo e funcionando? Se não, divida o passo.
+2. **Quanto tempo esta alteração mantém a tabela travada sob pico?** Teste numa cópia com volume realista, não no banco vazio do computador local.
+3. **Quem está encarregado de executar a etapa 4 (contrair)?** Sem data e dono, o esquema vira cemitério de colunas duplicadas.
+
+## Para aprofundar
+
+- **Martin Fowler — *Parallel Change* (Expand and Contract)** ([martinfowler.com](https://martinfowler.com/)).
+- **Na série:** [Rolling, blue-green e canary](/blog/rolling-blue-green-e-canary/) e [Rollback ou roll forward](/blog/rollback-ou-roll-forward/).
+- **Em séries vizinhas:** [Escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/).

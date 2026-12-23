@@ -5,7 +5,6 @@ date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Arquitetura']
 cover: ../../assets/blog/decidir-sob-incerteza.jpeg
 series: engenharia-staff-hoje
-draft: true
 ---
 
 Quando cheguei ao time em que estou hoje, não havia registro de por que certas decisões tinham sido tomadas, quais opções tinham sido analisadas nem o que tinha sido levado em conta. Precisei perguntar às pessoas por que tinham feito daquele jeito. Não para dizer que estava ruim, mas para entender o que tinha levado àquela escolha.

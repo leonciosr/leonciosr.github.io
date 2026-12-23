@@ -2,7 +2,6 @@
 title: Multi-região e recuperação de desastre
 description: 'RPO e RTO por capacidade do produto, a escada de estratégias de recuperação, dados entre regiões, células, plano de controle e o caso do Brasil, com o custo de cada nove e como os planos falham.'
 cover: ../../assets/series/multi-regiao-e-dr.jpeg
-draft: true
 items:
   - title: 'Disponibilidade é decisão de produto: RPO e RTO por capacidade'
     level: S+

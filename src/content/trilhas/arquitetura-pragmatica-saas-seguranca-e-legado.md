@@ -2,13 +2,17 @@
 title: 'Arquitetura Pragmática, SaaS, Segurança e Evolução de Legado'
 description: 'Decisões de porte certo para quem constrói e evolui sistemas multi-cliente seguros sem cair em complexidade prematura nem reescritas suicidas.'
 order: 3
-draft: true
+cover: ../../assets/trilhas/arquitetura-pragmatica-saas-seguranca-e-legado.jpeg
 steps:
   - title: 'Arquitetura do Tamanho Certo'
     seriesId: arquitetura-do-tamanho-certo
     unlocks: 'Calibra escolhas de infraestrutura, banco e assincronia pelo estágio real da empresa e do time, com contas claras de custo.'
   - title: 'Estilos e Evolução de Arquitetura'
+    seriesId: estilos-e-evolucao-de-arquitetura
     unlocks: 'Dá critério sobre fronteiras entre módulos e serviços (camadas, modularização, microsserviços e serverless) sem dogma.'
+  - title: 'Modelagem de Domínio, Estados e Padrões que Sobrevivem em 2027'
+    seriesId: modelagem-de-dominio-e-padroes-2027
+    unlocks: 'Substitui abstrações especulativas por fronteiras semânticas, máquinas de estado explícitas, contratos compatíveis e invariantes transacionais mínimas.'
   - title: 'Multi-tenancy em SaaS'
     seriesId: multi-tenancy-em-saas
     unlocks: 'Estrutura isolamento lógico e físico entre clientes, controle de vizinho barulhento, cobrança e ciclo de vida de dados corporativos.'

@@ -1,0 +1,105 @@
+---
+title: 'Circuit Breaker e limites adaptativos de concorrência'
+description: 'Como o disjuntor corta chamadas para dependências que já caíram — e por que limites fixos costumam errar quando a carga muda, cedendo espaço para limites adaptativos.'
+date: 2026-12-22
+tags: ['Resiliência', 'Sistemas Distribuídos', 'Arquitetura']
+series: escala-e-resiliencia
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Quando um provedor externo de antifraude cai por cinco minutos, continuar mandando mil requisições por segundo e esperando o prazo limite (*timeout*) de dois segundos em cada uma desperdiça recursos do seu próprio serviço e impede o provedor de se recuperar quando voltar. O **disjuntor (*Circuit Breaker*)** resolve exatamente isso: assim que a taxa de falha ultrapassa um limite, ele "abre o circuito", devolve falha rápida (ou resposta alternativa) imediatamente e dá um respiro para o destino.
+
+O problema aparece meses depois, em produção real: **como escolher os números mágicos do disjuntor?** Um limite de "50% de erro em dez segundos" abre tarde demais num serviço crítico e abre cedo demais de madrugada com apenas quatro requisições.
+
+**A tese deste artigo é prática: disjuntor fixo é excelente para falhas claras de disponibilidade; para proteger capacidade contra lentidão variável, limites adaptativos de concorrência costumam funcionar com muito menos sintonia manual.**
+
+## Os três estados do disjuntor clássico
+
+<StepDiagram
+  caption="O disjuntor protege o sistema falhando rápido quando o destino está doente e testando a volta com cuidado antes de reabrir todo o tráfego."
+  steps={[
+    {
+      title: '1. Fechado (operação normal)',
+      text: 'Todas as chamadas passam normalmente enquanto o disjuntor acompanha falhas e tempos de resposta em uma janela recente.',
+    },
+    {
+      title: '2. Aberto (falha rápida)',
+      text: 'Passado o limiar com volume mínimo de amostras, o circuito abre: novas chamadas nem saem pela rede — devolvem erro imediato ou resposta alternativa (fallback).',
+    },
+    {
+      title: '3. Meio-aberto (teste controlado)',
+      text: 'Após o tempo de resfriamento, o disjuntor libera apenas uma ou poucas chamadas de sonda. Se passarem, fecha novamente; se falharem, volta para Aberto.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 235"
+    role="img"
+    aria-label="Três estados do disjuntor: Fechado em operação normal, Aberto após atingir limiar de erro devolvendo falha rápida e Meio-aberto liberando sonda de teste antes de voltar a Fechado ou Aberto"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-cb"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="28" y="64" width="166" height="68" rx="6" />
+    <text class="dg-text" x="111" y="94" text-anchor="middle">Fechado</text>
+    <text class="dg-text dg-text--soft" x="111" y="114" text-anchor="middle">fluxo normal</text>
+
+    <g data-from="2">
+      <path class="dg-line" d="M194 98 L250 98" marker-end="url(#dg-arrow-cb)" />
+      <rect class="dg-box" x="256" y="64" width="166" height="68" rx="6" />
+      <text class="dg-text" x="339" y="94" text-anchor="middle">Aberto</text>
+      <text class="dg-text dg-text--soft" x="339" y="114" text-anchor="middle">falha rápida</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M422 98 L478 98" marker-end="url(#dg-arrow-cb)" />
+      <rect class="dg-box" x="484" y="64" width="166" height="68" rx="6" />
+      <text class="dg-text" x="567" y="94" text-anchor="middle">Meio-aberto</text>
+      <text class="dg-text dg-text--soft" x="567" y="114" text-anchor="middle">poucas sondas</text>
+      <path class="dg-line dg-line--thick" d="M567 132 L567 176 L111 176 L111 136" marker-end="url(#dg-arrow-cb)" />
+      <text class="dg-text dg-text--mono" x="339" y="198" text-anchor="middle">sonda passou → volta a Fechado · falhou → volta a Aberto</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+> **Armadilha clássica:** um disjuntor que abre com **volume global** quando um único cliente enviou requisições inválidas pune todos os outros clientes saudáveis. Sempre conte apenas **falhas reais do destino** (erros de rede, timeout, 5xx) — nunca erros 4xx de entrada do usuário.
+
+## Limites adaptativos de concorrência
+
+A engenharia da Netflix popularizou uma abordagem complementar poderosa: em vez de adivinhar um número fixo de "quantas requisições simultâneas meu serviço aguenta", o próprio sistema **observa a latência recente e ajusta o teto automaticamente** (de forma parecida com o controle de congestionamento da rede TCP).
+
+| Critério | Disjuntor fixo (*Circuit Breaker*) | Limite adaptativo de concorrência |
+| --- | --- | --- |
+| **O que detecta melhor** | Dependência realmente caída ou devolvendo erro em massa | Saturação gradual e lentidão antes do erro 5xx aparecer |
+| **Configuração** | Exige calibrar limiar de erro, janela e volume mínimo | Ajusta o teto conforme a **latência atual se afasta da latência mínima observada** (sinal de fila se formando) |
+| **Comportamento sob sobrecarga** | Corta tudo de uma vez (tudo ou nada) | Mantém passando o que o destino consegue processar e descarta só o excedente |
+| **Quando prefere usar** | Chamadas externas a terceiros com alternativa clara (*fallback*) | Proteção de servidores internos e serviços que sofrem picos variados |
+
+## Do tamanho do seu problema
+
+- **Aplicação enxuta:** combine um disjuntor simples nas integrações externas críticas (com fallback claro e testado) + um teto conservador de concorrência para proteger seu banco.
+- **Serviços de alto tráfego com muitos saltos:** adote limites adaptativos de concorrência no lado do servidor para evitar saturação sem precisar recalibrar constantes toda vez que a frota escala ou o código muda.
+
+## Como decidir (visão staff)
+
+1. **Quando o disjuntor abrir, o que o usuário recebe?** Um disjuntor sem resposta alternativa testada só troca lentidão por erro imediato (o que às vezes já ajuda a proteger o sistema, mas precisa ser decisão consciente).
+2. **O disjuntor ignora erros de entrada do usuário?** Se erro 400 ou 404 abrir o circuito, um bug de cliente derruba todo mundo.
+3. **As instâncias compartilham decisão de abrir ou cada uma decide sozinha?** Por instância costuma ser mais simples e evita um único ponto global de coordenação; se a taxa de tráfego por instância for baixa demais, o volume mínimo leva mais tempo para disparar.
+
+## Para aprofundar
+
+- **Netflix TechBlog** ([netflixtechblog.com](https://netflixtechblog.com/)): experiências clássicas com limites adaptativos de concorrência e proteção contra sobrecarga.
+- **Na série:** [Timeouts, retries, bulkhead e load shedding](/blog/timeouts-retries-bulkhead-e-load-shedding/) e [Degradação graciosa e engenharia de resiliência](/blog/degradacao-graciosa-e-engenharia-de-resiliencia/).

@@ -4,17 +4,13 @@ description: 'Gravar no banco e publicar no broker são duas escritas sem commit
 date: 2026-12-11
 tags: ['Mensageria', 'Sistemas Distribuídos', 'Arquitetura']
 series: mensageria-e-eventos
-draft: true
 ---
 
 import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
 
-Imagine uma plataforma de cursos online. Quando o pagamento de uma matrícula é aprovado, o serviço de Matrículas marca a matrícula como confirmada no PostgreSQL e publica `EnrollmentConfirmed` (matrícula confirmada) no broker, o servidor de mensageria. Três serviços consomem: Acesso libera o curso na área do aluno, Faturamento emite a nota fiscal e Comunicação manda o e-mail de boas-vindas. O exemplo é hipotético, montado com peças comuns. O código do produtor tem duas linhas que importam:
-
-```python
-db.commit()                                   # a matrícula está confirmada
-broker.publish("enrollments", event)          # agora o mundo fica sabendo
-```
+Imagine uma plataforma de cursos online. Quando o pagamento de uma matrícula é aprovado, o serviço de Matrículas marca a matrícula como confirmada no PostgreSQL e publica `EnrollmentConfirmed` (matrícula confirmada) no broker, o servidor de mensageria. Três serviços consomem: Acesso libera o curso na área do aluno, Faturamento emite a nota fiscal e Comunicação manda o e-mail de boas-vindas. O exemplo é hipotético, montado com peças comuns. No produtor, a intenção cabe em dois passos seguidos: primeiro confirmar a transação no banco de dados e, logo em seguida, publicar o evento no tópico de matrículas para que o resto do ecossistema saiba do fato.
 
 Num deploy de rotina, os pods antigos (as cópias do serviço em execução no Kubernetes) recebem o sinal de encerramento e alguns morrem antes de terminar as requisições em andamento. Para algumas dezenas de alunos, a primeira linha rodou e a segunda não. A matrícula existe, o pagamento foi aprovado, e nenhum evento saiu: Acesso nunca liberou o curso. Não há erro no log do consumidor, porque ele nunca recebeu nada. O problema aparece uma semana depois, pelo atendimento.
 
@@ -128,37 +124,56 @@ Toda equipe que encontra o dual write tenta mais ou menos as mesmas saídas, e a
 
 A ideia cabe numa frase: em vez de publicar no broker, o serviço grava o evento numa tabela do próprio banco, a *outbox* (caixa de saída), **na mesma transação** que muda o dado. Um processo separado, o relé, lê essa tabela e publica no broker. A transação do banco, que já existe e já é confiável, passa a decidir as duas coisas: ou a matrícula e o evento existem, ou nenhum dos dois.
 
-```sql
-CREATE TABLE outbox (
-  seq            bigint      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  event_id       uuid        NOT NULL UNIQUE,   -- identidade do fato; vai no envelope
-  aggregate_type text        NOT NULL,          -- 'enrollment': decide o tópico
-  aggregate_id   text        NOT NULL,          -- '5521': vira a chave da mensagem
-  event_type     text        NOT NULL,          -- 'EnrollmentConfirmed'
-  payload        jsonb       NOT NULL,
-  created_at     timestamptz NOT NULL DEFAULT clock_timestamp(),
-  published_at   timestamptz
-);
-```
+Na modelagem, a tabela costuma ter oito colunas essenciais: um identificador sequencial interno (`seq`) gerado automaticamente para ordenar a leitura; o identificador único do evento (`event_id`) que viaja no envelope; o tipo e o identificador do agregado (`aggregate_type` e `aggregate_id`), usados respectivamente para escolher o tópico e servir de chave de partição; o nome do fato (`event_type`, como `EnrollmentConfirmed`); o corpo em JSON (`payload`); o instante de criação (`created_at`, preenchido com `clock_timestamp()`); e o carimbo opcional de publicação (`published_at`), que começa nulo.
 
-E a operação de negócio vira:
+Dentro de uma única transação, o serviço primeiro atualiza o estado da matrícula incrementando a sua coluna `version` (retornando o número novo) e, na sequência, insere a linha correspondente na tabela `outbox` com o `event_id`, a chave da matrícula e o `payload` já refletindo essa nova versão. Só então executa o `COMMIT`.
 
-```sql
-BEGIN;
+<DetailModal
+  variant="code"
+  trigger="Ver exemplo em Go: atualizar agregado e gravar na outbox"
+  title="Transação única em Go (database/sql)"
+>
+  <p>O ponto essencial não é a linguagem nem o driver, mas manter a mudança de estado e o registro do evento dentro da mesma transação antes do <code>tx.Commit()</code>:</p>
+  <pre><code>{`func confirmEnrollment(ctx context.Context, db *sql.DB, id int64, courseID int64, eventID string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 
-UPDATE enrollments
-   SET status = 'confirmed', version = version + 1
- WHERE id = 5521
-RETURNING version;                                -- 3
+	var version int
+	err = tx.QueryRowContext(ctx, \`
+		UPDATE enrollments
+		   SET status = 'confirmed', version = version + 1
+		 WHERE id = $1
+		RETURNING version\`, id).Scan(&version)
+	if err != nil {
+		return err
+	}
 
-INSERT INTO outbox (event_id, aggregate_type, aggregate_id, event_type, payload)
-VALUES ('0193b7e2-5f3a-7c1e-9d4b-6a2f8e1c0b57', 'enrollment', '5521', 'EnrollmentConfirmed',
-        '{"enrollment_id": 5521, "course_id": 88, "status": "confirmed", "version": 3}');
+	payload, err := json.Marshal(map[string]any{
+		"enrollment_id": id,
+		"course_id":     courseID,
+		"status":        "confirmed",
+		"version":       version,
+	})
+	if err != nil {
+		return err
+	}
 
-COMMIT;
-```
+	_, err = tx.ExecContext(ctx, \`
+		INSERT INTO outbox (event_id, aggregate_type, aggregate_id, event_type, payload)
+		VALUES ($1, 'enrollment', $2, 'EnrollmentConfirmed', $3)\`,
+		eventID, strconv.FormatInt(id, 10), payload)
+	if err != nil {
+		return err
+	}
 
-Três detalhes desse trecho valem mais que a tabela.
+	return tx.Commit()
+}`}</code></pre>
+</DetailModal>
+
+Três detalhes desse desenho valem mais que a tabela.
 
 **O ID do evento nasce dentro da transação.** O `event_id` é gerado uma vez, junto com o fato, e viaja em todas as publicações daquele evento, inclusive as repetidas. É a identidade do fato, não da tentativa, que é exatamente o que o artigo sobre idempotência pede como chave de deduplicação. Um UUID versão 7 (o formato da [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562.html), que começa pelo instante em milissegundos) serve bem e mantém as inserções no fim do índice.
 
@@ -176,25 +191,7 @@ Esse é o negócio que a outbox oferece, e na minha leitura é o melhor negócio
 
 A forma mais simples de relé é um processo que consulta a outbox em intervalos e publica o que estiver pendente. Richardson chama de [polling publisher](https://microservices.io/patterns/data/polling-publisher.html) e lista a vantagem (funciona com qualquer banco SQL) e a desvantagem principal: "Tricky to publish events in order" (difícil publicar os eventos em ordem). A segunda merece uma seção inteira.
 
-Um relé honesto, em PostgreSQL:
-
-```sql
--- índice só das linhas pendentes: pequeno, mesmo com milhões de publicadas
-CREATE INDEX outbox_pending ON outbox (seq) WHERE published_at IS NULL;
-
-BEGIN;
-SELECT seq, event_id, aggregate_type, aggregate_id, event_type, payload
-  FROM outbox
- WHERE published_at IS NULL
- ORDER BY seq
- LIMIT 100
-   FOR UPDATE SKIP LOCKED;
-
--- publica o lote em ordem e espera as confirmações do broker juntas, no fim do lote
-
-UPDATE outbox SET published_at = clock_timestamp() WHERE seq = ANY(:published);
-COMMIT;
-```
+Num relé honesto em PostgreSQL, o desenho combina três peças simples: um **índice parcial** sobre `seq` apenas para as linhas onde `published_at IS NULL`; uma transação que seleciona o próximo lote ordenado por `seq` (por exemplo, até 100 registros) usando `FOR UPDATE SKIP LOCKED`; e, depois de publicar o lote em ordem e receber todas as confirmações do broker juntas, uma atualização marcando `published_at` com `clock_timestamp()` antes do `COMMIT`.
 
 O índice parcial (`WHERE published_at IS NULL`) só contém as linhas pendentes, poucas num relé saudável, e mantém a consulta barata. O `FOR UPDATE SKIP LOCKED` trava as linhas lidas e faz outro relé pular as travadas em vez de esperar. A [documentação do `SELECT`](https://www.postgresql.org/docs/current/sql-select.html) avisa que pular linhas travadas dá uma visão inconsistente dos dados e não serve para uso geral, mas serve "with multiple consumers accessing a queue-like table" (com vários consumidores numa tabela que funciona como fila). É exatamente o caso, com uma ressalva sobre ordem que vem logo abaixo.
 
@@ -244,16 +241,9 @@ A semântica continua sendo pelo menos uma vez. A [documentação de decodifica�
 
 Para ler o WAL de forma contínua, o leitor cria um slot de replicação: um marcador no servidor que registra até onde ele já confirmou. O banco não apaga WAL que o slot ainda não confirmou, mesmo sem nenhuma conexão usando-o. É isso que garante que nada se perde se o Debezium ficar fora do ar por uma hora, e que enche o disco se ele ficar fora por uma semana. O parâmetro que limita o estrago é o `max_slot_wal_keep_size`, disponível desde o PostgreSQL 13. O padrão, segundo a [documentação de replicação](https://www.postgresql.org/docs/current/runtime-config-replication.html), é `-1`: os slots podem reter WAL sem limite. Com um valor definido, o slot que ficar para trás além desse tamanho perde o WAL de que precisava, e a visão [`pg_replication_slots`](https://www.postgresql.org/docs/current/view-pg-replication-slots.html) passa a mostrar `wal_status = 'lost'`, que a documentação define como "no longer usable" (não pode mais ser usado).
 
-Repare na escolha que esse parâmetro esconde. Sem limite, um conector parado enche o disco e derruba o banco, e com ele o serviço inteiro. Com limite, o banco sobrevive e o slot morre: os eventos daquele intervalo nunca serão lidos do log, e você precisa recriar o slot e reconstruir o que faltou por outro caminho. Se a outbox foi apagada na mesma transação, não há outro caminho dentro do banco. Não existe valor certo; existe decidir qual das duas falhas você prefere, e ter alarme muito antes de chegar em qualquer uma. A mesma visão dá a coluna `safe_wal_size`, quantos bytes ainda podem ser escritos antes de o slot correr risco de se perder, mas ela é nula enquanto `max_slot_wal_keep_size` for `-1` (o padrão) e para slots já perdidos. O alarme que funciona em qualquer configuração é o WAL retido por slot:
+Repare na escolha que esse parâmetro esconde. Sem limite, um conector parado enche o disco e derruba o banco, e com ele o serviço inteiro. Com limite, o banco sobrevive e o slot morre: os eventos daquele intervalo nunca serão lidos do log, e você precisa recriar o slot e reconstruir o que faltou por outro caminho. Se a outbox foi apagada na mesma transação, não há outro caminho dentro do banco. Não existe valor certo; existe decidir qual das duas falhas você prefere, e ter alarme muito antes de chegar em qualquer uma. A mesma visão dá a coluna `safe_wal_size`, quantos bytes ainda podem ser escritos antes de o slot correr risco de se perder, mas ela é nula enquanto `max_slot_wal_keep_size` for `-1` (o padrão) e para slots já perdidos. O alarme que funciona em qualquer configuração é consultar `pg_replication_slots` acompanhando `active`, `wal_status`, `safe_wal_size` e a distância em bytes entre a posição atual do log (`pg_current_wal_lsn()`) e o ponto retido pelo slot (`restart_lsn`), calculada com `pg_wal_lsn_diff`.
 
-```sql
-SELECT slot_name, active, wal_status,
-       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retido,
-       safe_wal_size
-  FROM pg_replication_slots;
-```
-
-Eu alarmaria o `retido`, comparado com o disco livre, e o `safe_wal_size` só quando houver limite definido.
+Eu alarmaria o volume de WAL retido comparado com o disco livre, e o `safe_wal_size` só quando houver limite definido.
 
 O caso mais traiçoeiro não é o conector parado; é o conector saudável num banco quieto. A [documentação do conector PostgreSQL do Debezium](https://debezium.io/documentation/reference/stable/connectors/postgresql.html) explica: se o banco capturado recebe poucas mudanças nas tabelas acompanhadas enquanto o servidor tem muito tráfego em outros lugares, o Debezium não tem o que confirmar, o slot não anda, e o WAL acumula. O remédio documentado são eventos periódicos de batimento (*heartbeat*), com `heartbeat.interval.ms` e, para forçar uma escrita no banco capturado, `heartbeat.action.query`.
 
@@ -267,7 +257,7 @@ O PostgreSQL 17 trouxe slots lógicos sincronizados com a réplica, e a [seção
 
 No PostgreSQL gerenciado, a lista muda de nome. A [documentação do RDS for PostgreSQL](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Appendix.PostgreSQL.CommonDBATasks.pglogical.slot.synchronization.html) descreve a sincronização a partir da versão 17, por grupos de parâmetros: `rds.logical_replication`, `hot_standby_feedback` e `rds.logical_slot_sync_dbname` na réplica, `synchronized_standby_slots` no primário e `sync_replication_slots`. Em versões anteriores, não assuma que o slot sobrevive. No Aurora, não verifiquei: confirme na documentação da sua versão.
 
-E quem é a fonte da verdade sobre a posição, o slot ou o offset que o conector guarda? A Zalando descreve conectores que se recusavam a reiniciar com o erro "Saved offset is before replication slot's confirmed lsn" (o offset salvo está antes da posição confirmada do slot), mesmo sem perda de dado, e contribuiu a opção `offset.mismatch.strategy` para escolher quem ganha. Confiar no slot depende de a sua infraestrutura garantir que ele sobrevive a failovers; a dela garantia, a sua precisa ser conferida.
+E quem é a fonte da verdade sobre a posição, o slot ou o offset que o conector guarda? A Zalando descreve conectores que se recusavam a reiniciar com o erro "Saved offset is before replication slot's confirmed lsn" (o offset salvo está antes da posição confirmada do slot), mesmo sem perda de dado, e contribuiu a opção `offset.mismatch.strategy` para escolher quem ganha. Confiar no slot depende de a sua infraestrutura garantir que ele sobrevive a failovers; a dela garante isso, a sua precisa ser conferida.
 
 ### Sem tabela: a mensagem direto no log
 
@@ -295,11 +285,28 @@ O PostgreSQL tem uma função que escreve uma mensagem arbitrária direto no WAL
 
 **Comece pelo polling** e vá para o CDC pelos sinais de troca de "Do tamanho do seu problema", mais abaixo.
 
-**Evite a outbox** quando o consumidor mora no mesmo banco: uma tabela de tarefas no próprio PostgreSQL, gravada na mesma transação, resolve sem broker nenhum, como o [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/) mostra. Evite também quando perder um evento é aceitável e barato: uma invalidação de cache com prazo de validade curto, uma métrica de uso. E evite fingir que tem outbox: o evento gravado numa tabela fora da transação do dado, ou montado relendo o agregado na hora de publicar, tem o custo do padrão e nenhuma das garantias.
+**Evite a outbox** quando ela adiciona tabela quente, escrita duplicada e operação de relé sem resolver um risco real que o seu domínio já não feche por um caminho mais simples. É por isso que muitos sistemas transacionais fortes — inclusive meios de pagamento digitais de alto volume — **não** mantêm uma tabela `outbox` para tudo:
+
+- **Diário contábil imutável (*ledger*) + reconciliação assíncrona:** o próprio registro financeiro (*append-only*) é a fonte de verdade auditável. Divergências com adquirentes, bandeiras ou bancos parceiros são detectadas e fechadas por batimento (reconciliação), sem duplicar o volume de escrita em uma segunda tabela paralela.
+- **Fluxo síncrono com idempotência ponta a ponta e compensação:** quando o caminho crítico precisa responder na hora (por exemplo, autorizar ou negar uma compra), a consistência vem de chave de idempotência, máquina de estados explícita e rotina de estorno ou compensação em caso de falha parcial — não de fila assíncrona.
+- **Varredura por estado (*state-based sweeper*) na própria tabela de domínio:** se a pendência já é visível no registro principal (como um pagamento em `PENDING_NOTIFY` ou `AWAITING_SETTLEMENT`), um processo agendado busca e retenta apenas esses registros parados, dispensando uma tabela extra copiando todo o `payload`.
+- **Consumidor no mesmo banco ou evento descartável:** se o consumidor mora na mesma base, uma tabela de tarefas na própria transação resolve sem broker (como o [artigo sobre fila, tópico e log](/blog/fila-topico-e-log/) mostra). E, se perder um evento for aceitável e barato (uma invalidação de cache com validade curta, uma métrica de uso), a outbox só encarece o caminho feliz.
+
+Evite também fingir que tem outbox: o evento gravado numa tabela fora da transação do dado, ou montado relendo o agregado na hora de publicar, tem o custo do padrão e nenhuma das garantias.
+
+<Callout variant="tip" title="Outbox não é pedágio obrigatório">
+  Pergunte primeiro: <em>já temos uma fonte de verdade que mostra o que ficou pendente?</em> Se a resposta for sim — seja uma máquina de estados na tabela de domínio ou um ledger com reconciliação — muitas vezes basta ler dali em vez de duplicar cada escrita numa tabela de outbox.
+</Callout>
 
 ## Como falha em produção
 
 O slot que enche o disco, o failover, o payload relido e os relés que trocam a ordem já foram tratados acima. Faltam estes.
+
+**A tabela de outbox que ninguém limpa (inchaço silencioso).** Talvez o incidente mais comum da vida real: o time implanta a outbox com `published_at`, coloca em produção e esquece a política de retenção. Em poucos meses, a `outbox` vira a maior tabela do banco — dezenas ou centenas de gigabytes de eventos já entregues. O estrago é em cascata: índices incham, o `autovacuum` passa a disputar I/O com o tráfego de negócio, backups ficam lentos e caros, e qualquer consulta que escape do índice parcial trava o banco. E tentar consertar depois com `DELETE` em massa em horário comercial costuma piorar tudo, gerando picos de escrita no WAL e páginas mortas.
+
+<Callout variant="warning" title="Toda outbox nasce com prazo de validade">
+  Antes de ir para produção, defina quantos dias o histórico publicado fica no banco e automatize a limpeza. Se precisar guardar histórico para auditoria ou republicação, particione a tabela por data desde o dia 1 e descarte partições vencidas — nunca dependa de <code>DELETE</code> em massa na tabela mais quente do serviço.
+</Callout>
 
 **O relé parado sem alarme.** O relé cai, ou trava num evento que o broker recusa (grande demais, tópico inexistente), e a outbox cresce em silêncio. A métrica que pega isso é a idade do evento pendente mais antigo (`now() - min(created_at) WHERE published_at IS NULL`), não a quantidade de pendentes: dez pendentes há três horas é incidente; dez mil pendentes há dois segundos, num pico, é normal. No CDC, o equivalente é o WAL retido pelo slot, em bytes (e o `safe_wal_size`, se houver limite).
 

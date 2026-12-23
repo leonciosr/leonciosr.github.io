@@ -2,7 +2,6 @@
 title: 'System Design: o método'
 description: Como desenhar sistemas com método, da entrevista numa big tech ao design doc do dia a dia, com números, trade-offs e o que cada nível precisa mostrar.
 cover: ../../assets/series/system-design-metodo.jpeg
-draft: true
 items:
   - title: O que a entrevista de System Design avalia
     level: S

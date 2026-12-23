@@ -5,7 +5,6 @@ date: 2026-12-01
 tags: ['Vida']
 cover: ../../assets/blog/o-que-e-prioridade-em-sua-vida.jpeg
 coverPosition: center 72%
-draft: true
 ---
 <!--
 PROPOSTA DE RASCUNHO (escrita por IA a partir do título).

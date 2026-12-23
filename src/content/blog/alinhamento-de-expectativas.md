@@ -5,7 +5,6 @@ date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Liderança']
 cover: ../../assets/blog/alinhamento-de-expectativas.jpeg
 series: engenharia-staff-hoje
-draft: true
 ---
 
 Uma das frustrações mais comuns no trabalho é a de expectativas desalinhadas, e o momento em que ela explode costuma ser a avaliação de desempenho. Você passou meses resolvendo problemas, entregando, apagando incêndios, e ouve: "você não entregou o que se esperava". A pergunta que fica é simples: o que se esperava? Em muitos casos, isso nunca foi dito.

@@ -4,7 +4,6 @@ description: 'O staff precisa mover decisões em times que não lidera. De onde 
 date: 2026-12-19
 tags: ['Carreira', 'Staff Engineering', 'Liderança']
 series: engenharia-staff-hoje
-draft: true
 ---
 
 Um exemplo hipotético, de um tipo que muitos staffs reconhecem. Você passou três semanas num documento propondo que todos os serviços publiquem eventos com um esquema versionado, guardado num registro central. O problema está bem descrito, as alternativas estão lá, a posição também. Na reunião de decisão, a líder do time de plataforma pergunta quem vai operar o registro, porque ela não tem gente para isso. O gerente de produto de um dos times diz que o trimestre já está fechado. Um engenheiro antigo lembra que algo parecido foi tentado dois anos atrás e morreu. A reunião termina com "vamos amadurecer a ideia". Ninguém disse não. A decisão simplesmente não aconteceu.

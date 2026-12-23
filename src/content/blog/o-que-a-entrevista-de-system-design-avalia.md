@@ -4,7 +4,6 @@ description: 'O que as big techs publicam (pouco) sobre a rodada de System Desig
 date: 2026-12-11
 tags: ['System Design', 'Entrevistas', 'Carreira']
 series: system-design-metodo
-draft: true
 ---
 
 Conduzo muitas entrevistas técnicas, em que a pessoa recebe um problema para resolver, inclusive para vagas de sênior e staff. O que mais vejo é gente experiente achando que a avaliação é o código. A atenção vai toda para o código. O que fica faltando vem antes dele.
@@ -54,23 +53,21 @@ A cena é inventada; os candidatos não existem. O enunciado pede um serviço de
 
 A candidata A preenche o silêncio com o que estudou:
 
-> "Eu colocaria Kafka entre as corridas e os recibos, um microsserviço só para gerar PDF, Cassandra para guardar e Redis na frente para o histórico."
+**Candidata A:** "Eu colocaria Kafka entre as corridas e os recibos, um microsserviço só para gerar PDF, Cassandra para guardar e Redis na frente para o histórico."
 
 Cada peça é defensável, e nenhuma foi justificada. Por que Cassandra e não o banco que a empresa já opera? O histórico é lido tanto assim que precisa de cache?
 
 O candidato B começa pela conta (o método dessas contas é o tema de [Estimativa de guardanapo](/blog/estimativa-de-guardanapo/)):
 
-> "20 milhões por dia dá uns 230 recibos por segundo. Com um pico de três vezes, perto de 700; o banco aguenta sem particionar. O número que me preocupa é outro: um PDF de 100 KB por recibo dá 2 TB por dia. Então guardo só os dados e gero o PDF quando alguém pedir. E a corrida não espera o recibo: o fim da viagem vira um evento numa fila."
+**Candidato B:** "20 milhões por dia dá uns 230 recibos por segundo. Com um pico de três vezes, perto de 700; o banco aguenta sem particionar. O número que me preocupa é outro: um PDF de 100 KB por recibo dá 2 TB por dia. Então guardo só os dados e gero o PDF quando alguém pedir. E a corrida não espera o recibo: o fim da viagem vira um evento numa fila."
 
-O entrevistador desafia:
+**Entrevistador:** "Pico de três vezes? Pense na saída de um estádio, ou na virada do ano."
 
-> "Pico de três vezes? Pense na saída de um estádio, ou na virada do ano."
+**Candidato B:** "O estádio é um pico local, mas a virada do ano acontece no país inteiro de uma vez. Trabalho com dez vezes, uns 2.300 por segundo. O banco ainda aguenta; o provedor de e-mail, talvez não. Se ele aceitar uns 500 por segundo, em 20 minutos de pico chegam uns 2,8 milhões de recibos e saem 600 mil. Sobram mais de 2 milhões na fila, e o último sai umas duas horas e quinze depois do fim do pico, porque o tráfego normal, uns 230 por segundo, continua ocupando parte dos 500. Esse atraso é aceitável para um recibo?"
 
-> "O estádio é um pico local, mas a virada do ano acontece no país inteiro de uma vez. Trabalho com dez vezes, uns 2.300 por segundo. O banco ainda aguenta; o provedor de e-mail, talvez não. Se ele aceitar uns 500 por segundo, em 20 minutos de pico chegam uns 2,8 milhões de recibos e saem 600 mil. Sobram mais de 2 milhões na fila, e o último sai umas duas horas e quinze depois do fim do pico, porque o tráfego normal, uns 230 por segundo, continua ocupando parte dos 500. Esse atraso é aceitável para um recibo?"
+**Entrevistador:** "Digamos que sim. O que mais muda?"
 
-> "Digamos que sim. O que mais muda?"
-
-> "A confiabilidade do caminho. Se o serviço de corridas grava o fim da viagem no banco e publica na fila como duas operações separadas, uma pode falhar sem a outra. Gravo o evento numa tabela de saída na mesma transação e um processo publica dali. Esse processo pode publicar duas vezes, se cair antes de marcar o evento como enviado, e a fila também entrega pelo menos uma vez. Então o consumidor usa o id da corrida como chave única: o recibo existe uma vez só. O e-mail é um efeito externo e ainda pode sair duas vezes se o processo cair entre enviar e registrar; se o provedor aceitar uma chave de idempotência, essa janela diminui. Prefiro um e-mail duplicado a um recibo perdido. O e-mail leva o recibo no corpo, em HTML, e um link para o PDF gerado na hora. Aceito até três horas para um recibo, e quero um alerta de idade da fila: se o evento mais antigo passar de três horas, alguém precisa saber antes do passageiro."
+**Candidato B:** "A confiabilidade do caminho. Se o serviço de corridas grava o fim da viagem no banco e publica na fila como duas operações separadas, uma pode falhar sem a outra. Gravo o evento numa tabela de saída na mesma transação e um processo publica dali. Esse processo pode publicar duas vezes, se cair antes de marcar o evento como enviado, e a fila também entrega pelo menos uma vez. Então o consumidor usa o id da corrida como chave única: o recibo existe uma vez só. O e-mail é um efeito externo e ainda pode sair duas vezes se o processo cair entre enviar e registrar; se o provedor aceitar uma chave de idempotência, essa janela diminui. Prefiro um e-mail duplicado a um recibo perdido. O e-mail leva o recibo no corpo, em HTML, e um link para o PDF gerado na hora. Aceito até três horas para um recibo, e quero um alerta de idade da fila: se o evento mais antigo passar de três horas, alguém precisa saber antes do passageiro."
 
 Dois termos ali pedem explicação. A tabela de saída é o padrão conhecido como outbox: em vez de gravar no banco e publicar na fila como operações independentes (a escrita dupla, em que uma pode dar certo e a outra não), grava-se o evento no próprio banco, na mesma transação, e outro processo o publica depois. Idempotência é poder repetir uma operação sem efeito extra; na cena, ela vale para o registro do recibo, que é único por corrida, e só parcialmente para o e-mail, que sai do sistema.
 

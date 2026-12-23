@@ -2,7 +2,6 @@
 title: Observabilidade, Plataforma e Operação Moderna
 description: Como enxergar causas reais em sistemas distribuídos sem explodir a fatura de telemetria, atribuir regressões em minutos, conduzir incidentes sem teatro e multiplicar times com engenharia de plataforma enxuta.
 cover: ../../assets/series/observabilidade-plataforma-e-operacao.jpeg
-draft: true
 items:
   - title: 'OpenTelemetry e eventos largos: achar a agulha no palheiro sem adivinhar'
     level: S+

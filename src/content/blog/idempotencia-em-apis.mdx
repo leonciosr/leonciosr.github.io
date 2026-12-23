@@ -1,0 +1,90 @@
+---
+title: 'Idempotência em APIs: o contrato HTTP da chave, conflito e requisição em voo'
+description: 'Como desenhar a borda de uma API para aceitar retentativas seguras: cabeçalho Idempotency-Key, chamadas simultâneas com a mesma chave, conflito de carga útil e prazo de retenção.'
+date: 2026-12-22
+tags: ['APIs e Comunicação', 'Confiabilidade', 'Sistemas Distribuídos']
+series: apis-e-comunicacao
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+
+Um cliente móvel entra num túnel exatamente enquanto envia a requisição `POST /pagamentos`. O servidor processa o pagamento e cobra o cartão — mas a resposta se perde na rede móvel. O aplicativo recebe erro de conexão e o usuário toca em "pagar" de novo. Sem um contrato de idempotência na borda da API, o cliente é cobrado duas vezes.
+
+Este artigo trata exclusivamente do **contrato HTTP/gRPC na borda da API**. A deduplicação interna em filas fica em [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/) e o detalhe atômico com Redis fica em [Idempotência e dinheiro](/blog/redis-idempotencia-e-dinheiro/).
+
+**A tese é simples: operações de escrita que podem gerar prejuízo se repetidas precisam aceitar uma chave de idempotência enviada pelo cliente — e definir claramente o que responder tanto quando a chamada já terminou quanto quando ainda está em execução.**
+
+<StepDiagram
+  caption="Contrato completo de uma chave de idempotência (Idempotency-Key) na borda da API cobrindo os quatro cenários reais: inédito, em andamento, repetição fiel e reuso com dados diferentes."
+  steps={[
+    {
+      title: '1. Chave nova (grava reserva atômica)',
+      text: 'O servidor reserva a chave junto ao resumo (hash) do corpo da requisição e inicia o processamento dentro de escopo único por cliente.',
+    },
+    {
+      title: '2. Mesma chave + mesmo corpo + concluído',
+      text: 'Devolve exatamente o mesmo código e resposta gravados anteriormente, sem reexecutar o efeito colateral.',
+    },
+    {
+      title: '3. Mesma chave + requisição ainda em voo',
+      text: 'Duas chamadas chegaram juntas. O servidor não executa duas vezes: devolve conflito temporário (ex.: HTTP 409) sinalizando para o cliente aguardar ou tentar novamente em breve.',
+    },
+    {
+      title: '4. Mesma chave + corpo diferente',
+      text: 'Bug no cliente que reutilizou a mesma chave para outro pagamento. O servidor rejeita com erro claro (HTTP 422 ou 409) para nunca mascarar o erro devolvendo uma resposta errada.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 245"
+    role="img"
+    aria-label="Fluxo de decisão para Idempotency-Key: chave nova processa e salva resposta; repetição fiel devolve resposta salva; requisição em voo devolve 409; corpo diferente devolve erro explícito 422 ou 409"
+  >
+    <rect class="dg-box" x="20" y="76" width="144" height="72" rx="6" />
+    <text class="dg-text" x="92" y="106" text-anchor="middle">1. Nova chave</text>
+    <text class="dg-text dg-text--soft" x="92" y="128" text-anchor="middle">executa e salva</text>
+
+    <g data-from="2">
+      <rect class="dg-box" x="184" y="76" width="144" height="72" rx="6" />
+      <text class="dg-text" x="256" y="106" text-anchor="middle">2. Concluído</text>
+      <text class="dg-text dg-text--soft" x="256" y="128" text-anchor="middle">reproduz resposta</text>
+    </g>
+
+    <g data-from="3">
+      <rect class="dg-box" x="348" y="76" width="144" height="72" rx="6" />
+      <text class="dg-text" x="420" y="106" text-anchor="middle">3. Em voo</text>
+      <text class="dg-text dg-text--soft" x="420" y="128" text-anchor="middle">409 (aguardar)</text>
+    </g>
+
+    <g data-from="4">
+      <rect class="dg-box" x="512" y="76" width="148" height="72" rx="6" />
+      <text class="dg-text" x="586" y="106" text-anchor="middle">4. Corpo distinto</text>
+      <text class="dg-text dg-text--soft" x="586" y="128" text-anchor="middle">rejeita (422/409)</text>
+    </g>
+
+    <text class="dg-text dg-text--mono" x="340" y="192" text-anchor="middle">escopo obrigatório: cliente + rota + Idempotency-Key</text>
+  </svg>
+</StepDiagram>
+
+## Detalhes que fazem a diferença na prática
+
+- **Geração pelo cliente:** a chave só protege contra queda de resposta se **nascer antes do primeiro envio** (por exemplo, um identificador único gerado pelo aplicativo ao abrir a tentativa de pagamento).
+- **Retenção alinhada à janela de retentativa:** guardar chaves por 24 horas costuma cobrir retentativas de APIs comerciais (como o padrão popularizado pela Stripe); operações financeiras mais longas podem exigir janela maior ou vínculo direto ao identificador do pedido.
+- **Erros de validação não devem travar a chave para sempre:** se o servidor rejeitou a entrada antes de causar qualquer efeito (ex.: cartão inválido no formato), permita corrigir ou oriente claramente o cliente a gerar nova chave.
+
+## Do tamanho do seu problema
+
+- **Time enxuto com Postgres:** uma tabela simples com chave única `(tenant_id, endpoint, idempotency_key)`, resumo do corpo, estado (`processando` / `concluido`) e resposta gravada resolve perfeitamente sem adicionar infraestrutura nova.
+- **Alto volume:** combine restrição única na fonte da verdade com expiração automática das chaves antigas e monitoramento de conflitos de corpo (sinal clássico de bug num integrador).
+
+## Como decidir (visão staff)
+
+1. **A chave está isolada por cliente?** Uma chave global permitiria que o cliente A colidisse com ou descobrisse a operação do cliente B.
+2. **Qual erro acontece se o cliente reusar a chave com valor diferente?** Silenciar e devolver a resposta antiga causa bugs financeiros gravíssimos.
+3. **Por quanto tempo guardamos a chave** — e o que acontece quando ela expira? Documente no contrato público da API.
+
+## Para aprofundar
+
+- **Stripe Engineering** ([stripe.com/blog/engineering](https://stripe.com/blog/engineering)): referência clássica de desenho de chaves de idempotência em APIs de pagamento.
+- **Em séries vizinhas:** [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/) e [Idempotência e dinheiro](/blog/redis-idempotencia-e-dinheiro/).

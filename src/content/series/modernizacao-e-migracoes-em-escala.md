@@ -2,7 +2,6 @@
 title: Modernização de Legado e Migrações sem Parar o Avião
 description: Como evoluir sistemas críticos, desacoplar bancos compartilhados e conduzir migrações longas sem congelar entregas de produto, incluindo o uso seguro de agentes e ferramentas determinísticas em larga escala.
 cover: ../../assets/series/modernizacao-e-migracoes-em-escala.jpeg
-draft: true
 items:
   - title: 'Antes de mexer no legado: arqueologia e testes de caracterização'
     level: S+

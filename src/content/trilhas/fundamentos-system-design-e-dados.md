@@ -2,12 +2,13 @@
 title: 'Fundamentos de System Design, Comunicação e Dados'
 description: 'Do método de desenho técnico à escolha pragmática de Redis, bancos de dados, mensageria e casos clássicos de arquitetura.'
 order: 1
-draft: true
+cover: ../../assets/trilhas/fundamentos-system-design-e-dados.jpeg
 steps:
   - title: 'System Design: o método'
     seriesId: system-design-metodo
     unlocks: 'Ensina a estruturar requisitos, fazer estimativas de ordem de grandeza, escolher onde aprofundar e defender trade-offs antes de desenhar caixas.'
   - title: 'APIs e Comunicação'
+    seriesId: apis-e-comunicacao
     unlocks: 'Consolida contratos HTTP, gRPC e Webhooks, idempotência na borda, paginação, versionamento sem quebra e limites de taxa.'
   - title: 'Redis em Sistemas Distribuídos'
     seriesId: redis-sistemas-distribuidos
@@ -19,6 +20,7 @@ steps:
     seriesId: mensageria-e-eventos
     unlocks: 'Conecta publicação confiável com outbox e CDC, deduplicação, partições, falhas e escolha fria entre fila, tópico e log.'
   - title: 'Padrões de Dados Distribuídos'
+    seriesId: padroes-de-dados-distribuidos
     unlocks: 'Fecha a base de dados com particionamento consistente, transações distribuídas, CQRS sem cerimônia e event sourcing na prática.'
   - title: 'System Design na Prática: Projetos Clássicos'
     seriesId: projetos-classicos

@@ -5,7 +5,6 @@ date: 2026-12-11
 tags: ['System Design', 'Entrevistas', 'Carreira']
 cover: ../../assets/blog/comunicar-o-desenho-e-pedir-revisao.jpeg
 series: system-design-metodo
-draft: true
 ---
 
 Imagine uma engenheira sênior que passa três semanas desenhando a migração de um serviço de cobrança. Ela estuda o sistema antigo, testa duas alternativas, escreve um documento caprichado e leva tudo pronto para a revisão de arquitetura. Na página dois, alguém do time de pagamentos pergunta: "isso supõe que os eventos chegam em ordem, certo? Os nossos não chegam". A premissa estava no desenho desde o primeiro dia, só nunca foi dita em voz alta. Três semanas de trabalho dependiam de uma frase que uma conversa de vinte minutos, na primeira semana, teria trazido à tona.

@@ -4,7 +4,6 @@ description: 'O impacto do staff se mede pelo que o time passa a fazer bem sem e
 date: 2026-12-19
 tags: ['Carreira', 'Staff Engineering', 'Liderança']
 series: engenharia-staff-hoje
-draft: true
 ---
 
 Imagine uma engenheira staff, num time de pagamentos, que é a pessoa mais procurada da área (o caso é hipotético). Ela desenhou a conciliação com os bancos, conhece cada exceção do fluxo de estorno e revisa quase todo PR (*pull request*, o pedido para integrar uma mudança de código) que toca dinheiro. No plantão, a escala de quem atende os alertas fora do horário, quando algo estranho acontece de madrugada, o roteiro informal é ligar para ela. Na avaliação, os comentários são ótimos: "indispensável", "sem ela o time não anda".

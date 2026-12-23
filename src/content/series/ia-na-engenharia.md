@@ -2,7 +2,6 @@
 title: Trabalhando com IA na Engenharia
 description: A IA escreve código; o time decide o que ela precisa saber, o que a máquina confere e o que um humano revisa. Contexto, especificação, cenários de exceção, revisão e simplicidade, com evidência e um caso real, sem receita de oráculo.
 cover: ../../assets/series/ia-na-engenharia.jpeg
-draft: true
 items:
   - title: 'Não existe oráculo: o seu contexto decide'
     level: S
@@ -36,6 +35,18 @@ items:
     level: S+
     summary: Verificador rápido e determinístico, o teste visto falhando e quantas rodadas antes de chamar um humano.
     slug: testes-como-rede-de-seguranca
+  - title: 'Arquitetura e código legíveis por agentes'
+    level: S+
+    summary: Como organizar módulos, contratos, nomes e notas locais para que agentes e humanos novos achem a regra certa sem criar pastas cerimoniais no dia 1.
+    slug: arquitetura-legivel-por-agentes
+  - title: 'Harness Engineering na prática: o arreio vale mais que o modelo'
+    level: Staff
+    summary: Guias proativos merecidos, sensores computacionais e inferenciais, worktree isolado, permissões, sandbox e rastros para conter o raio de estrago.
+    slug: harness-engineering-na-pratica
+  - title: 'Loop Engineering e orquestração de sessões longas com IA'
+    level: Staff
+    summary: Turno somente-leitura, especificação curta, ciclo de verificação com teto de passos, subagentes de contexto limpo e compactação com perda.
+    slug: loop-engineering-e-sessoes-longas
   - title: 'Revisor com contexto limpo: o segundo agente que não leu o rascunho'
     level: S+
     summary: O que um revisor sem o histórico pega, o que ele não pega e por que ele também erra.
@@ -56,6 +67,10 @@ items:
     level: S+
     summary: O código que ninguém formou na cabeça e que chama no plantão; explicar a mudança antes do merge, pedir explicação e não só geração no núcleo crítico, e fazer sem IA de vez em quando.
     slug: entender-o-que-voce-entrega
+  - title: 'Contra a rendição cognitiva: como continuar ficando mais forte usando IA'
+    level: S+
+    summary: A diferença entre descarga cognitiva saudável, adiamento e rendição à confiança emprestada da IA, com hábitos para manter o julgamento técnico afiado.
+    slug: contra-a-rendicao-cognitiva
   - title: 'Contexto apodrece: manutenção, conflito e precedência'
     level: S+
     summary: Arquivo completo contra arquivo atual, e regras que brigam entre si.

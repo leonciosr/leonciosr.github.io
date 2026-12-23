@@ -5,7 +5,6 @@ date: 2026-12-02
 tags: ['Carreira', 'Staff Engineering', 'Produto']
 cover: ../../assets/blog/do-codigo-ao-problema.jpeg
 series: engenharia-staff-hoje
-draft: true
 ---
 
 Um padrão que vejo se repetir em times de engenharia: uma demanda chega, alguém já tem uma solução em mente, e em pouco tempo o time está discutindo filas, cache, um novo serviço, uma biblioteca da moda. Semanas depois, o sistema está mais complexo e o problema, muitas vezes, continua lá. Ou foi resolvido, mas criou outro.

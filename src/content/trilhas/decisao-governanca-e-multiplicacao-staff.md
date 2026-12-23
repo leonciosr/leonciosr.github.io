@@ -2,7 +2,7 @@
 title: 'Decisão, Governança e Multiplicação Staff+'
 description: 'Do código ao impacto de negócio: como um Staff+ decide sob incerteza, escreve para alinhar times e escala boas decisões sem burocracia.'
 order: 5
-draft: true
+cover: ../../assets/trilhas/decisao-governanca-e-multiplicacao-staff.jpeg
 steps:
   - title: 'Engenharia Staff+ Hoje'
     seriesId: engenharia-staff-hoje
