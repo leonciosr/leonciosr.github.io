@@ -1,11 +1,15 @@
 ---
 /**
- * Diagrama em passos: um desenho (no slot) que muda a cada passo, com legenda e
- * botões Anterior/Próximo.
+ * Diagrama em passos editorial com reprodução automática inteligente.
  *
  * No slot, marque os elementos com `data-from="N"` (aparece a partir do passo N)
  * e, opcionalmente, `data-to="M"` (some depois do passo M). Passos contam de 1;
  * só `data-to` vale do passo 1 até M.
+ *
+ * Com JavaScript, o componente reproduz automaticamente quando entra na tela
+ * (calculando o tempo por número de palavras do passo), pausa no hover/foco e
+ * entrega controle total ao leitor ao clicar em qualquer passo ou seta.
+ * Respeita `prefers-reduced-motion` (inicia pausado em modo manual).
  *
  * Sem JavaScript, o desenho aparece completo e todos os passos ficam listados em
  * ordem, então o texto continua inteiro para busca, leitor de tela e impressão.
@@ -16,32 +20,92 @@ interface Step {
 }
 interface Props {
   steps: Step[];
-  /** Legenda do diagrama inteiro. */
+  /** Título/legenda do diagrama inteiro, exibido no topo da moldura. */
   caption?: string;
 }
 
 const { steps, caption } = Astro.props;
+const pad = (n: number) => String(n).padStart(2, '0');
 ---
 
 <step-diagram class="steps">
   <figure class="steps__figure">
+    {
+      caption && (
+        <figcaption class="steps__header">
+          <span class="steps__eyebrow t-meta">Diagrama em passos</span>
+          <span class="steps__caption">{caption}</span>
+        </figcaption>
+      )
+    }
     <div class="steps__stage"><slot /></div>
-    <ol class="steps__list">
-      {
-        steps.map((step, i) => (
-          <li class="steps__item" data-step={i + 1}>
-            <strong>{/[.?!:]$/.test(step.title) ? step.title : `${step.title}.`}</strong> {step.text}
-          </li>
-        ))
-      }
-    </ol>
-    <div class="steps__controls" hidden>
-      <button type="button" class="steps__btn" data-action="prev">Anterior</button>
-      <p class="steps__count t-meta">Passo 1 de {steps.length}</p>
-      <button type="button" class="steps__btn" data-action="next">Próximo</button>
-      <p class="sr-only" aria-live="polite" data-announce></p>
-    </div>
-    {caption && <figcaption class="steps__caption">{caption}</figcaption>}
+
+      <div class="steps__panel">
+        <div class="steps__bar" hidden>
+          <div class="steps__track" role="tablist" aria-label="Passos do diagrama">
+            {
+              steps.map((step, i) => (
+                <button
+                  type="button"
+                  role="tab"
+                  class="steps__seg"
+                  data-jump={i + 1}
+                  aria-selected={i === 0 ? 'true' : 'false'}
+                  aria-label={`Passo ${i + 1}: ${step.title}`}
+                >
+                  <span class="steps__seg-rail">
+                    <span class="steps__seg-fill"></span>
+                  </span>
+                </button>
+              ))
+            }
+          </div>
+
+          <div class="steps__meta-row">
+            <p class="steps__count t-meta">{pad(1)} / {pad(steps.length)}</p>
+            <div class="steps__actions">
+              <button
+                type="button"
+                class="steps__icon-btn"
+                data-action="prev"
+                aria-label="Passo anterior"
+              >
+                <span aria-hidden="true">‹</span>
+              </button>
+              <button
+                type="button"
+                class="steps__icon-btn"
+                data-action="toggle"
+                aria-label="Pausar reprodução automática"
+                aria-pressed="false"
+              >
+                <span class="steps__toggle-icon" data-icon-pause aria-hidden="true">❚❚</span>
+                <span class="steps__toggle-icon" data-icon-play aria-hidden="true" hidden>▶</span>
+              </button>
+              <button
+                type="button"
+                class="steps__icon-btn"
+                data-action="next"
+                aria-label="Próximo passo"
+              >
+                <span aria-hidden="true">›</span>
+              </button>
+            </div>
+            <p class="sr-only" aria-live="polite" data-announce></p>
+          </div>
+        </div>
+
+        <ol class="steps__list">
+          {
+            steps.map((step, i) => (
+              <li class="steps__item" data-step={i + 1}>
+                <span class="steps__item-title">{step.title}</span>
+                <p class="steps__item-text">{step.text}</p>
+              </li>
+            ))
+          }
+        </ol>
+      </div>
   </figure>
 </step-diagram>
 
@@ -49,40 +113,246 @@ const { steps, caption } = Astro.props;
   class StepDiagram extends HTMLElement {
     private current = 1;
     private total = 0;
+    private durations: number[] = [];
+    private observer: IntersectionObserver | null = null;
+    private timerId: number | null = null;
+    private startedAt = 0;
+    private remainingMs = 0;
+    private isVisible = false;
+    private isHovered = false;
+    private isFocused = false;
+    private userPaused = false;
+    private reducedMotion = false;
+
+    private handlePrev = () => this.selectManual(this.current - 1);
+    private handleNext = () => this.selectManual(this.current + 1);
+    private handleToggle = () => this.togglePlay();
+    private handlePointerEnter = () => {
+      this.isHovered = true;
+      this.syncPlayback();
+    };
+    private handlePointerLeave = () => {
+      this.isHovered = false;
+      this.syncPlayback();
+    };
+    private handleFocusIn = () => {
+      this.isFocused = true;
+      this.syncPlayback();
+    };
+    private handleFocusOut = (event: FocusEvent) => {
+      if (!this.contains(event.relatedTarget as Node | null)) {
+        this.isFocused = false;
+        this.syncPlayback();
+      }
+    };
+    private handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        this.selectManual(this.current - 1);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        this.selectManual(this.current + 1);
+      }
+    };
 
     connectedCallback() {
-      if (this.dataset.ready) return;
-      this.total = this.querySelectorAll('.steps__item').length;
+      const items = Array.from(this.querySelectorAll<HTMLElement>('.steps__item'));
+      this.total = items.length;
       if (this.total < 2) return;
-      this.dataset.ready = 'true';
-      this.querySelector<HTMLElement>('.steps__controls')!.hidden = false;
-      this.querySelector('[data-action="prev"]')!.addEventListener('click', () => this.go(this.current - 1, true));
-      this.querySelector('[data-action="next"]')!.addEventListener('click', () => this.go(this.current + 1, true));
-      this.addEventListener('keydown', (event) => {
-        if (event.key === 'ArrowLeft') this.go(this.current - 1, true);
-        if (event.key === 'ArrowRight') this.go(this.current + 1, true);
+
+      this.durations = items.map((item) => {
+        const words = (item.textContent ?? '').trim().split(/\s+/).filter(Boolean).length;
+        const estimated = Math.round(2600 + (words / 200) * 60000);
+        return Math.min(11000, Math.max(4500, estimated));
       });
-      this.go(1);
+
+      this.reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      if (!this.dataset.ready) {
+        this.dataset.ready = 'true';
+        const bar = this.querySelector<HTMLElement>('.steps__bar');
+        if (bar) bar.hidden = false;
+
+        this.querySelector('[data-action="prev"]')?.addEventListener('click', this.handlePrev);
+        this.querySelector('[data-action="next"]')?.addEventListener('click', this.handleNext);
+        this.querySelector('[data-action="toggle"]')?.addEventListener('click', this.handleToggle);
+
+        this.querySelectorAll<HTMLButtonElement>('[data-jump]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const target = Number(btn.dataset.jump);
+            if (!Number.isNaN(target)) this.selectManual(target);
+          });
+        });
+
+        this.addEventListener('pointerenter', this.handlePointerEnter);
+        this.addEventListener('pointerleave', this.handlePointerLeave);
+        this.addEventListener('focusin', this.handleFocusIn);
+        this.addEventListener('focusout', this.handleFocusOut);
+        this.addEventListener('keydown', this.handleKeyDown);
+
+        if (this.reducedMotion) {
+          this.userPaused = true;
+        }
+        this.go(1, false);
+      }
+
+      this.setupObserver();
+      this.syncPlayback();
+    }
+
+    disconnectedCallback() {
+      this.clearTimer();
+      this.observer?.disconnect();
+      this.observer = null;
+    }
+
+    private setupObserver() {
+      this.observer?.disconnect();
+      if (typeof IntersectionObserver === 'undefined') {
+        this.isVisible = true;
+        return;
+      }
+      this.observer = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          this.isVisible = Boolean(entry?.isIntersecting);
+          this.syncPlayback();
+        },
+        { threshold: 0.35 },
+      );
+      this.observer.observe(this);
+    }
+
+    private shouldRun(): boolean {
+      return !this.userPaused && !this.reducedMotion && this.isVisible && !this.isHovered && !this.isFocused;
+    }
+
+    private clearTimer() {
+      if (this.timerId !== null) {
+        window.clearTimeout(this.timerId);
+        this.timerId = null;
+      }
+    }
+
+    private syncPlayback() {
+      this.toggleAttribute('data-manual', this.userPaused || this.reducedMotion);
+      this.updateToggleUI();
+
+      if (this.shouldRun()) {
+        this.removeAttribute('data-paused');
+        if (this.timerId === null) {
+          const delay = this.remainingMs > 0 ? this.remainingMs : this.durations[this.current - 1];
+          this.remainingMs = delay;
+          this.startedAt = performance.now();
+          this.timerId = window.setTimeout(() => {
+            this.timerId = null;
+            this.remainingMs = 0;
+            const nextStep = this.current >= this.total ? 1 : this.current + 1;
+            this.go(nextStep, false);
+            this.syncPlayback();
+          }, delay);
+        }
+      } else {
+        if (this.timerId !== null) {
+          const elapsed = performance.now() - this.startedAt;
+          this.remainingMs = Math.max(250, this.remainingMs - elapsed);
+          this.clearTimer();
+        }
+        this.setAttribute('data-paused', 'true');
+      }
+    }
+
+    private selectManual(step: number) {
+      const clamped = Math.min(Math.max(step, 1), this.total);
+      this.userPaused = true;
+      this.clearTimer();
+      this.remainingMs = 0;
+      this.go(clamped, true);
+      this.syncPlayback();
+    }
+
+    private togglePlay() {
+      if (this.userPaused) {
+        this.userPaused = false;
+        this.reducedMotion = false;
+        if (this.current >= this.total && this.remainingMs === 0) {
+          this.go(1, true);
+        }
+      } else {
+        this.userPaused = true;
+      }
+      this.syncPlayback();
+    }
+
+    private updateToggleUI() {
+      const btn = this.querySelector<HTMLButtonElement>('[data-action="toggle"]');
+      const pauseIcon = this.querySelector<HTMLElement>('[data-icon-pause]');
+      const playIcon = this.querySelector<HTMLElement>('[data-icon-play]');
+      if (!btn || !pauseIcon || !playIcon) return;
+
+      const paused = this.userPaused || this.reducedMotion;
+      btn.setAttribute('aria-pressed', paused ? 'true' : 'false');
+      btn.setAttribute(
+        'aria-label',
+        paused ? 'Retomar reprodução automática' : 'Pausar reprodução automática',
+      );
+      pauseIcon.hidden = paused;
+      playIcon.hidden = !paused;
     }
 
     private go(step: number, announce = false) {
       this.current = Math.min(Math.max(step, 1), this.total);
+      const dur = this.durations[this.current - 1] ?? 6000;
+      this.remainingMs = dur;
+      this.style.setProperty('--step-dur', `${dur}ms`);
+
       this.querySelectorAll<HTMLElement>('.steps__item').forEach((item) => {
         const on = Number(item.dataset.step) === this.current;
         item.toggleAttribute('data-current', on);
       });
+
       this.querySelectorAll<Element>('[data-from], [data-to]').forEach((el) => {
         const from = Number(el.getAttribute('data-from') ?? 1);
         const to = Number(el.getAttribute('data-to') ?? this.total);
         el.classList.toggle('is-off', this.current < from || this.current > to);
       });
-      this.querySelector('.steps__count')!.textContent = `Passo ${this.current} de ${this.total}`;
+
+      this.querySelectorAll<HTMLButtonElement>('[data-jump]').forEach((seg) => {
+        const idx = Number(seg.dataset.jump);
+        seg.setAttribute('aria-selected', idx === this.current ? 'true' : 'false');
+        seg.removeAttribute('data-state');
+        if (idx < this.current) {
+          seg.dataset.state = 'done';
+        } else if (idx === this.current) {
+          // Reinicia a animação da barra de progresso quando o passo muda.
+          const fill = seg.querySelector<HTMLElement>('.steps__seg-fill');
+          if (fill) {
+            fill.style.animation = 'none';
+            void fill.offsetWidth;
+            fill.style.animation = '';
+          }
+          seg.dataset.state = 'active';
+        } else {
+          seg.dataset.state = 'todo';
+        }
+      });
+
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const count = this.querySelector('.steps__count');
+      if (count) count.textContent = `${pad(this.current)} / ${pad(this.total)}`;
+
+      const prevBtn = this.querySelector<HTMLButtonElement>('[data-action="prev"]');
+      const nextBtn = this.querySelector<HTMLButtonElement>('[data-action="next"]');
+      if (prevBtn) prevBtn.disabled = this.current === 1;
+      if (nextBtn) nextBtn.disabled = this.current === this.total;
+
       if (announce) {
         const item = this.querySelector<HTMLElement>(`.steps__item[data-step="${this.current}"]`);
-        this.querySelector('[data-announce]')!.textContent = `Passo ${this.current} de ${this.total}. ${item?.textContent?.trim() ?? ''}`;
+        const live = this.querySelector('[data-announce]');
+        if (live) {
+          live.textContent = `Passo ${this.current} de ${this.total}. ${item?.textContent?.trim() ?? ''}`;
+        }
       }
-      (this.querySelector('[data-action="prev"]') as HTMLButtonElement).disabled = this.current === 1;
-      (this.querySelector('[data-action="next"]') as HTMLButtonElement).disabled = this.current === this.total;
     }
   }
 
@@ -92,13 +362,30 @@ const { steps, caption } = Astro.props;
 <style>
   .steps {
     display: block;
-    margin: var(--space-6) 0;
+    margin: var(--space-7) 0;
   }
   .steps__figure {
     margin: 0;
     border: 1px solid var(--border);
     border-radius: var(--radius);
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .steps__header {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    padding: var(--space-4) var(--space-5);
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+  .steps__eyebrow {
+    color: var(--text-soft);
+  }
+  .steps__stage {
+    background: var(--bg-alt);
     padding: var(--space-5);
+    border-bottom: 1px solid var(--border);
   }
   .steps__stage :global(svg) {
     display: block;
@@ -116,58 +403,207 @@ const { steps, caption } = Astro.props;
   step-diagram:not([data-ready]) .steps__stage :global([data-to]) {
     display: none;
   }
-  .steps__list {
-    margin: var(--space-5) 0 0;
-    padding-left: var(--space-5);
-    font-size: var(--fs-400);
+  .steps__panel {
+    padding: var(--space-4) var(--space-5) var(--space-5);
+    background: var(--surface);
   }
-  .steps__item + .steps__item {
-    margin-top: var(--space-2);
+  .steps__bar {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin-bottom: var(--space-4);
   }
-  step-diagram[data-ready] .steps__list {
-    list-style: none;
-    padding-left: 0;
-    min-height: 4.5em;
-  }
-  step-diagram[data-ready] .steps__item:not([data-current]) {
+  .steps__bar[hidden] {
     display: none;
   }
-  .steps__controls {
+  .steps__track {
+    display: flex;
+    gap: var(--space-2);
+    width: 100%;
+  }
+  .steps__seg {
+    flex: 1;
+    padding: var(--space-2) 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+  }
+  .steps__seg-rail {
+    display: block;
+    position: relative;
+    width: 100%;
+    height: 3px;
+    border-radius: var(--radius-sm);
+    background: var(--border);
+    overflow: hidden;
+    transition: background var(--dur-fast) var(--ease);
+  }
+  .steps__seg:hover .steps__seg-rail {
+    background: var(--text-soft);
+  }
+  .steps__seg-fill {
+    display: block;
+    width: 100%;
+    height: 100%;
+    background: var(--strong);
+    transform-origin: left center;
+    transform: scaleX(0);
+  }
+  .steps__seg[data-state='done'] .steps__seg-fill {
+    transform: scaleX(1);
+  }
+  .steps__seg[data-state='active'] .steps__seg-fill {
+    animation-name: steps-fill;
+    animation-duration: var(--step-dur, 6000ms);
+    animation-timing-function: linear;
+    animation-fill-mode: forwards;
+  }
+  step-diagram[data-paused] .steps__seg[data-state='active'] .steps__seg-fill {
+    animation-play-state: paused;
+  }
+  step-diagram[data-manual] .steps__seg[data-state='active'] .steps__seg-fill {
+    animation: none;
+    transform: scaleX(1);
+  }
+  @keyframes steps-fill {
+    from {
+      transform: scaleX(0);
+    }
+    to {
+      transform: scaleX(1);
+    }
+  }
+  .steps__meta-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--space-4);
-    margin-top: var(--space-4);
-  }
-  .steps__controls[hidden] {
-    display: none;
   }
   .steps__count {
     margin: 0;
     color: var(--text-soft);
+    font-variant-numeric: tabular-nums;
   }
-  .steps__btn {
-    min-height: var(--control);
-    padding: 0 var(--space-4);
-    border: 1px solid var(--strong);
+  .steps__actions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
+  .steps__icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 1px solid var(--border);
     border-radius: var(--radius-sm);
-    background: var(--bg);
+    background: var(--surface);
     color: var(--text);
-    font: inherit;
+    font-family: var(--font-body);
     font-size: var(--fs-300);
+    line-height: 1;
     cursor: pointer;
+    transition:
+      border-color var(--dur-fast) var(--ease),
+      background var(--dur-fast) var(--ease),
+      color var(--dur-fast) var(--ease);
   }
-  .steps__btn:hover:not(:disabled) {
-    background: var(--strong);
-    color: var(--on-strong);
+  .steps__icon-btn:hover:not(:disabled) {
+    border-color: var(--strong);
+    background: var(--bg-alt);
   }
-  .steps__btn:disabled {
-    opacity: 0.4;
+  .steps__icon-btn:disabled {
+    opacity: 0.3;
     cursor: default;
   }
-  .steps__caption {
-    margin-top: var(--space-4);
+  .steps__toggle-icon {
+    font-size: var(--fs-100);
+    letter-spacing: 0;
+  }
+  .steps__toggle-icon[hidden] {
+    display: none;
+  }
+  .steps__list {
+    margin: 0;
+    padding-left: var(--space-5);
+    font-size: var(--fs-400);
+  }
+  .steps__item + .steps__item {
+    margin-top: var(--space-3);
+  }
+  .steps__item-title {
+    display: block;
+    font-family: var(--font-display);
+    font-size: var(--fs-700);
+    font-weight: var(--fw-bold);
+    line-height: 1.15;
+    color: var(--text);
+    margin-bottom: var(--space-1);
+  }
+  .steps__item-text {
+    margin: 0;
+    font-size: var(--fs-400);
+    line-height: 1.6;
     color: var(--text-soft);
-    font-size: var(--fs-300);
+    text-align: left;
+    hyphens: none;
+  }
+  step-diagram[data-ready] .steps__list {
+    list-style: none;
+    padding-left: 0;
+    min-height: 5.5rem;
+  }
+  step-diagram[data-ready] .steps__item:not([data-current]) {
+    display: none;
+  }
+  step-diagram[data-ready] .steps__item[data-current] {
+    animation: steps-fade var(--dur-base) var(--ease);
+  }
+  @keyframes steps-fade {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+  .steps__caption {
+    margin: 0;
+    color: var(--text);
+    font-size: var(--fs-400);
+    font-weight: var(--fw-bold);
+    line-height: 1.4;
+    text-align: left;
+    hyphens: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .steps__stage :global([data-from]),
+    .steps__stage :global([data-to]),
+    .steps__seg-rail,
+    .steps__icon-btn {
+      transition: none;
+    }
+    .steps__seg[data-state='active'] .steps__seg-fill,
+    step-diagram[data-ready] .steps__item[data-current] {
+      animation: none;
+    }
+    .steps__seg[data-state='active'] .steps__seg-fill {
+      transform: scaleX(1);
+    }
+  }
+  @media (max-width: 576px) {
+    .steps__header,
+    .steps__stage,
+    .steps__panel {
+      padding: var(--space-4);
+    }
+    step-diagram[data-ready] .steps__list {
+      min-height: 6.5rem;
+    }
   }
 </style>

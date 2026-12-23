@@ -1,13 +1,13 @@
 export const SITE = {
   title: 'Leôncio Rodrigues',
   description:
-    'System Design, arquitetura e liderança técnica, com profundidade e na prática.',
+    'System Design, Arquitetura de Software e Liderança Técnica, com profundidade e na prática.',
   url: 'https://leonciosr.github.io',
   lang: 'pt-BR',
   author: {
     name: 'Leôncio Rodrigues',
     role: 'Engenheiro de software · Staff Engineer · Empreendedor',
-    bio: 'Escrevo sobre System Design, arquitetura e liderança técnica, e compartilho o que aprendo no caminho.',
+    bio: 'Escrevo sobre System Design, Arquitetura de Software, Engenharia na Era da IA e Liderança Técnica, compartilhando o que aprendo no caminho.',
   },
   nav: [
     { label: 'Início', href: '/' },
@@ -19,6 +19,7 @@ export const SITE = {
   ],
   social: [
     { id: 'github', label: 'GitHub', href: 'https://github.com/leonciosr' },
+    { id: 'whatsapp', label: 'WhatsApp', href: 'https://wa.me/5519996808547' },
     { id: 'x', label: 'X', href: 'https://twitter.com/leonciosr' },
     { id: 'instagram', label: 'Instagram', href: 'https://www.instagram.com/leonciosr' },
     { id: 'facebook', label: 'Facebook', href: 'https://www.facebook.com/leonciosr' },

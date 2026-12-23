@@ -149,6 +149,19 @@ const monthsShort = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'se
 export const formatDateShort = (date: Date): string =>
   `${date.getUTCDate()} ${monthsShort[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
 
+const monthYearFormat = new Intl.DateTimeFormat('pt-BR', {
+  month: 'long',
+  year: 'numeric',
+  timeZone: 'UTC',
+});
+
+/** Mês e ano por extenso, ex.: "dezembro de 2026". */
+export const formatMonthYear = (date: Date): string => monthYearFormat.format(date);
+
+/** Mês e ano curtos para cartões, ex.: "dez 2026". */
+export const formatMonthYearShort = (date: Date): string =>
+  `${monthsShort[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
+
 /** Tags dos posts, com a contagem de cada uma. */
 export function collectTags(items: { data: { tags: string[] } }[]) {
   const map = new Map<string, { label: string; count: number }>();

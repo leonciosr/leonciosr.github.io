@@ -23,7 +23,7 @@ Node ≥ 22.
 ## Design System
 
 - **Tokens:** `src/styles/tokens.css` é a única fonte de cor, escala de texto, espaçamento, forma, camadas e movimento. `src/styles/global.css`: base, classes de texto (`.t-display`, `.t-title`, `.t-card-title`, `.t-lead`, `.t-meta`) e texto longo (`.prose`).
-- **Primitivos:** `src/components/ui/` (Button, IconButton, Icon, Tag, TagList, TextLink, Section, PageHeader, CardGrid, Card, Cover, PostMeta, ArticleToc, Progress, SeriesRoadmap, SeriesNav, SocialLinks, StepDiagram, ThemeToggle, TrackRoadmap). Tela nova usa esses componentes; só cria um novo em `ui/` se o padrão se repetir.
+- **Primitivos:** `src/components/ui/` (Button, IconButton, Icon, Tag, TagList, TextLink, Section, PageHeader, CardGrid, Card, Cover, PostMeta, ArticleToc, Progress, SeriesRoadmap, SeriesNav, SocialLinks, StepDiagram, ThemeToggle, TrackRoadmap, Callout, DetailModal). Tela nova usa esses componentes; só cria um novo em `ui/` se o padrão se repetir.
 - **Vitrine:** `/design-system/` (noindex, fora do sitemap) mostra tokens e componentes. Componente novo ou alterado entra lá.
 - **Regra automática:** `npm run check` (também no `build`) falha se, em `.css`, `.astro`, `.md` ou `.mdx` (blocos `<style>`, atributo `style` e `fill`/`stroke` de SVG; código de exemplo nos artigos não conta), houver cor literal fora do `tokens.css` (hexadecimal, função ou nome; `currentColor`, `transparent` e `none` passam), tamanho de fonte fora da escala (em `font-size` ou no atalho `font`) ou `var(--x)` sem definição no `tokens.css`, no `global.css`, no próprio arquivo ou valor de reserva. Também falha se este arquivo citar caminho, comando `npm` ou primitivo que não existe, ou se `src/components/ui/` tiver primitivo fora da lista acima.
 
