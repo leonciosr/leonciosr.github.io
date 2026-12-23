@@ -54,6 +54,10 @@ items:
     level: Staff
     summary: Custo, risco e retorno como linguagem da decisão técnica.
     slug: impacto-e-negocio
+  - title: 'Impacto antes do cargo: intencionalidade e reconhecimento com dados'
+    level: S+
+    summary: Mérito e promoção como consequência atrasada de resultado real — e como abordar o gestor com dados quando o retorno não vem.
+    slug: impacto-antes-do-cargo-e-reconhecimento-com-dados
   - title: Multiplicar o time
     level: Staff
     summary: Mentoria, padrões e compartilhar conhecimento sem medo de perder espaço.
