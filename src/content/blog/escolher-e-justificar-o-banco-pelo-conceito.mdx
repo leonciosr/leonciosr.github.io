@@ -1,0 +1,243 @@
+---
+title: 'Escolher e justificar o banco pelo conceito físico: de Postgres e JSONB a Cassandra, ClickHouse e Parquet no S3'
+description: 'Por que entrevistas de System Design e revisões de arquitetura reprovam quem chuta nome de marca, como comparar linha, JSONB, documento, LSM, colunar interativo e Parquet no S3 pela estrutura física, e o protocolo de três frases para defender vantagens e desvantagens.'
+date: 2026-12-23
+tags: ['System Design', 'Bancos de Dados', 'Arquitetura', 'Entrevistas']
+series: system-design-metodo
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Nas entrevistas modernas de System Design, o que derruba profissionais experientes raramente é não saber implementar uma árvore binária balanceada no quadro branco. No [manual público de contratação de engenharia da PostHog](https://posthog.com/handbook/people/hiring-process/engineering-hiring), por exemplo, a etapa técnica dura uma hora, funciona em formato de oficina de arquitetura e avisa sem rodeios: não há pegadinhas de algoritmo. O que separa quem avança de quem sai com um "não" são duas coisas bem mais terrenas: **comunicação estruturada** (para que o entrevistador não precise adivinhar a linha de raciocínio) e **domínio conceitual de armazenamento** — saber explicar por que uma estrutura física de banco serve para um problema e quebra no outro.
+
+O erro mais frequente na sala tem duas caras. De um lado, cada candidato improvisa um caminho diferente e despeja escolhas sem estrutura previsível. Do outro, o candidato recorre ao reflexo de citar marcas conhecidas ("aqui eu coloco Cassandra", "uso MongoDB porque é flexível", "subo um Aurora") como se o rótulo dispensasse justificativa. Quando o entrevistador pergunta *o que acontece no disco se esse registro for atualizado dez vezes por minuto* ou *por que não um Postgres com coluna `jsonb`*, a conversa trava.
+
+A tese deste artigo:
+
+**Você não precisa saber implementar uma árvore balanceada (B-tree), uma árvore estruturada em log (LSM-tree) ou um motor colunar do zero para passar bem em System Design ou liderar uma revisão de arquitetura. Precisa saber o que cada estrutura física compra no disco e na memória, o que ela proíbe ou encarece, e defender essa troca em três frases claras antes de pronunciar o nome do fornecedor.**
+
+Este texto é a **bússola comparativa** da série *System Design: o método*. Ele não repete as contas extensas de fatura nem o funcionamento interno minucioso da série [Bancos de Dados para Quem Decide](/series/bancos-de-dados/); ele coloca os principais modelos frente a frente sob o relógio de 45 a 60 minutos e aponta para cada mergulho quando você quiser ir mais fundo.
+
+## O protocolo de três frases para defender qualquer escolha
+
+Em vez de deixar cada discussão de banco de dados virar um improviso diferente, responda sempre na mesma ordem, em voz alta:
+
+1. **Padrão dominante de escrita e leitura:** qual é a operação que domina o sistema (mutação pontual de uma linha, escrita massiva sem atualização, agregação sobre milhões de eventos, atualização frequente de documento grande) e qual atraso a tela aceita?
+2. **Estrutura física que compra esse ganho:** por que o jeito como o motor organiza bytes no disco ou na memória (por linha, por documento, por árvore ordenada em log, por coluna, em arquivos compactados no armazenamento de objetos) acelera exatamente esse padrão?
+3. **Desvantagem aceita e como o desenho contorna:** o que essa escolha proíbe ou torna caro (falta de junção entre tabelas, atualização lenta, cobrança por leitura fora do cache, limpeza de versões antigas) e qual peça do sistema absorve esse preço?
+
+<Callout variant="tip" title="Como soa na sala: chutar marca vs. defender conceito">
+
+**Resposta frágil (chuta a marca):** "Para os eventos de clique dos usuários eu colocaria Cassandra ou ClickHouse porque escala bem, e para os dados de conta eu colocaria Aurora."
+
+**Resposta em três frases (defende o conceito):** "Os cliques são eventos imutáveis, gravados em rajada e lidos em agregações de poucas colunas por janela de tempo, enquanto contas e permissões sofrem atualizações pontuais que exigem transação. Por isso separo dois formatos físicos: um banco orientado a linha para o estado transacional e um motor colunar para os eventos, alimentado em lotes para evitar escritas unitárias pesadas. O preço que aceito é atraso de alguns segundos entre a ação e o painel analítico, além de uma fila intermediária para desacoplar os dois mundos; nenhum `UPDATE` de negócio vai para o motor colunar."
+
+</Callout>
+
+O segundo trecho não impressiona por decorar siglas. Ele funciona porque o entrevistador (ou seu par numa revisão de projeto) consegue auditar seu raciocínio em trinta segundos e discordar de um ponto concreto — exatamente como se espera de um engenheiro sênior ou *staff*.
+
+## Os seis modelos físicos frente a frente
+
+Para decidir rápido sem colecionar bancos, vale agrupar o mercado em famílias definidas pela física do armazenamento, não pelo marketing do rótulo SQL contra NoSQL.
+
+### 1. Orientado a linha no relacional: Postgres (RDS), Aurora e SQL distribuído
+
+No banco transacional clássico (**OLTP**, *online transaction processing*, processamento de transações em tempo real), como o PostgreSQL, cada linha inteira é gravada junta dentro de páginas fixas de disco (8 KB no Postgres) e localizada por índices em árvore balanceada (**B-tree**, estrutura de páginas ordenadas que mantém leituras e escritas pontuais em poucos passos). Buscar uma fatura pelo identificador ou alterar o status de um pedido custa uma ou duas leituras diretas.
+
+O ponto que muita gente mistura em entrevista é tratar **RDS**, **Aurora** e **SQL distribuído** como se fossem a mesma coisa só porque todos falam SQL:
+
+- **PostgreSQL gerenciado tradicional (ex.: RDS):** máquina e disco acoplados (com cópia de espera síncrona em outra zona de disponibilidade no modo **Multi-AZ**, múltiplas zonas de disponibilidade). A conta cresce em degraus previsíveis de instância e de **IOPS** (operações de leitura e escrita por segundo no disco). É o ponto de partida mais seguro para quase todo produto novo porque reduz o custo de mudar de ideia: novas perguntas viram índices, e regras de negócio viram restrições dentro do banco. Os detalhes e preços estão em [Como escolher o banco](/blog/como-escolher-o-banco/).
+- **Armazenamento distribuído separado da computação (ex.: Aurora PostgreSQL):** mantém o motor relacional em cima, mas troca o disco local por um armazenamento compartilhado e replicado em três zonas. Isso entrega troca de servidor (*failover*) mais rápida e réplicas de leitura mais ágeis (todas enxergam o mesmo armazenamento, sem copiar o banco inteiro). A desvantagem que poucos declaram na entrevista está no modelo de falha financeira: no plano padrão, o serviço cobra por milhão de operações de leitura no armazenamento. Uma rotina nova que varre uma tabela maior que a memória multiplica a fatura de um mês para o outro, como mostra [Banco gerenciado: RDS, Aurora, serverless e a conta](/blog/banco-gerenciado-rds-aurora-serverless/).
+- **SQL distribuído (ex.: Aurora DSQL, CockroachDB, Spanner):** fatiamento (*sharding*, repartir tabelas entre vários servidores) e consenso distribuído embutidos para escalar escrita além de uma máquina ou aceitar escrita em múltiplas regiões com consistência forte. O preço é físico e operacional: cada confirmação (*commit*) paga a latência de rede do consenso, a aplicação é obrigada a implementar retentativas para conflitos de concorrência, e existem limites rígidos por transação (como o teto de linhas no DSQL). Só entra quando a escrita de uma máquina acabou de verdade ou quando há exigência contratual de escrita ativa em duas regiões, como detalha [Sharding, parte 2: o SQL distribuído](/blog/sharding-parte-2-sql-distribuido/).
+
+### 2. Flexibilidade de esquema: Postgres relacional, Postgres com `JSONB` ou MongoDB
+
+O dilema "preciso de esquema flexível, então tenho que usar NoSQL" já envelheceu. A pergunta técnica correta é **qual é a unidade física de escrita e como o planejador de consultas enxerga o dado**.
+
+No PostgreSQL, o tipo **`jsonb`** guarda documentos JSON em formato binário decomposto e permite indexação com **GIN** (índice invertido que mapeia chaves e valores para as linhas que os contêm) ou com árvores B-tree sobre expressões extraídas. Isso resolve muito bem atributos que variam por tipo de produto, formulários enviados ou configurações lidas sempre por inteiro. Você ganha flexibilidade **sem abrir mão de transações ACID (atomicidade, consistência, isolamento e durabilidade), chaves estrangeiras e de operar um único banco**.
+
+Por que não colocar *tudo* dentro de uma coluna `jsonb`? Porque no Postgres a unidade física do controle de concorrência por versões (**MVCC**, onde cada alteração cria uma versão nova da linha antes da faxina automática chamada `VACUUM`) continua sendo a **linha inteira**. Todo `UPDATE` em `jsonb` já adquire trava na linha inteira, cria nova versão e registra a alteração no **WAL** (o diário de alterações gravado para durabilidade e replicação). Quando o documento cresce e passa a ser comprimido na área auxiliar **TOAST** (armazenamento fora da linha principal), atualizar um único campo várias vezes multiplica esse custo ao reescrever o valor completo comprimido fora da linha e acumular versões mortas. Além disso, o planejador de consultas tem visibilidade limitada sobre a distribuição real dos valores lá dentro.
+
+A regra prática que resolve 90% dos casos:
+
+- **Colunas relacionais comuns** para o que toda linha tem, é filtrado com frequência ou muda o tempo todo (ex.: status, dono, data de vencimento, saldo).
+- **Coluna `jsonb` ao lado dessas colunas** para dados variáveis, esparsos, lidos junto com a linha e que mudam pouco (ex.: metadados de produto, cópia congelada do endereço no momento da compra).
+- **MongoDB** quando o agregado é grande, representa a própria unidade de negócio e sofre **atualizações parciais frequentes campo a campo** (ou quando o time já domina a operação e o fatiamento nativo por coleção). O preço é introduzir outro banco, assumir a disciplina de não embutir listas que crescem sem limite e aceitar que junções pesadas não são o terreno natural dele.
+
+O comparativo completo com contas reais está em [Postgres com JSONB ou MongoDB, parte 1](/blog/jsonb-ou-mongodb-parte-1/) e [parte 2](/blog/jsonb-ou-mongodb-parte-2/).
+
+### 3. Escrita massiva particionada: LSM/*wide-column* (Cassandra/ScyllaDB) vs. chave-valor (DynamoDB/Redis)
+
+Bancos como **Cassandra** e **ScyllaDB** não usam uma árvore B-tree que altera páginas no lugar. Eles se apoiam numa **LSM-tree** (*log-structured merge-tree*, árvore estruturada em log): toda escrita cai sequencialmente na memória e num registro de segurança; depois vira arquivos imutáveis no disco, mesclados e limpos em segundo plano (compactação). Isso troca escrita aleatória cara por escrita sequencial muito rápida.
+
+É por isso que o modelo **wide-column** (colunas largas agrupadas por uma chave de partição e ordenadas por uma chave de agrupamento, sem líder único) brilha em ingestão contínua de altíssimo volume — dezenas de milhares de escritas por segundo, telemetria de frotas, mensagens ou históricos lidos sempre pela mesma chave e faixa de tempo.
+
+O problema é que quem recomenda Cassandra numa entrevista frequentemente esquece **o que a estrutura física proíbe**:
+
+- **Sem `JOIN` e sem consulta improvisada:** o esquema nasce diretamente das perguntas que você já conhece. Filtrar fora da chave de partição espalha a leitura pelos nós do cluster.
+- **Apagar também escreve:** num motor imutável, um `DELETE` grava uma **lápide** (*tombstone*, marca que diz que o registro foi removido). Muitas lápides juntas deixam leituras lentas até a compactação limpá-las, e um nó que fica fora do ar além do prazo de retenção das lápides pode ressuscitar dados apagados se o reparo periódico falhar.
+
+Aprofunde a conta e os riscos em [Por dentro: B-tree, LSM e o preço de cada escrita](/blog/b-tree-lsm-e-o-preco-de-cada-escrita/) e [Cassandra e ScyllaDB: escrita em massa e o que se perde](/blog/cassandra-e-scylladb-escrita-em-massa/).
+
+Duas alternativas parentes para diferenciar na sala:
+
+- **DynamoDB (chave-valor gerenciado):** resolve padrões parecidos de leitura por chave com latência previsível e zero servidor para cuidar, cobrando por requisição (sob demanda) ou capacidade reservada. Cada pergunta nova não prevista no desenho exige um índice secundário pago à parte ou remodelagem. Veja [DynamoDB: modelar pelo padrão de acesso](/blog/dynamodb-modelar-pelo-padrao-de-acesso/).
+- **Redis (memória RAM):** não substitui o banco de verdade quando há contrato de durabilidade forte; entra como camada complementar submilissegundo para cache, contadores, travas curtas e controle de taxa, sempre sabendo o que acontece quando a memória enche ou o nó cai.
+
+### 4. Analítico interativo: banco colunar quente (ClickHouse)
+
+Em consultas analíticas (**OLAP**, *online analytical processing*, processamento analítico), a pergunta é oposta à transacional: você quer somar, contar ou calcular funis sobre milhões ou bilhões de linhas, lendo apenas duas ou três colunas de cada registro.
+
+Um banco orientado a linha desperdiça banda lendo todas as outras colunas que estão na mesma página de disco. Um **banco colunar** guarda todos os valores da mesma coluna juntos: lê somente os bytes das colunas pedidas, comprime com extrema eficiência (porque valores parecidos ficam vizinhos) e processa blocos inteiros de uma coluna de forma vetorizada na CPU.
+
+O preço exato é o espelho dessa força: **atualizações pontuais são pesadas**, porque alterar uma única linha obriga o motor a mexer em partes de várias colunas ou empilhar uma versão nova até uma fusão em segundo plano deduplicá-la. Como resume o [artigo técnico da própria PostHog comparando ClickHouse e PostgreSQL](https://posthog.com/blog/clickhouse-vs-postgres), o ClickHouse quase nunca anda sozinho:
+
+- O **PostgreSQL** guarda usuários, configurações, permissões e o estado mutável da aplicação (linha a linha, com transações).
+- O **ClickHouse** recebe eventos imutáveis em lote (via fila ou *buffer*) para responder gráficos de produto, retenção e funis em milissegundos.
+
+Quando o relatório do produto começa a disputar CPU e travar a limpeza automática (`VACUUM`) do seu Postgres, esse é o motivo de separar as duas cargas — sem jamais tentar usar um motor colunar como banco principal de cadastros ou saldo financeiro. O roteiro completo de migração está em [Transacional ou analítico: quando o relatório sai do banco principal](/blog/transacional-ou-analitico/).
+
+### 5. Retenção em hiperescala desacoplada: armazenamento de objetos + Parquet + Trino
+
+Existe um degrau ainda mais claro quando a carga não precisa de um banco sempre ligado com latência de sub-segundo, mas exige reter e pesquisar **petabytes** com custo previsível.
+
+O caso público mais didático dessa escolha no Brasil vem do artigo de setembro de 2025 do [blog de engenharia do Nubank sobre sua plataforma interna de logs](https://building.nu.com/pt-br/como-o-nubank-construiu-sua-plataforma-de-logs-interna/). O problema era de negócio antes de ser de banco: ao crescer para **1 trilhão de logs por dia (1 PB — petabyte — diário)**, depender de um fornecedor externo trouxe três dores — falta de visibilidade na ingestão (parte relevante dos logs não era retida de ponta a ponta), acoplamento de alertas e painéis na interface do fornecedor e faturas sem previsibilidade (a equipe brinca que já dava para contratar Lionel Messi como engenheiro de software pelo mesmo valor).
+
+Em vez de migrar para um único banco monolítico ou para um cluster gigante de busca textual indexada, o Nubank **desacoplou ingestão, armazenamento e consulta** em duas plataformas:
+
+1. **Ingestão e controle (*Observability Stream*):** o coletor leve **Fluent Bit** envia os dados para um serviço de *buffer* que agrupa tudo em blocos menores (**micro-batching**, processamento em pequenos lotes — essencial porque formatos colunares sofrem com escritas individuais), seguido por um serviço interno de filtro, processamento e coleta de métricas.
+2. **Armazenamento colunar em objeto + motor SQL distribuído:** um gerador próprio converte os lotes para **[Apache Parquet](https://parquet.apache.org/docs/overview/)** (formato aberto colunar de arquivo com forte compressão e codificação) e grava tudo no **Amazon S3** (*object storage*, armazenamento de objetos barato e elástico), alcançando cerca de **95% de compactação média**. Na leitura, entra o **[Trino](https://trino.io/docs/current/overview.html)** (motor de consulta SQL distribuído), apoiado em **particionamento** para podar os arquivos que não interessam à pergunta.
+
+O resultado reportado desde meados de 2024 impressiona pelo encaixe físico com o problema: **45 PB pesquisáveis** em uma janela de retenção de 45 dias, quase **15 mil consultas por dia varrendo 150 PB diários** e **50% menos custo** que soluções de mercado.
+
+O que você precisa declarar se propuser essa arquitetura em uma revisão? Ela **não é para consulta transacional em milissegundos** nem para times pequenos: exige manter o pipeline de geração de arquivos Parquet, cuidar do tamanho dos arquivos (evitar milhões de arquivos minúsculos), definir bem a chave de partição e manter uma equipe de plataforma operando o Trino.
+
+### 6. Bancos otimizados de nicho: quando a forma da pergunta exige estrutura própria
+
+Por fim, vale saber nomear quatro especialidades sem cair na moda de adotá-las cedo demais:
+
+- **Índice invertido de busca textual (Elasticsearch / OpenSearch):** otimizado para ranquear relevância, erros de digitação e filtros facetados em texto livre. Quase sempre vive como **cópia derivada** sincronizada por fila ou captura de mudanças — o que cobra janela de atraso e plano de reconstrução quando o mapeamento muda. Para logs brutos de altíssimo volume que são filtrados quase sempre por serviço e janela de tempo, manter índice invertido sobre tudo sai muito mais caro que o caminho colunar acima.
+- **Séries temporais (TimescaleDB, InfluxDB, Prometheus/Mimir):** otimizados para janelas de tempo com retenção em blocos e compressão ordenada. Regra de ouro: nunca guarde dado de produto (com contrato e backup) no Prometheus, nem métrica de operação no banco transacional do produto.
+- **Grafos (Neo4j e similares):** justificam o custo extra quando travessias de profundidade variável (dois, três, quatro saltos para achar anéis de fraude ou recomendações) são o coração do produto, não uma consulta esporádica.
+- **Fatos imutáveis / *ledger* (razão contábil):** em vez de sobrescrever saldo ou estado atual, gravam fatos imutáveis com marca temporal (arquitetura que tornou bancos como o Datomic conhecidos no núcleo transacional de empresas financeiras). Excelentes para auditoria histórica e rastreabilidade; péssimos se você precisar da mesma estrutura para 1 PB/dia de logs descartáveis.
+
+Os limiares para sair do Postgres rumo a busca, grafo ou séries temporais estão em [Séries temporais, busca e grafo: os bancos de nicho](/blog/series-temporais-busca-e-grafo/).
+
+<StepDiagram
+  caption="Mapa de decisão pela física do acesso: o padrão dominante de escrita e leitura define a estrutura de armazenamento antes da marca."
+  steps={[
+    {
+      title: '1. Mutação pontual e regras fortes → Linha (B-tree)',
+      text: 'Cadastros, saldo, pedidos e status que mudam toda hora ficam num relacional orientado a linha (Postgres no RDS ou Aurora). Use JSONB só para atributos variáveis lidos juntos que mudam pouco; se um documento grande sofrer update parcial intenso, considere MongoDB.',
+    },
+    {
+      title: '2. Escrita massiva por chave conhecida → LSM / Chave-Valor',
+      text: 'Quando dezenas de milhares de escritas por segundo estouram a B-tree e toda leitura já nasce com a chave de partição definida, LSM-tree (Cassandra, ScyllaDB) ou chave-valor gerenciado (DynamoDB) vencem — aceitando zero JOIN e disciplina contra lápides.',
+    },
+    {
+      title: '3. Agregação rápida em produto → Colunar quente',
+      text: 'Painéis, funis e métricas sobre milhões ou bilhões de eventos imutáveis saem do banco principal para um servidor colunar (ex.: ClickHouse ao lado do Postgres), alimentado em lotes para não sofrer com escritas unitárias nem UPDATE frequente.',
+    },
+    {
+      title: '4. Retenção petabyte com custo previsível → Colunar em S3',
+      text: 'Para logs e auditoria em hiperescala sem exigir milissegundos, desacople a entrada (micro-batching) de arquivos Apache Parquet no S3 (~95% de compactação no caso do Nubank) e consulte sob demanda com Trino particionado.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 740 220"
+    role="img"
+    aria-label="Diagrama em quatro passos ligando o padrão físico de acesso à família de armazenamento: linha B-tree, LSM e chave-valor, colunar quente e colunar desacoplado em S3 com Parquet e Trino."
+  >
+    <defs>
+      <marker id="dg-arrow-db" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <rect class="dg-box dg-box--solid" x="16" y="54" width="164" height="96" rx="6" />
+      <text class="dg-text dg-text--on" x="98" y="84" text-anchor="middle">Linha (B-tree)</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="98" y="108" text-anchor="middle">Postgres · RDS</text>
+      <text class="dg-text dg-text--on" x="98" y="130" text-anchor="middle">JSONB / Aurora</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line" d="M180 102 L196 102" marker-end="url(#dg-arrow-db)" />
+      <rect class="dg-box" x="196" y="54" width="164" height="96" rx="6" />
+      <text class="dg-text" x="278" y="84" text-anchor="middle">LSM / Chave-Valor</text>
+      <text class="dg-text dg-text--mono" x="278" y="108" text-anchor="middle">Cassandra · Dynamo</text>
+      <text class="dg-text dg-text--soft" x="278" y="130" text-anchor="middle">Escrita por chave</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M360 102 L376 102" marker-end="url(#dg-arrow-db)" />
+      <rect class="dg-box" x="376" y="54" width="164" height="96" rx="6" />
+      <text class="dg-text" x="458" y="84" text-anchor="middle">Colunar quente</text>
+      <text class="dg-text dg-text--mono" x="458" y="108" text-anchor="middle">ClickHouse</text>
+      <text class="dg-text dg-text--soft" x="458" y="130" text-anchor="middle">Lote + agregação</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M540 102 L556 102" marker-end="url(#dg-arrow-db)" />
+      <rect class="dg-box dg-box--ghost" x="556" y="54" width="164" height="96" rx="6" />
+      <text class="dg-text" x="638" y="84" text-anchor="middle">Colunar em S3</text>
+      <text class="dg-text dg-text--mono" x="638" y="108" text-anchor="middle">Parquet + Trino</text>
+      <text class="dg-text dg-text--soft" x="638" y="130" text-anchor="middle">Logs petabyte</text>
+    </g>
+
+    <text class="dg-text dg-text--soft" x="370" y="186" text-anchor="middle">Da esquerda para a direita: menos UPDATE pontual, mais volume e retenção barata</text>
+  </svg>
+</StepDiagram>
+
+## Quando usar e quando evitar essa separação
+
+- **Combine motores físicos** quando duas cargas têm física oposta e estão se agredindo: o exemplo típico é um relatório de milhões de eventos que começa a disputar CPU ou travar o `VACUUM` do banco transacional, ou um fluxo de logs que estoura a fatura de índice invertido.
+- **Evite multiplicar bancos no dia 1** quando o produto ainda está descobrindo suas perguntas. Cada banco novo dobra os roteiros de restauração, cria janela de dessincronia (porque não existe um ponto no tempo único entre dois motores distintos) e adiciona um novo plantão. Se o único problema é vizinhança barulhenta (uma fila ou rotina em lote pesada brigando com o checkout), **outra instância do mesmo Postgres** resolve mais barato que um motor novo.
+- **Prefira desacoplar por arquivo aberto (Parquet no S3 + motor SQL)** apenas quando o volume em escala de petabytes e a previsibilidade de custo justificarem uma equipe de plataforma; abaixo disso, otimizar retenção, índice e filtros no banco ou no coletor de telemetria entrega mais retorno com menos peças.
+
+## Como falha na entrevista e em produção
+
+Cinco antipadrões que aparecem tanto em processos seletivos quanto em incidentes reais:
+
+1. **Colocar `JSONB` como depósito mutável:** jogar um pedido inteiro com rastreio crescente em uma única coluna e atualizar o status o tempo todo gera reescrita de TOAST, pressão de WAL e trava na linha inteira.
+2. **Trocar RDS por Aurora no piloto automático:** ganhar *failover* rápido e descobrir só na fatura que uma rotina noturna de varredura multiplicou a cobrança por operação de I/O no armazenamento compartilhado.
+3. **Mandar escrita unitária ou `UPDATE` de negócio para ClickHouse ou Cassandra:** ignorar *micro-batching* no ClickHouse gera "partes demais" e degrada leitura; depender de `DELETE` e consulta improvisada no Cassandra vira tempestade de lápides e varreduras caras.
+4. **Indexar todo log bruto em busca textual na hiperescala:** pagar índice invertido pesado por milhões de linhas que quase nunca sofrem busca por relevância — só filtro por serviço, ambiente e janela de tempo.
+5. **Esquecer o elo de sincronia entre dois bancos:** desenhar Postgres e Elasticsearch (ou ClickHouse) lado a lado sem explicar como a mudança viaja (fila, captura de mudanças ou *buffer*), qual é o atraso aceito e como reconstruir a cópia derivada do zero se ela divergir.
+
+## Como decidir (visão staff)
+
+Comece sempre pelo padrão que mais perdoa mudança de ideia (**Postgres gerenciado**, com colunas para o que filtra e muda, `jsonb` para o que varia e muda pouco). Antes de abrir uma segunda caixa no quadro ou num documento de arquitetura, siga três checagens objetivas:
+
+1. **Prove o gargalo físico no banco atual:** mostre o sintoma medido (CPU de escrita saturada, transação analítica segurando o `VACUUM`, leitura fora da memória explodindo o I/O ou volume de log tornando o índice invertido proibitivo) em vez de citar um rótulo de tecnologia.
+2. **Orce o custo real do segundo motor:** inclua na decisão o atraso aceito entre os dois bancos, o tempo ensaiado de restauração (cada motor tem o seu), quem atende o plantão de madrugada e como descartar e reconstruir a cópia derivada se ela divergir.
+3. **Registre as três frases no documento de desenho:** deixe escrito o padrão dominante, a estrutura física escolhida e a desvantagem aceita — além do sinal numérico que faria o time rever essa escolha no futuro.
+
+<DetailModal trigger="Abrir mapa de bolso: como justificar cada banco em 3 frases" title="Guia rápido de justificativa por estrutura física" eyebrow="Revisão rápida">
+
+- **Postgres gerenciado (ex.: RDS):** *Quando:* padrão para produto novo, regras ACID, consultas que ainda mudam. *Vantagem física:* linha junta em página de 8 KB com índice B-tree e restrições no banco; custo previsível por máquina e disco. *Desvantagem declarada:* limite vertical de escrita numa máquina só; escala de leitura e retenção exige réplicas, partição por tempo ou eventual fatiamento.
+- **Aurora PostgreSQL:** *Quando:* precisa de réplicas de leitura rápidas e *failover* ágil mantendo SQL. *Vantagem física:* computação separada do armazenamento distribuído em três zonas. *Desvantagem declarada:* no plano padrão cobra por operação de leitura no armazenamento — varreduras fora da memória explodem a conta.
+- **SQL distribuído (DSQL, CockroachDB, Spanner):** *Quando:* escrita acima de uma máquina ou escrita ativa em várias regiões por contrato. *Vantagem física:* fatiamento automático com consenso distribuído. *Desvantagem declarada:* latência de rede no *commit*, retentativa obrigatória na aplicação e limites por transação.
+- **Postgres com `JSONB`:** *Quando:* atributos variáveis, lidos junto com a linha e que mudam pouco. *Vantagem física:* flexibilidade sem segundo banco, com índice GIN ou B-tree de expressão dentro da mesma transação. *Desvantagem declarada:* cada alteração reescreve a linha e trava o registro inteiro; planejador enxerga pouco dentro do documento.
+- **MongoDB:** *Quando:* agregado grande lido inteiro e atualizado campo a campo com frequência, ou fatiamento nativo por coleção. *Vantagem física:* documento como unidade nativa do motor, evitando reescrever tudo no log em alterações pequenas. *Desvantagem declarada:* mais um motor para operar; listas que crescem sem limite e junções grandes continuam sendo antipadrão.
+- **Cassandra / ScyllaDB (`LSM` / *wide-column*):** *Quando:* escrita contínua massiva com leitura previsível por chave de partição e faixa de tempo. *Vantagem física:* escrita sequencial em memória + arquivos imutáveis, sem líder único. *Desvantagem declarada:* zero `JOIN`, consulta fora da chave varre nós, `DELETE` gera lápide e exige reparo periódico.
+- **DynamoDB / Redis:** *Quando:* poucos padrões estáveis por chave com operação mínima (DynamoDB) ou camada volátil submilissegundo em RAM (Redis). *Vantagem física:* particionamento automático por chave (DynamoDB) e estruturas direto na memória (Redis). *Desvantagem declarada:* cada pergunta nova no DynamoDB custa índice ou remodelagem; Redis não substitui durabilidade de banco principal.
+- **ClickHouse (colunar quente):** *Quando:* análises e funis interativos em produto sobre bilhões de eventos imutáveis. *Vantagem física:* leitura só das colunas necessárias, compressão alta e execução vetorizada. *Desvantagem declarada:* `UPDATE` pontual é custoso e exige ingestão em lote; quase sempre vive ao lado do Postgres.
+- **S3 + Apache Parquet + Trino:** *Quando:* retenção de logs ou auditoria em escala de petabytes com custo previsível e sem exigir resposta de milissegundos. *Vantagem física:* compressão colunar extrema (~95% no caso do Nubank) separada da computação sob demanda com poda de partições. *Desvantagem declarada:* exige pipeline de *micro-batching* para gerar Parquet e engenharia de plataforma dedicada para operar o Trino.
+
+</DetailModal>
+
+## Para aprofundar
+
+- Nubank Engineering, [Como o Nubank Construiu sua Plataforma de Logs Interna](https://building.nu.com/pt-br/como-o-nubank-construiu-sua-plataforma-de-logs-interna/) (set. 2025): a arquitetura completa com Fluent Bit, *micro-batching*, Parquet no S3 e Trino para 1 trilhão de logs por dia.
+- PostHog Handbook, [Engineering Hiring](https://posthog.com/handbook/people/hiring-process/engineering-hiring) (documentação viva): como funciona a etapa técnica em estilo oficina de arquitetura, sem pegadinhas de algoritmo.
+- PostHog Blog, [ClickHouse vs PostgreSQL: What's the difference?](https://posthog.com/blog/clickhouse-vs-postgres) (artigo técnico): por que linha e coluna se complementam em produtos reais.
+- Apache Parquet Documentation, [Overview](https://parquet.apache.org/docs/overview/) (documentação viva): fundamentos do formato colunar aberto.
+- Trino Documentation, [Overview](https://trino.io/docs/current/overview.html) (documentação viva): o papel do motor SQL distribuído sobre armazenamento de objetos.
+- PostgreSQL Documentation, [JSON Types (`jsonb`)](https://www.postgresql.org/docs/current/datatype-json.html) (documentação viva): travamento de linha em atualização e índices GIN.
+- AWS Decision Guide, [Choosing an AWS database service](https://docs.aws.amazon.com/decision-guides/latest/databases-on-aws-how-to-choose/databases-on-aws-how-to-choose.html) (dez. 2026): comparação oficial entre motores gerenciados na AWS.
+- Na série **Bancos de Dados para Quem Decide**, consulte [SQL ou NoSQL: a pergunta errada](/blog/sql-ou-nosql-a-pergunta-errada/), [JSONB ou MongoDB, parte 1](/blog/jsonb-ou-mongodb-parte-1/), [Cassandra e ScyllaDB](/blog/cassandra-e-scylladb-escrita-em-massa/), [Transacional ou analítico](/blog/transacional-ou-analitico/), [Banco gerenciado: RDS, Aurora e serverless](/blog/banco-gerenciado-rds-aurora-serverless/) e [Como escolher o banco](/blog/como-escolher-o-banco/).

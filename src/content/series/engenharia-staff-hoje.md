@@ -18,6 +18,10 @@ items:
     level: S+
     summary: Documentos que alinham times e destravam decisões.
     slug: escrever-para-decidir
+  - title: 'Ler a organização sem entrar no teatro: incentivos, vetos silenciosos e diagnóstico'
+    level: Staff
+    summary: Observabilidade de sistemas humanos para não apostar trimestres em caminhos mortos nem cair em politicagem.
+    slug: ler-a-organizacao-sem-entrar-no-teatro
   - title: Influência sem autoridade
     level: S+
     summary: Mover decisões com evidência, clareza e confiança.

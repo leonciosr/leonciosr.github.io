@@ -67,9 +67,9 @@ items:
     level: S+
     summary: O código que ninguém formou na cabeça e que chama no plantão; explicar a mudança antes do merge, pedir explicação e não só geração no núcleo crítico, e fazer sem IA de vez em quando.
     slug: entender-o-que-voce-entrega
-  - title: 'Contra a rendição cognitiva: como continuar ficando mais forte usando IA'
+  - title: 'Contra a rendição cognitiva: pensamento crítico e direcionamento quando executar é barato'
     level: S+
-    summary: A diferença entre descarga cognitiva saudável, adiamento e rendição à confiança emprestada da IA, com hábitos para manter o julgamento técnico afiado.
+    summary: Da economia da execução à economia do direcionamento, o duplo paradoxo da confiança (Wharton 2026 + Microsoft/CMU 2025) e um protocolo socrático para manter o julgamento afiado.
     slug: contra-a-rendicao-cognitiva
   - title: 'Contexto apodrece: manutenção, conflito e precedência'
     level: S+

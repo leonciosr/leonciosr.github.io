@@ -31,6 +31,10 @@ items:
     level: S+
     summary: Modelos de consistência, o mito do CAP e consenso na intuição.
     slug: consistencia-por-operacao
+  - title: Escolher e justificar o banco pelo conceito físico
+    level: S+
+    summary: De Postgres e JSONB a Cassandra, ClickHouse e Parquet no S3, e o protocolo de três frases para defender vantagens e desvantagens.
+    slug: escolher-e-justificar-o-banco-pelo-conceito
   - title: Comunicar o desenho e pedir revisão
     level: S+
     summary: Quadro, narrativa e tempo, e por que pedir crítica da solução é força, não fraqueza.
