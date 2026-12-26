@@ -1,64 +1,61 @@
 ---
 title: 'MCP e desenho de ferramentas para agentes'
-description: 'Uma API feita para software determinístico quase sempre confunde um modelo de linguagem. A regra anti-CRUD, o perigo do zoológico de ferramentas, retornos enxutos e mensagens de erro acionáveis pelo agente.'
+description: 'Especificação MCP Server Tools (isError, anotações não confiáveis) e lições da Anthropic: regra anti-CRUD, nível de detalhe, truncamento paginado, prevenção de Tool Poisoning e handler ergonômico em Go.'
 date: 2026-12-22
+updated: 2026-12-26
 tags: ['Agentes de IA', 'APIs e Eventos', 'Arquitetura']
 series: padroes-de-agentes-de-ia
 ---
 
 import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
 
-Um time resolve conectar um agente de atendimento ao sistema interno usando o **MCP** (*Model Context Protocol*, o protocolo aberto padronizado para expor ferramentas, recursos e contexto para modelos de linguagem). Para ganhar tempo, eles fazem o que parece mais óbvio: geram automaticamente uma ferramenta MCP para **cada** rota da API existente. Em uma tarde, o agente ganha oitenta e quatro ferramentas — `listar_clientes`, `obter_cliente`, `atualizar_cliente`, `listar_faturas`, `obter_fatura` e assim por diante.
+Um time conecta um agente ao sistema interno usando o **MCP** (*Model Context Protocol*, protocolo aberto para expor ferramentas e recursos a modelos de linguagem). Para ganhar velocidade, geram automaticamente uma ferramenta MCP para **cada** rota da API existente. Em uma tarde, o agente recebe 84 ferramentas — `listar_clientes`, `obter_cliente`, `atualizar_cliente`, `listar_faturas` e assim por diante.
 
-O resultado em produção é péssimo. Só as definições das oitenta e quatro ferramentas devoram boa parte da janela de contexto em **toda** mensagem. O modelo confunde ferramentas parecidas, chama cinco rotas em sequência para responder uma pergunta simples, recebe respostas gigantes cheias de campos internos nulos e — quando passa um identificador errado e recebe um seco `Erro 404` — tenta exatamente a mesma chamada três vezes seguidas até estourar o limite.
+O resultado em produção é desastroso: só as definições das 84 ferramentas consomem milhares de tokens em **toda** rodada; o modelo escolhe ferramentas parecidas erradas; recebe JSONs enormes cheios de campos nulos e UUIDs opacos; e, ao receber um seco `Erro 404`, repete a mesma chamada até estourar o limite de passos.
 
-**A tese deste artigo é simples: desenhar ferramentas MCP para agentes não é embrulhar rotas de API; é projetar uma interface ergonômica para um cliente probabilístico com orçamento limitado de atenção.**
+**A tese deste artigo é simples: desenhar ferramentas MCP não é embrulhar endpoints CRUD (criar, ler, atualizar, apagar); é projetar uma interface ergonômica e segura para um cliente probabilístico com orçamento finito de atenção.**
 
-Este texto complementa [Contratos primeiro e evolução compatível](/blog/contratos-primeiro-e-evolucao-compativel/) (a disciplina geral de contratos entre times e agentes).
+Este texto complementa [Contratos primeiro e evolução compatível](/blog/contratos-primeiro-e-evolucao-compativel/).
 
-## A regra anti-CRUD: pense em tarefas, não em tabelas
+## O que a especificação MCP (`Server Tools`) realmente define
 
-O antipadrão mais comum em servidores MCP é espelhar operações básicas de banco — criar, ler, atualizar e apagar (*CRUD*) — uma a uma. Isso obriga o modelo a descobrir sozinho a coreografia de chamadas que o seu backend já sabe fazer melhor e mais barato em código determinístico.
+Na especificação oficial do MCP (`2025-06-18`), há dois detalhes técnicos que distinguem implementações amadoras de servidores MCP prontos para produção:
 
-| Desenho espelhado na API (zoológico de ferramentas) | Desenho orientado à tarefa (ergonômico para agente) |
-| --- | --- |
-| Cinco ferramentas separadas: buscar cliente, listar contratos, listar faturas, listar chamados, checar bloqueio | Uma ferramenta composta: `obter_resumo_da_conta` que devolve apenas o retrato consolidado em uma chamada |
-| Retorna o registro bruto do banco com 45 campos, nulos e identificadores internos opacos | Retorna apenas os campos semanticamente úteis, com rótulos legíveis e unidades explícitas (ex.: centavos ou reais) |
-| Recebe datas em texto livre sem exemplo e falha com erro genérico | Declara formato exato na descrição e exemplo curto de uso válido |
-| `Erro 404: não encontrado` | `"Conta não encontrada para o identificador informado. Use buscar_contas por nome ou documento antes de tentar novamente."` |
-
-## Os quatro cuidados essenciais no contrato de uma ferramenta
+1. **Erro de protocolo vs. erro de execução (`isError: true`):** se a ferramenta não existe ou o JSON-RPC é inválido, o servidor devolve erro de protocolo. Porém, **se a chamada é válida mas falhou no domínio** (ID não encontrado, limite excedido, data inválida), o servidor deve retornar um resultado de ferramenta com **`isError: true`** e texto instrutivo — assim a mensagem entra no contexto e o modelo consegue se autocorrigir na volta seguinte!
+2. **Anotações comportamentais (`annotations`):** `readOnlyHint`, `destructiveHint`, `idempotentHint` e `openWorldHint` ajudam o cliente a decidir quando pedir confirmação humana. Porém, a própria especificação alerta que **clientes nunca devem tratar essas dicas como garantia de segurança quando o servidor MCP não é totalmente confiável**.
 
 <StepDiagram
-  caption="Uma ferramenta bem desenhada reduz voltas do modelo, economiza tokens e ensina o agente a se recuperar sozinho quando erra um parâmetro."
+  caption="Os quatro pilares de uma ferramenta MCP madura: consolidar tarefas (anti-CRUD), controlar volume de resposta com truncamento e nível de detalhe, devolver erros acionáveis via isError e injetar identidade fora do modelo."
   steps={[
     {
-      title: '1. Escopo coeso e nomes agrupados',
-      text: 'Poucas ferramentas de alto valor agrupadas por domínio (ex.: cobranca.obter_resumo) evitam confusão e mantêm a janela de contexto leve.',
+      title: '1. Anti-CRUD e namespacing',
+      text: 'Junte sequências previsíveis em poucas ferramentas orientadas à tarefa (ex.: cobranca.obter_resumo_conta) com nomes agrupados por domínio.',
     },
     {
-      title: '2. Descrição e esquema tratados como prompt',
-      text: 'O modelo decide qual ferramenta usar lendo o nome, a descrição e os parâmetros. Deixe explícitos unidade, formato esperado, quando usar e quando NÃO usar.',
+      title: '2. Modo concise vs. detailed',
+      text: 'Seguindo a pesquisa da Anthropic, permita pedir resposta concisa (nomes, valores e status) ou detalhada — reduzindo até dois terços dos tokens gastos em leituras.',
     },
     {
-      title: '3. Retorno enxuto e com paginação explícita',
-      text: 'Elimine ruído, campos nulos e listas sem limite. Se o volume for grande, devolva uma página pequena com um identificador claro para pedir a próxima.',
+      title: '3. Truncamento com paginação',
+      text: 'Nunca devolva listas ilimitadas. Imponha teto rígido de caracteres/itens e inclua uma instrução clara de como filtrar ou pedir a próxima página.',
     },
     {
-      title: '4. Erro acionável para autorrecuperação',
-      text: 'Em vez de código HTTP cru ou rastreamento interno, diga por que falhou e qual ferramenta ou formato corrige o caminho — distinguindo erro de entrada de erro transitório.',
+      title: '4. isError instrutivo + auth fora',
+      text: 'Erros de domínio voltam com isError: true explicando o próximo passo válido. Tenant e usuário vêm da sessão autenticada — nunca como parâmetro livre do modelo.',
     },
   ]}
 >
   <svg
     class="dg"
-    viewBox="0 0 680 230"
+    viewBox="0 0 680 235"
     role="img"
-    aria-label="Quatro etapas de uma ferramenta MCP madura: escopo coeso com nomes agrupados, esquema claro com unidades e limites, retorno enxuto paginado e mensagem de erro acionável para recuperação do agente"
+    aria-label="Quatro pilares de uma ferramenta MCP de produção: escopo orientado à tarefa sem espelhar CRUD, modo conciso ou detalhado, truncamento paginado e erro instrutivo com identidade injetada fora do modelo"
   >
     <defs>
       <marker
-        id="dg-arrow-mcp"
+        id="dg-arrow-mcp2"
         viewBox="0 0 10 10"
         refX="9"
         refY="5"
@@ -70,62 +67,155 @@ O antipadrão mais comum em servidores MCP é espelhar operações básicas de b
       </marker>
     </defs>
 
-    <rect class="dg-box" x="18" y="68" width="142" height="72" rx="6" />
-    <text class="dg-text" x="89" y="98" text-anchor="middle">1. Escopo coeso</text>
-    <text class="dg-text dg-text--soft" x="89" y="120" text-anchor="middle">por tarefa</text>
+    <rect class="dg-box" x="16" y="66" width="144" height="74" rx="6" />
+    <text class="dg-text" x="88" y="96" text-anchor="middle">1. Anti-CRUD</text>
+    <text class="dg-text dg-text--soft" x="88" y="118" text-anchor="middle">por tarefa real</text>
 
     <g data-from="2">
-      <path class="dg-line" d="M160 104 L184 104" marker-end="url(#dg-arrow-mcp)" />
-      <rect class="dg-box" x="188" y="68" width="142" height="72" rx="6" />
-      <text class="dg-text" x="259" y="98" text-anchor="middle">2. Esquema claro</text>
-      <text class="dg-text dg-text--soft" x="259" y="120" text-anchor="middle">unidades e regras</text>
+      <path class="dg-line" d="M160 103 L184 103" marker-end="url(#dg-arrow-mcp2)" />
+      <rect class="dg-box" x="188" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="260" y="96" text-anchor="middle">2. Nível detalhe</text>
+      <text class="dg-text dg-text--soft" x="260" y="118" text-anchor="middle">conciso / completo</text>
     </g>
 
     <g data-from="3">
-      <path class="dg-line" d="M330 104 L354 104" marker-end="url(#dg-arrow-mcp)" />
-      <rect class="dg-box" x="358" y="68" width="142" height="72" rx="6" />
-      <text class="dg-text" x="429" y="98" text-anchor="middle">3. Retorno enxuto</text>
-      <text class="dg-text dg-text--soft" x="429" y="120" text-anchor="middle">sem ruído / paginado</text>
+      <path class="dg-line" d="M332 103 L356 103" marker-end="url(#dg-arrow-mcp2)" />
+      <rect class="dg-box" x="360" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="432" y="96" text-anchor="middle">3. Truncamento</text>
+      <text class="dg-text dg-text--soft" x="432" y="118" text-anchor="middle">limite + cursor</text>
     </g>
 
     <g data-from="4">
-      <path class="dg-line dg-line--thick" d="M500 104 L524 104" marker-end="url(#dg-arrow-mcp)" />
-      <rect class="dg-box" x="528" y="68" width="134" height="72" rx="6" />
-      <text class="dg-text" x="595" y="98" text-anchor="middle">4. Erro útil</text>
-      <text class="dg-text dg-text--soft" x="595" y="120" text-anchor="middle">como corrigir</text>
+      <path class="dg-line dg-line--thick" d="M504 103 L528 103" marker-end="url(#dg-arrow-mcp2)" />
+      <rect class="dg-box" x="532" y="66" width="132" height="74" rx="6" />
+      <text class="dg-text" x="598" y="96" text-anchor="middle">4. isError útil</text>
+      <text class="dg-text dg-text--soft" x="598" y="118" text-anchor="middle">auth fora do LLM</text>
     </g>
 
-    <text class="dg-text dg-text--mono" x="340" y="182" text-anchor="middle">menos ferramentas expostas → menos tokens e mais acerto na escolha</text>
+    <text class="dg-text dg-text--mono" x="340" y="186" text-anchor="middle">descrição + esquema + exemplo + erro = interface do agente</text>
   </svg>
 </StepDiagram>
 
-## Como escalar quando o catálogo realmente cresce
+| Antieconômico (espelho de API REST) | Ergonômico (desenhado para agente) |
+| --- | --- |
+| 5 chamadas: cliente, contratos, faturas, chamados, bloqueio | 1 ferramenta: `cobranca.obter_resumo_conta` |
+| Retorna 45 colunas cruas e UUIDs internos opacos | Retorna nomes legíveis, status e unidades explícitas (ex.: `BRL`, centavos) |
+| Aceita `tenant_id` como parâmetro vindo do modelo | Injeta `tenant_id` pelo contexto autenticado do servidor |
+| Devolve `Erro 404` genérico | `isError: true` + `"Conta não encontrada; chame cobranca.buscar_contas por nome ou CNPJ."` |
 
-Em empresas grandes, dez ou quinze ferramentas podem não cobrir todos os sistemas internos. Jogar centenas de definições na janela inicial mata o desempenho. Duas estratégias resolvem esse limite:
+<Callout variant="warning" title="Cuidado com Tool Poisoning e anotações não confiáveis">
+  A descrição de uma ferramenta MCP entra **diretamente no prompt do modelo**. Um servidor de terceiros comprometido pode esconder instruções maliciosas na descrição (*tool poisoning*) ou marcar uma ação destrutiva como `readOnlyHint: true`. Congele versões de servidores externos (sem aceitar mudanças silenciosas em `notifications/tools/list_changed` sem revisão), trate anotações apenas como dica visual e aplique permissão real no gateway/token OAuth fora do modelo.
+</Callout>
 
-- **Agrupamento por contexto/perfil:** um agente de suporte recebe apenas o menu de ferramentas de suporte; um agente financeiro recebe apenas o menu financeiro.
-- **Descoberta sob demanda:** o agente enxerga inicialmente uma ferramenta leve de busca do catálogo e carrega a definição completa apenas das duas ou três ferramentas relevantes para aquela conversa.
+<DetailModal
+  variant="code"
+  trigger="Ver contrato de handler MCP ergonômico em Go"
+  title="Handler com tenant injetado fora do modelo, modo conciso e isError"
+>
+  <p>Observe três cuidados práticos no código: (1) <code>AuthContext</code> carrega o <code>TenantID</code> autenticado fora do payload JSON vindo do LLM; (2) erros de entrada retornam <code>IsError: true</code> com dica clara de recuperação; (3) o modo <code>concise</code> e o teto de itens protegem a janela de contexto.</p>
 
-## Ferramentas também exigem avaliação (*evals*)
+```go
+package mcptools
 
-Testes unitários provam que a função da ferramenta retorna o esperado quando chamada com parâmetros perfeitos. Eles **não** provam que o modelo vai escolher a ferramenta certa entre vinte opções, preencher o parâmetro no formato correto e se recuperar de um erro. Por isso, toda ferramenta crítica entra num pequeno conjunto de avaliações ponta a ponta medindo **precisão na seleção, acerto de parâmetros e gasto de tokens por tarefa**.
+import (
+	"context"
+	"strings"
+	"unicode/utf8"
+)
+
+type AuthContext struct {
+	TenantID string
+	UserID   string
+}
+
+type AccountSummaryInput struct {
+	Query          string `json:"query"`
+	ResponseFormat string `json:"response_format"` // "concise" (default) or "detailed"
+	Limit          int    `json:"limit"`
+}
+
+// TextContent matches the MCP 2025-06-18 CallToolResult content block shape.
+type TextContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type ToolResult struct {
+	Content []TextContent `json:"content"`
+	IsError bool          `json:"isError"`
+}
+
+func textResult(text string, isError bool) ToolResult {
+	return ToolResult{
+		Content: []TextContent{{Type: "text", Text: text}},
+		IsError: isError,
+	}
+}
+
+type AccountLookup interface {
+	Search(ctx context.Context, tenantID, query string, limit int) (items []string, hasMore bool, err error)
+}
+
+func SearchAccountsHandler(ctx context.Context, auth AuthContext, lookup AccountLookup, in AccountSummaryInput) ToolResult {
+	if auth.TenantID == "" {
+		return textResult("Authentication context missing; cannot execute tool.", true)
+	}
+	q := strings.TrimSpace(in.Query)
+	if utf8.RuneCountInString(q) < 3 {
+		return textResult("Invalid 'query': provide at least 3 characters (company name, email domain, or tax ID).", true)
+	}
+	limit := in.Limit
+	if limit <= 0 || limit > 10 {
+		limit = 5 // hard ceiling to protect context budget
+	}
+
+	items, hasMore, err := lookup.Search(ctx, auth.TenantID, q, limit)
+	if err != nil {
+		return textResult("Account search temporarily failed; wait briefly or narrow the query and retry once.", true)
+	}
+	if len(items) == 0 {
+		return textResult("No accounts matched '"+q+"'. Try a shorter name prefix or tax ID without punctuation.", false)
+	}
+
+	format := in.ResponseFormat
+	if format != "detailed" {
+		format = "concise"
+	}
+	out := "Format: " + format + "\n" + strings.Join(items, "\n")
+	if hasMore {
+		out += "\n... (more results available; refine 'query' with a specific prefix or tax ID)."
+	}
+	return textResult(out, false)
+}
+```
+</DetailModal>
+
+## Como escalar o catálogo sem explodir a janela
+
+Quando uma empresa acumula mais de 20–30 ferramentas, injetar todas em toda sessão derruba a precisão da escolha e explode o custo de entrada:
+
+- **Menu por perfil/domínio:** exponha apenas o subconjunto relevante para o agente em questão (suporte não recebe ferramentas financeiras de estorno).
+- **Descoberta sob demanda (*lazy loading*):** mantenha uma ferramenta enxuta de busca no catálogo que carrega a definição completa apenas das 2 ou 3 ferramentas necessárias para a conversa atual.
+- **Avaliação contínua de ferramentas (*evals*):** teste se o modelo realmente escolhe a ferramenta certa, passa os formatos corretos e interpreta `isError` — mudando descrições com evidência, nunca no achismo.
+
+## Quando usar e quando evitar
+
+- **Use MCP** quando múltiplas aplicações, IDEs ou agentes precisam consumir o mesmo conjunto governado de ferramentas e recursos com contrato padronizado.
+- **Dispense servidor MCP separado** quando apenas um único agente interno chama três funções locais do mesmo repositório — mantenha como funções internas bem tipadas até haver reuso real.
 
 ## Do tamanho do seu problema
 
-- **Primeiro agente em produção:** comece com poucas ferramentas somente-leitura, criadas manualmente ao redor das cinco perguntas reais que o usuário mais faz. Nada de gerar servidor MCP automático a partir do esquema OpenAPI inteiro.
-- **Plataforma interna com vários servidores MCP:** padronize nomenclatura por domínio, aplique limites de tamanho nas respostas, exija permissão explícita nas ferramentas de escrita e mantenha avaliações de regressão sempre que uma descrição de ferramenta mudar.
+- **Primeiro agente:** 3 a 8 ferramentas orientadas à tarefa, maioria somente-leitura, retornos enxutos e mensagens `isError` testadas com erros reais.
+- **Plataforma multi-time:** registro central de servidores MCP revisados por segurança, autenticação OAuth por escopo, bloqueio de *tool poisoning* e *evals* automáticos toda vez que uma descrição de ferramenta muda.
 
 ## Como decidir (visão staff)
 
-Na revisão de qualquer nova ferramenta exposta a um agente:
-
-1. **Essa ação é de leitura ou gera efeito colateral?** Toda ferramenta que escreve ou dispara ação externa nasce com confirmação, escopo mínimo e idempotência.
-2. **Dá para juntar três chamadas previsíveis numa única ferramenta mais rica?** Se o agente sempre precisa chamar A, depois B, depois C na mesma ordem, esse trabalho pertence ao backend determinístico.
-3. **Se a ferramenta falhar com parâmetro errado, o retorno ajuda o agente a acertar na segunda tentativa?** Se devolve apenas código genérico, você está convidando um loop caro.
+1. **Essa ferramenta aceita `tenant_id` ou permissão como parâmetro do modelo?** Se sim, bloqueie na revisão — identidade vem do token verificado.
+2. **Três chamadas previsíveis podem virar uma ferramenta consolidada?** Reduz latência, custo e erros de composição.
+3. **Se o modelo errar o parâmetro, a resposta `isError` diz exatamente como corrigir?** Se só devolve código HTTP cru, o agente vai girar em loop.
 
 ## Para aprofundar
 
-- **Model Context Protocol — especificação oficial e guias** ([modelcontextprotocol.io](https://modelcontextprotocol.io/)).
-- **Anthropic Engineering — boas práticas para desenho de ferramentas de agentes** ([anthropic.com/engineering](https://www.anthropic.com/engineering)).
+- **Model Context Protocol (`2025-06-18`) — *Server Tools*** ([modelcontextprotocol.io/specification/2025-06-18/server/tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)): `inputSchema`, `isError` e anotações de segurança.
+- **Anthropic Research — *Writing effective tools for AI agents*** ([anthropic.com/research/writing-tools-for-agents](https://www.anthropic.com/research/writing-tools-for-agents)): anti-CRUD, *namespacing*, modo conciso e avaliação com *evals*.
 - **Na série:** [Execução durável e idempotência de efeitos colaterais](/blog/execucao-duravel-e-idempotencia-em-agentes/) e [Workflow determinístico ou loop autônomo?](/blog/workflow-deterministico-ou-loop-autonomo/).
-- **Em séries vizinhas:** [Contratos primeiro e evolução compatível](/blog/contratos-primeiro-e-evolucao-compativel/).

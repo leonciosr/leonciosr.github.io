@@ -1,57 +1,61 @@
 ---
 title: 'Execução durável e idempotência de efeitos colaterais em agentes'
-description: 'Por que scripts de agente que funcionam no notebook quebram em produção: expiração de chamadas, reinícios e pausas humanas de horas. Como combinar pontos de retomada duráveis e chaves de idempotência para nunca agir duas vezes.'
+description: 'O modelo mental estilo Temporal aplicado a agentes: separar orquestração determinística de atividades não determinísticas, pausas humanas duráveis, armadilha TOCTOU após espera e journal em Go.'
 date: 2026-12-22
+updated: 2026-12-26
 tags: ['Agentes de IA', 'Confiabilidade', 'Sistemas Distribuídos']
 series: padroes-de-agentes-de-ia
 ---
 
 import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
 
-Um agente financeiro recebe a tarefa de auditar uma fatura divergente, abrir chamado no fornecedor, esperar aprovação do gerente e emitir o crédito para o cliente. Tudo funciona perfeitamente na demonstração local de vinte segundos. Na primeira semana em produção, duas coisas normais da vida real acontecem: primeiro, o gerente leva **seis horas** para clicar em "aprovar" e o processo em memória já foi reiniciado por um deploy; segundo, uma queda rápida de rede faz a chamada de emissão de crédito expirar sem resposta — o agente tenta de novo e **emite o crédito duas vezes**.
+Um agente financeiro audita uma fatura divergente, abre chamado no fornecedor, aguarda aprovação de um gerente e emite crédito ao cliente. Na demonstração local de vinte segundos, tudo brilha. Na primeira semana em produção, duas coisas normais acontecem: o gerente demora **seis horas** para aprovar (e três deploys reiniciaram o pod no meio do caminho); e um *timeout* rápido faz a emissão de crédito tentar de novo e **creditar o cliente duas vezes**.
 
-Em demonstrações, agentes parecem um script simples que roda do início ao fim. Em produção, um agente de vários passos é um **sistema distribuído de longa duração** — sujeito a falhas parciais, reinícios de servidor, lentidão de terceiros e não determinismo do próprio modelo.
+**A tese deste artigo é simples: qualquer agente que rode por mais de alguns segundos, pause esperando humano ou execute escrita externa exige execução durável (retomada sem chamar o modelo de novo) e chave determinística de idempotência gerada fora do modelo.**
 
-**A tese deste artigo é simples: qualquer agente que leve mais de alguns segundos, pause para aprovação humana ou produza efeitos colaterais exige execução durável (retomar do ponto exato onde parou) e idempotência rígida nas ferramentas (repetir sem duplicar o efeito).**
+Este artigo conversa diretamente com [Máquinas de estado explícitas](/blog/maquinas-de-estado-explicitas/), [Idempotência em APIs](/blog/idempotencia-em-apis/) e [Quando um agente age pelo usuário](/blog/agente-pelo-usuario-delegacao-escopo-e-auditoria/).
 
-Este artigo aplica diretamente os conceitos de [Máquinas de estado explícitas](/blog/maquinas-de-estado-explicitas/), [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/) e [Quando um agente age pelo usuário](/blog/agente-pelo-usuario-delegacao-escopo-e-auditoria/).
+## O modelo de execução durável (estilo Temporal)
 
-## O que torna a retomada de agentes diferente da de um serviço comum
+Como documentado na arquitetura de *Workflows* do Temporal, o segredo de sobreviver a quedas e pausas de dias é **separar rigorosamente duas camadas**:
 
-Num serviço tradicional, se uma etapa cai e roda de novo, o mesmo código determinístico toma a mesma decisão. Num agente, **se você chamar o modelo de linguagem de novo após uma falha, ele pode escolher um caminho completamente diferente** — repetir uma compra com outro valor, chamar outra ferramenta ou perder o contexto parcial que já havia juntado.
+- **Orquestração determinística:** controla o grafo de passos (`step_index`), transições de estado, prazos e aprovações.
+- **Atividades não determinísticas:** toda chamada ao LLM e toda chamada externa de ferramenta. Cada atividade tem seu resultado persistido num diário (*journal*) pelo par `(run_id, step_index)`. Num *replay* após queda do servidor, **o motor lê o resultado já gravado em vez de reexecutar o modelo ou a API externa**.
 
-Por isso, a execução durável de um agente se apoia em **quatro pilares em cada fronteira de decisão**:
+Diferente de código comum, reexecutar uma chamada ao LLM após queda pode produzir **outra decisão, outro valor ou outra ferramenta**. Persistir a decisão e a saída de cada passo elimina esse não determinismo na retomada.
 
 <StepDiagram
-  caption="Com execução durável e chave de idempotência por passo, uma queda de rede ou espera de seis horas por aprovação humana não perde progresso nem duplica ações no mundo externo."
+  caption="Quatro estágios da execução durável de agentes: persistir decisão e chave determinística antes da ação, chamar ferramenta idempotente, suspender sem prender servidor durante pausa humana e revalidar o estado atual antes de executar após a aprovação."
   steps={[
     {
-      title: '1. Ponto de retomada (checkpoint) antes da ação',
-      text: 'Assim que o modelo decide chamar uma ferramenta, o sistema persiste a decisão exata (qual ferramenta, quais argumentos e uma chave única daquele passo) antes de disparar o efeito externo.',
+      title: '1. Journal antes da ação',
+      text: 'Grava (run_id, step_index, ferramenta, argumentos) e deriva Idempotency-Key determinística com HMAC(run_id, step_index, tool_name) fora do modelo antes de sair para a rede.',
     },
     {
-      title: '2. Efeito colateral protegido por chave de idempotência',
-      text: 'A ferramenta envia essa mesma chave ao sistema de destino. Se a rede cair e o passo reexecutar, o destino reconhece a chave e devolve o resultado anterior em vez de cobrar ou enviar duas vezes.',
+      title: '2. Efeito idempotente salvo',
+      text: 'Envia a chave ao destino e grava o resultado bruto no diário. Em replay pós-queda, o motor devolve o resultado salvo sem chamar o modelo nem repetir a escrita.',
     },
     {
-      title: '3. Pausa durável para aprovação humana',
-      text: 'Se a ação exige aval humano, a execução entra no estado "Aguardando aprovação", libera memória e servidor, e retoma exatamente do próximo passo horas ou dias depois quando o evento chega.',
+      title: '3. Pausa humana durável',
+      text: 'Transiciona o registro para WAITING_APPROVAL, grava prazo de expiração e libera imediatamente CPU, memória e conexão HTTP. Quando o gerente aprova horas depois, um sinal acorda a execução.',
     },
     {
-      title: '4. Resultado gravado para evitar reexecução',
-      text: 'Após concluir o passo, a resposta é persistida no histórico. Se o passo seguinte falhar, o agente lê o resultado salvo em vez de chamar o modelo ou a ferramenta novamente.',
+      title: '4. Revalidação pós-pausa',
+      text: 'Antes de disparar a ação aprovada, revalida se o mundo não mudou durante a espera (ex.: fatura já paga ou conta bloqueada) para evitar erro TOCTOU (diferença entre a hora da checagem e a hora do uso).',
     },
   ]}
 >
   <svg
     class="dg"
-    viewBox="0 0 680 250"
+    viewBox="0 0 680 235"
     role="img"
-    aria-label="Fluxo durável de agente: persistir decisão do modelo com chave única antes de agir, chamar ferramenta idempotente, suportar pausa durável para aprovação humana e gravar resposta para retomada segura sem chamar o modelo duas vezes"
+    aria-label="Quatro estágios de execução durável para agentes: gravar checkpoint e chave idempotente antes de agir, salvar saída da ferramenta idempotente, suspender em pausa humana sem segurar servidor e revalidar estado atual antes de efetivar"
   >
     <defs>
       <marker
-        id="dg-arrow-eda"
+        id="dg-arrow-eda2"
         viewBox="0 0 10 10"
         refX="9"
         refY="5"
@@ -63,62 +67,157 @@ Por isso, a execução durável de um agente se apoia em **quatro pilares em cad
       </marker>
     </defs>
 
-    <rect class="dg-box" x="18" y="68" width="142" height="72" rx="6" />
-    <text class="dg-text" x="89" y="98" text-anchor="middle">1. Checkpoint</text>
-    <text class="dg-text dg-text--soft" x="89" y="120" text-anchor="middle">salva decisão + chave</text>
+    <rect class="dg-box" x="16" y="66" width="144" height="74" rx="6" />
+    <text class="dg-text" x="88" y="96" text-anchor="middle">1. Journal</text>
+    <text class="dg-text dg-text--soft" x="88" y="118" text-anchor="middle">decisão + chave</text>
 
     <g data-from="2">
-      <path class="dg-line" d="M160 104 L184 104" marker-end="url(#dg-arrow-eda)" />
-      <rect class="dg-box" x="188" y="68" width="142" height="72" rx="6" />
-      <text class="dg-text" x="259" y="98" text-anchor="middle">2. Ferramenta</text>
-      <text class="dg-text dg-text--soft" x="259" y="120" text-anchor="middle">idempotente</text>
+      <path class="dg-line" d="M160 103 L184 103" marker-end="url(#dg-arrow-eda2)" />
+      <rect class="dg-box" x="188" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="260" y="96" text-anchor="middle">2. Ferramenta</text>
+      <text class="dg-text dg-text--soft" x="260" y="118" text-anchor="middle">idempotente</text>
     </g>
 
     <g data-from="3">
-      <path class="dg-line" d="M330 104 L354 104" marker-end="url(#dg-arrow-eda)" />
-      <rect class="dg-box" x="358" y="68" width="142" height="72" rx="6" />
-      <text class="dg-text" x="429" y="98" text-anchor="middle">3. Pausa humana</text>
-      <text class="dg-text dg-text--soft" x="429" y="120" text-anchor="middle">horas sem segurar servidor</text>
+      <path class="dg-line" d="M332 103 L356 103" marker-end="url(#dg-arrow-eda2)" />
+      <rect class="dg-box" x="360" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="432" y="96" text-anchor="middle">3. Pausa humana</text>
+      <text class="dg-text dg-text--soft" x="432" y="118" text-anchor="middle">libera servidor</text>
     </g>
 
     <g data-from="4">
-      <path class="dg-line dg-line--thick" d="M500 104 L524 104" marker-end="url(#dg-arrow-eda)" />
-      <rect class="dg-box" x="528" y="68" width="134" height="72" rx="6" />
-      <text class="dg-text" x="595" y="98" text-anchor="middle">4. Retomada</text>
-      <text class="dg-text dg-text--soft" x="595" y="120" text-anchor="middle">lê resposta salva</text>
+      <path class="dg-line dg-line--thick" d="M504 103 L528 103" marker-end="url(#dg-arrow-eda2)" />
+      <rect class="dg-box" x="532" y="66" width="132" height="74" rx="6" />
+      <text class="dg-text" x="598" y="96" text-anchor="middle">4. Revalidar</text>
+      <text class="dg-text dg-text--soft" x="598" y="118" text-anchor="middle">evita TOCTOU</text>
     </g>
 
-    <text class="dg-text dg-text--mono" x="340" y="188" text-anchor="middle">se o servidor cair → retoma sem duplicar efeito nem refazer o modelo</text>
+    <text class="dg-text dg-text--mono" x="340" y="186" text-anchor="middle">chave nasce no motor determinístico — nunca inventada pelo modelo</text>
   </svg>
 </StepDiagram>
 
-## Separe leitura livre de escrita protegida
+<Callout variant="warning" title="A armadilha do mundo obsoleto após pausa humana (TOCTOU)">
+  Às 10h, o agente propõe estornar R$ 500 de uma fatura aberta e entra em espera (*Time-of-Check*). Às 16h, o gerente clica em "Aprovar" (*Time-of-Use*). Só que às 13h outro operador já havia estornado a fatura manualmente! Sempre **revalide as pré-condições de domínio** (versão da fatura, saldo, status) imediatamente após acordar de uma pausa humana e antes de disparar o efeito externo.
+</Callout>
 
-Nem toda ferramenta precisa da mesma blindagem:
+## Classificação de risco por ferramenta
 
-| Tipo de ferramenta | Efeito se rodar duas vezes | Proteção mínima |
+| Tipo de ferramenta | Efeito se repetir | Blindagem obrigatória |
 | --- | --- | --- |
-| **Leitura pura** (buscar cliente, consultar política) | Nenhum efeito colateral (só gasta tempo e tokens) | Prazo curto e limite de retentativas |
-| **Escrita interna reversível** (criar rascunho, adicionar tag) | Duplica registro ou suja lista | Chave de idempotência derivada de `execução + passo` |
-| **Efeito externo irreversível** (cobrança, e-mail ao cliente, exclusão) | Prejuízo real ou dano de reputação | Chave de idempotência obrigatória **no destino** + aprovação humana quando passar do limite de risco |
+| **Leitura pura** | Apenas custo de tempo/tokens | *Timeout* curto + retentativa com limite |
+| **Escrita interna reversível** | Duplica rascunho ou marcador | Chave `run_id:step_index:tool_name` no banco |
+| **Efeito externo irreversível** | Prejuízo financeiro, e-mail ou exclusão | Chave determinística no destino + aprovação humana (com revalidação TOCTOU na retomada) + caminho de cancelamento |
 
-> **Cuidado clássico:** nunca deixe o *modelo* inventar a chave de idempotência sozinho. O texto da chave deve ser gerado pelo **motor de execução determinístico** combinando o identificador da execução e o número do passo — caso contrário, numa nova tentativa o modelo pode gerar outra chave e furar a proteção.
+<DetailModal
+  variant="code"
+  trigger="Ver executor durável com diário de passos em Go"
+  title="Journal de passos (replay-safe) e chave determinística de idempotência"
+>
+  <p>Implementação conceitual apoiada numa interface de armazenamento (<code>StepJournal</code>, tipicamente uma tabela <code>run_steps</code> no PostgreSQL com chave única <code>(run_id, step_index)</code>). Durante o <em>replay</em> após reinício, passos já gravados retornam imediatamente o valor salvo sem repetir a chamada externa nem ao modelo.</p>
+
+```go
+package durableagent
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+)
+
+// ErrWaitingApproval is returned by the orchestrator loop after calling MarkWaitingApproval
+// to release the worker until an external approval signal resumes the run.
+var ErrWaitingApproval = errors.New("run suspended waiting for human approval")
+
+type StepRecord struct {
+	RunID     string
+	StepIndex int
+	ToolName  string
+	Output    []byte
+	Done      bool
+}
+
+type StepJournal interface {
+	LoadStep(ctx context.Context, runID string, stepIndex int) (StepRecord, bool, error)
+	// SaveStep should use ON CONFLICT (run_id, step_index) DO NOTHING for idempotency.
+	SaveStep(ctx context.Context, rec StepRecord) error
+	MarkWaitingApproval(ctx context.Context, runID string, stepIndex int, reason string) error
+}
+
+type Executor struct {
+	Journal   StepJournal
+	KeySecret []byte
+}
+
+// DeriveIdempotencyKey builds a collision-free deterministic key outside the LLM.
+func (e Executor) DeriveIdempotencyKey(runID string, stepIndex int, toolName string) (string, error) {
+	if len(e.KeySecret) == 0 {
+		return "", errors.New("executor KeySecret must not be empty")
+	}
+	mac := hmac.New(sha256.New, e.KeySecret)
+	fmt.Fprintf(mac, "%d:%s\x00%d\x00%d:%s", len(runID), runID, stepIndex, len(toolName), toolName)
+	return hex.EncodeToString(mac.Sum(nil)[:16]), nil
+}
+
+// ExecuteStep runs fn once and replays the stored output on retries/restarts.
+func (e Executor) ExecuteStep(
+	ctx context.Context,
+	runID string,
+	stepIndex int,
+	toolName string,
+	fn func(ctx context.Context, idempotencyKey string) ([]byte, error),
+) ([]byte, error) {
+	if e.Journal == nil {
+		return nil, errors.New("executor Journal must not be nil")
+	}
+	if saved, found, err := e.Journal.LoadStep(ctx, runID, stepIndex); err != nil {
+		return nil, err
+	} else if found && saved.Done {
+		return saved.Output, nil // replay safely without repeating side effect
+	}
+
+	idemKey, err := e.DeriveIdempotencyKey(runID, stepIndex, toolName)
+	if err != nil {
+		return nil, err
+	}
+	out, err := fn(ctx, idemKey)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.Journal.SaveStep(ctx, StepRecord{
+		RunID:     runID,
+		StepIndex: stepIndex,
+		ToolName:  toolName,
+		Output:    out,
+		Done:      true,
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+```
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Use execução durável** sempre que o agente disparar múltiplas ferramentas de escrita, durar mais que o *timeout* de uma requisição HTTP ou depender de aprovação humana assíncrona.
+- **Mantenha simples (stateless)** para assistentes puramente conversacionais de leitura que respondem em poucos segundos sem efeitos colaterais.
 
 ## Do tamanho do seu problema
 
-- **Fluxo enxuto com um único banco Postgres:** você não precisa subir um motor complexo de orquestração no primeiro dia. Uma tabela de execuções com estado explícito (`Rodando`, `Aguardando`, `Concluído`, `Falhou`), um registro por passo já concluído e chave de idempotência nas escritas já resolvem grande parte dos riscos.
-- **Múltiplos agentes longos com alto volume:** aí sim vale adotar um motor dedicado de execução durável (como arquiteturas no estilo Temporal ou motores duráveis gerenciados), que já tratam temporizadores longos, reinício transparente, reexecução segura e rastreabilidade por etapa.
+- **Time enxuto com PostgreSQL:** uma tabela `agent_runs` (estado + prazo de concessão `lease_until` para detectar worker morto) + `agent_run_steps` (`UNIQUE (run_id, step_index)`) + trava sem bloqueio (`FOR UPDATE SKIP LOCKED`) entrega execução durável sólida sem subir infraestrutura nova.
+- **Alta escala / centenas de workflows longos:** adote motor dedicado de execução durável (estilo Temporal), que já oferece *timers* persistentes, sinais externos, controle de versão de fluxo e histórico auditável.
 
 ## Como decidir (visão staff)
 
-Quando um time apresentar um agente pronto para ir para produção, verifique quatro pontos:
-
-1. **Se eu matar o servidor no meio do passo 3**, o que acontece quando ele voltar? Se recomeça do zero repetindo e-mails ou cobranças, ainda é protótipo.
-2. **A chave de idempotência nasce no código determinístico** ou está na mão do modelo? Só a primeira é confiável.
-3. **Como o agente lida com uma pausa de 24 horas?** Se segura uma conexão HTTP ou um processo vivo esperando resposta humana, vai cair no primeiro deploy.
-4. **Existe caminho de cancelamento limpo?** Toda execução longa precisa respeitar um botão de parar antes de disparar o próximo efeito colateral.
+1. **Se eu matar o pod no meio do passo 3**, o sistema retoma sem repetir e-mail, cobrança ou chamada cara ao LLM?
+2. **A `Idempotency-Key` é derivada no código determinístico** com base em `(run_id, step_index)` ou vem do prompt? Só a primeira protege de verdade.
+3. **Ao acordar de uma aprovação humana seis horas depois**, revalidamos o estado atual antes de efetivar?
 
 ## Para aprofundar
 
-- **Na série:** [MCP e desenho de ferramentas para agentes](/blog/mcp-e-desenho-de-ferramentas-para-agentes/) e [Como escolher e governar a arquitetura de agentes](/blog/como-escolher-e-governar-arquitetura-de-agentes/).
-- **Em séries vizinhas:** [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/), [Máquinas de estado explícitas](/blog/maquinas-de-estado-explicitas/) e [Quando um agente age pelo usuário](/blog/agente-pelo-usuario-delegacao-escopo-e-auditoria/).
+- **Temporal Documentation — *Workflows*** ([docs.temporal.io/workflows](https://docs.temporal.io/workflows)): separação entre orquestração determinística e atividades persistidas.
+- **Na série:** [MCP e desenho de ferramentas para agentes](/blog/mcp-e-desenho-de-ferramentas-para-agentes/) e [Workflow determinístico ou loop autônomo?](/blog/workflow-deterministico-ou-loop-autonomo/).
+- **Em séries vizinhas:** [Idempotência em APIs](/blog/idempotencia-em-apis/) e [Máquinas de estado explícitas](/blog/maquinas-de-estado-explicitas/).

@@ -1,0 +1,158 @@
+---
+title: 'Rate limiting no contrato da API: 429, Retry-After e cotas comerciais'
+description: 'Como estruturar limites na borda em três camadas (DDoS, concorrência/taxa por cliente e cota comercial), anunciar políticas no padrão IETF e evitar manadas sincronizadas com Retry-After.'
+date: 2026-12-22
+updated: 2026-12-26
+tags: ['APIs e Comunicação', 'Resiliência', 'SaaS']
+series: apis-e-comunicacao
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Um parceiro comercial dispara uma rotina noturna de sincronização contra a sua API. Quando ultrapassa o limite, seu servidor devolve um seco `HTTP 500` sem instrução nenhuma. A biblioteca do parceiro interpreta aquilo como erro transitório do servidor e **tenta de novo imediatamente em dobro**, amplificando o pico até derrubar os demais clientes que nada tinham a ver com a rotina.
+
+Os algoritmos internos (janela fixa, balde de tokens, janela deslizante) e a implementação distribuída ficam em [Rate limiting de verdade](/blog/redis-rate-limiting/). Aqui o foco é **o contrato na borda e a governança das camadas de limite**.
+
+**A tese deste artigo é direta: um limite de taxa mal comunicado transforma clientes legítimos em atacantes acidentais — e confundir proteção de infraestrutura com cota comercial ou ignorar concorrência em voo deixa o sistema vulnerável mesmo com limites ativos.**
+
+## As três camadas distintas que não devem virar um número só
+
+Em arquiteturas SaaS (software como serviço) e APIs públicas maduras, três problemas diferentes costumam ser misturados erradamente numa única regra de "100 requisições por minuto":
+
+<StepDiagram
+  caption="Três barreiras independentes na borda: proteção volumétrica (IP/ASN), justiça operacional por cliente (taxa + concorrência em voo) e cota comercial ponderada por custo — respondendo com 429 educativo."
+  steps={[
+    {
+      title: '1. Escudo de borda (DDoS / abuso)',
+      text: 'Atua antes da aplicação, por endereço IP ou bloco de rede autônomo (ASN). Absorve ataques distribuídos de negação de serviço (DDoS), varreduras automáticas e bots sem consumir CPU dos serviços de domínio.',
+    },
+    {
+      title: '2. Justiça por cliente (taxa e concorrência)',
+      text: 'Isola o vizinho barulhento por cliente isolado (tenant). Combine limite de taxa (req/s) com limite de requisições simultâneas em voo — se o banco desacelerar, taxa fixa sozinha acumula filas gigantes.',
+    },
+    {
+      title: '3. Cota comercial ponderada',
+      text: 'Reflete o plano contratado (ex.: 50.000 créditos/mês). Operações caras (exportação PDF, busca pesada, inferência) consomem mais créditos do que uma leitura simples por ID.',
+    },
+    {
+      title: '4. Resposta educativa (429)',
+      text: 'Devolve HTTP 429 Too Many Requests com Retry-After, RateLimit/RateLimit-Policy e corpo em application/problem+json identificando exatamente qual barreira foi atingida.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 235"
+    role="img"
+    aria-label="Quatro estágios de rate limiting na borda: escudo volumétrico por IP, justiça operacional por tenant com limite de taxa e concorrência, cota comercial ponderada e resposta HTTP 429 educativa"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-rl"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="66" width="144" height="74" rx="6" />
+    <text class="dg-text" x="88" y="96" text-anchor="middle">1. Borda DDoS</text>
+    <text class="dg-text dg-text--soft" x="88" y="118" text-anchor="middle">IP / ASN</text>
+
+    <g data-from="2">
+      <path class="dg-line" d="M160 103 L184 103" marker-end="url(#dg-arrow-rl)" />
+      <rect class="dg-box" x="188" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="260" y="96" text-anchor="middle">2. Por tenant</text>
+      <text class="dg-text dg-text--soft" x="260" y="118" text-anchor="middle">taxa + em voo</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M332 103 L356 103" marker-end="url(#dg-arrow-rl)" />
+      <rect class="dg-box" x="360" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="432" y="96" text-anchor="middle">3. Cota plano</text>
+      <text class="dg-text dg-text--soft" x="432" y="118" text-anchor="middle">custo ponderado</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M504 103 L528 103" marker-end="url(#dg-arrow-rl)" />
+      <rect class="dg-box" x="532" y="66" width="132" height="74" rx="6" />
+      <text class="dg-text" x="598" y="96" text-anchor="middle">4. HTTP 429</text>
+      <text class="dg-text dg-text--soft" x="598" y="118" text-anchor="middle">Retry-After</text>
+    </g>
+
+    <text class="dg-text dg-text--mono" x="340" y="186" text-anchor="middle">taxa protege contra rajada · concorrência protege contra lentidão</text>
+  </svg>
+</StepDiagram>
+
+| Dimensão | Proteção de infraestrutura | Cota comercial |
+| --- | --- | --- |
+| **Objetivo** | Impedir que loop de bug ou pico sature recursos compartilhados | Diferenciar pacotes comerciais e proteger margem |
+| **Janela típica** | Segundos ou poucos minutos | Hora, dia ou ciclo mensal |
+| **Unidade** | Requisições por segundo e chamadas simultâneas em voo | Créditos/unidades ponderadas pelo custo real da operação |
+| **Quem altera** | Engenharia / confiabilidade (SRE) conforme capacidade real | Produto / Comercial |
+| **Ação ao estourar** | `429` + `Retry-After` curto (segundos) | `429` apontando renovação ou upgrade (ou cobrança excedente) |
+
+Repare no detalhe que cai em entrevistas de arquitetura: **limite de taxa (`req/s`) não protege sozinho contra lentidão do banco**. Se uma API permite `100 req/s` e a consulta principal normalmente leva `20 ms`, há apenas `2` requisições em voo ao mesmo tempo. Se o banco travar e a consulta passar a levar `10 segundos`, **as mesmas `100 req/s` acumulam `1.000` requisições simultâneas**, esgotando memória e pool de conexões! Combinar limite de taxa com **limite de concorrência em voo** evita esse colapso.
+
+## Os cabeçalhos HTTP que educam o integrador
+
+Quando uma chamada for barrada, responda sempre **`429 Too Many Requests`** (nunca `500` nem `403` genérico sem contexto — a única exceção comum é `403` ou `503` em mitigação de abuso malicioso quando não convém ensinar o atacante a calibrar o ataque):
+
+- **`Retry-After`:** número inteiro de segundos (ou data HTTP) até o cliente poder tentar novamente.
+- **Cabeçalhos estruturados do padrão IETF (`RateLimit-Policy` e `RateLimit`):** definidos pelo rascunho `draft-ietf-httpapi-ratelimit-headers` do grupo HTTPAPI, permitem anunciar tanto a **política vigente** (cota e janela) quanto o **saldo restante e tempo até reposição** — substituindo gradualmente o emaranhado não padronizado de `X-RateLimit-*` que varia entre provedores.
+- **Corpo padronizado (`application/problem+json`):** informe em campo estruturado *qual* política disparou (`burst_limit`, `concurrency_limit`, `monthly_quota`), para que o cliente distinga um atraso de 2 segundos de um bloqueio até a virada do mês.
+
+<Callout variant="warning" title="Todos os clientes obedecendo Retry-After ao pé da letra criam nova manada">
+  Se mil workers recebem `Retry-After: 5` no mesmo segundo e dormem exatamente `5,000` segundos, todos acordam juntos no instante `t + 5s` e derrubam a API de novo em ondas periódicas. Tanto no servidor (espalhando ligeiramente o tempo de reset ou bucket) quanto nos seus SDKs oficiais, adicione uma variação aleatória curta (*jitter*) ao `Retry-After` antes de reenviar.
+</Callout>
+
+## Falha aberta (*fail-open*) vs. falha fechada (*fail-closed*)
+
+Toda decisão de arquitetura distribuída exige responder: **o que a API faz se o contador distribuído (ex.: Redis) cair por 30 segundos?**
+
+- **Falha aberta (*fail-open*):** prioriza disponibilidade — se o limitador central estiver inacessível, o tráfego passa normalmente (ou cai para um **limitador local em memória por instância** muito mais folgado, mantendo alguma proteção contra loop infinito sem derrubar o negócio!). Essa é a escolha padrão para APIs de leitura e receita central.
+- **Falha fechada (*fail-closed*):** prioriza proteção de custo ou segurança rígida — preferível em endpoints de login/recuperação de senha (contra força bruta), disparo de SMS/e-mail pago ou chamadas de inferência de IA muito caras.
+
+<DetailModal
+  variant="tip"
+  trigger="Abrir matriz de políticas e checklist de SDK"
+  title="Guia rápido para desenhar o contrato de rate limit por rota"
+>
+  <p>Classifique cada grupo de endpoints antes de configurar um limite único no gateway:</p>
+  <ul>
+    <li><strong>Login, senha de uso único (OTP) e recuperação de senha:</strong> limite estrito por IP + identificador da conta; comportamento <em>fail-closed</em> (segurança vence disponibilidade pontual).</li>
+    <li><strong>Leituras centrais e checkout:</strong> limite de taxa + concorrência por tenant; <em>fail-open</em> com fallback local em memória por pod se o contador distribuído oscilar.</li>
+    <li><strong>Relatórios, buscas pesadas e IA:</strong> cota ponderada por custo (ex.: 1 exportação = 20 créditos), concorrência rígida por tenant e <code>Retry-After</code> proporcional ao tempo de processamento.</li>
+    <li><strong>Regras de ouro para kits de desenvolvimento (SDKs) oficiais:</strong> respeitar <code>Retry-After</code> com <em>jitter</em> aleatório, nunca fazer <em>retry</em> automático em loop infinito e parar imediatamente ao detectar estouro de cota mensal (em vez de esperar por horas).</li>
+    <li><strong>Atenção ao <code>NAT</code> compartilhado (tradução de endereços de rede):</strong> escritórios, universidades e operadoras móveis colocam milhares de usuários atrás do mesmo IP público — nunca use apenas IP para limitar APIs autenticadas.</li>
+  </ul>
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Separe sempre as três camadas** em qualquer plataforma multi-tenant ou API pública usada por parceiros automatizados.
+- **Adote custos ponderados** quando o custo real varia por ordem de grandeza entre endpoints (uma listagem simples versus uma geração de relatório ou inferência de modelo).
+- **Evite limitar apenas por IP** em tráfego autenticado (pune clientes legítimos atrás de redes corporativas ou operadoras móveis que compartilham o mesmo endereço).
+
+## Do tamanho do seu problema
+
+- **API enxuta:** escudo básico no provedor de borda/CDN, um limite generoso por chave/tenant + limite de concorrência simples, devolvendo sempre `429` com `Retry-After` e aviso claro no corpo.
+- **Plataforma SaaS / ecossistema de parceiros:** cabeçalhos IETF `RateLimit-Policy`/`RateLimit`, pesos por operação, fallback local em memória para o contador central, métricas por tenant de `429` (antecipando necessidades de upgrade) e SDK oficial que desacelera automaticamente antes de bater no teto.
+
+## Como decidir (visão staff)
+
+1. **Se o limitador distribuído cair agora**, quais rotas abrem (com fallback local) e quais fecham? Deixe decidido por configuração, não por acidente.
+2. **Um único cliente fazendo *retry* em loop consegue derrubar outros clientes no mesmo nó?** Se não houver isolamento de taxa e concorrência por tenant, sim.
+3. **Os seus próprios SDKs e serviços internos respeitam `429` e `Retry-After` com *jitter*?** Testar o contrato começa dentro de casa.
+
+## Para aprofundar
+
+- **IETF HTTPAPI — *RateLimit Header Fields for HTTP*** ([datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers)): especificação dos campos `RateLimit-Policy` e `RateLimit`.
+- **Em séries vizinhas:** [Rate limiting de verdade](/blog/redis-rate-limiting/), [O vizinho barulhento](/blog/vizinho-barulhento/) e [Timeouts, retries, bulkhead e load shedding](/blog/timeouts-retries-bulkhead-e-load-shedding/).

@@ -1,0 +1,230 @@
+---
+title: 'Versionar e paginar APIs sem quebrar quem consome'
+description: 'Por que OFFSET degrada em O(N) na árvore B-Tree e pula registros sob escrita viva, como construir cursores opacos seguros e como evoluir APIs de forma aditiva antes de multiplicar versões.'
+date: 2026-12-22
+updated: 2026-12-26
+tags: ['APIs e Comunicação', 'Bancos de Dados', 'Arquitetura']
+series: apis-e-comunicacao
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Dois defeitos silenciosos raramente aparecem nos testes locais com cinquenta registros, mas derrubam APIs quando a base cresce. O primeiro é a paginação por deslocamento (`OFFSET 100000 LIMIT 20`): o banco varre e descarta cem mil entradas de índice antes de devolver vinte linhas — e, se um registro novo entra enquanto o usuário muda da página 1 para a 2, **o último item da página 1 reaparece duplicado (ou um item é pulado em silêncio)**. O segundo é criar `/v2/`, `/v3/` e `/v4/` toda vez que um campo muda de ideia, prendendo o time por anos mantendo cópias divergentes do mesmo contrato.
+
+**A tese deste artigo é prática: adote paginação por cursor opaco (*keyset pagination*) em toda lista que cresce sem teto e trate quebra de versão como último recurso — depois de esgotar evolução aditiva e camadas finas de compatibilidade.**
+
+A estratégia mais ampla de contratos entre times e sistemas está em [Contratos primeiro e evolução compatível](/blog/contratos-primeiro-e-evolucao-compativel/).
+
+## A física da paginação: por que `OFFSET` quebra em escala
+
+Em bancos relacionais apoiados em árvore B-Tree (como PostgreSQL e MySQL), `ORDER BY created_at DESC LIMIT 20 OFFSET 100000` não "pula direto" para a linha 100.001. Como as inserções e exclusões alteram a contagem de linhas visíveis sob controle de concorrência multiversão (*MVCC*), o motor precisa caminhar por `100.020` entradas, checar visibilidade e descartar as primeiras `100.000`. Quanto mais funda a página, maior o consumo de CPU, leitura de páginas e latência — criando um vetor fácil de sobrecarga até por clientes legítimos fazendo varredura noturna.
+
+A **paginação por cursor (*keyset / seek method*)**, explicada com rigor por Markus Winand em *Use The Index, Luke*, troca a pergunta de *"pule N linhas"* para *"me dê as próximas 20 linhas estritamente depois desta tupla"*:
+
+`WHERE (created_at, id) < ($cursor_time, $cursor_id) ORDER BY created_at DESC, id DESC LIMIT 21`
+
+Note dois detalhes cruciais:
+- **Coluna de desempate única:** se dois registros nasceram no mesmo microssegundo (`created_at` igual), ordenar só por data faz um deles desaparecer entre páginas. Juntar o `id` único forma uma ordem total determinística.
+- **Pedir `limit + 1`:** buscar 21 itens quando o cliente pediu 20 informa com custo quase zero se existe próxima página (`has_more = true`), eliminando a consulta separada e cara de `SELECT COUNT(*)`.
+
+<StepDiagram
+  caption="Comparação entre deslocamento (OFFSET) e busca por cursor opaco: o cursor ancora no último item visto com índice composto (created_at, id), mantém custo constante em páginas profundas e não duplica registros sob escrita concorrente."
+  steps={[
+    {
+      title: '1. Consulta inicial com índice',
+      text: 'O cliente pede limit=20 sem cursor. O banco lê 21 linhas direto do topo do índice composto (created_at DESC, id DESC) e descobre se há próxima página sem rodar COUNT(*).',
+    },
+    {
+      title: '2. Cursor opaco versionado',
+      text: 'A API empacota (versão, created_at, id, hash dos filtros) em Base64URL. O cliente não depende do formato interno nem consegue misturar cursor de outra busca.',
+    },
+    {
+      title: '3. Retomada em tempo constante',
+      text: 'Mesmo após 100.000 linhas ou novas inserções no topo, a busca por tupla (created_at, id) < (?, ?) desce direto na folha correta da B-Tree em O(log N).',
+    },
+    {
+      title: '4. Evolução aditiva do contrato',
+      text: 'Campos novos entram opcionais preservando o envelope antigo; quebras reais exigem camada de tradução explícita e cabeçalhos de depreciação com data de desligamento.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 235"
+    role="img"
+    aria-label="Quatro passos de paginação por cursor opaco e evolução segura: consulta inicial buscando limite mais um, empacotamento em cursor opaco versionado com hash dos filtros, retomada O(log N) na B-Tree e evolução aditiva da API"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-vp"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="66" width="144" height="74" rx="6" />
+    <text class="dg-text" x="88" y="96" text-anchor="middle">1. Busca lim+1</text>
+    <text class="dg-text dg-text--soft" x="88" y="118" text-anchor="middle">sem COUNT(*)</text>
+
+    <g data-from="2">
+      <path class="dg-line" d="M160 103 L184 103" marker-end="url(#dg-arrow-vp)" />
+      <rect class="dg-box" x="188" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="260" y="96" text-anchor="middle">2. Cursor opaco</text>
+      <text class="dg-text dg-text--soft" x="260" y="118" text-anchor="middle">tupla + filtros</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M332 103 L356 103" marker-end="url(#dg-arrow-vp)" />
+      <rect class="dg-box" x="360" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="432" y="96" text-anchor="middle">3. Seek B-Tree</text>
+      <text class="dg-text dg-text--soft" x="432" y="118" text-anchor="middle">custo constante</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M504 103 L528 103" marker-end="url(#dg-arrow-vp)" />
+      <rect class="dg-box" x="532" y="66" width="132" height="74" rx="6" />
+      <text class="dg-text" x="598" y="96" text-anchor="middle">4. Aditivo</text>
+      <text class="dg-text dg-text--soft" x="598" y="118" text-anchor="middle">Sunset por dados</text>
+    </g>
+
+    <text class="dg-text dg-text--mono" x="340" y="186" text-anchor="middle">índice composto obrigatório na mesma ordem do ORDER BY</text>
+  </svg>
+</StepDiagram>
+
+| Critério | Deslocamento (`OFFSET`) | Cursor (*keyset*) |
+| --- | --- | --- |
+| **Consistência com escritas vivas** | **Ruim:** duplica ou pula itens | **Forte:** ancora após a última tupla vista |
+| **Desempenho em páginas profundas** | Linear `O(OFFSET + LIMIT)` | Constante com índice composto (`O(log N + LIMIT)`) |
+| **Pular para "página 42"** | Fácil | Não atende (feito para avançar/voltar) |
+| **Quando usar** | Tabelas pequenas e estáticas (ex.: `< 5.000` linhas em painel interno) | *Feeds*, transações, logs, sincronização e qualquer API pública |
+
+<Callout variant="tip" title="Nunca exponha um ID cru como cursor sem envelope opaco">
+  Quando a API devolve `next_cursor=48219`, integradores rapidamente passam a construir cursores manualmente ou presumem que o ID é sempre inteiro e crescente. Empacote o cursor como uma string opaca em Base64URL contendo versão, tupla de ordenação e hash dos filtros aplicados: você ganha liberdade para trocar a ordenação ou migrar de ID sequencial para UUIDv7 depois, e rejeita com `400 Bad Request` quem reusar o cursor trocando o filtro no meio da paginação.
+</Callout>
+
+<DetailModal
+  variant="code"
+  trigger="Ver codificação e validação de cursor opaco em Go"
+  title="Cursor Base64URL versionado com validação de filtro"
+>
+  <p>Estrutura enxuta para gerar e validar cursores opacos ligados ao conjunto de filtros atual, impedindo acoplamento do cliente ao esquema interno do banco e erro silencioso se o filtro mudar entre páginas.</p>
+
+```go
+package pagination
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+)
+
+const currentCursorVersion = 1
+
+var ErrInvalidCursor = errors.New("invalid or mismatched pagination cursor")
+
+type Cursor struct {
+	Version    int       `json:"v"`
+	CreatedAt  time.Time `json:"t"`
+	ID         string    `json:"id"`
+	FilterHash string    `json:"fh"`
+}
+
+func HashFilters(canonicalQuery string) string {
+	sum := sha256.Sum256([]byte(canonicalQuery))
+	return hex.EncodeToString(sum[:8]) // 64-bit binding hash
+}
+
+func Encode(createdAt time.Time, id, filterHash string) (string, error) {
+	c := Cursor{
+		Version:    currentCursorVersion,
+		CreatedAt:  createdAt.UTC(),
+		ID:         id,
+		FilterHash: filterHash,
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return "", fmt.Errorf("marshal cursor: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+func Decode(token, expectedFilterHash string) (Cursor, error) {
+	if len(token) > 1024 {
+		return Cursor{}, ErrInvalidCursor
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil {
+		return Cursor{}, ErrInvalidCursor
+	}
+	var c Cursor
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return Cursor{}, ErrInvalidCursor
+	}
+	if c.Version != currentCursorVersion || c.ID == "" || c.CreatedAt.IsZero() {
+		return Cursor{}, ErrInvalidCursor
+	}
+	if c.FilterHash != expectedFilterHash {
+		return Cursor{}, ErrInvalidCursor
+	}
+	return c, nil
+}
+```
+</DetailModal>
+
+## Versionamento: evoluir sem duplicar o sistema
+
+A regra de ouro é: **toda versão nova paga juros eternos em testes, documentação e suporte**. Antes de abrir `/v2/`, separe o que é compatível do que realmente quebra clientes:
+
+- **Geralmente compatível (aditivo):** adicionar campo opcional na resposta, criar novo endpoint ou parâmetro opcional, aceitar novo valor de entrada mantendo os antigos válidos.
+- **Quebra silenciosa que muita gente subestima:** remover ou renomear campo, mudar tipo (`string` ↔ `int`), apertar validação de um campo existente (ex.: tornar obrigatório o que era opcional), mudar unidade (reais → centavos) ou **adicionar novo valor num `enum` retornado** para clientes que usam `switch` estrito sem caso padrão (*fallback*).
+
+### As três estratégias reais de versionamento
+
+| Estratégia | Onde brilha | Armadilha principal |
+| --- | --- | --- |
+| **Caminho (`/v1/`, `/v2/`)** | APIs públicas simples, fácil roteamento em gateways e cache HTTP | Incentiva duplicar o código inteiro do endpoint e gerar saltos gigantes entre versões |
+| **Cabeçalho (`Accept` / `API-Version`)** | Mantém URLs de recursos limpas e estáveis | Mais difícil testar direto no navegador e exige configurar chave de cache (`Vary`) |
+| **Versões datadas + transformadores (modelo Stripe)** | Plataformas com centenas de integradores e evolução semanal contínua | Exige engenharia dedicada para manter a cadeia de transformadores isolada do núcleo do domínio |
+
+O pulo do gato descrito pela Stripe (*APIs as infrastructure*) é **nunca poluir o núcleo do domínio com `if version == '2024-03'`** espalhado por todo lugar: o domínio sempre opera no modelo mais recente, e uma camada de compatibilidade isolada na borda traduz respostas (e entradas) da versão mais nova para versões antigas em ordem reversa.
+
+### Aposentadoria guiada por dados
+
+1. Publique cabeçalhos claros de aviso (`Deprecation` e `Sunset`, conforme prática HTTP consolidada) nas respostas das rotas antigas.
+2. Meça **por cliente/chave de API** quem ainda chama o contrato antigo — anúncio em e-mail sem telemetria nunca zera tráfego legado.
+3. Só desligue depois de o tráfego cair a zero (ou após migração assistida com os últimos integradores) e mantenha um orçamento rígido de versões ativas (em geral no máximo duas principais simultâneas).
+
+## Quando usar e quando evitar
+
+- **Use cursor opaco** em qualquer lista aberta ao público, históricos de transações, *feeds*, logs e sincronizações entre serviços.
+- **Aceite `OFFSET`** apenas em telas administrativas pequenas com volume limitado e necessidade real de saltar direto para uma página numerada (sempre com teto rígido de páginas e de `limit`).
+- **Evite abrir `/v2/`** para ajustes cosméticos: adicione o novo campo ou rota ao lado, migre consumidores com métrica e depreque o antigo quando zerar.
+
+## Do tamanho do seu problema
+
+- **Time enxuto / API interna:** cursor opaco com `(created_at, id)` e `limit` máximo de 100 itens nas listas crescentes; evolução aditiva sem criar `/v2/`.
+- **Plataforma pública entre empresas (B2B):** cursor opaco validando hash de filtros, índice composto explícito verificado com `EXPLAIN`, camada de compatibilidade para versões datadas (ou duas versões principais no máximo) e rastreamento por cliente de rotas depreciadas.
+
+## Como decidir (visão staff)
+
+1. **Qual é o teto rígido de `limit` nesta API?** Sem limite superior, um único cliente pode pedir 100.000 itens e derrubar o pod por memória.
+2. **Existe índice composto exato cobrindo os filtros + `(created_at, id)`?** Cursor sem índice adequado ainda faz varredura desnecessária no banco.
+3. **Estamos prestes a criar `/v2/` por quebra real inevitável** ou porque ninguém quis manter um campo legado opcional por seis meses?
+
+## Para aprofundar
+
+- **Markus Winand — *Use The Index, Luke: No Offset*** ([use-the-index-luke.com/no-offset](https://use-the-index-luke.com/no-offset)): análise detalhada de custo em B-Tree e deriva de `OFFSET`.
+- **Stripe Engineering — *APIs as infrastructure: future-proofing Stripe with versioning*** ([stripe.com/blog/api-versioning](https://stripe.com/blog/api-versioning)): versões datadas e camada de transformadores compatíveis.
+- **Em séries vizinhas:** [Contratos primeiro e evolução compatível](/blog/contratos-primeiro-e-evolucao-compativel/) e [Índices de verdade e o plano de execução](/blog/indices-e-o-plano-de-execucao/).

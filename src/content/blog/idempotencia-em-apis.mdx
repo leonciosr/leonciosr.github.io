@@ -1,90 +1,269 @@
 ---
 title: 'Idempotência em APIs: o contrato HTTP da chave, conflito e requisição em voo'
-description: 'Como desenhar a borda de uma API para aceitar retentativas seguras: cabeçalho Idempotency-Key, chamadas simultâneas com a mesma chave, conflito de carga útil e prazo de retenção.'
+description: 'Como desenhar a borda HTTP/gRPC para retentativas seguras no padrão IETF e Stripe: escopo da Idempotency-Key, fingerprint do corpo, 409 em voo, 422 em conflito e quais falhas nunca devem ser cristalizadas.'
 date: 2026-12-22
+updated: 2026-12-26
 tags: ['APIs e Comunicação', 'Confiabilidade', 'Sistemas Distribuídos']
 series: apis-e-comunicacao
 ---
 
 import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
 
-Um cliente móvel entra num túnel exatamente enquanto envia a requisição `POST /pagamentos`. O servidor processa o pagamento e cobra o cartão — mas a resposta se perde na rede móvel. O aplicativo recebe erro de conexão e o usuário toca em "pagar" de novo. Sem um contrato de idempotência na borda da API, o cliente é cobrado duas vezes.
+Um cliente móvel entra num túnel no exato instante em que dispara `POST /pagamentos`. O servidor cobra o cartão, confirma a transação e devolve `HTTP 201` — mas o pacote se perde na rede celular. O aplicativo recebe erro de tempo esgotado (*timeout*) e o usuário toca em "pagar" de novo. Sem um contrato formal de **idempotência** (propriedade em que repetir a mesma requisição produz o mesmo efeito de executá-la uma única vez), o cliente é cobrado duas vezes.
 
 Este artigo trata exclusivamente do **contrato HTTP/gRPC na borda da API**. A deduplicação interna em filas fica em [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/) e o detalhe atômico com Redis fica em [Idempotência e dinheiro](/blog/redis-idempotencia-e-dinheiro/).
 
-**A tese é simples: operações de escrita que podem gerar prejuízo se repetidas precisam aceitar uma chave de idempotência enviada pelo cliente — e definir claramente o que responder tanto quando a chamada já terminou quanto quando ainda está em execução.**
+**A tese deste artigo é direta: idempotência confiável exige mais do que salvar uma chave num cache — exige escopo isolado por cliente, impressão digital (*fingerprint*) do corpo da requisição, máquina de estados explícita e decisão clara sobre quais erros cristalizar e quais liberar para nova tentativa.**
+
+## O contrato moderno da `Idempotency-Key` (rascunho IETF HTTPAPI)
+
+O rascunho de padronização *The Idempotency-Key HTTP Header Field* do grupo HTTPAPI da IETF (força-tarefa de engenharia da internet) e o modelo popularizado pela Stripe consolidaram quatro respostas determinísticas que todo integrador sério espera:
 
 <StepDiagram
-  caption="Contrato completo de uma chave de idempotência (Idempotency-Key) na borda da API cobrindo os quatro cenários reais: inédito, em andamento, repetição fiel e reuso com dados diferentes."
+  caption="Os quatro cenários obrigatórios na borda da API para uma operação mutável protegida por Idempotency-Key: reserva atômica, reprodução fiel, chamada concorrente em voo e reuso indevido com corpo divergente."
   steps={[
     {
-      title: '1. Chave nova (grava reserva atômica)',
-      text: 'O servidor reserva a chave junto ao resumo (hash) do corpo da requisição e inicia o processamento dentro de escopo único por cliente.',
+      title: '1. Chave nova (reserva atômica)',
+      text: 'O servidor valida que a chave está presente (400 Bad Request se obrigatória e ausente), calcula o resumo SHA-256 do corpo bruto e grava atomicamente a reserva no estado STARTED dentro do escopo único do cliente.',
     },
     {
-      title: '2. Mesma chave + mesmo corpo + concluído',
-      text: 'Devolve exatamente o mesmo código e resposta gravados anteriormente, sem reexecutar o efeito colateral.',
+      title: '2. Mesmo corpo + já concluída',
+      text: 'Se o registro está COMPLETED e o resumo do corpo bate exatamente, o servidor reproduz o mesmo código HTTP e corpo salvos anteriormente — sem reexecutar nenhum efeito colateral.',
     },
     {
-      title: '3. Mesma chave + requisição ainda em voo',
-      text: 'Duas chamadas chegaram juntas. O servidor não executa duas vezes: devolve conflito temporário (ex.: HTTP 409) sinalizando para o cliente aguardar ou tentar novamente em breve.',
+      title: '3. Mesmo corpo + ainda em voo',
+      text: 'Duas tentativas chegaram juntas ou a primeira ainda não terminou. O servidor não executa em paralelo: responde HTTP 409 Conflict com Retry-After curto para o cliente aguardar e repetir.',
     },
     {
       title: '4. Mesma chave + corpo diferente',
-      text: 'Bug no cliente que reutilizou a mesma chave para outro pagamento. O servidor rejeita com erro claro (HTTP 422 ou 409) para nunca mascarar o erro devolvendo uma resposta errada.',
+      text: 'Bug no integrador que reaproveitou a chave para outra operação (ex.: valor diferente). O servidor rejeita com HTTP 422 Unprocessable Content em application/problem+json para nunca mascarar o erro.',
     },
   ]}
 >
   <svg
     class="dg"
-    viewBox="0 0 680 245"
+    viewBox="0 0 680 235"
     role="img"
-    aria-label="Fluxo de decisão para Idempotency-Key: chave nova processa e salva resposta; repetição fiel devolve resposta salva; requisição em voo devolve 409; corpo diferente devolve erro explícito 422 ou 409"
+    aria-label="Fluxo de decisão para Idempotency-Key: chave nova grava reserva STARTED, concluída reproduz resposta salva, em voo devolve 409 com Retry-After e corpo diferente rejeita com 422"
   >
-    <rect class="dg-box" x="20" y="76" width="144" height="72" rx="6" />
-    <text class="dg-text" x="92" y="106" text-anchor="middle">1. Nova chave</text>
-    <text class="dg-text dg-text--soft" x="92" y="128" text-anchor="middle">executa e salva</text>
+    <rect class="dg-box" x="18" y="68" width="144" height="74" rx="6" />
+    <text class="dg-text" x="90" y="98" text-anchor="middle">1. Nova chave</text>
+    <text class="dg-text dg-text--soft" x="90" y="120" text-anchor="middle">reserva STARTED</text>
 
     <g data-from="2">
-      <rect class="dg-box" x="184" y="76" width="144" height="72" rx="6" />
-      <text class="dg-text" x="256" y="106" text-anchor="middle">2. Concluído</text>
-      <text class="dg-text dg-text--soft" x="256" y="128" text-anchor="middle">reproduz resposta</text>
+      <rect class="dg-box" x="184" y="68" width="144" height="74" rx="6" />
+      <text class="dg-text" x="256" y="98" text-anchor="middle">2. Concluída</text>
+      <text class="dg-text dg-text--soft" x="256" y="120" text-anchor="middle">reproduz resposta</text>
     </g>
 
     <g data-from="3">
-      <rect class="dg-box" x="348" y="76" width="144" height="72" rx="6" />
-      <text class="dg-text" x="420" y="106" text-anchor="middle">3. Em voo</text>
-      <text class="dg-text dg-text--soft" x="420" y="128" text-anchor="middle">409 (aguardar)</text>
+      <rect class="dg-box" x="350" y="68" width="144" height="74" rx="6" />
+      <text class="dg-text" x="422" y="98" text-anchor="middle">3. Em voo</text>
+      <text class="dg-text dg-text--soft" x="422" y="120" text-anchor="middle">409 + Retry-After</text>
     </g>
 
     <g data-from="4">
-      <rect class="dg-box" x="512" y="76" width="148" height="72" rx="6" />
-      <text class="dg-text" x="586" y="106" text-anchor="middle">4. Corpo distinto</text>
-      <text class="dg-text dg-text--soft" x="586" y="128" text-anchor="middle">rejeita (422/409)</text>
+      <rect class="dg-box" x="516" y="68" width="146" height="74" rx="6" />
+      <text class="dg-text" x="589" y="98" text-anchor="middle">4. Corpo distinto</text>
+      <text class="dg-text dg-text--soft" x="589" y="120" text-anchor="middle">422 Unprocessable</text>
     </g>
 
-    <text class="dg-text dg-text--mono" x="340" y="192" text-anchor="middle">escopo obrigatório: cliente + rota + Idempotency-Key</text>
+    <text class="dg-text dg-text--mono" x="340" y="186" text-anchor="middle">chave única: tenant_id + método + rota + Idempotency-Key</text>
   </svg>
 </StepDiagram>
 
-## Detalhes que fazem a diferença na prática
+| Situação | Código HTTP | Ação na tabela de chaves |
+| --- | --- | --- |
+| Chave obrigatória ausente ou malformada | `400 Bad Request` | Nenhuma reserva gravada |
+| Mesma chave + mesmo resumo + em processamento | `409 Conflict` (+ `Retry-After`) | Mantém `STARTED` |
+| Mesma chave + resumo distinto | `422 Unprocessable Content` | Mantém registro original intacto |
+| Sucesso (`2xx`) | Mesmo código original | Grava `COMPLETED` + corpo e cabeçalhos seguros |
+| Erro determinístico de domínio (`4xx` após lógica) | Mesmo `4xx` | Decisão por rota: erros pré-efeito podem liberar; recusas de negócio (ex.: cartão negado) costumam cristalizar |
+| Falha transitória interna ou de dependência (`5xx`/timeout) | `503` / `500` | **Ver aviso abaixo:** depende se o efeito externo pode já ter ocorrido |
 
-- **Geração pelo cliente:** a chave só protege contra queda de resposta se **nascer antes do primeiro envio** (por exemplo, um identificador único gerado pelo aplicativo ao abrir a tentativa de pagamento).
-- **Retenção alinhada à janela de retentativa:** guardar chaves por 24 horas costuma cobrir retentativas de APIs comerciais (como o padrão popularizado pela Stripe); operações financeiras mais longas podem exigir janela maior ou vínculo direto ao identificador do pedido.
-- **Erros de validação não devem travar a chave para sempre:** se o servidor rejeitou a entrada antes de causar qualquer efeito (ex.: cartão inválido no formato), permita corrigir ou oriente claramente o cliente a gerar nova chave.
+## Escopo, impressão digital e o risco de oráculo entre clientes
+
+Um erro clássico em entrevistas de *System Design* é usar apenas `Idempotency-Key` como chave primária global. Isso cria dois bugs graves: colisão acidental entre clientes isolados (*tenants*) diferentes (que usam, por exemplo, IDs sequenciais ou UUIDs gerados por bibliotecas parecidas) e um **oráculo de enumeração**, permitindo que o cliente A descubra a resposta de uma operação do cliente B se acertar a chave.
+
+O escopo mínimo obrigatório é composto: `(tenant_id, http_method, route_template, idempotency_key)` — onde `route_template` é o padrão da rota (ex.: `POST /v1/payments`), evitando que a mesma chave usada em dois endpoints distintos colida.
+
+Já a impressão digital (*request fingerprint*) costuma ser o resumo `SHA-256` do método, caminho e **corpo bruto** (ou JSON canonicalizado, se clientes enviam chaves em ordem diferente). Guardar o hash em vez do corpo inteiro reduz risco de persistir dados sensíveis em duplicidade — e cuidado também ao gravar a resposta salva: mascare ou exclua cabeçalhos voláteis e segredos temporários antes de reproduzir.
+
+## Cristalizar ou apagar a reserva em caso de falha?
+
+<Callout variant="warning" title="Nunca cristalize um erro 503 transitório na chave de idempotência — nem apague uma reserva de destino incerto">
+  Se a API gravar `503 Service Unavailable` como resposta final da chave `abc-123` quando o banco caiu antes da escrita, toda tentativa futura do cliente com aquela mesma chave receberá `503` para sempre — quebrando a própria promessa de idempotência. Por outro lado, se o servidor caiu *depois* de enviar a cobrança para um parceiro externo sem receber resposta, apagar a reserva e permitir nova cobrança gera duplicidade real.
+</Callout>
+
+No artigo de engenharia da Stripe sobre idempotência, a saída para fluxos com múltiplos passos é dividir o processamento em **fases atômicas (*atomic phases*)**:
+
+- **Antes de qualquer efeito externo (validação de formato, autenticação, checagem prévia):** se falhar com erro transitório (`503`, queda de rede antes do `COMMIT`), apague a reserva `STARTED` (ou marque `FAILED_RETRYABLE`) para que a próxima retentativa com a mesma chave prossiga normalmente.
+- **Depois de disparar efeito externo incerto (ex.: *timeout* aguardando adquirente):** **não** apague a chave cegamente. Mantenha o estado intermediário (`RECOVERY_REQUIRED` / `PENDING`) para que a próxima tentativa com a mesma chave consulte o estado do parceiro ou entregue à reconciliação — exatamente o padrão que protege pagamentos em escala.
+- **Reserva travada por morte do processo:** se o pod morreu com `STARTED` gravado, use uma coluna `locked_until` (concessão temporária ou *lease* curto) para permitir que uma tentativa posterior assuma a recuperação apenas se nenhuma ação irreversível tiver sido marcada como iniciada.
+
+## Retenção, geração da chave e contrato público
+
+- **Onde a chave nasce:** sempre no cliente, **antes** do primeiro envio (por exemplo, gerada quando o usuário abre a tela de checkout). Se a chave nascer dentro de cada tentativa de HTTP, ela muda no *retry* e não protege contra nada.
+- **Janela de retenção (*TTL*, tempo de vida):** guardar chaves por `24 a 72 horas` cobre a imensa maioria das retentativas de APIs HTTP. Documente explicitamente no contrato o prazo após o qual a chave expira e pode ser tratada como nova — e execute limpeza periódica em lotes pequenos para não inchar a tabela.
+- **Cabeçalho de auditoria na resposta:** sinalize discretamente quando a resposta foi reproduzida (ex.: `Idempotent-Replayed: true`), facilitando depuração tanto para seu suporte quanto para os integradores.
+
+<DetailModal
+  variant="code"
+  trigger="Ver contrato HTTP de idempotência em Go"
+  title="Middleware/handler enxuto seguindo 400, 409 e 422 do rascunho IETF"
+>
+  <p>Este exemplo foca na lógica de contrato HTTP na borda: leitura limitada do corpo bruto, hash SHA-256 para comparação de carga útil, retorno <code>409</code> com <code>Retry-After</code> para chamada em voo, <code>422</code> em divergência de corpo e liberação da reserva apenas quando nenhuma fase irreversível foi iniciada. A persistência (<code>Store</code>) deve usar restrição única em <code>(tenant_id, method, route, key)</code>.</p>
+
+```go
+package idempotency
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+)
+
+type Status string
+
+const (
+	StatusStarted   Status = "STARTED"
+	StatusCompleted Status = "COMPLETED"
+)
+
+type Record struct {
+	Fingerprint string
+	Status      Status
+	HTTPCode    int
+	Body        []byte
+	ContentType string
+}
+
+var ErrAlreadyExists = errors.New("idempotency key already exists")
+
+type Store interface {
+	TryReserve(ctx context.Context, scopeKey, fingerprint string) (*Record, bool, error)
+	Complete(ctx context.Context, scopeKey string, code int, contentType string, body []byte) error
+	ReleasePreEffect(ctx context.Context, scopeKey string) error
+}
+
+type HandlerFunc func(ctx context.Context, tenantID string, rawBody []byte) (code int, contentType string, body []byte, preEffectFailure bool, err error)
+
+func Middleware(store Store, routeTemplate string, maxBodyBytes int64, fn HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		idemKey := r.Header.Get("Idempotency-Key")
+		if idemKey == "" || len(idemKey) > 255 {
+			writeProblem(w, http.StatusBadRequest, "Missing or invalid Idempotency-Key header")
+			return
+		}
+		tenantID := r.Header.Get("X-Authenticated-Tenant") // Injected by auth layer, never client input
+		if tenantID == "" {
+			writeProblem(w, http.StatusUnauthorized, "Missing authenticated tenant")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		rawBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeProblem(w, http.StatusRequestEntityTooLarge, "Request body exceeds limit")
+				return
+			}
+			writeProblem(w, http.StatusBadRequest, "Failed to read request body")
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(rawBody))
+
+		sum := sha256.Sum256(append([]byte(r.Method+":"+routeTemplate+"\n"), rawBody...))
+		fp := hex.EncodeToString(sum[:])
+		scopeKey := tenantID + ":" + r.Method + ":" + routeTemplate + ":" + idemKey
+
+		rec, reserved, err := store.TryReserve(r.Context(), scopeKey, fp)
+		if err != nil {
+			writeProblem(w, http.StatusServiceUnavailable, "Idempotency store unavailable")
+			return
+		}
+		if !reserved {
+			if rec.Fingerprint != fp {
+				writeProblem(w, http.StatusUnprocessableEntity, "Idempotency-Key reused with different request payload")
+				return
+			}
+			if rec.Status == StatusStarted {
+				w.Header().Set("Retry-After", "2")
+				writeProblem(w, http.StatusConflict, "Request with this Idempotency-Key is currently in progress")
+				return
+			}
+			if rec.ContentType != "" {
+				w.Header().Set("Content-Type", rec.ContentType)
+			}
+			w.Header().Set("Idempotent-Replayed", "true")
+			w.WriteHeader(rec.HTTPCode)
+			_, _ = w.Write(rec.Body)
+			return
+		}
+
+		code, ctype, respBody, preEffectFailure, execErr := fn(r.Context(), tenantID, rawBody)
+		if execErr != nil {
+			if preEffectFailure {
+				_ = store.ReleasePreEffect(r.Context(), scopeKey)
+			}
+			writeProblem(w, http.StatusServiceUnavailable, "Operation failed transiently; retry with same Idempotency-Key")
+			return
+		}
+		if ctype == "" {
+			ctype = "application/json"
+		}
+		if err := store.Complete(r.Context(), scopeKey, code, ctype, respBody); err != nil {
+			writeProblem(w, http.StatusServiceUnavailable, "Failed to persist idempotency result; retry with same key")
+			return
+		}
+		w.Header().Set("Content-Type", ctype)
+		w.WriteHeader(code)
+		_, _ = w.Write(respBody)
+	}
+}
+
+func writeProblem(w http.ResponseWriter, code int, detail string) {
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(struct {
+		Title  string `json:"title"`
+		Status int    `json:"status"`
+		Detail string `json:"detail"`
+	}{
+		Title:  "Idempotency error",
+		Status: code,
+		Detail: detail,
+	})
+}
+```
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Exija `Idempotency-Key`** em criação de pagamentos, estornos, transferências, emissão de documentos fiscais, provisionamento de recursos pagos e qualquer `POST` cujo reenvio gere custo ou duplicidade real.
+- **Dispense chave explícita** em leituras (`GET`, `HEAD`) e em operações naturalmente idempotentes por identificador de recurso (`PUT /pedidos/{id}` ou `DELETE /pedidos/{id}`) quando a semântica de sobrescrita já protege o domínio.
+- **Evite retornar sucesso falso em conflito de corpo:** silenciar uma colisão devolvendo a resposta antiga esconde bugs graves no código do cliente.
 
 ## Do tamanho do seu problema
 
-- **Time enxuto com Postgres:** uma tabela simples com chave única `(tenant_id, endpoint, idempotency_key)`, resumo do corpo, estado (`processando` / `concluido`) e resposta gravada resolve perfeitamente sem adicionar infraestrutura nova.
-- **Alto volume:** combine restrição única na fonte da verdade com expiração automática das chaves antigas e monitoramento de conflitos de corpo (sinal clássico de bug num integrador).
+- **Time enxuto com PostgreSQL:** uma única tabela com chave única `(tenant_id, method, route, key)`, `fingerprint`, `status`, `locked_until`, `response_code`, `response_body` e job simples de limpeza por `created_at` resolve sem nenhuma dependência nova.
+- **Alto volume / gateways globais:** combine reserva atômica em armazenamento rápido com fonte da verdade transacional, métricas de taxa de `409` (retentativas apressadas), `422` (bug no cliente) e alertas se reservas `STARTED` ficarem presas além do limite de tempo.
 
 ## Como decidir (visão staff)
 
-1. **A chave está isolada por cliente?** Uma chave global permitiria que o cliente A colidisse com ou descobrisse a operação do cliente B.
-2. **Qual erro acontece se o cliente reusar a chave com valor diferente?** Silenciar e devolver a resposta antiga causa bugs financeiros gravíssimos.
-3. **Por quanto tempo guardamos a chave** — e o que acontece quando ela expira? Documente no contrato público da API.
+1. **A chave é obrigatória ou opcional nas rotas críticas?** Em rotas financeiras ou irreversíveis, prefira obrigatória (`400` se ausente) em vez de esperar o primeiro incidente de cobrança dupla.
+2. **O que ocorre exatamente se o pod cair no meio do efeito externo?** Se a resposta for "apagamos a chave no `defer`", há uma brecha de duplicidade pronta para acontecer.
+3. **O prazo de retenção cobre a janela real de retentativas do pior integrador?** Alinhe `TTL` com a política de *retry* documentada dos seus kits de desenvolvimento (*SDKs*) e filas.
 
 ## Para aprofundar
 
-- **Stripe Engineering** ([stripe.com/blog/engineering](https://stripe.com/blog/engineering)): referência clássica de desenho de chaves de idempotência em APIs de pagamento.
+- **IETF HTTPAPI — *The Idempotency-Key HTTP Header Field*** ([datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-idempotency-key-header)): especificação de cabeçalho, `409`, `422` e `application/problem+json`.
+- **Stripe Engineering — *Designing robust and predictable APIs with idempotency*** ([stripe.com/blog/idempotency](https://stripe.com/blog/idempotency)): fases atômicas de recuperação e política de retenção.
 - **Em séries vizinhas:** [Idempotência e deduplicação](/blog/idempotencia-e-deduplicacao/) e [Idempotência e dinheiro](/blog/redis-idempotencia-e-dinheiro/).

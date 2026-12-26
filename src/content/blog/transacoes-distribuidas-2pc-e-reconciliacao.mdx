@@ -1,43 +1,50 @@
 ---
 title: 'Transações distribuídas (2PC) e o papel da reconciliação'
-description: 'Como funciona a confirmação em duas fases (2PC), por que ela trava recursos quando o coordenador cai — e por que a maioria dos sistemas modernos prefere idempotência, Sagas e reconciliação.'
+description: 'Por que o 2PC clássico (XA) trava travas e VACUUM no PostgreSQL, qual é a diferença para o 2PC interno sobre Raft/Paxos e como sistemas financeiros reais usam reserva local + idempotência + reconciliação.'
 date: 2026-12-22
+updated: 2026-12-26
 tags: ['Sistemas Distribuídos', 'Bancos de Dados', 'Confiabilidade']
 series: padroes-de-dados-distribuidos
 ---
 
 import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
 
-Quando um negócio precisa atualizar **dois bancos independentes** (por exemplo, debitar uma carteira num serviço e reservar um ativo em outro), o sonho clássico sempre foi o mesmo: fazer as duas gravações ou **acontecerem juntas**, ou **nenhuma acontecer** — como uma transação local comum.
+Quando um negócio precisa atualizar **dois bancos independentes** (debitar uma carteira num serviço e reservar um ativo em outro), o desejo natural é manter a ilusão da transação local: ou as duas escritas acontecem juntas, ou nenhuma acontece. O protocolo clássico inventado para isso é a **confirmação em duas fases (*Two-Phase Commit*, 2PC)**. Ele funciona — mas é **bloqueante**, e o preço operacional que cobra explica por que quase nenhuma arquitetura moderna roda 2PC aberto entre microsserviços independentes.
 
-O protocolo clássico inventado para isso é a **confirmação em duas fases (*Two-Phase Commit*, 2PC)**. Ele funciona — mas cobra um preço alto em latência e disponibilidade que explica por que quase ninguém usa 2PC aberto entre microsserviços independentes na internet moderna.
+Para Sagas (sequências de transações locais com compensação) veja [Coreografia ou orquestração](/blog/coreografia-ou-orquestracao/), e para evitar separar cedo demais o que precisa de consistência forte veja [Invariantes e fronteiras transacionais](/blog/invariantes-e-fronteiras-transacionais/).
 
-A comparação prática de Sagas (sequências de transações locais com ações de compensação) e coordenação assíncrona está em [Coreografia ou orquestração](/blog/coreografia-ou-orquestracao/), e a escolha de fronteiras em [Invariantes e fronteiras transacionais](/blog/invariantes-e-fronteiras-transacionais/).
+**A tese deste artigo é direta: o 2PC clássico troca inconsistência por bloqueio indefinido sob queda do coordenador. Entre sistemas independentes (especialmente pagamentos), estado intermediário + idempotência + reconciliação contínua entregam confiabilidade real sem segurar travas abertas pela rede.**
 
-**A tese deste artigo é simples: o 2PC clássico troca falhas silenciosas por bloqueio — enquanto os participantes esperam o coordenador decidir, ninguém mais consegue mexer naqueles registros. Por isso, entre sistemas independentes, idempotência (repetição segura sem duplicar efeito) + estado intermediário + reconciliação costumam vencer.**
+## A mecânica bloqueante do 2PC (e a diferença crucial para Paxos/Raft)
 
 <StepDiagram
-  caption="As duas fases do 2PC: na preparação os bancos travam recursos e prometem obedecer; se o coordenador cair antes de anunciar o resultado final, os participantes ficam presos na dúvida."
+  caption="Contraste prático: no 2PC clássico, os participantes ficam presos segurando travas após a Fase 1 se o coordenador cair; no modelo moderno de pagamentos, cada lado grava estado intermediário, usa idempotência e uma reconciliação contínua fecha divergências."
   steps={[
     {
-      title: '1. Fase de preparação (votação)',
-      text: 'O coordenador pergunta a todos os participantes se conseguem gravar a mudança. Cada banco executa o trabalho, grava o registro de preparo em disco, segura as travas em memória e responde "sim" ou "não".',
+      title: '1. Fase 1: preparar (votação)',
+      text: 'O coordenador pede que todos executem o trabalho, gravem em disco (fsync) o registro preparado e segurem todas as travas em aberto antes de responder YES ou NO.',
     },
     {
-      title: '2. Fase de confirmação (decisão)',
-      text: 'Se todos votaram "sim", o coordenador grava a decisão e manda todos confirmarem. Se qualquer um votou "não", manda todos desfazerem.',
+      title: '2. Fase 2: confirmar ou desfazer',
+      text: 'Somente após todos votarem YES, o coordenador grava a decisão em disco e envia COMMIT. Se qualquer um votou NO ou expirou, envia ROLLBACK.',
     },
     {
-      title: '3. O ponto frágil (coordenador cai no meio)',
-      text: 'Se o coordenador cair depois que os participantes já votaram "sim", os bancos não sabem se devem confirmar ou desfazer — e seguram as travas bloqueando o tráfego até o coordenador voltar.',
+      title: '3. O bloqueio se o coordenador cair',
+      text: 'Após votar YES, o participante não tem autonomia para desistir nem confirmar sozinho. Ele segura as travas indefinidamente bloqueando leituras e escritas concorrentes até o coordenador voltar.',
+    },
+    {
+      title: '4. Alternativa real: reconciliação',
+      text: 'Grave reserva local (PENDING), chame o parceiro com Idempotency-Key e mantenha um motor contínuo comparando seu razão interno com o extrato externo para detectar e compensar divergências.',
     },
   ]}
 >
   <svg
     class="dg"
-    viewBox="0 0 680 245"
+    viewBox="0 0 680 235"
     role="img"
-    aria-label="Protocolo de confirmação em duas fases: coordenador pergunta preparar para banco A e banco B, ambos travam recursos e votam sim, depois coordenador manda confirmar; se cair no meio, bancos ficam travados aguardando decisão"
+    aria-label="Quatro passos comparando 2PC bloqueante com reconciliação: Fase 1 prepara e segura travas, Fase 2 confirma após unanimidade, queda do coordenador bloqueia bancos e alternativa moderna combina reserva local, idempotência e reconciliação"
   >
     <defs>
       <marker
@@ -53,42 +60,88 @@ A comparação prática de Sagas (sequências de transações locais com ações
       </marker>
     </defs>
 
-    <rect class="dg-box" x="260" y="24" width="160" height="58" rx="6" />
-    <text class="dg-text" x="340" y="58" text-anchor="middle">Coordenador</text>
+    <rect class="dg-box" x="16" y="66" width="144" height="74" rx="6" />
+    <text class="dg-text" x="88" y="96" text-anchor="middle">1. Preparar</text>
+    <text class="dg-text dg-text--soft" x="88" y="118" text-anchor="middle">fsync + travas</text>
 
-    <rect class="dg-box" x="70" y="138" width="160" height="58" rx="6" />
-    <text class="dg-text" x="150" y="172" text-anchor="middle">Banco A (travado)</text>
-
-    <rect class="dg-box" x="450" y="138" width="160" height="58" rx="6" />
-    <text class="dg-text" x="530" y="172" text-anchor="middle">Banco B (travado)</text>
-
-    <path class="dg-line" d="M292 82 L172 134" marker-end="url(#dg-arrow-2pc)" />
-    <path class="dg-line" d="M388 82 L508 134" marker-end="url(#dg-arrow-2pc)" />
+    <g data-from="2">
+      <path class="dg-line" d="M160 103 L184 103" marker-end="url(#dg-arrow-2pc)" />
+      <rect class="dg-box" x="188" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="260" y="96" text-anchor="middle">2. Confirmar</text>
+      <text class="dg-text dg-text--soft" x="260" y="118" text-anchor="middle">após todos YES</text>
+    </g>
 
     <g data-from="3">
-      <text class="dg-text dg-text--mono" x="340" y="136" text-anchor="middle">queda aqui = bancos</text>
-      <text class="dg-text dg-text--mono" x="340" y="156" text-anchor="middle">presos na dúvida</text>
+      <path class="dg-line dg-line--dashed" d="M332 103 L356 103" marker-end="url(#dg-arrow-2pc)" />
+      <rect class="dg-box" x="360" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="432" y="96" text-anchor="middle">3. Queda coord.</text>
+      <text class="dg-text dg-text--soft" x="432" y="118" text-anchor="middle">banco travado</text>
     </g>
-    <text class="dg-text dg-text--mono" x="340" y="224" text-anchor="middle">alternativa prática: estado intermediário + idempotência + reconciliação</text>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M504 103 L528 103" marker-end="url(#dg-arrow-2pc)" />
+      <rect class="dg-box" x="532" y="66" width="132" height="74" rx="6" />
+      <text class="dg-text" x="598" y="96" text-anchor="middle">4. Reconciliar</text>
+      <text class="dg-text dg-text--soft" x="598" y="118" text-anchor="middle">PENDING + extrato</text>
+    </g>
+
+    <text class="dg-text dg-text--mono" x="340" y="186" text-anchor="middle">2PC entre microsserviços acopla destino e gera travas órfãs</text>
   </svg>
 </StepDiagram>
 
-## O papel subestimado da reconciliação
+<Callout variant="warning" title="No PostgreSQL, uma transação preparada órfã pode parar o banco inteiro">
+  O PostgreSQL traz `max_prepared_transactions = 0` por padrão exatamente por segurança operacional. Como alerta a documentação oficial do PostgreSQL 19 sobre `PREPARE TRANSACTION`, deixar uma transação em estado preparado por muito tempo **mantém todas as suas travas ativas**, impede o `VACUUM` de reciclar tuplas mortas e — em casos extremos — força o desligamento preventivo do servidor para evitar o estouro circular dos identificadores de transação (*transaction ID / XID wraparound*).
+</Callout>
 
-Mesmo em grandes bancos e plataformas de pagamento, **a rede sempre pode falhar entre dois sistemas externos**. A segurança real não vem de fingir que a falha não existe — vem de **uma rotina contínua de reconciliação** que compara o seu livro interno contra o extrato real do parceiro (ex.: operadora de cartão ou banco liquidante), detecta qualquer divergência em minutos e dispara compensação ou alerta humano.
+### A distinção que separa candidatos Staff em entrevistas
+
+Uma pergunta clássica: *"Se 2PC é tão perigoso, como bancos como Google Spanner e CockroachDB garantem transações distribuídas entre partições?"*
+
+A resposta está em **quem é o coordenador**:
+- **2PC heterogêneo / XA entre microsserviços:** um único serviço de aplicação ou gerenciador externo coordena bancos independentes pela rede. Se esse coordenador cai, os participantes travam até intervenção humana — e a latência + acoplamento operacional multiplicam as quedas.
+- **2PC interno sobre grupos de consenso (Paxos/Raft):** em bancos SQL distribuídos modernos, tanto os participantes quanto o estado do coordenador são replicados por quórum de consenso em múltiplas máquinas. Uma queda isolada não trava o protocolo porque um novo líder do grupo assume imediatamente. Ainda existe custo de latência de ida e volta (*RTT*) entre regiões/zonas, mas o ponto único de falha bloqueante desaparece.
+
+## Como plataformas financeiras vivem sem 2PC externo
+
+Mesmo que o seu banco interno fosse distribuído e impecável, você **ainda não consegue rodar 2PC com a adquirente do cartão, o banco central ou um parceiro logístico**. A arquitetura que sustenta grandes plataformas de pagamento combina três camadas:
+
+1. **Reserva local explícita (*estado intermediário*):** antes de falar com o exterior, grave no livro-razão interno uma linha com estado `PENDING` / `RESERVED` e limite de tempo. Nada de prender transação SQL aberta enquanto espera chamada HTTP!
+2. **Chamada idempotente com estado de recuperação:** envie a operação ao parceiro usando uma `Idempotency-Key` determinística derivada do identificador interno. Em caso de *timeout*, **nunca assuma falha** — consulte o estado no parceiro antes de compensar.
+3. **Motor contínuo de reconciliação:** um processo independente compara seu razão interno com os eventos e arquivos de liquidação do parceiro (ex.: batimento contínuo em minutos e fechamento diário `T+1`), tratando qualquer divergência como incidente mensurável.
+
+<DetailModal
+  variant="tip"
+  trigger="Ver as 4 categorias de divergência de um motor de reconciliação"
+  title="Taxonomia prática de reconciliação entre razão interno e extrato externo"
+>
+  <p>Ao desenhar um batimento automático (ex.: pagamentos, transferências ou estoque com parceiro externo), classifique toda diferença em uma destas quatro gavetas com ação clara:</p>
+  <ol>
+    <li><strong>Órfão interno (existe aqui como <code>CONFIRMED</code>, não existe lá):</strong> geralmente indica bug de confirmação prematura ou atraso de publicação do parceiro. Reconfira após janela de graça; persistindo, abra alerta crítico para estorno ou investigação.</li>
+    <li><strong>Órfão externo (cobrado/executado lá, <code>FAILED</code> ou ausente aqui):</strong> o pior erro financeiro (dinheiro saiu sem pedido). Ação imediata: registrar ajuste contábil auditado e emitir reembolso idempotente ou concluir o pedido.</li>
+    <li><strong>Divergência de valor ou moeda:</strong> centavos diferentes por arredondamento, tarifa oculta ou conversão cambial. Quase sempre pede ajuste de taxa separado ou revisão de contrato.</li>
+    <li><strong>Pendência envelhecida (<code>PENDING</code> acima do SLA):</strong> transação presa por <em>timeout</em> sem resposta final além do acordo de nível de serviço (SLA). O reconciliador consulta ativamente a API do parceiro e fecha a máquina de estados para <code>CONFIRMED</code> ou <code>FAILED</code>.</li>
+  </ol>
+  <p><strong>Objetivo de nível de serviço (SLO) essencial:</strong> meça o <em>tempo de detecção</em> da divergência (ex.: 99,9% conciliadas em até 1 hora) e alerte imediatamente se a soma absoluta de divergências não resolvidas passar do limite acordado com Financeiro.</p>
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Use transação local ACID** sempre que as tabelas puderem residir no mesmo banco — é ordens de grandeza mais simples e confiável que qualquer coordenação distribuída.
+- **Use reserva local + idempotência + reconciliação** sempre que envolver serviços independentes, APIs de terceiros, pagamentos ou reservas físicas.
+- **Evite `PREPARE TRANSACTION` / XA** entre microsserviços de produto salvo requisito legado muito específico com equipe experiente e monitoração estrita de transações órfãs.
 
 ## Do tamanho do seu problema
 
-- **Sempre que possível:** mantenha dados que precisam mudar atomicamente no **mesmo banco** e use transação local simples (a solução mais barata e confiável que existe).
-- **Quando não dá para juntar (ex.: parceiro externo ou serviços já separados):** combine gravação local com estado intermediário (*Pendente*), chamadas idempotentes com retentativa segura, compensação explícita quando falhar e reconciliação periódica.
+- **Time enxuto:** mantenha invariantes críticas no mesmo PostgreSQL; nas integrações externas, adicione tabela de estado `PENDING` e uma rotina diária simples comparando pedidos pagos com o extrato do provedor de pagamento.
+- **Plataforma financeira em escala:** livro-razão de partidas dobradas (*double-entry ledger*), reconciliação automatizada contínua (`T+minutos` + `T+1`), painel de divergências por idade e alertas de invariante (ex.: soma de débitos ≠ soma de créditos).
 
 ## Como decidir (visão staff)
 
-1. **Estes dois conjuntos de dados realmente precisam morar em bancos diferentes hoje?** Juntar no mesmo banco elimina 90% da dor antes de falar em 2PC ou Saga.
-2. **Se um lado confirmar e o outro nunca responder**, quanto tempo levamos para detectar e reparar? Sem reconciliação automática, divergências só aparecem no fechamento mensal.
-3. **Estamos confundindo 2PC entre serviços na internet com bancos distribuídos modernos?** Bancos relacionais distribuídos com consenso (*NewSQL*, como Spanner e CockroachDB) usam 2PC *dentro* de grupos replicados por consenso para tolerar queda do coordenador — é outro cenário, com custo próprio de latência geográfica.
+1. **Estes dados realmente precisam viver em bancos separados hoje?** Se ainda podem ficar no mesmo banco, elimine o problema na raiz antes de desenhar protocolo distribuído.
+2. **Qual é o plano se o parceiro executar a ação mas a resposta HTTP cair?** Se o time não souber apontar onde fica o registro `PENDING` e quem consulta o extrato depois, o sistema ainda perde dinheiro em silêncio.
+3. **Alguém está confundindo 2PC pela aplicação com consenso interno de um banco SQL distribuído?** Separe os dois conceitos com clareza em qualquer revisão de arquitetura.
 
 ## Para aprofundar
 
-- **Stripe Engineering** ([stripe.com/blog/engineering](https://stripe.com/blog/engineering)): cultura de reconciliação e confiabilidade em pagamentos distribuídos.
-- **Em séries vizinhas:** [Coreografia ou orquestração](/blog/coreografia-ou-orquestracao/) e [Invariantes e fronteiras transacionais](/blog/invariantes-e-fronteiras-transacionais/).
+- **PostgreSQL 19 Documentation — *PREPARE TRANSACTION*** ([postgresql.org/docs/current/sql-prepare-transaction.html](https://www.postgresql.org/docs/current/sql-prepare-transaction.html)): riscos de travas abertas, `VACUUM` e *XID wraparound*.
+- **Em séries vizinhas:** [Coreografia ou orquestração](/blog/coreografia-ou-orquestracao/), [Invariantes e fronteiras transacionais](/blog/invariantes-e-fronteiras-transacionais/) e [Idempotência em APIs](/blog/idempotencia-em-apis/).

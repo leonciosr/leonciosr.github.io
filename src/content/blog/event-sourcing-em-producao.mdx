@@ -1,0 +1,218 @@
+---
+title: 'Event Sourcing em produção e quando ele vira armadilha'
+description: 'Quando o log imutável de fatos paga o custo (livros-razão e auditoria temporal), como implementar concorrência otimista, upcasters e snapshots em Go e como evitar as quatro dores clássicas do segundo ano.'
+date: 2026-12-22
+updated: 2026-12-26
+tags: ['Sistemas Distribuídos', 'Bancos de Dados', 'Engenharia Staff']
+series: padroes-de-dados-distribuidos
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Num sistema tradicional, quando o saldo muda de R$ 100 para R$ 70, o banco sobrescreve o número e perde o caminho. No ***Event Sourcing*** (origem por eventos), o sistema **nunca sobrescreve estado**: ele grava apenas uma sequência imutável de fatos passados (*ContaAberta*, *DepositoRealizado*, *SaqueRealizado*), e o estado atual é reconstruído reproduzindo esses fatos na ordem exata.
+
+Em domínios onde a própria história *é* o produto — livros-razão financeiros, liquidação/custódia, seguros com auditoria temporal ou editores colaborativos — o padrão é extraordinário. Em cadastros comuns de perfil, catálogo ou carrinho, costuma virar um imposto permanente de manutenção.
+
+**A tese que fecha esta série é honesta: adote Event Sourcing puro somente quando o negócio precisar reconstruir o estado em qualquer instante do passado ("como estava na terça às 14h22?") — e não como substituto caro de uma tabela simples de auditoria.**
+
+O conflito direto entre imutabilidade e direito de exclusão de dados pessoais está aprofundado em [LGPD na arquitetura real, parte 1](/blog/lgpd-na-arquitetura-real-parte-1/).
+
+## A mecânica real de um *Event Store* saudável
+
+Como destaca Martin Fowler em seu texto clássico sobre *Event Sourcing*, um armazenamento de eventos confiável exige três cuidados que tutoriais simplistas pulam:
+
+<StepDiagram
+  caption="Ciclo seguro de um Event Store: escrita protegida por concorrência otimista de versão, leitura combinando snapshot versionado e upcasters em cadeia, e projeções isoladas de efeitos colaterais externos."
+  steps={[
+    {
+      title: '1. Escrita com trava otimista',
+      text: 'Cada fluxo (stream_id) mantém versão sequencial única: UNIQUE (stream_id, version). Se dois comandos simultâneos leram v4 e tentam gravar v5, o banco aceita um e rejeita o outro — impedindo ramificação silenciosa.',
+    },
+    {
+      title: '2. Upcasters na leitura',
+      text: 'O log passado nunca sofre UPDATE. Quando o formato de um evento evolui (v1 → v2), funções puras de tradução (upcasters) convertem registros antigos em memória durante a leitura.',
+    },
+    {
+      title: '3. Snapshot versionado',
+      text: 'Para agregados com dezenas de milhares de eventos, salve fotos periódicas do estado (ex.: a cada 200 eventos) com snapshot_schema_version — se a struct mudar, ignore fotos velhas e reconstrua do stream.',
+    },
+    {
+      title: '4. Replay livre de efeitos',
+      text: 'Durante reconstrução ou replay histórico, adaptadores externos (e-mail, cobrança, webhooks) precisam estar desligados. Apenas projeções de leitura puras rodam sobre o passado.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 235"
+    role="img"
+    aria-label="Arquitetura de Event Sourcing: escrita com concorrência otimista por stream_id e version, leitura passando por upcasters de esquema, snapshots versionados para desempenho e replay isolado de efeitos externos"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-es"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="66" width="144" height="74" rx="6" />
+    <text class="dg-text" x="88" y="96" text-anchor="middle">1. Append único</text>
+    <text class="dg-text dg-text--soft" x="88" y="118" text-anchor="middle">stream + version</text>
+
+    <g data-from="2">
+      <path class="dg-line" d="M160 103 L184 103" marker-end="url(#dg-arrow-es)" />
+      <rect class="dg-box" x="188" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="260" y="96" text-anchor="middle">2. Upcasters</text>
+      <text class="dg-text dg-text--soft" x="260" y="118" text-anchor="middle">v1 → v2 em memória</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M332 103 L356 103" marker-end="url(#dg-arrow-es)" />
+      <rect class="dg-box" x="360" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="432" y="96" text-anchor="middle">3. Snapshot</text>
+      <text class="dg-text dg-text--soft" x="432" y="118" text-anchor="middle">corta replay longo</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M504 103 L528 103" marker-end="url(#dg-arrow-es)" />
+      <rect class="dg-box" x="532" y="66" width="132" height="74" rx="6" />
+      <text class="dg-text" x="598" y="96" text-anchor="middle">4. Replay seguro</text>
+      <text class="dg-text dg-text--soft" x="598" y="118" text-anchor="middle">sem efeito externo</text>
+    </g>
+
+    <text class="dg-text dg-text--mono" x="340" y="186" text-anchor="middle">fatos internos imutáveis · contratos públicos traduzidos na borda</text>
+  </svg>
+</StepDiagram>
+
+<Callout variant="warning" title="Nunca publique seu stream interno de Event Sourcing direto como contrato público">
+  Um dos erros mais caros de arquitetura em equipes grandes é jogar os eventos crus do *Event Store* no Kafka para outros dez times consumirem. Quando o modelo interno muda, quinze consumidores externos quebram junto — e o time perde toda autonomia para evoluir seu domínio. Mantenha **eventos de domínio** privados ao serviço e traduza na borda (via caixa de saída transacional, *Outbox*, ou publicador dedicado) para **eventos de integração** enxutos e estáveis.
+</Callout>
+
+## As quatro armadilhas que chegam no segundo ano
+
+| Armadilha | Por que dói em produção | Mitigação real (e seu custo) |
+| --- | --- | --- |
+| **1. Evolução eterna de eventos** | Fatos gravados anos atrás não podem ser editados, mas o código atual exige campos novos | Cadeia de *upcasters* + suíte de testes congelada com payloads antigos reais |
+| **2. Esquecimento / exclusão pela LGPD** | O titular pede exclusão de dados pessoais, mas o log é imutável | Não grave dado pessoal direto no evento (use referência para cofre apagável) ou aplique *crypto-shredding* (chave por titular — custo operacional real de rotação/gestão de chaves!) |
+| **3. *Snapshot* obsoleto quebrando leitura** | Mudar a estrutura interna do agregado deixa fotos antigas incompatíveis | Gravar `snapshot_schema_version`; em divergência, descartar o snapshot e recomputar a partir do stream |
+| **4. Consultas ad hoc lentas** | Perguntas transversais (*"quantos clientes compraram ontem?"*) não cabem num log por entidade | Manter projeções de leitura separadas ([CQRS](/blog/cqrs-sem-cerimonia/)) com estratégia de reconstrução |
+
+## A alternativa que entrega 80% do valor com 20% da dor
+
+Antes de abraçar Event Sourcing puro, pergunte: **"uma tabela normal de estado atual + uma tabela `audit_events` somente-adição (*append-only*) gravadas na mesma transação ACID resolvem?"** Na imensa maioria dos produtos SaaS, sim: consultas ficam simples, exclusão pela LGPD é direta, não há necessidade de *upcasters* nem *snapshots*, e o negócio ainda ganha histórico auditável completo de quem mudou o quê e quando.
+
+<DetailModal
+  variant="code"
+  trigger="Ver trava otimista de versão e upcaster em Go"
+  title="Append seguro com ExpectedVersion e migração v1 → v2 em memória"
+>
+  <p>Trecho mínimo em Go ilustrando os dois mecanismos que evitam corrupção no Event Sourcing: rejeitar gravações concorrentes com <code>ErrConcurrencyConflict</code> (no Postgres, garantido por <code>UNIQUE (stream_id, version)</code>) e converter eventos antigos via cadeia pura de <em>upcasters</em> sem alterar o registro persistido.</p>
+
+```go
+package eventsourcing
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+)
+
+var ErrConcurrencyConflict = errors.New("stream version conflict")
+
+type StoredEvent struct {
+	StreamID      string
+	Version       int
+	EventType     string
+	SchemaVersion int
+	Payload       []byte
+}
+
+// MemoryStore mimics a DB table with UNIQUE (stream_id, version).
+type MemoryStore struct {
+	mu      sync.Mutex
+	streams map[string][]StoredEvent
+}
+
+func NewMemoryStore() *MemoryStore {
+	return &MemoryStore{streams: make(map[string][]StoredEvent)}
+}
+
+func (s *MemoryStore) Append(streamID string, expectedVersion int, newEvents []StoredEvent) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	current := s.streams[streamID]
+	if len(current) != expectedVersion {
+		return fmt.Errorf("%w: expected %d, got %d", ErrConcurrencyConflict, expectedVersion, len(current))
+	}
+	for i := range newEvents {
+		newEvents[i].StreamID = streamID
+		newEvents[i].Version = expectedVersion + i + 1
+		current = append(current, newEvents[i])
+	}
+	s.streams[streamID] = current
+	return nil
+}
+
+// Upcaster converts old persisted event schemas in memory during replay.
+func UpcastMoneyDeposited(ev StoredEvent) (StoredEvent, error) {
+	if ev.EventType != "MoneyDeposited" {
+		return ev, nil
+	}
+	if ev.SchemaVersion == 1 {
+		var v1 struct {
+			AmountCents int64 `json:"amount_cents"`
+		}
+		if err := json.Unmarshal(ev.Payload, &v1); err != nil {
+			return ev, err
+		}
+		v2 := struct {
+			AmountCents int64  `json:"amount_cents"`
+			Currency    string `json:"currency"`
+		}{
+			AmountCents: v1.AmountCents,
+			Currency:    "BRL", // historical default for v1 records
+		}
+		b, err := json.Marshal(v2)
+		if err != nil {
+			return ev, err
+		}
+		ev.SchemaVersion = 2
+		ev.Payload = b
+	}
+	return ev, nil
+}
+```
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Use Event Sourcing** em livros-razão financeiros, contabilidade de partidas dobradas, trilhas regulatórias que exigem prova temporal exata ou fluxos onde o negócio analisa continuamente *por que* cada transição aconteceu.
+- **Evite Event Sourcing** quando você só precisa do estado atual mais um histórico simples de auditoria — use tabela de estado + tabela de auditoria na mesma transação.
+
+## Do tamanho do seu problema
+
+- **Maioria das aplicações:** tabela de estado atual + `audit_events` na mesma transação (e *Outbox* quando precisar avisar outros serviços).
+- **Domínio realmente guiado por história:** `stream_id + version` com restrição única no banco, *upcasters* cobertos por testes com eventos antigos congelados, *snapshots* versionados, isolamento de dados pessoais fora do stream e bloqueio explícito de efeitos externos no *replay*.
+
+## Como decidir (visão staff)
+
+1. **Qual pergunta real de negócio fica impossível sem Event Sourcing puro?** Se ninguém consegue citar uma, prefira estado + tabela de auditoria.
+2. **Quantos engenheiros da equipe já mantiveram *upcasters* e reconstrução de projeções em produção?** Sem experiência prévia, subestima-se o custo do segundo ano.
+3. **Como excluímos dados pessoais de um titular amanhã** sem corromper a integridade do stream?
+
+## Para aprofundar
+
+- **Martin Fowler — *Event Sourcing*** ([martinfowler.com/eaaDev/EventSourcing.html](https://martinfowler.com/eaaDev/EventSourcing.html)): fundamentos, *snapshots* e cuidados com efeitos externos no *replay*.
+- **Na série:** [CQRS sem cerimônia](/blog/cqrs-sem-cerimonia/) e [Transações distribuídas (2PC) e reconciliação](/blog/transacoes-distribuidas-2pc-e-reconciliacao/).
+- **Em séries vizinhas:** [LGPD na arquitetura real, parte 1](/blog/lgpd-na-arquitetura-real-parte-1/).

@@ -14,7 +14,9 @@ Criado em **2026-12-22** como base verificada para os sete artigos do **Passo 4*
 
 ---
 
-## 1. Fontes e selos
+## 1. Fontes iniciais e selos (fase de rascunho em 22/12/2026)
+
+> Os três primeiros temas abaixo foram aprofundados e verificados diretamente em fontes primárias na **Seção 3** (`2026-12-26`).
 
 | Fonte | Data | Selo | O que sustenta e limites |
 | --- | --- | --- | --- |
@@ -30,3 +32,15 @@ Criado em **2026-12-22** como base verificada para os sete artigos do **Passo 4*
 - **Série 7 (`ia-na-engenharia`):** trata de agentes usados **para desenvolver software** (seu ambiente de engenharia, `AGENTS.md`, arreio e loop de desenvolvimento).
 - **Série 16 (`system-design-era-ia`):** trata da **plataforma e economia em torno da IA** (`o-sistema-composto`, `confiabilidade-composta`, `orcamento-de-tokens`, `gateway-e-roteamento-de-modelos`, `cache-semantico`, `contexto-e-um-pipeline-de-dados`, `evals-como-ci`, `seguranca-por-arquitetura`, `cultura-e-governanca-o-papel-do-staff`).
 - **Série 5 (`padroes-de-agentes-de-ia`):** trata dos **padrões internos de construção de agentes em produtos** — fluxo vs. autonomia, ferramentas/MCP, execução durável, memória, organização de repositório, agente único vs. multiagente e governança da escolha.
+
+## 3. Curadoria primária verificada (2026-12-26 — Onda F, aprofundamento L6+)
+
+Fontes primárias lidas diretamente substituindo os selos iniciais de *Resumo de busca* para o aprofundamento dos seis artigos restantes desta série:
+
+- **Anthropic Research — *Building effective AI agents*** ([anthropic.com/research/building-effective-agents](https://www.anthropic.com/research/building-effective-agents)) — **Lido**: distinção entre os cinco padrões de *workflow* estruturado (*prompt chaining*, *routing*, *parallelization*, *orchestrator-workers*, *evaluator-optimizer*) e agentes em loop aberto; recomendação de começar pela solução mais simples possível.
+- **Anthropic Research — *Writing effective tools for AI agents*** ([anthropic.com/research/writing-tools-for-agents](https://www.anthropic.com/research/writing-tools-for-agents)) — **Lido**: regra anti-CRUD consolidando chamadas frequentes, *namespacing*, filtragem/paginação/truncamento para proteger tokens, identificadores semânticos, nível de detalhe (`concise` vs. `detailed`), erros instrutivos e otimização guiada por *evals*.
+- **Anthropic Research — *How we built our multi-agent research system*** ([anthropic.com/research/multi-agent-research-system](https://www.anthropic.com/research/multi-agent-research-system)) — **Lido**: subagentes paralelos isolam e comprimem janelas em pesquisas amplas, mas multiplicam o consumo de tokens (~4× a ~15× em relação a chat simples) e exigem escalonamento de esforço, contratos de delegação e cuidado com tarefas fortemente acopladas.
+- **Anthropic Research — *Effective context engineering for AI agents*** ([anthropic.com/research/effective-context-engineering-for-ai-agents](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)) — **Lido**: atenção como recurso finito; compactação controlada, anotações estruturadas fora da janela e delegação para subagentes com janela limpa.
+- **Model Context Protocol (MCP) Specification (`2025-06-18`) — *Server Tools*** ([modelcontextprotocol.io/specification/2025-06-18/server/tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)) — **Lido**: `inputSchema`, `outputSchema`, separação entre erro de protocolo JSON-RPC e erro de execução (`isError: true`), notificação `notifications/tools/list_changed` e anotações (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) como dicas não confiáveis de servidores externos.
+- **Temporal Documentation — *Workflows*** ([docs.temporal.io/workflows](https://docs.temporal.io/workflows)) — **Lido**: execução durável separando código determinístico de orquestração (persistido em histórico) de atividades externas não determinísticas.
+- **OWASP Gen AI Security Project — *Top 10 for LLM Applications*** ([genai.owasp.org/llm-top-10/](https://genai.owasp.org/llm-top-10/)) — **Lido**: riscos estruturais `LLM01` (*Prompt Injection*), `LLM02` (*Sensitive Information Disclosure*) e `LLM06` (*Excessive Agency*).

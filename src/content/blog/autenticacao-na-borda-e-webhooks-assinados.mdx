@@ -1,0 +1,228 @@
+---
+title: 'Autenticação na borda e webhooks assinados com HMAC'
+description: 'Anatomia industrial de chaves de API (prefixo, SHA-256 vs. KDF, rotação sem parada) e proteção bidirecional de webhooks contra falsificação, ataques de repetição e SSRF.'
+date: 2026-12-22
+updated: 2026-12-26
+tags: ['APIs e Comunicação', 'Segurança', 'Arquitetura']
+series: apis-e-comunicacao
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Dois incidentes clássicos acontecem toda semana na borda externa de APIs. No primeiro, uma chave de API gerada como um texto opaco sem prefixo vaza num repositório público — ninguém consegue identificar rapidamente de qual ambiente ou conta ela é, e revogá-la derruba a integração do cliente porque não há suporte a duas chaves ativas simultâneas. No segundo, um endpoint de notificações HTTP (**webhooks**) aceita qualquer `POST` que chegue pela internet sem validar assinatura — basta descobrir a URL para injetar *"pagamento aprovado"* e liberar pedidos sem pagar.
+
+Identidade interna entre serviços e revogação de sessões ficam em [Confiança zero entre serviços](/blog/confianca-zero-entre-servicos/) e [Sessão, token e revogação de acesso](/blog/sessao-token-e-revogacao-de-acesso/). Aqui o foco é **credencial externa de API e webhooks bidirecionais**.
+
+**A tese deste artigo é simples: toda chave externa precisa ser identificável em vazamentos, armazenada apenas por resumo e rotacionável sem parada — e todo webhook precisa provar origem, integridade e frescor antes de disparar qualquer efeito colateral (além de proteger o emissor contra SSRF).**
+
+## Anatomia de uma chave de API de padrão industrial
+
+Em sistemas maduros (como Stripe e GitHub), uma chave de API não é um UUID aleatório jogado numa coluna. Ela carrega estrutura intencional: `prefixo_ambiente_idCurto_segredoAleatorio` (ex.: `sk_live_7f9a2b_<32_bytes_aleatórios>`).
+
+- **Prefixo de produto e ambiente (`sk_live_` vs. `sk_test_`):** evita erros humanos bobos e permite que varredores automáticos de vazamento (*secret scanning*) reconheçam o formato instantaneamente no GitHub ou em logs, disparando alerta e revogação automática.
+- **Identificador público + segredo de alta entropia:** buscar a chave pelo `idCurto` indexado (em texto claro) e comparar apenas o segredo reduz a busca a um único registro `O(1)`. E aqui vai uma pergunta clássica de entrevista *Senior/Staff*: **por que usar `SHA-256` (ou `HMAC-SHA256`) em vez de uma função lenta de derivação de chave (KDF, como `bcrypt` ou `Argon2`) para chaves de API?** Porque senhas humanas têm baixa entropia (exigem KDF lento resistente a força bruta); chaves aleatórias geradas por CSPRNG (gerador criptográfico) com `≥ 256 bits` de entropia são imunes a dicionário, e rodar `Argon2` em toda chamada HTTP transformaria a autenticação de alta vazão num gargalo fácil de derrubar por CPU.
+- **Escopo mínimo e múltiplos segredos ativos:** toda chave nasce com permissões granulares (leitura vs. escrita, recursos específicos) e suporta rotação com período de sobreposição — emitir a chave nova, atualizar o cliente e só então revogar a antiga.
+- **`last_used_at` assíncrono e amostrado:** gravar `UPDATE api_keys SET last_used_at = NOW()` em toda requisição autenticada transforma uma API somente-leitura num gargalo de contenção de escrita no banco. Atualize de forma assíncrona e em lote (no máximo uma vez por minuto ou por hora por chave).
+
+<StepDiagram
+  caption="Os quatro portões obrigatórios na verificação de um webhook recebido antes de enfileirar o processamento e devolver HTTP 2xx rápido."
+  steps={[
+    {
+      title: '1. Ler corpo bruto limitado',
+      text: 'Limite o tamanho (ex.: 1 MB) e guarde os bytes exatos recebidos. Fazer parse de JSON e re-serializar altera espaços ou ordem de chaves e invalida a assinatura HMAC.',
+    },
+    {
+      title: '2. Validar frescor do timestamp',
+      text: 'Extraia o carimbo de tempo enviado no cabeçalho e rejeite imediatamente pacotes muito antigos ou futuros (ex.: fora da janela de ±5 minutos) para barrar ataques de repetição (replay).',
+    },
+    {
+      title: '3. Verificar HMAC em tempo constante',
+      text: 'Calcule HMAC-SHA256 sobre timestamp + "." + corpo_bruto para cada segredo ativo (permitindo rotação sem parada) e compare usando função de tempo constante (hmac.Equal).',
+    },
+    {
+      title: '4. Deduplicar e responder 2xx',
+      text: 'Enfileire com chave única pelo ID do evento e devolva 2xx em milissegundos. Nunca execute lógica pesada síncrona dentro da chamada do webhook — lentidão gera reenvios duplicados.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 235"
+    role="img"
+    aria-label="Quatro travas para validar webhooks recebidos: leitura limitada do corpo bruto, janela de tolerância do timestamp, comparação HMAC-SHA256 em tempo constante suportando rotação e enfileiramento idempotente devolvendo 2xx rápido"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-wh"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="66" width="144" height="74" rx="6" />
+    <text class="dg-text" x="88" y="96" text-anchor="middle">1. Corpo bruto</text>
+    <text class="dg-text dg-text--soft" x="88" y="118" text-anchor="middle">sem re-serializar</text>
+
+    <g data-from="2">
+      <path class="dg-line" d="M160 103 L184 103" marker-end="url(#dg-arrow-wh)" />
+      <rect class="dg-box" x="188" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="260" y="96" text-anchor="middle">2. Timestamp</text>
+      <text class="dg-text dg-text--soft" x="260" y="118" text-anchor="middle">janela ±5 min</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M332 103 L356 103" marker-end="url(#dg-arrow-wh)" />
+      <rect class="dg-box" x="360" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="432" y="96" text-anchor="middle">3. HMAC seguro</text>
+      <text class="dg-text dg-text--soft" x="432" y="118" text-anchor="middle">tempo constante</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M504 103 L528 103" marker-end="url(#dg-arrow-wh)" />
+      <rect class="dg-box" x="532" y="66" width="132" height="74" rx="6" />
+      <text class="dg-text" x="598" y="96" text-anchor="middle">4. Fila + 2xx</text>
+      <text class="dg-text dg-text--soft" x="598" y="118" text-anchor="middle">idempotente</text>
+    </g>
+
+    <text class="dg-text dg-text--mono" x="340" y="186" text-anchor="middle">HMAC(segredo, timestamp + "." + bytes_exatos_do_corpo)</text>
+  </svg>
+</StepDiagram>
+
+## Webhooks assinados: os detalhes que quebram na vida real
+
+O código **HMAC** (*Hash-based Message Authentication Code*) prova que quem enviou o aviso conhece o segredo compartilhado e que ninguém alterou um único byte no caminho. Na especificação seguida por provedores como a Stripe:
+
+- **Incluir o `timestamp` no texto assinado:** assinar só o corpo permite que alguém capture um webhook legítimo hoje e o reenvie três dias depois (*replay attack*). Concatenar `<timestamp>.<corpo_bruto>` dentro do cálculo HMAC impede adulterar a data separadamente.
+- **Rotação sem parada com múltiplas assinaturas:** ao rotacionar o segredo do webhook, o emissor envia **ambas** as assinaturas no cabeçalho (`t=...,v1=sig_nova,v1=sig_antiga`) durante a janela de transição. O consumidor aceita se qualquer uma das assinaturas `v1` bater com seus segredos válidos.
+- **Idempotência obrigatória:** mesmo com assinatura e janela válidas, o provedor pode reenviar o mesmo evento duas vezes se sua resposta atrasar. Deduplique pelo `event_id` único na fila ou no banco.
+
+<Callout variant="warning" title="Se a sua plataforma ENVIA webhooks, você está exposto a SSRF">
+  Permitir que o cliente cadastre qualquer URL de webhook abre a porta para falsificação de requisição pelo lado do servidor (*SSRF*): um atacante cadastra `http://169.254.169.254/latest/meta-data/` (metadados da nuvem) ou um endereço interno da sua rede privada virtual (VPC, como `10.0.0.0/8`, `127.0.0.1` ou IPv6 privado) e força seu servidor a buscar credenciais internas. Valide o destino **no instante da conexão TCP** (contra *DNS rebinding*, quando um domínio muda de IP entre a checagem e a chamada), bloqueie faixas privadas/link-local, desative redirecionamentos cegos e isole o *worker* emissor numa sub-rede sem acesso à malha interna.
+</Callout>
+
+<DetailModal
+  variant="code"
+  trigger="Ver verificador seguro de webhook HMAC em Go"
+  title="Validação de assinatura com limite de corpo, janela anti-replay e rotação"
+>
+  <p>Implementação idiomática cobrindo cabeçalho no formato <code>t=1700000000,v1=&lt;hex&gt;,v1=&lt;hex&gt;</code>: leitura limitada dos bytes brutos, janela de relógio configurável, suporte a múltiplos segredos ativos para rotação e comparação em tempo constante com <code>hmac.Equal</code>.</p>
+
+```go
+package webhook
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var (
+	ErrMissingHeader   = errors.New("missing signature header")
+	ErrMalformedHeader = errors.New("malformed signature header")
+	ErrStaleTimestamp  = errors.New("webhook timestamp outside tolerance window")
+	ErrInvalidSig      = errors.New("invalid webhook signature")
+)
+
+func ReadAndVerify(r *http.Request, w http.ResponseWriter, maxBytes int64, secrets []string, tolerance time.Duration, now time.Time) ([]byte, error) {
+	sigHeader := r.Header.Get("X-Webhook-Signature")
+	if sigHeader == "" {
+		return nil, ErrMissingHeader
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	rawBody, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	if err := VerifySignature(rawBody, sigHeader, secrets, tolerance, now); err != nil {
+		return nil, err
+	}
+	return rawBody, nil
+}
+
+func VerifySignature(rawBody []byte, header string, secrets []string, tolerance time.Duration, now time.Time) error {
+	var tsStr string
+	var candidates [][]byte
+	for _, part := range strings.Split(header, ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "t":
+			tsStr = v
+		case "v1":
+			sig, err := hex.DecodeString(v)
+			if err == nil {
+				candidates = append(candidates, sig)
+			}
+		}
+	}
+	if tsStr == "" || len(candidates) == 0 {
+		return ErrMalformedHeader
+	}
+	tsSec, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil {
+		return ErrMalformedHeader
+	}
+	if tsSec < 0 || now.Sub(time.Unix(tsSec, 0)).Abs() > tolerance {
+		return ErrStaleTimestamp
+	}
+
+	signedPayload := make([]byte, 0, len(tsStr)+1+len(rawBody))
+	signedPayload = append(signedPayload, tsStr...)
+	signedPayload = append(signedPayload, '.')
+	signedPayload = append(signedPayload, rawBody...)
+
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(signedPayload)
+		expected := mac.Sum(nil)
+		for _, cand := range candidates {
+			if hmac.Equal(expected, cand) {
+				return nil
+			}
+		}
+	}
+	return ErrInvalidSig
+}
+```
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Use chaves de API estruturadas** para integrações máquina-a-máquina estáveis com parceiros externos; **prefira OAuth 2.0 / tokens curtos** quando a ação ocorre em nome de um usuário final com delegação temporária.
+- **Use webhooks assinados** para notificar mudanças de estado assíncronas — oferecendo também um endpoint `GET` de consulta de estado (e reprocessamento de falhas) para o cliente se recuperar caso perca entregas durante uma queda longa.
+- **Evite confiar só em lista fixa de IPs de origem** no lugar de HMAC: IPs mudam e provedores atrás de nuvem compartilhada dificultam esse controle sem quebrar clientes.
+
+## Do tamanho do seu problema
+
+- **Time enxuto integrando poucos parceiros:** chave com prefixo claro e `SHA-256` no banco, escopo leitura/escrita, verificação HMAC com `timestamp` em todo webhook e resposta `2xx` rápida após persistir na fila.
+- **Plataforma aberta de APIs:** autoatendimento de rotação de chaves e segredos de webhook com período de graça, varredura de vazamento, `worker` de saída isolado contra SSRF, espera exponencial (*exponential backoff*) e pausa automática para endpoints que falham por dias.
+
+## Como decidir (visão staff)
+
+1. **Se uma chave vazar num commit público agora**, conseguimos identificar o cliente, revogar só aquela chave e emitir substituta sem derrubar o resto da integração?
+2. **Qual código valida a assinatura do webhook?** Ele lê os bytes brutos exatos antes de qualquer `parse` JSON e rejeita carimbos antigos?
+3. **Se enviamos webhooks para URLs externas**, onde está a barreira contra endereços privados, `DNS rebinding` e redirecionamentos maliciosos?
+
+## Para aprofundar
+
+- **Stripe Docs — *Check the webhook signatures*** ([docs.stripe.com/webhooks/signatures](https://docs.stripe.com/webhooks/signatures)): assinatura `HMAC-SHA256` com timestamp, tolerância anti-replay e múltiplas assinaturas durante rotação.
+- **Em séries vizinhas:** [Confiança zero entre serviços](/blog/confianca-zero-entre-servicos/) e [Sessão, token e revogação de acesso](/blog/sessao-token-e-revogacao-de-acesso/).
