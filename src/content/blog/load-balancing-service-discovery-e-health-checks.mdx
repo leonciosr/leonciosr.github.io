@@ -1,0 +1,187 @@
+---
+title: 'Load Balancing, Service Discovery e a armadilha do health check profundo'
+description: 'Por que Round Robin gera até 2× de desequilíbrio (Google SRE Book, Cap. 20), gRPC/HTTP/2 atrás de balanceador L4, desligamento em estado lameduck, as três sondas do Kubernetes e a estratégia de fail-open da AWS Builders Library.'
+date: 2026-12-22
+updated: 2026-12-26
+tags: ['Resiliência', 'Infraestrutura', 'Sistemas Distribuídos']
+series: escala-e-resiliencia
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Trinta réplicas saudáveis de uma API rodam atrás de um balanceador. Para "ser rigoroso", o time programa a checagem de saúde (*health check*) para executar uma consulta de teste no PostgreSQL e um ping no Redis. Numa manhã, o banco fica três segundos lento durante uma manutenção rápida. As trinta réplicas falham na checagem ao mesmo tempo: o orquestrador declara todas mortas, remove todas do balanceador e começa a reiniciá-las em massa — transformando três segundos de oscilação numa queda total de vinte minutos.
+
+A tese deste artigo:
+
+**Balanceamento de carga, descoberta de serviços e checagem de saúde não são detalhes de infraestrutura: são o que decide se uma falha pequena fica confinada a uma única máquina ou vira um apagão de frota inteira.**
+
+## Por que o rodízio simples (*Round Robin*) desequilibra até 2× a CPU
+
+No capítulo 20 do *Google SRE Book*, [Load Balancing in the Datacenter](https://sre.google/sre-book/load-balancing-datacenter/), o Google documenta um dado que surpreende em entrevistas: **o simples *Round Robin* pode gerar até `2×` de diferença no consumo do processador (**CPU**)** entre a instância menos carregada e a mais carregada da mesma frota. As quatro causas:
+
+1. **Subconjuntos pequenos (*subsetting*):** clientes que enxergam apenas um pequeno grupo de backends criam sobreposição desigual quando uns clientes falam muito mais que outros.
+2. **Custo muito variável por consulta:** no Google, as requisições mais caras chegam a gastar **`1.000×` ou mais CPU** que as mais baratas (ex.: buscar "todos os e-mails do usuário no último dia" custa quase nada para quem recebeu 2 e-mails e explode para um robô corporativo). **Lição direta:** bom balanceamento começa no contrato da API, limitando o trabalho por chamada com paginação!
+3. **Máquinas heterogêneas:** diferenças de geração de processador ou vizinho barulhento na nuvem fazem duas máquinas iguais no papel entregarem vazão diferente.
+4. **Conexões persistentes longas (`HTTP/2` e `gRPC`):** um balanceador de **Camada 4 (`L4` — transporte TCP)** enxerga apenas a *conexão*, não cada chamada. Quando um pod novo (unidade de execução no Kubernetes) sobe depois de uma implantação (*deploy*), os clientes antigos continuam grudados nas conexões abertas nos pods velhos.
+
+<Callout variant="warning" title="gRPC e HTTP/2 atrás de balanceador L4: o gargalo invisível">
+
+Se você escala uma API `gRPC` ou `HTTP/2` de `2` para `10` pods atrás de um balanceador `L4` puro, os 8 pods novos podem ficar quase ociosos enquanto os 2 antigos derretem. As saídas práticas são: balanceamento de **Camada 7 (`L7` — aplicação)**, balanceamento no lado do cliente ou impor um tempo máximo de vida para cada conexão (`MaxConnectionAge` no servidor `gRPC`) para forçar reconexão periódica suave.
+
+</Callout>
+
+Entre os algoritmos de distribuição, a **escolha de duas opções aleatórias (*Power of Two Choices*, `P2C`)** costuma vencer o *Round Robin* com custo quase zero: em vez de consultar o estado de 100 instâncias, o balanceador sorteia apenas duas ao acaso e envia a chamada para a que tem menos trabalho em voo.
+
+## Desligamento seguro em estado `lameduck` (pato manco)
+
+Uma origem clássica de erros `502` / `503` durante *deploys* normais é matar o processo no instante em que o orquestrador pede para encerrar o pod. Existe uma corrida de propagação: enquanto o balanceador ainda não atualizou a lista de destinos, novas requisições chegam para um servidor que já fechou a porta.
+
+O padrão usado pelo Google (e no encerramento gracioso do Kubernetes) é o estado **`lameduck` (pato manco)**:
+
+1. Recebeu sinal de parada (`SIGTERM`) → marca *readiness* como falso (pede para parar de receber tráfego novo).
+2. Continua atendendo normalmente por alguns segundos enquanto a remoção se propaga pelo balanceador (`preStop` / espera curta).
+3. Para de aceitar novas conexões e aguarda requisições em voo terminarem dentro do prazo limite antes de encerrar.
+
+## As três sondas e o *fail-open* da *Amazon Builders' Library*
+
+A [documentação oficial de sondas do Kubernetes](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/) separa três perguntas distintas — misturá-las causa incidentes em série:
+
+| Sonda | Pergunta que responde | O que testar | Efeito quando falha |
+| --- | --- | --- | --- |
+| **`startup`** | "Este processo já terminou de inicializar?" | Aquecimento único de cache local / conexão inicial | Evita que `liveness` mate contêineres lentos na inicialização (*boot*) |
+| **`liveness`** | "Este processo travou localmente e precisa morrer?" | **Apenas saúde interna** (loop vivo, sem travamento mútuo / *deadlock*). **Nunca** banco nem Redis | Orquestrador **reinicia** o contêiner |
+| **`readiness`** | "Esta réplica pode receber tráfego agora?" | Pronto local e capacidade de responder; **extremo cuidado** com dependências compartilhadas | Balanceador **retira do tráfego** temporariamente |
+
+No artigo [Implementing health checks](https://aws.amazon.com/builders-library/implementing-health-checks/) da *Amazon Builders' Library*, David Yanacek destaca uma estratégia essencial para sobreviver a checagens ruins: **falhar aberto (*fail-open* / limiar de pânico)**. Se uma checagem de saúde subitamente marca quase toda a frota como indisponível (por exemplo, acima de 50% ou 80% das máquinas), o balanceador **ignora a exclusão e envia tráfego para todas** — porque se o problema for a própria sonda ou uma oscilação breve, atender parte do tráfego vence um apagão total autoinfligido.
+
+<StepDiagram
+  caption="Arquitetura segura de balanceamento e saúde: L7 ou Power of Two Choices na entrada, sondas separadas, fail-open contra apagão em massa e drenagem limpa no deploy."
+  steps={[
+    {
+      title: '1. Balanceamento consciente da carga',
+      text: 'Prefira L7 ou Power of Two Choices (menos requisições em voo) em vez de Round Robin cego, e limite conexões longas gRPC/HTTP/2 para o tráfego acompanhar novos pods.',
+    },
+    {
+      title: '2. Sondas com papéis separados',
+      text: 'startup protege o boot; liveness testa apenas travamento local (zero banco/Redis) para não reiniciar tudo junto; readiness tira do tráfego sem matar o processo.',
+    },
+    {
+      title: '3. Fail-open (limiar de pânico)',
+      text: 'Se a checagem derrubar a maioria da frota simultaneamente, o balanceador abre de volta para evitar um apagão completo causado pela própria automação.',
+    },
+    {
+      title: '4. Desligamento lameduck',
+      text: 'Ao receber SIGTERM, anuncia indisponibilidade, espera alguns segundos para propagar no balanceador e drena requisições em voo antes de fechar o servidor.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 740 225"
+    role="img"
+    aria-label="Quatro pilares de balanceamento e saúde: Power of Two Choices/L7, separação entre startup/liveness/readiness, fail-open no balanceador e desligamento lameduck."
+  >
+    <defs>
+      <marker id="dg-arrow-lb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <rect class="dg-box" x="16" y="54" width="164" height="88" rx="6" />
+      <text class="dg-text" x="98" y="88" text-anchor="middle">1. L7 / P2C</text>
+      <text class="dg-text dg-text--soft" x="98" y="114" text-anchor="middle">menos em voo</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line" d="M180 98 L196 98" marker-end="url(#dg-arrow-lb)" />
+      <rect class="dg-box dg-box--solid" x="196" y="54" width="164" height="88" rx="6" />
+      <text class="dg-text dg-text--on" x="278" y="88" text-anchor="middle">2. Sondas</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="278" y="114" text-anchor="middle">liveness local</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M360 98 L376 98" marker-end="url(#dg-arrow-lb)" />
+      <rect class="dg-box" x="376" y="54" width="164" height="88" rx="6" />
+      <text class="dg-text" x="458" y="88" text-anchor="middle">3. Fail-open</text>
+      <text class="dg-text dg-text--soft" x="458" y="114" text-anchor="middle">limiar de pânico</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M540 98 L556 98" marker-end="url(#dg-arrow-lb)" />
+      <rect class="dg-box dg-box--ghost" x="556" y="54" width="164" height="88" rx="6" />
+      <text class="dg-text" x="638" y="88" text-anchor="middle">4. Lameduck</text>
+      <text class="dg-text dg-text--soft" x="638" y="114" text-anchor="middle">dreno no deploy</text>
+    </g>
+
+    <text class="dg-text dg-text--mono" x="370" y="182" text-anchor="middle">reiniciar a aplicação nunca conserta um banco fora do ar</text>
+  </svg>
+</StepDiagram>
+
+<DetailModal variant="code" trigger="Ver exemplo em Go: sondas separadas e desligamento em modo lameduck" title="Servidor HTTP em Go com liveness local, readiness e drenagem" eyebrow="Exemplo em Go">
+
+Três detalhes que eliminam erros `502` no deploy e reinícios em cascata: `livez` nunca chama o banco; `readyz` alterna imediatamente ao receber `SIGTERM`; e um breve intervalo permite que o balanceador pare de mandar tráfego antes de `Shutdown`:
+
+```go
+package server
+
+import (
+	"context"
+	"net/http"
+	"sync/atomic"
+	"time"
+)
+
+func NewMux(ready *atomic.Bool, app http.Handler) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK) // Puramente local: zero banco ou Redis.
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if !ready.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.Handle("/", app)
+	return mux
+}
+
+func GracefullyStop(srv *http.Server, ready *atomic.Bool) error {
+	ready.Store(false)          // Entra em estado lameduck.
+	time.Sleep(5 * time.Second) // Janela ilustrativa; no K8s, deve cobrir readiness + balanceador.
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return srv.Shutdown(ctx) // Conclui requisições em voo antes de encerrar.
+}
+```
+
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Use descoberta de serviços nativa do orquestrador/balanceador** (como Kubernetes Services ou balanceador gerenciado da nuvem) como padrão. Só mantenha registro próprio no lado do cliente quando precisar de roteamento muito fino ou eliminar o salto extra em escala altíssima.
+- **Evite *health checks* profundos acoplados a dependências compartilhadas** em rotas de remoção automática de frota; exponha checagens profundas apenas em métricas/painéis de diagnóstico (ou com automação de taxa estritamente limitada).
+
+## Como falha em produção
+
+1. **Tempestade de reinício por `liveness` profundo:** o banco pisca, todos os pods reiniciam juntos, perdem cache e derrubam o banco de vez quando sobem reconectando ao mesmo tempo.
+2. **Erros `502` em todo *deploy*:** ausência de janela `lameduck` faz o balanceador despachar requisições para processos já encerrando.
+3. **Desequilíbrio crônico em `gRPC`:** escalar horizontalmente não alivia os pods antigos porque as conexões `HTTP/2` nunca são recicladas.
+
+## Como decidir (visão staff)
+
+1. **Se o banco parar por dez segundos agora**, algum pod vai ser reiniciado? Corrija o `/livez` antes da próxima janela crítica.
+2. **Nossas requisições podem variar `100×` em custo de CPU?** Se sim, coloque paginação e tetos de entrada na API antes de trocar o algoritmo do balanceador.
+3. **Um *deploy* sob pico de tráfego gera zero erro `502`?** Teste com carga sintética antes de confiar na configuração padrão.
+
+## Para aprofundar
+
+- Google SRE Book, Cap. 20 — [Load Balancing in the Datacenter](https://sre.google/sre-book/load-balancing-datacenter/): desequilíbrio de *Round Robin*, *subsetting* e estado `lameduck`.
+- Amazon Builders' Library, [Implementing health checks](https://aws.amazon.com/builders-library/implementing-health-checks/) (David Yanacek): sondas rasas vs. profundas e *fail-open*.
+- Kubernetes Documentation, [Liveness, Readiness, and Startup Probes](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/) (conferido em dez/2026).
+- Na série: [Service Mesh, Sidecar e Ambassador](/blog/service-mesh-sidecar-e-ambassador/) e [Degradação graciosa e engenharia de resiliência](/blog/degradacao-graciosa-e-engenharia-de-resiliencia/).

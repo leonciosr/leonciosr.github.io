@@ -1,0 +1,176 @@
+---
+title: 'SLO e error budget como critério de liberação'
+description: 'Como sair da briga política entre velocidade e estabilidade destilando o Google SRE Workbook: SLIs reais, alertas multi-janela por taxa de queima (14,4×, 6× e 1×) e política de orçamento de erro.'
+date: 2026-12-22
+updated: 2026-12-26
+tags: ['Entrega Segura', 'Observabilidade', 'Engenharia Staff']
+series: entrega-segura-em-producao
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Em quase toda empresa existe a mesma disputa silenciosa: produto cobra mais entregas toda semana; engenharia pede "um ciclo para arrumar estabilidade" e ouve que o negócio não pode parar. Sem um acordo numérico definido em tempo de paz, vence quem fala mais alto na reunião — até o dia em que um incidente grande força o freio de mão na marra.
+
+O modelo de **SLI, SLO e orçamento de erro (*error budget*)**, consolidado pelo *Google SRE Book* e detalhado operacionalmente no *Google SRE Workbook*, resolve essa disputa e ainda elimina outra dor diária: **alertas barulhentos que acordam o plantonista por picos inofensivos enquanto degradações lentas corroem o mês inteiro sem aviso**.
+
+**A tese que fecha esta série é prática: 100% de confiabilidade é o alvo errado para quase todo produto; o orçamento de erro transforma risco aceitável em regra objetiva de liberação — e alertas por múltiplas taxas de queima protegem o sono do time e o saldo do mês ao mesmo tempo.**
+
+## SLI, SLO, SLA e como medir a dor real do usuário
+
+| Termo | Significado em português claro | Exemplo em API de checkout |
+| --- | --- | --- |
+| **SLI** (*Service Level Indicator*) | Razão entre **eventos bons** e **eventos válidos totais** sentidos pelo usuário | Requisições válidas de checkout sem erro 5xx e abaixo de 500 ms ÷ total de requisições válidas |
+| **SLO** (*Service Level Objective*) | Meta interna para o SLI dentro de uma janela móvel (tipicamente 28 ou 30 dias) | 99,9% das requisições válidas dentro da meta nos últimos 30 dias |
+| **Orçamento de erro** (*error budget*) | Margem explícita de falha permitida (`100% − SLO`) antes de frear risco | 0,1% de eventos ruins (equivalente a ~43 minutos de queda total em 30 dias) |
+| **SLA** (*Service Level Agreement*) | Contrato jurídico com cliente que prevê penalidade ou crédito financeiro | 99,5% — sempre mais frouxo que o SLO interno para dar margem de reação |
+
+Três decisões técnicas definem se o SLI presta ou vira enfeite:
+
+1. **Onde medir:** o mais perto possível do usuário (balanceador de borda, proxy de API ou sonda sintética). Medir apenas dentro do *handler* da aplicação esconde requisições que sofreram *timeout* ou foram descartadas na fila antes sequer de chegar ao código.
+2. **Baseado em requisições vs. baseado em janelas:** o SLI baseado em requisições (`eventos bons / eventos válidos`) pondera naturalmente pelo tráfego — falhar 10 requisições de madrugada não tem o mesmo peso que falhar 10.000 no pico. Já o baseado em janelas (*"porcentagem de minutos saudáveis"*) ajuda em sistemas de baixíssimo volume, mas pode distorcer quando o tráfego varia muito entre dia e noite.
+3. **Métrica certa por arquétipo de sistema:** API síncrona pede **disponibilidade e latência em limiar** (`p95`/`p99`, nunca média); fila ou pipeline assíncrono pede **frescor (*freshness*) e completude** (quanto tempo um dado leva para aparecer ponta a ponta); armazenamento pede **durabilidade e integridade**.
+
+## A matemática prática dos alertas multi-janela (Google SRE Workbook, Cap. 5)
+
+Alertas ingênuos — como *"acorde o plantonista se a taxa de erro passar de 0,1% em 5 minutos"* — criam fadiga crônica: qualquer pico rápido de 30 segundos acorda alguém para um problema que já passou. Por outro lado, alertar apenas numa janela longa de 6 horas faz o alerta demorar demais para disparar e continuar aceso por horas depois que o erro já foi consertado.
+
+O capítulo 5 do *Google SRE Workbook* (*Alerting on SLOs*) apresenta a solução padrão da indústria: **alertas de múltiplas janelas e múltiplas taxas de queima (*Multi-Window, Multi-Burn-Rate Alerts*)**.
+
+A **taxa de queima (*burn rate*)** mede o ritmo de consumo do orçamento:
+- **`1×`:** consumir exatamente `100%` do orçamento de 30 dias ao final dos 30 dias (para um SLO de `99,9%`, significa taxa de erro constante de `0,1%`).
+- **`14,4×`:** taxa de erro de `1,44%` (consome **`2%` do orçamento mensal em apenas `1 hora`**, e esgotaria o mês inteiro em 50 horas).
+- **`6×`:** taxa de erro de `0,6%` (consome **`5%` do orçamento mensal em `6 horas`**, e esgotaria o mês inteiro em 5 dias).
+
+Para um SLO de `99,9%` numa janela de 30 dias, a tabela canônica recomendada pelo *Workbook* usa apenas três regras:
+
+| Tipo de alerta | Orçamento consumido | Janela longa | Janela curta (`1/12`) | Taxa de queima | Taxa de erro (`99,9%`) |
+| --- | --- | --- | --- | --- | --- |
+| **Page (queima rápida)** | 2% em 1 hora | 1 hora | 5 minutos | **14,4×** | 1,44% |
+| **Page (queima persistente)** | 5% em 6 horas | 6 horas | 30 minutos | **6×** | 0,60% |
+| **Ticket (queima lenta)** | 10% em 3 dias | 3 dias | 6 horas | **1×** | 0,10% |
+
+O alerta **só dispara quando ambas as janelas (longa e curta) excedem o limiar ao mesmo tempo**.
+
+<StepDiagram
+  caption="Do indicador bruto ao portão real de liberação: meça na borda, converta em orçamento mensal, alerte combinando janela longa e curta por taxa de queima e aplique a política pré-acordada com produto."
+  steps={[
+    {
+      title: '1. SLI do usuário',
+      text: 'Eventos bons divididos por eventos válidos na borda (sem depender de CPU ou memória interna).',
+    },
+    {
+      title: '2. Orçamento 30 dias',
+      text: '100% − SLO define a margem real de falha permitida para entregar e experimentar sem paralisar o negócio.',
+    },
+    {
+      title: '3. Alerta multi-janela',
+      text: 'Page se 14,4× em 1h e 5m ou 6× em 6h e 30m. Ticket se 1× em 3d e 6h. A janela curta encerra o alerta rápido após a mitigação.',
+    },
+    {
+      title: '4. Portão de liberação',
+      text: 'Saldo positivo mantém entrega contínua rápida; saldo zerado ativa foco em confiabilidade (liberando só P0 e segurança) até voltar ao SLO.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 230"
+    role="img"
+    aria-label="Fluxo completo de SLO na liberação: medir SLI do usuário na borda, calcular orçamento de 30 dias, aplicar alertas multi-janela por taxa de queima e usar política de orçamento como portão de liberação"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-slo"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="66" width="144" height="74" rx="6" />
+    <text class="dg-text" x="88" y="96" text-anchor="middle">1. SLI na borda</text>
+    <text class="dg-text dg-text--soft" x="88" y="118" text-anchor="middle">bons / válidos</text>
+
+    <g data-from="2">
+      <path class="dg-line" d="M160 103 L184 103" marker-end="url(#dg-arrow-slo)" />
+      <rect class="dg-box" x="188" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="260" y="96" text-anchor="middle">2. Orçamento 30d</text>
+      <text class="dg-text dg-text--soft" x="260" y="118" text-anchor="middle">100% − SLO</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M332 103 L356 103" marker-end="url(#dg-arrow-slo)" />
+      <rect class="dg-box" x="360" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="432" y="96" text-anchor="middle">3. Multi-janela</text>
+      <text class="dg-text dg-text--soft" x="432" y="118" text-anchor="middle">14,4× / 6× / 1×</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M504 103 L528 103" marker-end="url(#dg-arrow-slo)" />
+      <rect class="dg-box" x="532" y="66" width="132" height="74" rx="6" />
+      <text class="dg-text" x="598" y="96" text-anchor="middle">4. Portão release</text>
+      <text class="dg-text dg-text--soft" x="598" y="118" text-anchor="middle">freio se zerar</text>
+    </g>
+
+    <text class="dg-text dg-text--mono" x="340" y="182" text-anchor="middle">alertar pela taxa de queima · decidir release pelo saldo restante</text>
+  </svg>
+</StepDiagram>
+
+<Callout variant="warning" title="SLO sem janela curta de confirmação mantém o alarme gritando horas após o conserto">
+  Imagine um surto de 10 minutos que consumiu 6% do orçamento mensal e depois foi totalmente resolvido por um rollback. Se o alerta olha apenas a janela longa de 6 horas, ele permanecerá disparado por quase mais 5 horas e 50 minutos mesmo com a taxa de erro atual em zero. Exigir simultaneamente a janela curta (`1/12` da janela longa: `5m` para `1h`, `30m` para `6h` e `6h` para `3d`) reduz drasticamente essa latência de encerramento (*reset latency*) e devolve confiança ao alerta.
+</Callout>
+
+## A política de orçamento de erro como portão de liberação
+
+O Apêndice B do *Google SRE Workbook* traz o ponto que transforma métrica em governança real: **uma política de orçamento de erro não é punição, é uma realocação pré-acordada de engenharia**.
+
+- **Saldo positivo:** o time lança funcionalidades, experimentos e melhorias arquiteturais na cadência normal, apoiado por *feature flags*, ondas e rollback automatizado.
+- **Saldo esgotado na janela móvel (ex.: 4 semanas):** congelam-se lançamentos de funcionalidades e mudanças não emergenciais — passam apenas correções de severidade máxima (`P0`), patches de segurança e melhorias diretas de confiabilidade. As ações corretivas do pós-incidente sobem imediatamente para o topo da fila.
+- **Um erro de arquitetura revelado pelo orçamento:** se o seu serviço quer garantir `99,95%`, mas depende sincronamente de uma API interna cujo SLO declarado é `99,5%` (sem cache, fila ou modo degradado), a matemática proíbe cumprir a meta. O limite de orçamento força essa conversa na hora do desenho, não depois do incidente.
+- **Válvula de escape executiva:** se o negócio realmente precisar lançar uma campanha estratégica mesmo com o orçamento zerado, a liderança executiva pode abrir uma exceção formal assumindo o risco explícito — mas isso precisa ser uma decisão consciente e registrada, não pressão informal em cima do time de plantão.
+
+<DetailModal
+  variant="tip"
+  trigger="Ver modelo de 1 página para Política de Orçamento de Erro"
+  title="Template enxuto de acordo entre Produto e Engenharia"
+>
+  <p>Adapte este esqueleto para um único fluxo crítico antes de criar qualquer painel adicional:</p>
+  <ol>
+    <li><strong>Escopo e SLI:</strong> nome do fluxo, ponto exato de medição (ex.: borda/API gateway), definição objetiva de requisição válida, o que conta como evento bom (código e limiar de latência) e exclusões explícitas (ex.: erros 4xx de validação do cliente ou tráfego de teste sintético).</li>
+    <li><strong>Meta (SLO) e janela:</strong> ex.: <code>99,9%</code> em janela móvel de <code>30 dias</code> (orçamento = <code>0,1%</code>).</li>
+    <li><strong>Alertas ativos:</strong> <code>14,4×</code> em <code>1h + 5m</code> (Page), <code>6×</code> em <code>6h + 30m</code> (Page) e <code>1×</code> em <code>3d + 6h</code> (Ticket). Nenhum alerta adicional de erro básico acordando o plantão sem consumir orçamento real.</li>
+    <li><strong>Regra quando o saldo chega a zero:</strong> congelamento temporário de funcionalidades novas; apenas <code>P0</code>, segurança e confiabilidade até o serviço retornar ao SLO; revisão obrigatória das ações de pós-incidente antes de retomar lançamentos.</li>
+    <li><strong>Exceção consciente e revisão:</strong> quem tem autoridade para assinar exceção pontual (ex.: VP de Produto + VP de Engenharia) e data de revisão semestral da meta (para evitar tanto meta frouxa demais quanto cara demais).</li>
+  </ol>
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Use SLO com orçamento de erro** em serviços críticos de receita, plataformas compartilhadas entre vários times e qualquer produto onde exista tensão recorrente entre ritmo de entrega e estabilidade.
+- **Comece com um único SLO bem medido** antes de tentar cobrir vinte endpoints secundários — ninguém lembra nem age sobre vinte metas simultâneas.
+- **Evite impor SLOs arbitrários (como quatro noves, `99,99%`) sem acordo com produto e sem investimento em redundância:** cada nove extra multiplica brutalmente o custo de infraestrutura, plantão e automação de deploy.
+
+## Do tamanho do seu problema
+
+- **Time pequeno:** escolha um único SLI ligado à promessa central do negócio (ex.: disponibilidade + `p99` do checkout), configure ao menos os dois alertas `Page` (`14,4×` e `6×`) e combine em uma página o que acontece se o orçamento zerar.
+- **Organização com vários serviços:** padronize a especificação de SLO como código versionado no repositório, exija que dependências críticas declarem seus próprios SLOs e integre o saldo restante ao planejamento trimestral de confiabilidade.
+
+## Como decidir (visão staff)
+
+1. **O nosso indicador mede o que o usuário realmente sofre** (incluindo rejeições na borda e lentidão de cauda) ou apenas se o processo respondeu HTTP 200 interno?
+2. **Nossas metas respeitam o teto das dependências síncronas?** Se dependemos de quem entrega `99,5%`, onde está o isolamento (*cache*, fila ou *fallback*) que nos permite prometer mais?
+3. **A política foi combinada em tempo de paz com liderança de produto?** Orçamento de erro sem acordo executivo vira decoração ignorada na primeira sexta-feira de pressão comercial.
+
+## Para aprofundar
+
+- **Google SRE Workbook, Cap. 5 — *Alerting on SLOs*** ([sre.google/workbook/alerting-on-slos/](https://sre.google/workbook/alerting-on-slos/)): derivação completa dos alertas multi-janela por taxa de queima (`14,4×`, `6×` e `1×`) e latência de encerramento.
+- **Google SRE Workbook, Apêndice B — *Example Error Budget Policy*** ([sre.google/workbook/error-budget-policy/](https://sre.google/workbook/error-budget-policy/)): modelo real de governança não punitiva entre produto e engenharia.
+- **Google SRE Book — *Service Level Objectives*** ([sre.google/sre-book/service-level-objectives/](https://sre.google/sre-book/service-level-objectives/)): fundamentos de SLIs, SLOs e SLAs.
+- **Na série:** [Feature flags e a dívida que elas deixam](/blog/feature-flags-e-a-divida-que-deixam/), [Rolling, blue-green e canary](/blog/rolling-blue-green-e-canary/) e [Rollback ou roll forward](/blog/rollback-ou-roll-forward/).

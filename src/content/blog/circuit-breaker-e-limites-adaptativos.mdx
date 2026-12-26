@@ -1,105 +1,200 @@
 ---
 title: 'Circuit Breaker e limites adaptativos de concorrência'
-description: 'Como o disjuntor corta chamadas para dependências que já caíram — e por que limites fixos costumam errar quando a carga muda, cedendo espaço para limites adaptativos.'
+description: 'Do disjuntor clássico (Fechado, Aberto e Meio-aberto) ao estrangulamento adaptativo no cliente do Google SRE Book (Cap. 21) e limites adaptativos de concorrência no servidor — por que o corte binário falha em escala parcial.'
 date: 2026-12-22
+updated: 2026-12-26
 tags: ['Resiliência', 'Sistemas Distribuídos', 'Arquitetura']
 series: escala-e-resiliencia
 ---
 
 import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
 
-Quando um provedor externo de antifraude cai por cinco minutos, continuar mandando mil requisições por segundo e esperando o prazo limite (*timeout*) de dois segundos em cada uma desperdiça recursos do seu próprio serviço e impede o provedor de se recuperar quando voltar. O **disjuntor (*Circuit Breaker*)** resolve exatamente isso: assim que a taxa de falha ultrapassa um limite, ele "abre o circuito", devolve falha rápida (ou resposta alternativa) imediatamente e dá um respiro para o destino.
+Quando um provedor externo de antifraude cai por cinco minutos, continuar enviando mil requisições por segundo e aguardando o prazo limite (*timeout*) em cada uma desperdiça recursos locais e dificulta a recuperação do destino. O **disjuntor (*Circuit Breaker*)** resolve esse caso clássico: detecta o excesso de erros, abre o circuito, falha rápido localmente e testa poucas sondas antes de reabrir o tráfego.
 
-O problema aparece meses depois, em produção real: **como escolher os números mágicos do disjuntor?** Um limite de "50% de erro em dez segundos" abre tarde demais num serviço crítico e abre cedo demais de madrugada com apenas quatro requisições.
+Só que quem opera sistemas em grande escala — ou enfrenta uma entrevista *staff* no Google ou na AWS — descobre rapidamente uma falha séria no disjuntor binário tradicional: **quando um backend ainda consegue atender `75%` da carga com perfeição e rejeita `25%`, um disjuntor "tudo ou nada" corta `100%` do tráfego e transforma uma degradação parcial num apagão total.**
 
-**A tese deste artigo é prática: disjuntor fixo é excelente para falhas claras de disponibilidade; para proteger capacidade contra lentidão variável, limites adaptativos de concorrência costumam funcionar com muito menos sintonia manual.**
+A tese deste artigo:
 
-## Os três estados do disjuntor clássico
+**Disjuntor clássico é excelente para dependências totalmente fora do ar com alternativa local clara. Para sobrecarga parcial e proteção de capacidade em serviços internos, o estrangulamento adaptativo no cliente (como no *Google SRE Book*, Cap. 21) e limites adaptativos de concorrência no servidor superam constantes mágicas e evitam cortes binários desastrosos.**
+
+## Os três estados do disjuntor clássico (e suas armadilhas)
+
+No modelo tradicional, o disjuntor transita entre **Fechado** (fluxo normal), **Aberto** (falha rápida imediata após passar do limiar com volume mínimo de amostras) e **Meio-aberto** (poucas sondas de teste após um intervalo de resfriamento).
+
+Três erros práticos derrubam disjuntores em produção:
+
+1. **Contar erro `4xx` do cliente como queda do servidor:** um bug num aplicativo móvel enviando requisições inválidas abre o circuito e derruba todos os outros usuários saudáveis. Conte apenas erros de disponibilidade (falha de rede, *timeout*, HTTP `5xx`).
+2. **Esquecer o volume mínimo de amostras:** com limiar de `50%` e sem mínimo, duas chamadas que falham de madrugada abrem o circuito para o sistema inteiro.
+3. **Corte binário durante sobrecarga parcial:** quando o destino está apenas saturado, ficar oscilando entre `0%` e `100%` do tráfego cria um efeito sanfona que impede a estabilização.
+
+## A técnica do Google SRE Book (Cap. 21): *Adaptive Client-Side Throttling*
+
+No capítulo [Handling Overload](https://sre.google/sre-book/handling-overload/), o *Google SRE Book* explica um paradoxo contra-intuitivo: **rejeitar requisições no servidor não é de graça**. Em serviços muito rápidos (como consultas em memória RAM), o custo de analisar o protocolo e devolver "sem cota" pode ser quase igual ao custo de atender! Mesmo quando rejeitar é barato, uma enxurrada de tráfego rejeitado pode consumir toda a unidade de processamento (**CPU**) do servidor apenas dizendo "não".
+
+A solução usada pelo Google é o **estrangulamento adaptativo no cliente** (*adaptive throttling*):
+
+- Cada cliente mantém duas contagens simples dos últimos **2 minutos**: **`requests`** (total de tentativas feitas pela aplicação) e **`accepts`** (total de respostas aceitas pelo backend — não rejeitadas por sobrecarga).
+- Enquanto o backend aceita tudo, `requests` e `accepts` são iguais. Quando o servidor começa a rejeitar por excesso de carga, `accepts` cai abaixo de `requests`.
+- Quando `requests` ultrapassa **`K × accepts`** (um multiplicador pequeno, tipicamente `K = 2`), o próprio cliente passa a descartar novas chamadas **localmente, sem nem tocar na rede**, usando a probabilidade:
+
+  `probabilidade_de_rejeicao = max(0, (requests - K × accepts) / (requests + 1))`
+
+<Callout variant="note" title="Por que o Google prefere estrangulamento probabilístico ao corte binário">
+
+Em vez de derrubar 100% das chamadas de um segundo para o outro, o estrangulamento adaptativo corta **proporcionalmente** ao excesso real: se o backend ainda dá conta de 75% do tráfego, o sistema continua entregando esses 75% de forma estável enquanto a sobra morre barata no cliente — e, assim que o servidor se recupera e `accepts` sobe, o cliente volta a enviar tráfego suavemente, sem estado "Meio-aberto" nem constantes mágicas de resfriamento.
+
+</Callout>
 
 <StepDiagram
-  caption="O disjuntor protege o sistema falhando rápido quando o destino está doente e testando a volta com cuidado antes de reabrir todo o tráfego."
+  caption="Comparação visual: o disjuntor binário corta tudo ao abrir; o estrangulamento adaptativo no cliente descarta localmente só a fatia excedente quando requests ultrapassa K × accepts."
   steps={[
     {
-      title: '1. Fechado (operação normal)',
-      text: 'Todas as chamadas passam normalmente enquanto o disjuntor acompanha falhas e tempos de resposta em uma janela recente.',
+      title: '1. Operação saudável (requests ≈ accepts)',
+      text: 'O backend aceita praticamente todas as requisições. Nenhuma chamada é barrada no cliente e não há sobrecarga.',
     },
     {
-      title: '2. Aberto (falha rápida)',
-      text: 'Passado o limiar com volume mínimo de amostras, o circuito abre: novas chamadas nem saem pela rede — devolvem erro imediato ou resposta alternativa (fallback).',
+      title: '2. Backend começa a recusar excesso',
+      text: 'A taxa de accepts cai abaixo de requests. O cliente observa essa divergência na janela móvel de 2 minutos.',
     },
     {
-      title: '3. Meio-aberto (teste controlado)',
-      text: 'Após o tempo de resfriamento, o disjuntor libera apenas uma ou poucas chamadas de sonda. Se passarem, fecha novamente; se falharem, volta para Aberto.',
+      title: '3. Descarte local proporcional (client-side)',
+      text: 'Assim que requests > K × accepts, o cliente rejeita localmente a fração excedente antes de tocar na rede — poupando a CPU do servidor de dizer não o tempo todo.',
+    },
+    {
+      title: '4. Recuperação suave sem efeito sanfona',
+      text: 'Parte das chamadas continua passando; quando o backend volta a respirar e aceita mais, a probabilidade de rejeição cai naturalmente até zero.',
     },
   ]}
 >
   <svg
     class="dg"
-    viewBox="0 0 680 235"
+    viewBox="0 0 740 225"
     role="img"
-    aria-label="Três estados do disjuntor: Fechado em operação normal, Aberto após atingir limiar de erro devolvendo falha rápida e Meio-aberto liberando sonda de teste antes de voltar a Fechado ou Aberto"
+    aria-label="Fluxo do estrangulamento adaptativo no cliente: operação saudável, recusa parcial no backend, descarte local proporcional no cliente e recuperação suave."
   >
     <defs>
-      <marker
-        id="dg-arrow-cb"
-        viewBox="0 0 10 10"
-        refX="9"
-        refY="5"
-        markerWidth="7"
-        markerHeight="7"
-        orient="auto-start-reverse"
-      >
+      <marker id="dg-arrow-cb2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
         <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
       </marker>
     </defs>
 
-    <rect class="dg-box" x="28" y="64" width="166" height="68" rx="6" />
-    <text class="dg-text" x="111" y="94" text-anchor="middle">Fechado</text>
-    <text class="dg-text dg-text--soft" x="111" y="114" text-anchor="middle">fluxo normal</text>
+    <g data-from="1">
+      <rect class="dg-box" x="16" y="54" width="164" height="88" rx="6" />
+      <text class="dg-text" x="98" y="88" text-anchor="middle">1. Saudável</text>
+      <text class="dg-text dg-text--mono" x="98" y="114" text-anchor="middle">req ≈ accept</text>
+    </g>
 
     <g data-from="2">
-      <path class="dg-line" d="M194 98 L250 98" marker-end="url(#dg-arrow-cb)" />
-      <rect class="dg-box" x="256" y="64" width="166" height="68" rx="6" />
-      <text class="dg-text" x="339" y="94" text-anchor="middle">Aberto</text>
-      <text class="dg-text dg-text--soft" x="339" y="114" text-anchor="middle">falha rápida</text>
+      <path class="dg-line" d="M180 98 L196 98" marker-end="url(#dg-arrow-cb2)" />
+      <rect class="dg-box" x="196" y="54" width="164" height="88" rx="6" />
+      <text class="dg-text" x="278" y="88" text-anchor="middle">2. Saturação</text>
+      <text class="dg-text dg-text--mono" x="278" y="114" text-anchor="middle">accepts caem</text>
     </g>
 
     <g data-from="3">
-      <path class="dg-line" d="M422 98 L478 98" marker-end="url(#dg-arrow-cb)" />
-      <rect class="dg-box" x="484" y="64" width="166" height="68" rx="6" />
-      <text class="dg-text" x="567" y="94" text-anchor="middle">Meio-aberto</text>
-      <text class="dg-text dg-text--soft" x="567" y="114" text-anchor="middle">poucas sondas</text>
-      <path class="dg-line dg-line--thick" d="M567 132 L567 176 L111 176 L111 136" marker-end="url(#dg-arrow-cb)" />
-      <text class="dg-text dg-text--mono" x="339" y="198" text-anchor="middle">sonda passou → volta a Fechado · falhou → volta a Aberto</text>
+      <path class="dg-line" d="M360 98 L376 98" marker-end="url(#dg-arrow-cb2)" />
+      <rect class="dg-box dg-box--solid" x="376" y="54" width="164" height="88" rx="6" />
+      <text class="dg-text dg-text--on" x="458" y="88" text-anchor="middle">3. Corta local</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="458" y="114" text-anchor="middle">req &gt; K × acc</text>
     </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M540 98 L556 98" marker-end="url(#dg-arrow-cb2)" />
+      <rect class="dg-box dg-box--ghost" x="556" y="54" width="164" height="88" rx="6" />
+      <text class="dg-text" x="638" y="88" text-anchor="middle">4. Retoma suave</text>
+      <text class="dg-text dg-text--soft" x="638" y="114" text-anchor="middle">sem sanfona</text>
+    </g>
+
+    <text class="dg-text dg-text--mono" x="370" y="182" text-anchor="middle">p = max(0, (requests - K × accepts) / (requests + 1))</text>
   </svg>
 </StepDiagram>
 
-> **Armadilha clássica:** um disjuntor que abre com **volume global** quando um único cliente enviou requisições inválidas pune todos os outros clientes saudáveis. Sempre conte apenas **falhas reais do destino** (erros de rede, timeout, 5xx) — nunca erros 4xx de entrada do usuário.
+## Limites adaptativos de concorrência no servidor
 
-## Limites adaptativos de concorrência
+Enquanto o estrangulamento adaptativo protege pela visão do **cliente**, os **limites adaptativos de concorrência** (popularizados pela engenharia da Netflix, inspirados no controle de congestionamento TCP) protegem pelo lado do **servidor**:
 
-A engenharia da Netflix popularizou uma abordagem complementar poderosa: em vez de adivinhar um número fixo de "quantas requisições simultâneas meu serviço aguenta", o próprio sistema **observa a latência recente e ajusta o teto automaticamente** (de forma parecida com o controle de congestionamento da rede TCP).
+- Em vez de adivinhar "este servidor aguenta exatamente 80 requisições simultâneas", o intermediário (*middleware*) mede a **menor latência observada** (quando não há fila) e compara com a **latência recente**.
+- Quando a latência recente sobe muito acima da mínima sem aumentar a vazão concluída, isso é sinal de **fila crescendo lá dentro**. O teto de concorrência encolhe devagar; quando a fila esvazia, ele volta a subir.
+- Isso se adapta automaticamente quando você troca de tamanho de instância ou publica uma otimização de código.
 
-| Critério | Disjuntor fixo (*Circuit Breaker*) | Limite adaptativo de concorrência |
-| --- | --- | --- |
-| **O que detecta melhor** | Dependência realmente caída ou devolvendo erro em massa | Saturação gradual e lentidão antes do erro 5xx aparecer |
-| **Configuração** | Exige calibrar limiar de erro, janela e volume mínimo | Ajusta o teto conforme a **latência atual se afasta da latência mínima observada** (sinal de fila se formando) |
-| **Comportamento sob sobrecarga** | Corta tudo de uma vez (tudo ou nada) | Mantém passando o que o destino consegue processar e descarta só o excedente |
-| **Quando prefere usar** | Chamadas externas a terceiros com alternativa clara (*fallback*) | Proteção de servidores internos e serviços que sofrem picos variados |
+| Critério | Disjuntor fixo | *Adaptive Throttling* (cliente) | Limite adaptativo (servidor) |
+| --- | --- | --- | --- |
+| **Melhor uso** | Provedor externo morto com alternativa (*fallback*) | Proteger backend contra enxurrada de rejeições | Evitar colapso de CPU/memória sob tráfego variável |
+| **Corte sob pressão** | Binário (`0%` ou `100%`) | Proporcional e suave | Mantém a concorrência no ponto ótimo |
+| **Sintonia manual** | Limiar, janela e resfriamento | Quase só `K` (ex.: `2`) e janela (`2 min`) | Mínima (se recalibra conforme latência real) |
 
-## Do tamanho do seu problema
+<DetailModal variant="code" trigger="Ver exemplo em Go: estrangulamento adaptativo do Google SRE Book" title="Fórmula do Cap. 21 (Adaptive Client-Side Throttling) em Go" eyebrow="Exemplo em Go">
 
-- **Aplicação enxuta:** combine um disjuntor simples nas integrações externas críticas (com fallback claro e testado) + um teto conservador de concorrência para proteger seu banco.
-- **Serviços de alto tráfego com muitos saltos:** adote limites adaptativos de concorrência no lado do servidor para evitar saturação sem precisar recalibrar constantes toda vez que a frota escala ou o código muda.
+A implementação central cabe em poucas linhas (em produção, substitua os contadores simples por um *buffer* circular (*ring buffer*) de baldes de 1 segundo para manter exatamente os últimos 2 minutos):
+
+```go
+package throttle
+
+import (
+	"math/rand/v2"
+	"sync/atomic"
+)
+
+type Adaptive struct {
+	k        float64
+	requests atomic.Int64
+	accepts  atomic.Int64
+}
+
+func NewAdaptive(k float64) *Adaptive {
+	if k <= 0 {
+		k = 2
+	}
+	return &Adaptive{k: k}
+}
+
+// Allow retorna false quando a chamada deve falhar localmente sem ir à rede.
+func (a *Adaptive) Allow() bool {
+	reqs := float64(a.requests.Add(1))
+	accs := float64(a.accepts.Load())
+
+	dropProb := (reqs - a.k*accs) / (reqs + 1)
+	if dropProb <= 0 {
+		return true
+	}
+	if dropProb >= 1 {
+		return false
+	}
+	return rand.Float64() >= dropProb
+}
+
+// RecordAccept deve ser chamado apenas quando o backend NÃO rejeitou por sobrecarga.
+func (a *Adaptive) RecordAccept() {
+	a.accepts.Add(1)
+}
+```
+
+Note que `requests` **continua sendo incrementado mesmo quando `Allow()` rejeita localmente** — o próprio Google SRE Book destaca esse ponto: é isso que impede o cliente de voltar a martelar o backend antes de a taxa real da aplicação cair ou o servidor se recuperar.
+
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Use disjuntor clássico** na borda de saída para terceiros instáveis (antifraude, frete, API bancária) onde existe alternativa local clara (ex.: modo contingência ou resposta em cache).
+- **Use estrangulamento adaptativo / limite de concorrência** entre serviços internos de alta vazão onde ficar "fora do ar" por corte binário é pior que atender `70%` a `80%` dos pedidos saudáveis.
+- **Evite** empilhar disjuntor, estrangulamento e limite de taxa mal coordenados na mesma chamada sem saber qual disparou primeiro (tudo precisa emitir métrica separada!).
+
+## Como falha em produção
+
+1. **Contar erro `4xx` no disjuntor:** uma validação de formulário errada derruba o tráfego de clientes legítimos.
+2. **Abrir o circuito sem alternativa e sem métrica:** você apenas troca um erro `504` por um erro `503` sem visibilidade do que acionou o corte.
+3. **Esquecer de renovar a janela do `Adaptive`:** sem janela móvel (2 min), semanas de `accepts` saudáveis atrasam o corte durante uma crise súbita.
 
 ## Como decidir (visão staff)
 
-1. **Quando o disjuntor abrir, o que o usuário recebe?** Um disjuntor sem resposta alternativa testada só troca lentidão por erro imediato (o que às vezes já ajuda a proteger o sistema, mas precisa ser decisão consciente).
-2. **O disjuntor ignora erros de entrada do usuário?** Se erro 400 ou 404 abrir o circuito, um bug de cliente derruba todo mundo.
-3. **As instâncias compartilham decisão de abrir ou cada uma decide sozinha?** Por instância costuma ser mais simples e evita um único ponto global de coordenação; se a taxa de tráfego por instância for baixa demais, o volume mínimo leva mais tempo para disparar.
+1. **A falha esperada é queda total (`0%` útil) ou degradação parcial?** Queda total de terceiro → disjuntor clássico; sobrecarga parcial interna → *adaptive throttling*.
+2. **Se o mecanismo cortar tráfego agora, qual métrica mostra imediatamente?** Sem alerta e rótulo claro de "rejeitado localmente", o time perde tempo procurando falha de rede que nunca saiu do cliente.
+3. **Se eu dobrar a frota amanhã**, preciso recalibrar constantes na mão? Prefira mecanismos adaptativos sempre que possível.
 
 ## Para aprofundar
 
-- **Netflix TechBlog** ([netflixtechblog.com](https://netflixtechblog.com/)): experiências clássicas com limites adaptativos de concorrência e proteção contra sobrecarga.
-- **Na série:** [Timeouts, retries, bulkhead e load shedding](/blog/timeouts-retries-bulkhead-e-load-shedding/) e [Degradação graciosa e engenharia de resiliência](/blog/degradacao-graciosa-e-engenharia-de-resiliencia/).
+- Google SRE Book, Cap. 21 — [Handling Overload](https://sre.google/sre-book/handling-overload/) (Alejandro Forero Cuervo): estrangulamento adaptativo no cliente e por que rejeitar custa CPU.
+- Netflix TechBlog ([netflixtechblog.com](https://netflixtechblog.com/)): limites adaptativos de concorrência inspirados em controle de congestionamento TCP.
+- Na série: [Timeouts, retries, bulkhead e load shedding](/blog/timeouts-retries-bulkhead-e-load-shedding/) e [Degradação graciosa e engenharia de resiliência](/blog/degradacao-graciosa-e-engenharia-de-resiliencia/).

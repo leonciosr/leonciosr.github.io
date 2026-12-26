@@ -1,0 +1,257 @@
+---
+title: 'Feature flags e a dívida que elas deixam'
+description: 'Separar deploy de liberação destrava entregas seguras e reversão em segundos — mas sem isolamento, avaliação local e data de validade, bandeiras de funcionalidade viram um grafo impossível de testar.'
+date: 2026-12-22
+updated: 2026-12-26
+tags: ['Entrega Segura', 'Arquitetura', 'Engenharia Staff']
+series: entrega-segura-em-producao
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Na sexta-feira à tarde, o time precisa corrigir um bug de cálculo de desconto. O engenheiro abre o arquivo principal e encontra quatro condicionais aninhadas consultando bandeiras de funcionalidade (*feature flags*) criadas ao longo de dois anos: `novo_desconto_v2`, `checkout_rapido_beta`, `campanha_natal_flag` e `fallback_imposto_legado`. Ninguém lembra quais estão ligadas em 100% dos clientes, quais protegem um experimento abandonado e qual combinação específica disparou o erro em produção.
+
+**A tese deste artigo é direta: bandeiras de funcionalidade são uma das alavancas mais baratas para reduzir o tempo médio de mitigação (*MTTR*, *Mean Time To Recovery*), mas cada bandeira ativa é um empréstimo técnico com juros compostos — e exigir estabilidade estática na avaliação importa tanto quanto exigir data de validade.**
+
+Para conectar bandeiras à investigação pós-deploy e achar a causadora de uma regressão em minutos, veja [Atribuir em minutos: deploy, feature flag e telemetria](/blog/atribuir-em-minutos-deploy-feature-flag-e-telemetria/).
+
+## Separar deploy de liberação — e o erro clássico de reaproveitar chaves
+
+*Deploy* é colocar um artefato compilado em execução na infraestrutura; *release* (liberação) é expor o novo comportamento ao usuário real. Bandeiras quebram o acoplamento entre esses dois momentos: o código pode viajar desligado por dias, ser ativado para funcionários internos, depois para 1% da base e, se falhar, ser desligado em segundos sem reiniciar contêineres.
+
+O preço dessa flexibilidade aparece quando a equipe trata bandeiras como variáveis soltas de configuração. O caso clássico citado em revisões de arquitetura é o incidente da Knight Capital (2012): uma chave antiga, mantida no código sem uso havia anos, foi reaproveitada para um comportamento novo; um servidor que ficou com binário desatualizado passou a executar a rotina morta sob o mesmo nome de bandeira, gerando prejuízo imediato em dezenas de minutos. A lição para entrevistas e prática de nível *Staff* (engenheiro sênior de escopo amplo) é simples: **nunca reaproveite o nome de uma bandeira e nunca mantenha ramos mortos em produção depois que o corte terminou**.
+
+## Os dois eixos que organizam qualquer bandeira
+
+Baseado na taxonomia de Pete Hodgson (no artigo de referência publicado no site de Martin Fowler), uma bandeira deve ser classificada por **longevidade** (quanto tempo ela vive no código) e **dinamismo** (com que frequência sua decisão muda em execução):
+
+| Categoria | Longevidade | Dinamismo | Onde deve morar | Risco se mal governada |
+| --- | --- | --- | --- | --- |
+| **Liberação (*release flag*)** | Dias a poucas semanas | Baixo (sobe `0% → 100%`) | Ferramenta de flags + remoção no código após 100% | Código morto acumulado e caminhos divergentes eternos |
+| **Experimento (A/B)** | Semanas | Alto (muda por coorte de usuário) | Plataforma de experimentação com particionamento em faixas (*bucketing*) determinístico | Viés de manutenção quando ninguém remove a variante perdedora |
+| **Interruptor operacional (*kill switch*)** | Meses a permanente (enquanto o risco existir) | Baixo em paz; instantâneo em crise | Configuração dinâmica com avaliação local e fallback seguro | Caminho degradado enferruja e falha exatamente no incidente |
+| **Permissão / plano (*entitlement*)** | Permanente (regra comercial) | Alto (depende do contrato do cliente) | Modelo de domínio / serviço de autorização | Misturar faturamento e acesso em ferramenta de deploy |
+
+Misturar essas quatro categorias sem rótulo, dono e política diferente de retenção é o erro de base. *Permissioning* não é bandeira de engenharia — quando o contrato comercial determina se uma conta tem acesso a relatórios avançados, essa regra precisa viver no domínio, auditada e testada como qualquer outra regra de negócio.
+
+## Estabilidade estática: nunca coloque rede no caminho crítico
+
+Em entrevistas de *System Design* na AWS e no Google, a primeira pergunta sobre um serviço de bandeiras não é *"qual fornecedor você usa?"*, mas **"o que acontece com o seu checkout se o servidor de bandeiras cair agora?"**.
+
+Se cada requisição HTTP faz uma chamada remota síncrona ao servidor de flags para decidir se executa o ramo A ou B, você acabou de transformar uma ferramenta de redução de risco num ponto único de falha que adiciona latência na cauda (`p99` — tempo abaixo do qual ficam 99% das respostas) e multiplica o custo de tráfego interno.
+
+O desenho resiliente segue o princípio de **estabilidade estática (*static stability*)**:
+
+<StepDiagram
+  caption="Arquitetura segura de avaliação: o plano de controle distribui um snapshot versionado em segundo plano, enquanto o plano de dados avalia localmente na memória do processo com hash determinístico e zero chamada de rede na rota crítica."
+  steps={[
+    {
+      title: '1. Plano de controle',
+      text: 'Operador ou pipeline altera a porcentagem, registra dono e validade e publica um snapshot imutável e versionado das regras.',
+    },
+    {
+      title: '2. Snapshot local',
+      text: 'Cada instância recebe o snapshot em segundo plano (streaming ou polling com backoff) e troca o ponteiro em memória de forma atômica. Se o servidor cair, segue rodando o último estado válido.',
+    },
+    {
+      title: '3. Hash determinístico',
+      text: 'O código avalia a regra em nanossegundos na CPU local calculando hash(chave_da_flag + id_da_entidade) mod 10000. O mesmo cliente cai sempre na mesma coorte ao expandir de 1% para 10%.',
+    },
+    {
+      title: '4. Limpeza no CI',
+      text: 'Testes automatizados e regras de integração contínua (CI) barram bandeiras sem dono ou vencidas e cobram a remoção do ramo morto assim que a liberação fecha em 100%.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 230"
+    role="img"
+    aria-label="Quatro etapas de feature flags em produção: plano de controle publica snapshot versionado, instância atualiza cache local sem rede na rota crítica, hash determinístico escolhe a coorte e pipeline cobra expiração"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-ff"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="66" width="144" height="74" rx="6" />
+    <text class="dg-text" x="88" y="96" text-anchor="middle">1. Plano controle</text>
+    <text class="dg-text dg-text--soft" x="88" y="118" text-anchor="middle">versão imutável</text>
+
+    <g data-from="2">
+      <path class="dg-line dg-line--dashed" d="M160 103 L184 103" marker-end="url(#dg-arrow-ff)" />
+      <rect class="dg-box" x="188" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="260" y="96" text-anchor="middle">2. Snapshot local</text>
+      <text class="dg-text dg-text--soft" x="260" y="118" text-anchor="middle">zero rede na rota</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M332 103 L356 103" marker-end="url(#dg-arrow-ff)" />
+      <rect class="dg-box" x="360" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="432" y="96" text-anchor="middle">3. Hash estável</text>
+      <text class="dg-text dg-text--soft" x="432" y="118" text-anchor="middle">coorte 0..9999</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M504 103 L528 103" marker-end="url(#dg-arrow-ff)" />
+      <rect class="dg-box" x="532" y="66" width="132" height="74" rx="6" />
+      <text class="dg-text" x="598" y="96" text-anchor="middle">4. Expiração CI</text>
+      <text class="dg-text dg-text--soft" x="598" y="118" text-anchor="middle">limpa o morto</text>
+    </g>
+
+    <text class="dg-text dg-text--mono" x="340" y="180" text-anchor="middle">plano de dados isolado · se o servidor cair, vale o último snapshot</text>
+  </svg>
+</StepDiagram>
+
+Repare num detalhe sutil do *bucketing* (particionamento em faixas): usar `hash(id_da_entidade)` sem incluir a chave da bandeira faz com que os **mesmos** 1% de clientes sejam escolhidos como cobaias em todas as funcionalidades novas da empresa ao mesmo tempo. Concatenar `chave_da_flag + id_da_entidade` distribui o risco uniformemente entre a base, e usar a escala `0..9999` permite liberações finas de `0,01%` sem precisar alterar o algoritmo.
+
+<Callout variant="warning" title="Interruptor de emergência que nunca é acionado enferruja">
+  *Kill switches* operacionais costumam ser escritos na véspera de um lançamento e esquecidos por meses. Sem testes automatizados exercitando o modo degradado e simulações periódicas em ambiente controlado (*game days*), o ramo de *fallback* acumula dependências quebradas ou respostas incompatíveis — falhando exatamente na madrugada em que deveria salvar a operação.
+</Callout>
+
+## Higiene de código e explosão combinatória nos testes
+
+Dez bandeiras booleanas no mesmo fluxo geram teoricamente 2<sup>10</sup> = 1.024 combinações possíveis de execução. Nenhuma suíte de integração cobre esse espaço inteiro — e o erro quase sempre mora na interação imprevista entre duas bandeiras que funcionavam bem isoladas.
+
+Três práticas enxutas mantêm a complexidade sob controle sem burocratizar o fluxo:
+
+- **Isole o ponto de decisão (*toggle router*):** em vez de espalhar `if flag` dentro de cinco métodos de domínio, decida na borda (fábrica ou roteador de estratégia) qual implementação injetar. Isso permite testar as duas implementações sem acoplá-las ao mecanismo de bandeira e reduz a remoção futura a apagar um arquivo e uma condicional.
+- **Matriz mínima de testes no CI:** em vez de tentar testar 2<sup>N</sup> combinações, teste sempre dois perfis fixos e o diff do que muda — (1) todas as bandeiras no estado padrão atual de produção e (2) todas as bandeiras planejadas para o próximo corte ativadas — além de testes direcionados para cada *kill switch* crítico.
+- **Limite de trabalho em andamento (WIP) e validade obrigatória:** toda bandeira de liberação nasce com responsável (`owner`), data de expiração (`expires_at`) e registro de telemetria anexado ao evento da requisição. Se uma área passa do teto de bandeiras ativas, o próximo corte precisa quitar uma antiga antes de abrir outra.
+
+<DetailModal
+  variant="code"
+  trigger="Ver avaliador local em Go com snapshot atômico e expiração"
+  title="Avaliador em memória sem rede na rota crítica"
+>
+  <p>O exemplo abaixo mostra a separação mínima entre o plano de dados (leitura atômica sem trava e sem chamada de rede) e a disciplina de validade verificável em testes unitários. O hash FNV-1a sobre <code>flagKey + ":" + entityID</code> mantém a coorte estável à medida que o percentual cresce.</p>
+
+```go
+package flags
+
+import (
+	"fmt"
+	"hash/fnv"
+	"sync/atomic"
+	"time"
+)
+
+type FlagKind string
+
+const (
+	KindRelease    FlagKind = "release"
+	KindExperiment FlagKind = "experiment"
+	KindKillSwitch FlagKind = "kill_switch"
+)
+
+type Rule struct {
+	Key        string
+	Kind       FlagKind
+	Owner      string
+	ExpiresAt  time.Time // Zero allowed only for permanent kill switches
+	BasisPts   uint32    // 0..10000 (100 = 1%, 10000 = 100%)
+	DefaultVal bool
+}
+
+type Snapshot struct {
+	Version int64
+	Rules   map[string]Rule
+}
+
+type Evaluator struct {
+	current atomic.Pointer[Snapshot]
+}
+
+func NewEvaluator(initial *Snapshot) *Evaluator {
+	e := &Evaluator{}
+	e.current.Store(initial)
+	return e
+}
+
+// ReplaceSnapshot is called by a background streaming/polling worker.
+func (e *Evaluator) ReplaceSnapshot(next *Snapshot) {
+	if next == nil || next.Rules == nil {
+		return
+	}
+	e.current.Store(next)
+}
+
+// Enabled evaluates purely in memory with zero network I/O.
+func (e *Evaluator) Enabled(flagKey, entityID string, safeFallback bool) bool {
+	snap := e.current.Load()
+	if snap == nil {
+		return safeFallback
+	}
+	rule, ok := snap.Rules[flagKey]
+	if !ok {
+		return safeFallback
+	}
+	if rule.BasisPts == 0 {
+		return false
+	}
+	if rule.BasisPts >= 10000 {
+		return true
+	}
+	if entityID == "" {
+		return rule.DefaultVal
+	}
+	return bucket(flagKey, entityID) < rule.BasisPts
+}
+
+func bucket(flagKey, entityID string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(flagKey))
+	_, _ = h.Write([]byte{':'})
+	_, _ = h.Write([]byte(entityID))
+	return h.Sum32() % 10000
+}
+
+// ValidateExpired can run inside a CI test to fail builds carrying stale release/experiment flags.
+func (s *Snapshot) ValidateExpired(now time.Time) []error {
+	var errs []error
+	for _, r := range s.Rules {
+		if r.Owner == "" {
+			errs = append(errs, fmt.Errorf("flag %q missing owner", r.Key))
+		}
+		if r.Kind != KindKillSwitch && !r.ExpiresAt.IsZero() && now.After(r.ExpiresAt) {
+			errs = append(errs, fmt.Errorf("flag %q expired on %s (owner: %s)", r.Key, r.ExpiresAt.Format(time.DateOnly), r.Owner))
+		}
+	}
+	return errs
+}
+```
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Use bandeiras de liberação** quando a mudança altera caminho crítico, depende de validação progressiva sob tráfego real ou precisa ser desligada em segundos independentemente de um ciclo de *build* e *deploy*.
+- **Use *kill switches*** ao integrar dependências externas sujeitas a queda (antifraude, recomendação, envio de e-mail) cujo desligamento temporário mantém o fluxo principal vivo em modo degradado.
+- **Evite bandeiras** para mudanças triviais, refatorações pequenas sem risco de comportamento ou regras permanentes de preço e plano (*entitlements*). Quando você só quer alternar entre duas versões completas sem misturar lógica no código, muitas vezes um deploy canário bem medido resolve com menos dívida.
+
+## Do tamanho do seu problema
+
+- **Time enxuto:** comece com configuração versionada ou tabela leve no banco carregada em memória a cada poucos segundos, sempre com dono e tarefa de remoção criada no mesmo momento em que a bandeira nasce.
+- **Vários times entregando dezenas de vezes ao dia:** adote plano de controle dedicado com *snapshot* distribuído para memória local, auditoria de quem alterou qual percentual e integração direta do identificador da bandeira nos logs estruturados/traces.
+
+## Como decidir (visão staff)
+
+1. **Se o servidor de bandeiras ficar indisponível por dez minutos**, o plano de dados segue estável usando o último *snapshot* local e um valor padrão seguro para cada categoria (falha fechada em permissão; estado conservador em liberação)?
+2. **Onde está a decisão?** Se o nome da bandeira aparece em mais de um ou dois pontos do domínio, refatore para injetar a estratégia na borda antes de liberar.
+3. **Quem paga o boleto da limpeza?** Toda bandeira temporária entra com data de validade automática e tarefa de remoção — sem isso, a engenharia troca risco de deploy por apodrecimento silencioso do código.
+
+## Para aprofundar
+
+- **Martin Fowler / Pete Hodgson — *Feature Toggles (aka Feature Flags)*** ([martinfowler.com/articles/feature-toggles.html](https://martinfowler.com/articles/feature-toggles.html)): taxonomia por longevidade e dinamismo, *toggle router* e gestão do custo de carregamento.
+- **Na série:** [Rolling, blue-green e canary](/blog/rolling-blue-green-e-canary/) e [Rollback ou roll forward](/blog/rollback-ou-roll-forward/).
+- **Em séries vizinhas:** [Atribuir em minutos: deploy, feature flag e telemetria](/blog/atribuir-em-minutos-deploy-feature-flag-e-telemetria/).

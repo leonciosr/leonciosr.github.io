@@ -1,39 +1,42 @@
 ---
 title: 'Migração de banco sem parar: expand/contract'
-description: 'Como renomear coluna, mudar tipo ou reorganizar tabela numa entrega pontual em produção sem janela de manutenção nem derrubar a versão antiga que ainda está no ar.'
+description: 'Como evoluir esquema em produção viva sem janela de manutenção nem travar leituras pela fila de ACCESS EXCLUSIVE — unindo os quatro passos do expand/contract à física real das travas do PostgreSQL.'
 date: 2026-12-22
+updated: 2026-12-26
 tags: ['Entrega Segura', 'Bancos de Dados', 'Confiabilidade']
 series: entrega-segura-em-producao
 ---
 
 import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
 
-O erro mais comum em deploys de sistemas maduros acontece na melhor das intenções: o engenheiro precisa renomear a coluna `nome_cliente` para `nome_completo` no banco principal, junta a alteração do esquema e a alteração do código no mesmo deploy e manda para produção. Nos trinta segundos em que metade dos servidores ainda roda a versão antiga e a outra metade roda a versão nova, o sistema devolve erro 500 para metade das requisições.
+Duas frases derrubam bancos relacionais em produção toda semana: *"esse `ALTER TABLE` rodou em 2 milissegundos no meu notebook"* e *"a migração e o código vão juntos no mesmo deploy"*. No primeiro caso, o banco local não tinha uma consulta analítica aberta segurando trava na tabela; no segundo, durante os trinta segundos em que metade da frota ainda roda `v1` e metade já roda `v2`, qualquer coluna renomeada ou removida derruba metade das requisições com erro 500.
 
-Este artigo trata de **mudanças pontuais de esquema numa entrega normal**. Para migrações longas que substituem subsistemas ou bancos compartilhados inteiros, veja [Escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/).
+Este artigo trata de **mudanças pontuais de esquema numa entrega normal**. Para migrações longas que desacoplam subsistemas inteiros ou trocam bancos compartilhados entre equipes, veja [Escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/).
 
-**A tese é direta: em produção viva, nunca renomeie nem remova uma coluna em uso no mesmo deploy que altera o código. Separe em quatro passos pequenos onde cada etapa pode ser revertida sem dor.**
+**A tese é direta: em produção viva, toda mudança incompatível de esquema deve ser quebrada em quatro passos reversíveis (*expand/contract*) — e toda instrução de DDL (*Data Definition Language*, definição de estrutura) precisa respeitar a fila de travas do banco.**
 
 ## Os quatro passos do ciclo expandir e contrair
 
 <StepDiagram
-  caption="Com o padrão expandir e contrair (expand/contract), todas as etapas intermediárias funcionam simultaneamente com a versão antiga e a versão nova da aplicação."
+  caption="Com o padrão expandir e contrair (expand/contract), cada etapa intermediária mantém compatibilidade simultânea com a versão antiga (v1) e a versão nova (v2) da aplicação — permitindo reverter código sem dor."
   steps={[
     {
       title: '1. Expandir (apenas adicionar)',
-      text: 'Adicione a nova coluna como opcional (aceitando nulo ou valor padrão seguro). Nada do que a versão antiga usa é alterado nem removido.',
+      text: 'Adicione a nova coluna como opcional (anulável ou com default constante não volátil) e prepare índices concorrentes. Nada do que v1 lê ou escreve é alterado ou removido.',
     },
     {
-      title: '2. Escrever duplo e preencher histórico',
-      text: 'A aplicação nova grava nas duas colunas (antiga e nova). Em paralelo, uma rotina controlada em lotes pequenos preenche a nova coluna para os registros antigos, sem travar a tabela inteira.',
+      title: '2. Escrever duplo e backfill em lotes',
+      text: 'v2 passa a gravar nas duas colunas (antiga e nova). Em paralelo, um worker controlado faz o preenchimento histórico (backfill) em lotes pequenos por chave primária, atualizando apenas onde a nova coluna ainda é nula.',
     },
     {
-      title: '3. Migrar leituras e conferir',
-      text: 'Depois de confirmar que as duas colunas batem 100%, mude todas as leituras para a nova coluna e pare de depender da antiga.',
+      title: '3. Conferir e migrar leituras',
+      text: 'Execute um batimento comparando os valores antigos e novos até zerar divergências. Só então mude todas as leituras para a nova coluna e pare de escrever na antiga em um novo deploy.',
     },
     {
       title: '4. Contrair (remover o antigo)',
-      text: 'Em um deploy separado posterior — com certeza de que nenhuma instância antiga nem consulta externa usa a coluna — remova a coluna obsoleta e aperte restrições se necessário.',
+      text: 'Após período de quarentena confirmando que nenhuma réplica, rotina de carga (ETL) ou captura de mudanças (CDC) nem dashboard externo consulta a coluna antiga, remova-a e aperte restrições finais em duas etapas.',
     },
   ]}
 >
@@ -41,7 +44,7 @@ Este artigo trata de **mudanças pontuais de esquema numa entrega normal**. Para
     class="dg"
     viewBox="0 0 680 230"
     role="img"
-    aria-label="Quatro passos de migração de banco sem parada: expandir adicionando coluna opcional, escrever duplo e preencher em lotes, migrar leituras após batimento e contrair removendo a coluna antiga"
+    aria-label="Quatro passos de migração sem parada: expandir adicionando coluna opcional, escrever duplo e fazer backfill em lotes, conferir e migrar leituras e contrair removendo a coluna antiga"
   >
     <defs>
       <marker
@@ -64,15 +67,15 @@ Este artigo trata de **mudanças pontuais de esquema numa entrega normal**. Para
     <g data-from="2">
       <path class="dg-line" d="M160 104 L184 104" marker-end="url(#dg-arrow-ec)" />
       <rect class="dg-box" x="188" y="68" width="142" height="72" rx="6" />
-      <text class="dg-text" x="259" y="98" text-anchor="middle">2. Escrever duplo</text>
-      <text class="dg-text dg-text--soft" x="259" y="120" text-anchor="middle">+ carga em lotes</text>
+      <text class="dg-text" x="259" y="98" text-anchor="middle">2. Escrita dupla</text>
+      <text class="dg-text dg-text--soft" x="259" y="120" text-anchor="middle">+ backfill lotes</text>
     </g>
 
     <g data-from="3">
       <path class="dg-line" d="M330 104 L354 104" marker-end="url(#dg-arrow-ec)" />
       <rect class="dg-box" x="358" y="68" width="142" height="72" rx="6" />
       <text class="dg-text" x="429" y="98" text-anchor="middle">3. Ler do novo</text>
-      <text class="dg-text dg-text--soft" x="429" y="120" text-anchor="middle">após conferência</text>
+      <text class="dg-text dg-text--soft" x="429" y="120" text-anchor="middle">após batimento</text>
     </g>
 
     <g data-from="4">
@@ -82,29 +85,194 @@ Este artigo trata de **mudanças pontuais de esquema numa entrega normal**. Para
       <text class="dg-text dg-text--soft" x="595" y="120" text-anchor="middle">remove o antigo</text>
     </g>
 
-    <text class="dg-text dg-text--mono" x="340" y="182" text-anchor="middle">zero janela de parada · toda etapa aceita reversão limpa</text>
+    <text class="dg-text dg-text--mono" x="340" y="182" text-anchor="middle">zero janela de parada · compatível com v1 e v2 em toda etapa</text>
   </svg>
 </StepDiagram>
 
-## Cuidados que evitam travar a tabela no meio do dia
+## A física das travas no PostgreSQL (o que mais cai em entrevistas)
 
-- **Nunca rode preenchimento gigante numa única transação:** milhões de linhas travam o banco, incham o log de replicação e param a produção. Fatie em lotes pequenos com pausa curta entre eles.
-- **Cuidado com índices e restrições:** em bancos relacionais como PostgreSQL, criar índice de forma bloqueante ou adicionar coluna obrigatória sem cuidado pode segurar escrita da tabela inteira. Use sempre o modo concorrente/não bloqueante e valide restrições em duas etapas.
-- **Trava de tempo de espera (*lock timeout*):** toda migração em produção deve desistir rápido se não conseguir a trava em poucos segundos — é melhor a migração falhar e tentar mais tarde do que enfileirar todo o tráfego da aplicação atrás dela.
+Saber desenhar as quatro caixas do *expand/contract* é o nível esperado de um sênior; entender **como as travas (*locks*) enfileiram o tráfego de produção** separa quem já operou banco grande de quem só leu o resumo.
+
+### 1. A armadilha da fila de `ACCESS EXCLUSIVE`
+
+Mesmo um `ALTER TABLE` puramente de metadados — que executa em menos de 1 milissegundo em disco — solicita a trava mais forte do PostgreSQL (`ACCESS EXCLUSIVE`). Se houver **uma única** consulta lenta (ex.: um relatório rodando há 40 segundos) segurando `ACCESS SHARE` (a trava de um `SELECT` comum), a migração entra em espera. Para evitar que o `ALTER TABLE` fique esperando para sempre (*starvation*), o PostgreSQL enfileira **todas** as novas leituras e escritas que chegarem depois dele atrás desse pedido pendente. Resultado: um `ALTER TABLE` instantâneo congela a tabela inteira por 40 segundos e esgota o pool de conexões da aplicação.
+
+<Callout variant="warning" title="A fila de ACCESS EXCLUSIVE derruba leituras mesmo em DDL de 1 milissegundo">
+  Toda migração em produção deve definir um prazo curto de espera pela trava (no PostgreSQL, `lock_timeout` de 1 a 3 segundos, acompanhado de `statement_timeout`). É infinitamente melhor a migração abortar rápido e tentar novamente com pausa curta do que enfileirar todo o tráfego da empresa atrás dela esperando uma consulta lenta terminar.
+</Callout>
+
+### 2. Operações seguras versus bloqueantes em tabelas grandes
+
+| Operação no PostgreSQL | Risco real em produção | Forma segura |
+| --- | --- | --- |
+| Adicionar coluna anulável ou `DEFAULT` constante não volátil | Baixo se houver `lock_timeout` (só metadados no PG 11+) | `SET LOCAL lock_timeout = '2s'` antes do `ALTER TABLE` |
+| Criar índice com `CREATE INDEX` comum | **Alto:** trava escritas (`SHARE` lock) por toda a construção | `CREATE INDEX CONCURRENTLY` (fora de transação; se falhar, gera índice `INVALID` que deve ser apagado e recriado) |
+| Adicionar `CHECK` ou `FOREIGN KEY` direto | **Alto:** varre a tabela inteira sob trava forte | Em duas etapas: `ADD CONSTRAINT ... NOT VALID` + `VALIDATE CONSTRAINT` |
+| Aplicar `SET NOT NULL` direto em coluna antiga | **Alto:** varredura completa sob `ACCESS EXCLUSIVE` | `ADD CHECK (col IS NOT NULL) NOT VALID` → `VALIDATE CONSTRAINT` → só depois `SET NOT NULL` (o PG 12+ pula o scan se a `CHECK` já está validada) |
+| Remover ou renomear coluna em uso | **Quebra imediata** das instâncias `v1` e consumidores externos | Apenas na etapa 4 (*Contract*), após quarentena e confirmação de zero leitura |
+
+O segredo de `NOT VALID` + `VALIDATE CONSTRAINT` está na documentação oficial do PostgreSQL: a primeira instrução atualiza o catálogo rápido (e já passa a validar novas linhas inseridas ou alteradas); a segunda verifica as linhas antigas adquirindo apenas **`SHARE UPDATE EXCLUSIVE`**, uma trava que **permite leituras e escritas concorrentes** durante toda a varredura (no caso de chave estrangeira, há também `ROW SHARE` na tabela referenciada, igualmente compatível com leituras e escritas normais).
+
+## Cuidados operacionais no *backfill* (preenchimento histórico)
+
+Preencher cinquenta milhões de linhas num único `UPDATE` gigante é receita certa para incidente: gera um único pacote de log de transações (WAL) enorme, explode o atraso das réplicas de leitura (*replication lag*), acumula milhões de tuplas mortas — o inchaço de controle de concorrência multiversão (*MVCC*) que sobrecarrega o `autovacuum` — e esgota a cota de IOPS do disco.
+
+Três regras evitam o desastre durante o *backfill*:
+
+- **Pagine por chave primária, nunca com `OFFSET`:** `WHERE id > last_id ORDER BY id LIMIT 1000` mantém custo constante; `OFFSET` fica quadraticamente mais lento.
+- **Proteja contra condição de corrida com a aplicação:** antes de iniciar o *backfill*, garanta que `v2` já esteja em `100%` fazendo escrita dupla (e preenchendo a coluna nova com o valor mais recente). No *worker* de carga histórica, restrinja o `UPDATE` com `AND nova_coluna IS NULL` para jamais sobrescrever com dado velho uma linha recém-alterada pela aplicação.
+- **Controle o ritmo pelos sinais do banco:** use transações curtas por lote, adicione pausa entre lotes e interrompa automaticamente se o atraso de replicação ou a latência de leitura do banco primário subir acima do limite combinado.
+
+<DetailModal
+  variant="code"
+  trigger="Ver worker de backfill seguro em Go"
+  title="Backfill paginado por chave primária com timeout curto e pausa adaptativa"
+>
+  <p>Exemplo enxuto de loop em Go para preencher uma coluna nova sem travar a tabela, sem usar <code>OFFSET</code>, sem atropelar escritas concorrentes da versão nova (<code>AND full_name IS NULL</code>) e respeitando atraso de replicação antes de disparar o próximo lote. Em tabelas muito concorridas, o chamador deve envolver <code>processBatch</code> com retentativa e pausa progressiva (<em>backoff</em>) para erros transientes como <code>deadlock_detected</code> (código PostgreSQL <code>40P01</code>) ou <code>lock_timeout</code>.</p>
+
+```go
+package migration
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+)
+
+type BackfillConfig struct {
+	BatchSize      int
+	BatchTimeout   time.Duration
+	PauseBetween   time.Duration
+	MaxReplicaLagB int64
+	StartAfterID   int64
+}
+
+func BackfillFullName(ctx context.Context, db *sql.DB, cfg BackfillConfig) error {
+	lastID := cfg.StartAfterID
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		lagBytes, err := maxReplicaLagBytes(ctx, db)
+		if err != nil {
+			return fmt.Errorf("check replica lag: %w", err)
+		}
+		if cfg.MaxReplicaLagB > 0 && lagBytes > cfg.MaxReplicaLagB {
+			if err := sleepCtx(ctx, cfg.PauseBetween*4); err != nil {
+				return err
+			}
+			continue
+		}
+
+		nextID, updated, err := processBatch(ctx, db, lastID, cfg.BatchSize, cfg.BatchTimeout)
+		if err != nil {
+			return fmt.Errorf("batch after id %d: %w", lastID, err)
+		}
+		if updated == 0 && nextID == lastID {
+			return nil // reached end of table
+		}
+		lastID = nextID
+
+		if err := sleepCtx(ctx, cfg.PauseBetween); err != nil {
+			return err
+		}
+	}
+}
+
+func processBatch(ctx context.Context, db *sql.DB, lastID int64, limit int, timeout time.Duration) (int64, int64, error) {
+	bctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	tx, err := db.BeginTx(bctx, nil)
+	if err != nil {
+		return lastID, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(bctx, `SET LOCAL lock_timeout = '2s'`); err != nil {
+		return lastID, 0, err
+	}
+
+	var maxID sql.NullInt64
+	var rowsUpdated int64
+	err = tx.QueryRowContext(bctx, `
+		WITH slice AS (
+			SELECT id
+			FROM customers
+			WHERE id > $1
+			ORDER BY id
+			LIMIT $2
+		),
+		upd AS (
+			UPDATE customers c
+			SET full_name = c.customer_name
+			FROM slice s
+			WHERE c.id = s.id
+			  AND c.full_name IS NULL
+			RETURNING c.id
+		)
+		SELECT
+			COALESCE((SELECT MAX(id) FROM slice), $1),
+			(SELECT COUNT(*) FROM upd)
+	`, lastID, limit).Scan(&maxID, &rowsUpdated)
+	if err != nil {
+		return lastID, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return lastID, 0, err
+	}
+	if !maxID.Valid || maxID.Int64 == lastID {
+		return lastID, 0, nil
+	}
+	return maxID.Int64, rowsUpdated, nil
+}
+
+func maxReplicaLagBytes(ctx context.Context, db *sql.DB) (int64, error) {
+	var lag sql.NullInt64
+	err := db.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)), 0)::bigint
+		FROM pg_stat_replication
+	`).Scan(&lag)
+	return lag.Int64, err
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+```
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Use *expand/contract* sempre** que alterar nome, tipo ou obrigatoriedade de coluna, chave estrangeira ou índice em tabela viva acessada por mais de uma réplica ou serviço externo (CDC, ETL, dashboards).
+- **Simplifique para um único passo** apenas em tabelas novas ainda sem leitores em produção ou ambientes internos sem requisito de disponibilidade contínua — ainda assim mantendo `lock_timeout` como hábito.
+- **Evite `ALTER TABLE` manual em horário de pico** sem testar o plano de trava em cópia de tamanho realista e sem garantir que você sabe remover um índice `INVALID` caso um `CREATE INDEX CONCURRENTLY` falhe no meio.
 
 ## Do tamanho do seu problema
 
-- **Tabela pequena ou produto sem tráfego noturno crítico:** ainda assim vale manter o hábito de separar adição de remoção — custa só um deploy a mais e evita sustos quando o projeto crescer.
-- **Tabelas grandes com centenas de milhões de linhas:** automatize verificação de migrações perigosas no pipeline, exija prazo curto de trava (*lock timeout*) e acompanhe atraso de réplicas durante o preenchimento em lotes.
+- **Tabela pequena ou produto em início de tração:** mantenha o hábito de separar adição de remoção — custa só um deploy a mais e impede que o time crie vícios que derrubam o sistema quando o volume crescer.
+- **Tabelas com dezenas ou centenas de milhões de linhas:** automatize checagem estática de migrações perigosas no CI (*linter* de DDL), exija `lock_timeout` curto, `CREATE INDEX CONCURRENTLY`, validação de restrições em duas etapas e *backfill* com monitoramento de atraso de réplicas.
 
 ## Como decidir (visão staff)
 
-1. **Se eu reverter o código da aplicação logo depois desta migração**, a versão antiga continua subindo e funcionando? Se não, divida o passo.
-2. **Quanto tempo esta alteração mantém a tabela travada sob pico?** Teste numa cópia com volume realista, não no banco vazio do computador local.
-3. **Quem está encarregado de executar a etapa 4 (contrair)?** Sem data e dono, o esquema vira cemitério de colunas duplicadas.
+1. **Se eu reverter o código da aplicação logo depois desta migração**, a versão `v1` continua subindo e respondendo sem erro? Se não, quebre o passo.
+2. **Qual é a trava exata que esta instrução adquire e qual é o plano caso ela espere mais de 2 segundos?** Se o script não tem `lock_timeout`, ele ainda não está pronto para produção.
+3. **Quem é o dono da etapa 4 (*Contract*) e quando ela expira?** Esquemas cheios de colunas fantasma duplicam escrita, espaço em disco e custo de manutenção para sempre.
 
 ## Para aprofundar
 
-- **Martin Fowler — *Parallel Change* (Expand and Contract)** ([martinfowler.com](https://martinfowler.com/)).
+- **PostgreSQL 19 Documentation — *ALTER TABLE*** ([postgresql.org/docs/current/sql-altertable.html](https://www.postgresql.org/docs/current/sql-altertable.html)): níveis exatos de trava, `NOT VALID` e `VALIDATE CONSTRAINT` (`SHARE UPDATE EXCLUSIVE`).
+- **Martin Fowler — *Parallel Change (Expand and Contract)*** ([martinfowler.com/bliki/ParallelChange.html](https://martinfowler.com/bliki/ParallelChange.html)): padrão canônico de evolução compatível em fases.
 - **Na série:** [Rolling, blue-green e canary](/blog/rolling-blue-green-e-canary/) e [Rollback ou roll forward](/blog/rollback-ou-roll-forward/).
 - **Em séries vizinhas:** [Escrita dupla, tráfego espelhado e batimento](/blog/escrita-dupla-trafego-espelhado-e-batimento/).

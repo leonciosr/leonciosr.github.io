@@ -1,110 +1,209 @@
 ---
 title: 'Timeouts, retries, bulkhead e load shedding no caminho síncrono'
-description: 'Quatro travas essenciais para impedir que uma dependência lenta arraste o sistema inteiro para o fundo: prazos em cascata, retentativas com variação aleatória, anteparas e descarte seletivo de carga.'
+description: 'O que AWS e Google realmente cobram em confiabilidade do caminho síncrono: curva de saturação e goodput, propagação de prazo restante, a cascata de retentativas do Google SRE Book (10.000 vs. 10.100 QPS), orçamento de retries, anteparas e load shedding.'
 date: 2026-12-22
+updated: 2026-12-26
 tags: ['Resiliência', 'Sistemas Distribuídos', 'Performance']
 series: escala-e-resiliencia
 ---
 
 import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
 
-Numa cadeia síncrona simples — borda → serviço de pedidos → serviço de recomendações → banco — o serviço de recomendações fica dez vezes mais lento por causa de uma consulta ruim. Nenhum serviço cai imediatamente, mas todos param de responder: os pedidos esperam recomendações sem prazo curto, repetem a chamada três vezes quando falha, ocupam todas as conexões disponíveis e acabam derrubando até o checkout que nem precisava de recomendação.
+Numa cadeia síncrona comum — borda → pedidos → recomendações → banco —, o serviço de recomendações fica dez vezes mais lento por causa de uma consulta ruim. Nenhuma máquina cai na hora, mas a plataforma inteira para de responder: pedidos aguardam recomendações sem prazo curto, repetem a chamada três vezes quando falha, seguram todas as conexões e linhas de execução (*threads*) e acabam derrubando até o pagamento que nem precisava de recomendação.
 
-Este artigo trata exclusivamente da proteção do **caminho síncrono**. Para falhas em filas, DLQ e *backpressure* assíncrono, veja [Falhas: retry, backoff, DLQ e backpressure](/blog/falhas-retry-dlq-e-backpressure/); para limite de concorrência dentro da aplicação, veja [Concorrência sem teto e backpressure](/blog/concorrencia-sem-teto-e-backpressure/).
+Esse comportamento explica por que entrevistas sênior e *staff* da AWS e do Google insistem tanto nesse tema. Como documenta a *Amazon Builders' Library* no artigo [Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/), **uma dependência lenta é mais destrutiva que uma dependência fora do ar**, porque continua retendo recursos finitos (memória, *threads*, conexões e portas efêmeras) enquanto morre.
 
-**A tese é direta: uma dependência lenta sem prazo curto, isolamento e descarte seletivo derruba mais sistemas do que uma dependência fora do ar — porque continua segurando recursos finitos enquanto morre.**
+Este artigo trata exclusivamente da proteção do **caminho síncrono**. Para filas e *backpressure* assíncrono, veja [Falhas: retry, backoff, DLQ e backpressure](/blog/falhas-retry-dlq-e-backpressure/); para limite de concorrência dentro da aplicação, veja [Concorrência sem teto e backpressure](/blog/concorrencia-sem-teto-e-backpressure/).
+
+A tese deste artigo:
+
+**Sob sobrecarga, a vazão útil (*goodput*, respostas entregues antes que o cliente desista) despenca por causa da disputa por recursos. Sobreviver exige quatro travas cooperativas: propagar o prazo restante até o último salto, limitar retentativas a uma única camada com variação aleatória e orçamento global, isolar recursos com anteparas e descartar rápido o excesso menos prioritário.**
+
+## Por que um servidor cheio faz menos trabalho útil
+
+Na *Amazon Builders' Library*, o artigo [Using load shedding to avoid overload](https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/) parte de uma constatação prática ligada à **Lei Universal da Escalabilidade** (derivada da Lei de Amdahl): quando o uso de um servidor ultrapassa um ponto de inflexão, a contenção de travas, a troca de contexto, a coleta de lixo e a disputa por entrada e saída (I/O) fazem o tempo de resposta disparar.
+
+Quando a **mediana** de latência do servidor encosta no prazo limite (*timeout*) do cliente, **metade de todo o trabalho que o servidor processa já chega morto ao destino** — o cliente desistiu e o servidor queimou processador (**CPU**) em vão.
+
+## A matemática cruel das retentativas (Google SRE Book, Cap. 22)
+
+No capítulo 22 do *Google SRE Book*, [Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/), há um exemplo simples que vale decorar para qualquer revisão de arquitetura ou entrevista:
+
+Imagine um backend com capacidade máxima de **10.000 requisições por segundo (`QPS`)** por instância. Um pico leve envia **10.100 QPS** — apenas **1%** acima do teto. Sem controle rígido:
+
+1. No primeiro segundo, o backend rejeita `100 QPS`.
+2. Se o cliente tenta de novo a cada segundo, no próximo segundo chegam `10.100 + 100 = 10.200 QPS` — agora **200 QPS** falham.
+3. No seguinte, viram `300`, depois `400`, em **realimentação positiva**, até o nó colapsar por falta de descritores de arquivo, memória ou CPU — despejando toda a carga dele sobre os nós sobreviventes, que caem em dominó.
+
+<Callout variant="tip" title="Na entrevista AWS / Google: nunca diga 'adiciono retry' sem três travas">
+
+Sempre que propuser retentativa (*retry*), declare as três travas no mesmo fôlego: **(1) só em falha transitória e operação idempotente** (nunca em erro `400` nem em escrita sem chave de idempotência); **(2) em uma única camada** (três camadas tentando três vezes cada multiplicam uma falha por `3 × 3 × 3 = 27×`); e **(3) espera exponencial com variação aleatória (*jitter*) somada a um orçamento global de retentativas** (ex.: no máximo `10%` de tráfego extra vindo de retentativas sobre chamadas normais).
+
+</Callout>
 
 ## As quatro defesas do caminho síncrono
 
 <StepDiagram
-  caption="Cada mecanismo protege uma camada diferente: prazo impede espera eterna, retentativa controlada evita tempestade, antepara isola o estrago e descarte seletivo salva o núcleo essencial."
+  caption="Cada mecanismo atua numa fase diferente da falha: prazo restante corta trabalho já vencido, retry controlado evita tempestade, antepara isola o raio de impacto e load shedding preserva o núcleo."
   steps={[
     {
-      title: '1. Prazo curto e em cascata (timeout)',
-      text: 'O cliente no topo tem um orçamento total (ex.: 1,5 s). Cada salto abaixo recebe um prazo menor e o repassa — nunca espere dez segundos numa chamada interna se o usuário já desistiu aos dois.',
+      title: '1. Prazo em cascata (deadline propagation)',
+      text: 'Se o cliente espera no máximo 1,5 s e o serviço A já gastou 400 ms, o serviço B recebe apenas 1,1 s (menos margem). Se o restante já não cobre a consulta, descarte imediatamente.',
     },
     {
-      title: '2. Retentativa só onde é seguro, com variação aleatória',
-      text: 'Repita apenas operações idempotentes e em falhas transitórias, usando espera crescente com variação aleatória (jitter) e um orçamento máximo global de retentativas.',
+      title: '2. Retry seguro em uma camada com orçamento',
+      text: 'Apenas erros transitórios em operações idempotentes, com espera crescente aleatória (jitter) e um teto percentual global para não alimentar realimentação positiva.',
     },
     {
       title: '3. Antepara (bulkhead)',
-      text: 'Assim como os compartimentos selados de um navio, separe pools de conexões e limites de concorrência por dependência — se recomendações travar, o pagamento continua com sua cota intacta.',
+      text: 'Como compartimentos selados de um navio, separe pools de conexões e tetos de concorrência por dependência — se recomendações travar, o checkout mantém sua cota intacta.',
     },
     {
       title: '4. Descarte seletivo (load shedding)',
-      text: 'Quando a carga real ultrapassa a capacidade sustentável, recuse rápido o trabalho menos prioritário na borda em vez de aceitar tudo e morrer lento para todos os clientes.',
+      text: 'Quando a demanda supera a capacidade sustentável, recuse rápido o tráfego menos prioritário (ex.: relatórios, recomendações, robôs) para manter o núcleo abaixo do ponto de inflexão.',
     },
   ]}
 >
   <svg
     class="dg"
-    viewBox="0 0 680 235"
+    viewBox="0 0 740 225"
     role="img"
-    aria-label="Quatro defesas em sequência no caminho síncrono: prazo curto propagado, retentativas com jitter e orçamento, antepara separando pools por dependência e descarte seletivo protegendo o núcleo"
+    aria-label="Quatro defesas em sequência no caminho síncrono: prazo em cascata, retentativas seguras com jitter e orçamento, antepara isolando cotas por dependência e descarte seletivo salvando o essencial."
   >
     <defs>
-      <marker
-        id="dg-arrow-trbl"
-        viewBox="0 0 10 10"
-        refX="9"
-        refY="5"
-        markerWidth="7"
-        markerHeight="7"
-        orient="auto-start-reverse"
-      >
+      <marker id="dg-arrow-trbl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
         <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
       </marker>
     </defs>
 
-    <rect class="dg-box" x="18" y="68" width="142" height="72" rx="6" />
-    <text class="dg-text" x="89" y="98" text-anchor="middle">1. Timeout</text>
-    <text class="dg-text dg-text--soft" x="89" y="120" text-anchor="middle">prazo em cascata</text>
+    <g data-from="1">
+      <rect class="dg-box" x="16" y="54" width="164" height="88" rx="6" />
+      <text class="dg-text" x="98" y="88" text-anchor="middle">1. Deadline</text>
+      <text class="dg-text dg-text--soft" x="98" y="114" text-anchor="middle">prazo restante</text>
+    </g>
 
     <g data-from="2">
-      <path class="dg-line" d="M160 104 L184 104" marker-end="url(#dg-arrow-trbl)" />
-      <rect class="dg-box" x="188" y="68" width="142" height="72" rx="6" />
-      <text class="dg-text" x="259" y="98" text-anchor="middle">2. Retry seguro</text>
-      <text class="dg-text dg-text--soft" x="259" y="120" text-anchor="middle">jitter + teto</text>
+      <path class="dg-line" d="M180 98 L196 98" marker-end="url(#dg-arrow-trbl)" />
+      <rect class="dg-box" x="196" y="54" width="164" height="88" rx="6" />
+      <text class="dg-text" x="278" y="88" text-anchor="middle">2. Retry seguro</text>
+      <text class="dg-text dg-text--soft" x="278" y="114" text-anchor="middle">jitter + teto 10%</text>
     </g>
 
     <g data-from="3">
-      <path class="dg-line" d="M330 104 L354 104" marker-end="url(#dg-arrow-trbl)" />
-      <rect class="dg-box" x="358" y="68" width="142" height="72" rx="6" />
-      <text class="dg-text" x="429" y="98" text-anchor="middle">3. Bulkhead</text>
-      <text class="dg-text dg-text--soft" x="429" y="120" text-anchor="middle">cotas isoladas</text>
+      <path class="dg-line" d="M360 98 L376 98" marker-end="url(#dg-arrow-trbl)" />
+      <rect class="dg-box" x="376" y="54" width="164" height="88" rx="6" />
+      <text class="dg-text" x="458" y="88" text-anchor="middle">3. Bulkhead</text>
+      <text class="dg-text dg-text--soft" x="458" y="114" text-anchor="middle">pools isolados</text>
     </g>
 
     <g data-from="4">
-      <path class="dg-line dg-line--thick" d="M500 104 L524 104" marker-end="url(#dg-arrow-trbl)" />
-      <rect class="dg-box" x="528" y="68" width="134" height="72" rx="6" />
-      <text class="dg-text" x="595" y="98" text-anchor="middle">4. Load shed</text>
-      <text class="dg-text dg-text--soft" x="595" y="120" text-anchor="middle">salva o essencial</text>
+      <path class="dg-line dg-line--thick" d="M540 98 L556 98" marker-end="url(#dg-arrow-trbl)" />
+      <rect class="dg-box dg-box--solid" x="556" y="54" width="164" height="88" rx="6" />
+      <text class="dg-text dg-text--on" x="638" y="88" text-anchor="middle">4. Load shedding</text>
+      <text class="dg-text dg-text--on" x="638" y="114" text-anchor="middle">salva o núcleo</text>
     </g>
 
-    <text class="dg-text dg-text--mono" x="340" y="182" text-anchor="middle">melhor recusar rápido 10% do que travar 100% dos usuários</text>
+    <text class="dg-text dg-text--mono" x="370" y="182" text-anchor="middle">recusar rápido 10% vence travar 100% dos usuários</text>
   </svg>
 </StepDiagram>
 
-## Os erros que transformam proteção em incêndio
+<DetailModal variant="code" trigger="Ver exemplo em Go: verificação de prazo restante e orçamento de retentativa (10%)" title="Proteções de prazo e retry budget em Go" eyebrow="Exemplo em Go">
 
-- **Retentar em todas as camadas:** quando três serviços em sequência tentam três vezes cada, uma queda breve vira vinte e sete vezes mais tráfego (veja [Falhas de segunda ordem](/blog/pensamento-cientifico-e-falhas-de-segunda-ordem/)). Em geral, **apenas a camada mais próxima do usuário (ou um único ponto definido)** deveria retentar — e com limite percentual (ex.: não permitir mais que 10% de tráfego extra vindo de retentativas).
-- **Retentar erro de cliente ou operação não idempotente:** erro 400 não melhora tentando de novo; escrita sem chave de idempotência duplica cobrança.
-- **Definir prazo sem olhar o p99 real:** prazo curto demais gera erro falso; prazo longo demais (ou infinito) esgota conexões. Comece pouco acima do percentil 99 (p99 — o tempo abaixo do qual ficam 99% das respostas) dos dias saudáveis, não da média.
+Dois pequenos blocos que evitam as duas piores cascatas de produção: (1) abortar antes de consultar o banco se o prazo restante já não basta; (2) permitir no máximo `10%` de retentativas sobre chamadas recentes usando contadores atômicos sem trava pesada:
 
-## Do tamanho do seu problema
+```go
+package resilience
 
-- **Serviço enxuto:** garanta prazo explícito em **toda** chamada de saída (rede e banco), desligue retentativa automática cega em operações de escrita e separe pelo menos um pool de conexões dedicado para dependências secundárias.
-- **Malha com vários serviços:** propague o tempo restante no cabeçalho da requisição, aplique orçamento global de retentativas (teto por percentual de chamadas boas) e classifique tráfego por prioridade para descartar primeiro consultas secundárias e robôs.
+import (
+	"context"
+	"errors"
+	"math/rand/v2"
+	"sync/atomic"
+	"time"
+)
+
+var ErrDeadlineTooShort = errors.New("prazo restante insuficiente para executar")
+
+func HasBudget(ctx context.Context, minNeeded time.Duration) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return nil
+	}
+	if time.Until(deadline) < minNeeded {
+		return ErrDeadlineTooShort
+	}
+	return nil
+}
+
+// RetryBudget limita retentativas a ~10% das chamadas originais.
+type RetryBudget struct {
+	attempts atomic.Int64
+	retries  atomic.Int64
+}
+
+func (b *RetryBudget) RecordAttempt() { b.attempts.Add(1) }
+
+func (b *RetryBudget) AllowRetry() bool {
+	allowed := b.attempts.Load() / 10
+	if b.retries.Add(1) > allowed {
+		b.retries.Add(-1)
+		return false
+	}
+	return true
+}
+
+// FullJitter aplica espera aleatória entre 0 e o teto exponencial (base * 2^attempt),
+// evitando shift negativo ou overflow em int64.
+func FullJitter(base, maxDelay time.Duration, attempt int) time.Duration {
+	if maxDelay <= 0 {
+		return 0
+	}
+	if base <= 0 {
+		return time.Duration(rand.Int64N(int64(maxDelay) + 1))
+	}
+	ceil := base
+	for i := 0; i < attempt && ceil < maxDelay; i++ {
+		if ceil > maxDelay/2 {
+			ceil = maxDelay
+			break
+		}
+		ceil *= 2
+	}
+	if ceil > maxDelay {
+		ceil = maxDelay
+	}
+	return time.Duration(rand.Int64N(int64(ceil) + 1))
+}
+```
+
+*(Em produção, reinicie ou aplique decaimento periódico nos contadores de `RetryBudget` em janelas móveis — ex.: a cada minuto — e considere um piso mínimo de 1 a 5 retentativas/s para tráfego muito baixo.)*
+
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Aplique sempre prazo explícito e propagação de *deadline*** em qualquer chamada de rede ou banco — inclusive entre serviços internos.
+- **Evite *retry* automático** em chamadas que alteram estado sem chave de idempotência, em erros definitivos (`4xx`) ou dentro de várias camadas sobrepostas sem orçamento central.
+
+## Como falha em produção
+
+1. **Sem *jitter*, todo mundo volta junto:** cem clientes falham no mesmo segundo, esperam exatamente `2 s` fixos e martelam o banco em ondas sincronizadas.
+2. **Prazo interno maior que o externo:** o gateway desiste em `2 s`, mas o serviço abaixo segue com *timeout* de `10 s` processando uma consulta pesada cujo resultado ninguém mais vai ler.
+3. **Antepara única compartilhada:** um *pool* global de conexões HTTP faz o parceiro de frete lento consumir as vagas do provedor de pagamento.
+4. **Orçamento de *retry* sem janela móvel:** acumular horas de tráfego saudável permite disparar milhões de retentativas seguidas justamente no início da crise.
 
 ## Como decidir (visão staff)
 
-1. **Qual é o prazo total de espera do usuário?** Se ninguém escreveu esse número, todos os timeouts abaixo dele são chute.
-2. **Onde está a retentativa nesta cadeia?** Mapeie cada camada (cliente, gateway, biblioteca cliente/SDK, serviço) para evitar multiplicação escondida.
-3. **Se uma dependência não crítica morrer agora**, o pagamento/fluxo principal continua funcionando em poucos milissegundos? Só o bulkhead garante isso.
+1. **Qual é o orçamento total de espera do usuário?** Escreva esse número no topo do desenho e fatie os prazos de cada salto para somarem menos que ele.
+2. **Em qual única camada mora a retentativa?** Mapeie navegador/app, porta de entrada (*gateway*), malha de serviços (proxy) e biblioteca cliente para matar multiplicação escondida.
+3. **Quais 20% do tráfego podemos sacrificar primeiro?** Classifique rotas por prioridade para que o descarte seletivo sempre corte o acessório antes do faturamento.
 
 ## Para aprofundar
 
-- **Amazon Builders' Library** ([aws.amazon.com/builders-library/](https://aws.amazon.com/builders-library/)): artigos de referência sobre *timeouts*, *retries*, *backoff* com *jitter* e *load shedding*.
-- **Na série:** [Circuit Breaker e limites adaptativos](/blog/circuit-breaker-e-limites-adaptativos/) e [Degradação graciosa e engenharia de resiliência](/blog/degradacao-graciosa-e-engenharia-de-resiliencia/).
-- **Em séries vizinhas:** [Concorrência sem teto e backpressure](/blog/concorrencia-sem-teto-e-backpressure/) e [Falhas: retry, backoff, DLQ e backpressure](/blog/falhas-retry-dlq-e-backpressure/).
+- Google SRE Book, Cap. 22 — [Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/): a matemática de realimentação positiva das retentativas.
+- Amazon Builders' Library, [Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/) (Marc Brooker): recursos finitos, *jitter* e orçamentos.
+- Amazon Builders' Library, [Using load shedding to avoid overload](https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/) (David Yanacek): Lei Universal da Escalabilidade e *goodput*.
+- Na série: [Circuit Breaker e limites adaptativos](/blog/circuit-breaker-e-limites-adaptativos/) e [Degradação graciosa e engenharia de resiliência](/blog/degradacao-graciosa-e-engenharia-de-resiliencia/).
+- Em séries vizinhas: [Concorrência sem teto e backpressure](/blog/concorrencia-sem-teto-e-backpressure/) e [Pensamento científico e falhas de segunda ordem](/blog/pensamento-cientifico-e-falhas-de-segunda-ordem/).

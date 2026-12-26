@@ -1,0 +1,187 @@
+---
+title: 'Serverless: modelo de execução, partida fria e limites reais'
+description: 'O ciclo de vida real das funções efêmeras (Init, Invoke e congelamento), por que lentidão externa multiplica concorrência e conexões no banco pela Lei de Little, as três variantes de execução em 2026 e como escrever código seguro para ambiente congelado.'
+date: 2026-12-22
+updated: 2026-12-26
+tags: ['Arquitetura', 'Infraestrutura', 'Performance']
+series: estilos-e-evolucao-de-arquitetura
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Um serviço recém-migrado para funções sem servidor (*serverless*) impressiona no primeiro mês: escala sozinho durante campanhas e custa quase zero de madrugada. Na primeira grande promoção real, porém, duas surpresas derrubam o fluxo: as primeiras chamadas demoram segundos extra por causa da **partida fria (*cold start*)**, e o salto súbito para centenas de execuções paralelas abre centenas de conexões simultâneas no PostgreSQL — esgotando o banco em poucos segundos.
+
+A comparação financeira completa entre servidor tradicional, gerenciado e *serverless* está em [Gerenciado, autogerenciado ou serverless](/blog/gerenciado-autogerenciado-ou-serverless/), e o dimensionamento de pools está em [Pools, keep-alive e esgotamento silencioso](/blog/pools-keep-alive-e-esgotamento-silencioso/). Aqui o foco é **a física do modelo de execução e como ela muda o código que você escreve**.
+
+A tese deste artigo:
+
+**Funções sem servidor não são "contêineres menores que escalam sozinhos". Elas operam num modelo efêmero, isolado por requisição e congelado imediatamente entre chamadas — onde qualquer lentidão externa multiplica o número de instâncias e conexões ativas na mesma proporção.**
+
+## O ciclo de vida real: inicializar, invocar e congelar
+
+Na [documentação do ciclo de vida do AWS Lambda](https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html) (conferida em dezembro de 2026), cada ambiente de execução atravessa três fases que explicam quase todos os comportamentos inesperados em produção:
+
+1. **Inicialização (`Init`):** o provedor cria um microambiente isolado, sobe o *runtime* (Go, Node.js, Python ou máquina virtual Java, `JVM`), executa o código fora do *handler* (função principal) e inicia extensões. É aqui que mora a **partida fria** — e é por isso que dependências pesadas ou *frameworks* lentos doem muito mais em funções do que num servidor que liga uma vez por deploy.
+2. **Invocação (`Invoke`):** o ambiente processa **uma única requisição por vez** no modelo padrão de funções por evento. Quando o mesmo ambiente é reaproveitado para uma segunda chamada logo depois, não há fase de `Init` — é a chamada "quente".
+3. **Congelamento:** assim que a função devolve a resposta e não há eventos pendentes, o provedor **congela o ambiente imediatamente** (parando o uso do processador, `CPU`). Ele pode voltar minutos depois para a próxima chamada ou ser destruído sem aviso.
+
+<Callout variant="warning" title="O bug fantasma da goroutine ou Promise congelada">
+
+Um hábito comum em servidores contínuos é disparar uma tarefa secundária ("fogo e esquecimento", como enviar um log, métrica ou evento de auditoria) numa tarefa concorrente (*goroutine*) em Go ou numa promessa assíncrona (`Promise`) sem `await` em Node.js e devolver a resposta HTTP logo em seguida. Em funções *serverless*, assim que a resposta sai, o ambiente congela — e aquela tarefa fica **suspensa pela metade**. Às vezes ela termina por sorte na próxima invocação quente, minutos depois; às vezes some quando o ambiente é descartado. Tudo o que precisa acontecer antes da função encerrar **precisa ser aguardado explicitamente** antes do retorno (ou gravado numa fila antes de responder).
+
+</Callout>
+
+## Concorrência é Lei de Little, não requisições por segundo
+
+Segundo a [documentação de escala e concorrência do AWS Lambda](https://docs.aws.amazon.com/lambda/latest/dg/lambda-concurrency.html) (conferida em dezembro de 2026), concorrência é simplesmente o número de **requisições em voo ao mesmo tempo** (`L = λ × W`, onde `λ` é a taxa de chegada e `W` é o tempo de duração de cada chamada). A cota padrão da conta é de **1.000 execuções simultâneas** somadas entre todas as funções da região.
+
+Veja o impacto prático numa API que recebe **50 requisições por segundo**:
+
+- Com resposta média de **50 ms** (0,05 s), você precisa de apenas `50 × 0,05 = 2,5` ambientes simultâneos (cerca de **3 conexões** no banco).
+- Se uma dependência externa engasgar e o tempo médio saltar para **5 segundos**, a concorrência pula para `50 × 5 = 250` ambientes simultâneos — **100 vezes mais instâncias** e **100 vezes mais conexões** no Postgres de uma hora para outra.
+- Se uma única função não crítica bater na cota regional de 1.000 execuções, ela **consome a franquia das funções críticas** da mesma conta (por isso existem *concorrência reservada* — que isola uma fatia ou define um teto protetor para o banco — e *concorrência provisionada*, que mantém ambientes pré-aquecidos para reduzir partida fria).
+
+<StepDiagram
+  caption="Ciclo de vida efêmero (Init, Invoke e Congelamento) e como uma lentidão externa multiplica instâncias e conexões no banco."
+  steps={[
+    {
+      title: '1. Init (partida fria)',
+      text: 'Cada nova instância inicializa o runtime e o código fora do handler. Binários enxutos e inicialização preguiçosa minimizam esse atraso.',
+    },
+    {
+      title: '2. Invoke (1 requisição por ambiente)',
+      text: 'No modelo padrão por evento, conexões de banco e clientes HTTP criados fora do handler são reaproveitados apenas dentro daquele ambiente isolado.',
+    },
+    {
+      title: '3. Congelamento imediato ao retornar',
+      text: 'Devolveu a resposta? A CPU congela na hora. Qualquer tarefa em segundo plano não aguardada para no meio e pode nunca terminar.',
+    },
+    {
+      title: '4. Lentidão externa multiplica conexões',
+      text: 'Com 1 chamada por ambiente, se a duração sobe 100× por causa de um parceiro lento, o provedor sobe 100× mais ambientes — podendo esgotar o Postgres e a cota regional.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 740 220"
+    role="img"
+    aria-label="Diagrama em quatro passos do ciclo de vida serverless: Init, Invoke, congelamento da CPU após retorno e multiplicação de instâncias e conexões sob lentidão externa."
+  >
+    <defs>
+      <marker id="dg-arrow-sl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <rect class="dg-box" x="16" y="54" width="164" height="96" rx="6" />
+      <text class="dg-text" x="98" y="84" text-anchor="middle">1. Init</text>
+      <text class="dg-text dg-text--mono" x="98" y="108" text-anchor="middle">partida fria</text>
+      <text class="dg-text dg-text--soft" x="98" y="130" text-anchor="middle">cria clientes</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line" d="M180 102 L196 102" marker-end="url(#dg-arrow-sl)" />
+      <rect class="dg-box dg-box--solid" x="196" y="54" width="164" height="96" rx="6" />
+      <text class="dg-text dg-text--on" x="278" y="84" text-anchor="middle">2. Invoke</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="278" y="108" text-anchor="middle">1 req / ambiente</text>
+      <text class="dg-text dg-text--on" x="278" y="130" text-anchor="middle">aguarde tudo</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M360 102 L376 102" marker-end="url(#dg-arrow-sl)" />
+      <rect class="dg-box dg-box--ghost" x="376" y="54" width="164" height="96" rx="6" />
+      <text class="dg-text" x="458" y="84" text-anchor="middle">3. Freeze</text>
+      <text class="dg-text dg-text--mono" x="458" y="108" text-anchor="middle">CPU congelada</text>
+      <text class="dg-text dg-text--soft" x="458" y="130" text-anchor="middle">sem background</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M540 102 L556 102" marker-end="url(#dg-arrow-sl)" />
+      <rect class="dg-box" x="556" y="54" width="164" height="96" rx="6" />
+      <text class="dg-text" x="638" y="84" text-anchor="middle">4. Explosão</text>
+      <text class="dg-text dg-text--mono" x="638" y="108" text-anchor="middle">L = λ × W</text>
+      <text class="dg-text dg-text--soft" x="638" y="130" text-anchor="middle">teto de conexões</text>
+    </g>
+
+    <text class="dg-text dg-text--soft" x="370" y="186" text-anchor="middle">Cada segundo de espera externa segura uma instância inteira e sua conexão</text>
+  </svg>
+</StepDiagram>
+
+## As três variantes sob o nome *serverless* em 2026
+
+A documentação atual da AWS ajuda a evitar discussões desatualizadas, porque hoje convivem três modelos diferentes:
+
+| Variante | Como executa | Onde encaixa melhor |
+| --- | --- | --- |
+| **Funções padrão por evento** | 1 requisição por ambiente isolado, duração máxima de até 30 minutos no Lambda | Picos esparsos, *webhooks* (notificações externas), processamento curto de arquivos e filas |
+| **Funções duráveis (*Durable Functions*)** | Mesmo ciclo básico, mas com **persistência de estado e *checkpoints*** entre etapas, podendo aguardar por até 1 ano | Fluxos longos com espera humana ou de terceiros sem pagar CPU parada |
+| **Instâncias gerenciadas** | Suportam **múltiplas invocações concorrentes** no mesmo ambiente sobre infraestrutura gerenciada da conta | Quando você quer o modelo de programação de funções mas com tráfego mais estável e menos partida fria |
+
+Para a maioria dos times de produto com tráfego constante ao longo do dia, **contêineres gerenciados simples** continuam sendo mais fáceis de raciocinar sobre pool de conexões, memória compartilhada e latência previsível do que tentar domar centenas de ambientes isolados.
+
+<DetailModal variant="code" trigger="Ver exemplo em Go: handler efêmero seguro com cliente reutilizado e prazo curto" title="Estrutura segura para funções sem servidor em Go" eyebrow="Exemplo em Go">
+
+Três cuidados essenciais aparecem neste trecho: (1) inicializar o cliente HTTP fora do *handler* para reaproveitar conexões com criptografia de transporte (**TLS**) em chamadas quentes; (2) aplicar um prazo menor que o limite da função para responder erro limpo antes do corte abrupto; (3) aguardar explicitamente a chamada externa antes de retornar, sem lançar *goroutines* órfãs:
+
+```go
+package fn
+
+import (
+	"context"
+	"net/http"
+	"time"
+)
+
+type Event struct {
+	OrderID string `json:"order_id"`
+}
+
+// Reaproveitado entre invocações quentes do mesmo ambiente.
+var httpClient = &http.Client{
+	Timeout: 4 * time.Second,
+}
+
+func HandleOrder(ctx context.Context, ev Event, notify func(context.Context, *http.Client, string) error) error {
+	// Reserva margem para registrar erro/métrica antes do timeout rígido da função.
+	workCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	// Nenhuma goroutine solta: conclui antes do ambiente congelar.
+	return notify(workCtx, httpClient, ev.OrderID)
+}
+```
+
+*(Na borda do `aws-lambda-go`, um `main` fino injeta `notify` ao registrar o handler com assinatura `(ctx, ev)`.)*
+
+Se a função precisar falar com um banco relacional (como PostgreSQL), coloque um agrupador de conexões (**PgBouncer** ou **RDS Proxy**) ou prefira consumir os eventos via fila com concorrência máxima limitada explicitamente.
+
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Use funções efêmeras** em processamento disparado por evento (miniaturas de imagem, *webhooks*, tarefas curtas de integração), rotinas esporádicas com longas janelas de ociosidade e provas de conceito rápidas.
+- **Evite** em APIs síncronas com meta rígida de latência p99 (os 1% piores tempos), cargas pesadas contínuas 24 horas por dia, conexões bidirecionais persistentes abertas (como WebSockets longos) ou quando a função precisa esperar terceiros lentos em alto volume.
+
+## Como falha em produção
+
+1. **Enxurrada de conexões no banco relacional:** sem teto de concorrência reservada nem agrupador de conexões (*pooler*), um pico de tráfego esgota `max_connections` do Postgres e derruba junto o resto da aplicação.
+2. **Tarefa assíncrona perdida no congelamento:** enviar telemetria, e-mail ou webhook em segundo plano sem aguardar faz dados desaparecerem silenciosamente entre invocações.
+3. **Tempestade de retentativas em eventos:** funções acionadas por fila ou evento rodam no modo "pelo menos uma vez". Sem idempotência na gravação, um erro de timeout após concluir o efeito externo reexecuta o pagamento ou a notificação em dobro.
+4. **Custo surpresa esperando terceiros:** uma função que fica 10 segundos esperando uma API externa lenta cobra por cada segundo de ambiente ocupado e reduz a capacidade disponível para funções vizinhas.
+
+## Como decidir (visão staff)
+
+1. **Qual é a curva real do tráfego?** Se há grandes vales vazios e picos breves, o modelo efêmero brilha. Se o serviço fica ocupado o dia inteiro, um contêiner contínuo costuma ser mais barato e mais simples.
+2. **Qual é o teto de concorrência que o banco ou parceiro aguenta?** Configure esse número como limite explícito da função ou amorteça com fila — nunca deixe escala ilimitada bater num recurso finito.
+3. **Todo efeito colateral sobrevive a retentativa e não depende de trabalho em segundo plano após o retorno?** Se não, o desenho ainda não está pronto para rodar de forma efêmera.
+
+## Para aprofundar
+
+- AWS Lambda Developer Guide, [Understanding the Lambda execution environment lifecycle](https://docs.aws.amazon.com/lambda/latest/dg/lambda-runtime-environment.html) (conferido em dez/2026): fases `Init`, `Invoke`, congelamento, *Durable Functions* e *Managed Instances*.
+- AWS Lambda Developer Guide, [Understanding Lambda Event Function scaling](https://docs.aws.amazon.com/lambda/latest/dg/lambda-concurrency.html) (conferido em dez/2026): concorrência por requisição em voo, cota regional padrão e controles reservado/provisionado.
+- Na série: [Como escolher o estilo de arquitetura](/blog/como-escolher-o-estilo-de-arquitetura/) e [Microsserviços sem cair no monolito distribuído](/blog/microsservicos-sem-monolito-distribuido/).
+- Em séries vizinhas: [Gerenciado, autogerenciado ou serverless](/blog/gerenciado-autogerenciado-ou-serverless/) e [Pools, keep-alive e esgotamento silencioso](/blog/pools-keep-alive-e-esgotamento-silencioso/).
