@@ -30,3 +30,10 @@ Criado em **2026-12-22** como base verificada para os três artigos do **Passo 3
   - Novo `construir-comprar-ou-alugar-na-era-da-ia` → **critério estrutural de *Build vs. Buy vs. Rent*** quando construir ficou barato e a TI paralela cresceu com IA.
 - `lideranca-tecnica-entre-times` → influência e fóruns entre equipes.
   - Novo `arquitetura-socio-tecnica-e-carga-cognitiva` → **como desenhar fronteiras de software e de times juntas** (Conway inversa e orçamento de carga cognitiva).
+
+## Curadoria verificada (2026-12-26 — Onda H, aprofundamento L6+)
+
+- **Dan McKinley — *Choose Boring Technology*** ([mcfunley.com/choose-boring-technology](https://mcfunley.com/choose-boring-technology)) — **Lido**: orçamento finito (~3 fichas de inovação), *known unknowns* de ferramentas maduras vs. *unknown unknowns* de novidades, otimização global vs. local e custo dobrado de manter tecnologia velha e nova vivas em paralelo.
+- **Will Larson — *Writing engineering strategy*** ([staffeng.com/guides/engineering-strategy/](https://staffeng.com/guides/engineering-strategy/)) — **Lido**: construir estratégia de baixo para cima a partir de cinco documentos de design/decisão reais e sintetizar políticas que realmente impõem escolhas e renúncias.
+- **Team Topologies — *Key Concepts*** ([teamtopologies.com/key-concepts](https://teamtopologies.com/key-concepts)) — **Lido**: quatro tipos fundamentais de time (*stream-aligned*, *enabling*, *complicated-subsystem*, *platform*), três modos explícitos de interação (*collaboration*, *X-as-a-Service*, *facilitating*) e carga cognitiva como restrição primária de arquitetura.
+- **Martin Fowler — *ConwaysLaw*** ([martinfowler.com/bliki/ConwaysLaw.html](https://martinfowler.com/bliki/ConwaysLaw.html)) — **Lido**: relação entre estrutura de comunicação organizacional, arquitetura e manobra de Conway inversa.

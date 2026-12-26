@@ -106,3 +106,11 @@ Diagrama de dois espaços, **problema** e **solução**. Uma seta mostra o atalh
 5. Como falha, incluindo o risco novo com IA.
 6. **Como decidir:** o que o staff faz diferente, e a especificação como produto.
 7. Para aprofundar.
+
+## Aprofundamento (2026-12-26 — Onda H)
+
+Convertido para `.mdx` preservando `date: 2026-12-02`, `cover: ../../assets/blog/do-codigo-ao-problema.jpeg` e a voz autoral original, adicionando:
+- `<StepDiagram>` contrastando o atalho prematuro para código com o ciclo *Espaço do Problema × Espaço da Solução* (`Sintoma bruto → Diagnóstico e severidade → Enunciado com não-objetivos → Solução mínima e medição pós-deploy`).
+- Aplicação explícita a times de **Plataforma, SRE e Infraestrutura** (cliente interno; medir atrito em minutos perdidos, incidentes e *lead time* antes de construir portal ou abstração).
+- Prática **Trabalhar de Trás para Frente (*Working Backwards*)**: escrever resultado esperado e critérios objetivos de verificação/SLO antes do repositório.
+- `<Callout>` sobre ponto de parada contra paralisia por análise (porta reversível vs. irreversível) e `<DetailModal>` com exemplo preenchido de enunciado de 1 página transformando *"precisamos de um microsserviço de cache"* num enunciado real.

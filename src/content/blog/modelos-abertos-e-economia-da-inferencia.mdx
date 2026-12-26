@@ -1,54 +1,52 @@
 ---
 title: 'Modelos abertos e locais vs. APIs de fronteira: economia real da inferência e soberania de dados'
-description: 'A conta ingênua de que "modelo aberto é grátis" quebra na primeira fatura de GPU ociosa. Quando modelos menores, dedicados ou locais vencem APIs de fronteira em custo, latência e privacidade — e como combinar os dois.'
+description: 'A física real de servir LLMs (prefill vs decode, KV cache, batching e quantização), equação de ponto de equilíbrio de GPU dedicada vs API com prompt caching/batch e soberania sob LGPD.'
 date: 2026-12-22
+updated: 2026-12-26
 tags: ['IA em Produção', 'FinOps', 'Arquitetura']
 series: system-design-era-ia
 ---
 
 import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
 
-Um produto de análise de documentos começa usando o melhor modelo disponível por API paga e entrega um resultado excelente. Seis meses depois, o volume cresce dez vezes e a fatura de tokens vira a maior linha da nuvem — maior até que o banco de dados. Alguém na reunião aponta a solução aparentemente óbvia: *"vamos baixar um modelo de pesos abertos, subir num servidor próprio com placa gráfica (GPU) e cortar essa conta a zero."*
+Um produto de análise de documentos começa usando um modelo de fronteira via API paga e entrega excelente resultado. Seis meses depois, o volume cresce dez vezes e a fatura de tokens supera o custo do banco de dados. Alguém aponta a saída aparentemente óbvia: *"vamos baixar um modelo de pesos abertos, subir em GPU própria e zerar essa conta"*.
 
-No mês seguinte, o time descobre uma surpresa desagradável: o custo das GPUs ligadas vinte e quatro horas por dia — dimensionadas para aguentar o pico das dez da manhã e quase ociosas de madrugada — somado ao tempo de engenharia mantendo servidor de inferência e atualizando versões **ficou mais caro do que pagar a API por uso**, além de piorar a latência nos picos.
+Um mês depois vem a surpresa: placas gráficas (GPUs) ligadas 24 horas por dia — dimensionadas para o pico da manhã e quase ociosas de madrugada — somadas ao tempo de engenharia operando servidor de inferência e atualizando versões **saem mais caras do que pagar a API por uso**, com pior latência no pico.
 
-O *Thoughtworks Technology Radar* Vol. 35 (nov. 2026) chamou atenção exatamente para esse amadurecimento: sair do uso automático de modelos de fronteira para **tratar a inferência como infraestrutura econômica real**. **A tese deste artigo é direta: modelo de pesos abertos não é "grátis" — é trocar custo variável por token por custo fixo de capacidade e operação. Ele vence quando o volume é alto e previsível, a tarefa é estreita ou a soberania do dado não permite sair do seu perímetro.**
+**A tese deste artigo é direta: modelo de pesos abertos não é "grátis" — é trocar custo variável por token por custo fixo de capacidade e operação. A decisão correta combina a física da inferência (*prefill* vs. *decode*, *KV cache*), os descontos já embutidos nas APIs e a necessidade real de soberania de dados.**
 
-Este artigo aprofunda a decisão econômica que se conecta a [Orçamento de tokens](/blog/orcamento-de-tokens/), [Gateway e roteamento de modelos](/blog/gateway-e-roteamento-de-modelos/), [O modelo é uma dependência versionada](/blog/o-modelo-e-uma-dependencia-versionada/) e [Brasil: São Paulo, Virgínia e onde o dado pode morar](/blog/brasil-onde-o-dado-pode-morar/).
+Conecta-se diretamente a [Orçamento de tokens](/blog/orcamento-de-tokens/), [Gateway e roteamento de modelos](/blog/gateway-e-roteamento-de-modelos/) e [Brasil: São Paulo, Virgínia e onde o dado pode morar](/blog/brasil-onde-o-dado-pode-morar/).
 
-## API de fronteira × pesos abertos dedicados × modelo local
+## A física da inferência que determina seu custo real
 
-| Critério | API de fronteira (paga por token) | Pesos abertos em servidor dedicado (*open weights*) | Modelo pequeno local ou na borda |
-| --- | --- | --- | --- |
-| **Forma do custo** | Variável (paga zero parado; escala linear com uso) | Fixo por hora de GPU (compensa apenas com boa taxa de utilização) | Quase zero em nuvem (usa o hardware do próprio cliente) |
-| **Qualidade em tarefas abertas/ambíguas** | Máxima | Boa a muito boa (depende do porte e ajuste fino) | Limitada (funciona bem só em tarefas bem estreitas) |
-| **Soberania e privacidade do dado** | Dado sai da sua rede (depende de contrato de não retenção e região) | Total controle sobre rede, região e registro | Dado nunca sai do dispositivo |
-| **Custo de operação humana** | Baixo | Alto (dimensionamento, atualização, fila de GPU, plantão) | Médio (empacotar, atualizar e testar em vários dispositivos) |
+Para entender por que uma GPU dedicada fica cara tão rápido em tráfego variável, vale dominar duas fases distintas de execução de um modelo de linguagem (LLM):
 
-Um detalhe decisivo de **FinOps** (gestão financeira disciplinada de nuvem e inferência): a conta nunca se compara apenas pelo "preço por milhão de tokens" de uma tabela comercial. Para hospedagem própria, somam-se **ociosidade fora do pico, margem de sobra para não travar em rajadas, redundância mínima de disponibilidade e horas de engenharia**.
+1. **Pré-processamento (*prefill*):** lê todo o prompt de entrada em paralelo. É **limitado por computação (*compute-bound*)** e define o **tempo até o primeiro token (`TTFT`)**. Contextos gigantes aumentam muito a espera inicial.
+2. **Decodificação (*decode*):** gera um token de saída por vez, lendo os pesos e o histórico a cada passo. É **limitado por largura de banda de memória (*memory-bandwidth-bound*)** e define a velocidade de streaming percebida pelo usuário.
+3. **Cache de chaves e valores (*KV cache*):** para não recomputar toda a atenção a cada token gerado, a GPU guarda vetores intermediários na memória de vídeo (VRAM). Em conversas longas e muitos usuários simultâneos, o **KV cache estoura a VRAM antes da computação saturar**.
 
-## Onde os modelos menores realmente vencem
-
-O maior ganho econômico em 2026–2027 raramente vem de trocar *todo* o sistema por um modelo aberto gigante. Vem de **separar o tráfego por dificuldade** usando o portão de roteamento (*gateway* de modelos):
+Duas técnicas tornam servidores dedicados viáveis em alta escala: **agrupamento contínuo (*continuous batching*)**, que intercala requisições novas dentro do mesmo lote sem esperar a mais longa terminar, e **quantização** (`FP8` ou `INT4` — reduzir a precisão numérica dos pesos para caber mais modelo e *KV cache* na memória), sempre **validada contra o seu conjunto de avaliações automatizadas (*evals*)** para não perder qualidade silenciosamente.
 
 <StepDiagram
-  caption="Roteamento em camadas: a maior parte das tarefas previsíveis (classificação, extração, triagem) vai para modelos pequenos e baratos; apenas os casos difíceis ou ambíguos chegam ao modelo de fronteira."
+  caption="Roteamento em camadas: a maior parte das tarefas previsíveis vai para modelos pequenos e baratos; apenas os casos difíceis ou ambíguos chegam ao modelo de fronteira — tudo validado em avaliação sombra."
   steps={[
     {
-      title: '1. Classificação rápida e barata na entrada',
-      text: 'Um modelo pequeno (ou até regras determinísticas simples) separa pedidos diretos — extrair um campo, classificar intenção, responder dúvida recorrente — de casos abertos e complexos.',
+      title: '1. Classificação rápida na entrada',
+      text: 'Regras determinísticas ou um modelo pequeno separam pedidos diretos (extração, classificação, triagem) de casos abertos e complexos.',
     },
     {
-      title: '2. Tarefas estreitas em modelo menor ou dedicado',
-      text: 'Com boa avaliação de qualidade (evals), um modelo menor ou de pesos abertos em provedor dedicado entrega precisão equivalente por uma fração do custo e com latência mais estável.',
+      title: '2. Tarefas estreitas em modelo menor',
+      text: 'Com evals confiáveis, um modelo menor ou de pesos abertos em provedor gerenciado entrega precisão equivalente por fração do custo e latência estável.',
     },
     {
-      title: '3. Escalonamento seletivo para modelo de fronteira',
-      text: 'Apenas o recorte difícil — baixa confiança, contexto longo ou raciocínio complexo — é enviado para a API de fronteira, preservando a qualidade onde o cliente realmente percebe.',
+      title: '3. Escalonamento seletivo',
+      text: 'Apenas o recorte difícil — baixa confiança, contexto longo ou raciocínio complexo — chega à API de fronteira.',
     },
     {
-      title: '4. Validação por avaliação sombra contínua',
-      text: 'Antes de mover tráfego de um modelo caro para um barato, rode os dois em paralelo sobre uma amostra real (avaliação sombra) medindo queda real de acerto, nunca apenas impressão.',
+      title: '4. Avaliação sombra contínua',
+      text: 'Antes de migrar tráfego, rode os dois modelos em paralelo sobre amostra real medindo queda real de acerto — nunca apenas impressão.',
     },
   ]}
 >
@@ -56,7 +54,7 @@ O maior ganho econômico em 2026–2027 raramente vem de trocar *todo* o sistema
     class="dg"
     viewBox="0 0 680 250"
     role="img"
-    aria-label="Roteamento econômico de inferência: entrada vai para classificador leve que manda a maioria das tarefas simples para modelo menor ou dedicado e escala apenas casos complexos para API de fronteira, tudo validado por avaliação sombra"
+    aria-label="Roteamento econômico de inferência: entrada vai para classificador leve que manda tarefas simples para modelo menor ou dedicado e escala casos complexos para API de fronteira, validado por avaliação sombra"
   >
     <defs>
       <marker
@@ -100,28 +98,80 @@ O maior ganho econômico em 2026–2027 raramente vem de trocar *todo* o sistema
   </svg>
 </StepDiagram>
 
-> **O caminho intermediário mais esquecido:** antes de operar GPUs por conta própria, considere usar **provedores gerenciados de modelos de pesos abertos** pagos por uso. Você testa o ganho de custo e qualidade em um dia, sem assumir a conta fixa nem a dor de plantão de placa gráfica.
+## API de fronteira × pesos abertos dedicados × modelo local
 
-## Soberania e residência de dados: quando a decisão deixa de ser só preço
+Antes de olhar só preço por token, compare o perfil estrutural das três opções de implantação:
 
-Em setores regulados (financeiro, saúde, setor público) ou contratos corporativos rígidos no Brasil, a escolha pode ser definida antes mesmo da planilha financeira: dados pessoais sensíveis sob a Lei Geral de Proteção de Dados (LGPD) ou exigência de residência em região específica podem proibir enviar o conteúdo bruto para um provedor externo sem cláusula formal ou região garantida. Nesses cenários, **hospedar modelo aberto dentro do seu próprio perímetro de nuvem** deixa de ser otimização de custo e vira requisito arquitetural para fechar negócio — sempre lembrando de higienizar ou anonimizar dados antes quando isso permitir manter o uso de modelos de fronteira via API.
+| Dimensão | API de fronteira (paga por token) | Pesos abertos dedicados (gerenciado ou GPU própria) | Modelo local / borda (*on-device* ou *on-premise* compacto) |
+| --- | --- | --- | --- |
+| **Forma de custo** | Variável (zero ocioso; escala linear com uso) | Fixo por hora de GPU (ou variável se em provedor gerenciado) | Usa hardware já existente do cliente/estação (quase zero em nuvem) |
+| **Qualidade em tarefas abertas** | Máxima | Boa a muito boa (depende do porte e ajuste) | Limitada a tarefas estreitas (classificação, resumo curto, extração simples) |
+| **Privacidade / offline** | Dado sai da rede (mitigar com retenção zero e região) | Total controle em rede privada ou provedor regional | Dado nunca sai do dispositivo; funciona até sem internet |
+| **Gargalo operacional** | Dependência de limites e mudanças de versão do provedor | Dimensionar VRAM, *KV cache*, atualização e plantão | Limite rígido de RAM/VRAM do dispositivo e atualização de múltiplos clientes |
+
+<Callout variant="tip" title="Colha os três descontos imediatos da API antes de pensar em GPU própria">
+  A maioria dos times pula para infraestrutura própria antes de esgotar três otimizações baratas que existem na própria API paga: (1) **cache de prompt (*prompt caching*)**, que dá descontos expressivos (frequentemente dezenas de por cento) sobre prefixos repetidos de sistema e ferramentas; (2) **API em lote (*Batch API*)**, com desconto típico na faixa de metade do preço para tarefas assíncronas que aceitam esperar horas; e (3) **rotear tarefas fáceis para o modelo menor da mesma família**.
+</Callout>
+
+## A conta honesta de ponto de equilíbrio (*break-even*)
+
+Para comparar GPU dedicada com API por uso, **não compare preço de tabela por milhão de tokens** — compare o custo mensal efetivo da capacidade redundante dividido pelos tokens **realmente** úteis entregues:
+
+`custo_mensal_fixo = custo_hora_GPU × 730 h × nº_de_GPUs_com_redundância + horas_engenharia_e_plantão`
+
+Considere um exemplo **hipotético** (apenas para ilustrar a matemática): suponha uma instância capaz de servir seu modelo a **US$ 4/h**. Um único nó custa `4 × 730 = US$ 2.920/mês`. Com redundância mínima em duas zonas (`2×`), são **`US$ 5.840/mês` só de GPU** — antes de contar engenharia.
+
+| Perfil de tráfego | Utilização média real | Custo efetivo por token útil | Veredito econômico |
+| --- | --- | --- | --- |
+| Interativo diurno com pico forte e madrugada parada | **`15%`** | Mais de **6× pior** que a capacidade teórica cheia | **API por uso** vence com folga |
+| Assíncrono contínuo em fila (processando dia e noite) | **`65%–75%`** | Próximo da eficiência máxima da GPU (com *continuous batching*) | **GPU dedicada** ou provedor de pesos abertos dedicado compensa |
+| Tarefa estreita em modelo pequeno com alto volume constante | Alta | Fração da API de fronteira em latência estável | **Modelo pequeno dedicado** vence após validação em *evals* |
+
+<DetailModal
+  variant="tip"
+  trigger="Abrir roteiro de cálculo de Break-Even de Inferência"
+  title="Passo a passo para decidir API vs. Open-Weights Gerenciado vs. GPU Dedicada"
+>
+  <ol>
+    <li><strong>Meça o perfil real de 24h:</strong> qual é a razão entre o pico (percentil 99 — p99 — de tokens/s) e a média? Picos muito agudos destroem a economia de GPU fixa.</li>
+    <li><strong>Aplique primeiro o piso da API:</strong> recalcule sua fatura atual com <em>prompt caching</em>, <em>Batch API</em> nas cargas offline e roteamento do trivial para modelo menor.</li>
+    <li><strong>Teste o caminho intermediário:</strong> rode o modelo de pesos abertos num <em>provedor gerenciado pago por token</em> para validar qualidade real nos seus <em>evals</em> em 1 dia, sem assumir conta fixa.</li>
+    <li><strong>Só então calcule a GPU dedicada:</strong> inclua redundância mínima entre zonas (nunca 1 único nó em produção crítica!), margem de folga para não saturar VRAM/<em>KV cache</em> no pico e horas mensais reais de operação.</li>
+  </ol>
+</DetailModal>
+
+## Soberania, LGPD e portabilidade de prompts
+
+Em setores regulados (financeiro, saúde, setor público), a escolha pode ser definida antes da planilha: exigência de residência regional (ex.: endpoints privados gerenciados em São Paulo ou nuvem privada virtual / VPC própria) e cláusula de **retenção zero de dados (*zero data retention*)** sob a Lei Geral de Proteção de Dados (LGPD).
+
+E um cuidado contra aprisionamento: **mantenha seus prompts e *evals* testados em pelo menos dois modelos diferentes** no mesmo gateway. Trocar de fornecedor em uma semana vira seguro econômico real contra mudanças súbitas de preço ou descontinuação de versão.
+
+## Quando usar e quando evitar
+
+- **Use API gerenciada por token** em produtos novos, tráfego irregular, tarefas abertas complexas e qualquer cenário onde a velocidade de iteração vence a economia marginal.
+- **Use pesos abertos gerenciados** como ponte rápida para validar custo e privacidade sem plantão de GPU.
+- **Use GPU dedicada própria** apenas com volume contínuo alto (boa utilização média via fila), tarefa estreita validada por *evals* ou obrigação rígida de soberania de dados em rede própria.
+
+## Como falha
+
+- **Dimensionar para a média e travar no pico:** esquecer que o *KV cache* estoura memória sob concorrência alta gera fila e *timeout* exatamente no horário comercial.
+- **Quantizar sem *eval*:** `INT4` economiza VRAM e degrada silenciosamente extração numérica ou raciocínio fino.
+- **Ignorar o custo humano:** gastar um engenheiro sênior inteiro mantendo servidores de inferência para economizar metade do salário dele em tokens.
 
 ## Do tamanho do seu problema
 
-- **Produto novo ou volume baixo/irregular:** fique em APIs pagas por uso (testando versões menores da mesma família antes de ir para infraestrutura própria). O custo fixo de GPU ociosa mata qualquer economia teórica.
-- **Volume alto, constante e com tarefas previsíveis:** mantenha o gateway de modelos, meça o custo por funcionalidade e migre **primeiro** as tarefas estreitas (classificação, extração, resumo curto) para modelos menores validados em avaliação sombra. Só considere GPU própria dedicada quando a utilização contínua pagar folgadamente o servidor e a engenharia que o opera.
+- **Time enxuto:** API por uso com *prompt caching*, *Batch API* para rotinas noturnas e roteamento simples entre modelo pequeno e grande.
+- **Escala alta / setor regulado:** gateway de modelos com avaliação sombra contínua, endpoints regionais privados com retenção zero e cluster dedicado apenas para os fluxos contínuos de alta utilização.
 
 ## Como decidir (visão staff)
 
-Quando alguém propuser "sair da API paga e hospedar modelo próprio":
-
-1. **Qual é a curva de uso entre a madrugada e o pico?** Se o pico é, por exemplo, oito vezes maior que o vale, o custo fixo para não saturar no pico costuma comer a economia.
-2. **Já esgotamos o ganho barato primeiro?** Cache exato, corte de contexto desnecessário e troca para um modelo menor *na própria API* costumam derrubar muito a fatura antes de tocar numa única GPU.
-3. **Como provamos que a qualidade não caiu?** Sem um conjunto real de avaliações rodando em sombra, a economia de fatura pode esconder perda silenciosa de conversão ou aumento de suporte.
-4. **A restrição é de preço ou de soberania de dados?** Se for regulatória, coloque o custo operacional explicitamente no preço do contrato corporativo.
+1. **Qual é a nossa utilização média real entre vale e pico?**
+2. **Já colhemos *prompt caching*, lote e modelo menor na mesma API?**
+3. **A restrição real é preço ou soberania/LGPD?** Se for regulatória, precifique a infraestrutura dedicada explícita no contrato do cliente.
+4. **O que garante que não estamos piorando a qualidade ao trocar para modelo menor?** Sem avaliação sombra, é chute.
 
 ## Para aprofundar
 
-- **Thoughtworks Technology Radar Vol. 35** ([thoughtworks.com/radar](https://www.thoughtworks.com/radar)): temas *beyond frontier models* (modelos além da fronteira) e economia real de IA em escala (nov. 2026).
+- **Thoughtworks Technology Radar Vol. 35** ([thoughtworks.com/radar](https://www.thoughtworks.com/radar)): economia real de inferência além dos modelos de fronteira.
 - **Na série:** [Orçamento de tokens](/blog/orcamento-de-tokens/), [Gateway e roteamento de modelos](/blog/gateway-e-roteamento-de-modelos/) e [O modelo é uma dependência versionada](/blog/o-modelo-e-uma-dependencia-versionada/).
 - **Em séries vizinhas:** [Brasil: São Paulo, Virgínia e onde o dado pode morar](/blog/brasil-onde-o-dado-pode-morar/).

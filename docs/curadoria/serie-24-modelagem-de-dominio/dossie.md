@@ -35,6 +35,15 @@ Criado em **2026-12-22** como base verificada para os cinco artigos do **Passo 2
 
 ## 3. Pontos de atenção
 
-1. **Zero blocos de código-fonte** (decisão editorial da Onda 2).
+1. **Código-fonte:** zero blocos de código cercados na prosa principal; exemplos em **Go** entram apenas dentro de `<DetailModal variant="code">` quando esclarecem um mecanismo real (decisão atualizada pelo autor após a Onda 2).
 2. **Explicar termos na primeira ocorrência:** *Bounded Context* ("contexto delimitado"), *Canonical Data Model* ("modelo canônico único"), *sum type* / união discriminada, *exhaustive pattern matching* ("correspondência exaustiva"), *parse, don't validate* ("interpretar e tipar na entrada, em vez de validar em todo lugar"), *expand/contract* ("expandir e contrair").
-3. **Sem inventar caminhos profundos de URLs:** usar apenas domínios e seções oficiais estáveis.
+3. **URLs diretas verificadas:** usar os links específicos confirmados na Seção 4 abaixo.
+
+## 4. Curadoria verificada (2026-12-26 — Onda G, aprofundamento L6+)
+
+Fontes primárias lidas diretamente para o aprofundamento dos cinco artigos desta série:
+
+- **Alexis King — *Parse, don't validate*** ([lexi-lambda.github.io/blog/2019/11/05/parse-don-t-validate/](https://lexi-lambda.github.io/blog/2019/11/05/parse-don-t-validate/)) — **Lido**: diferença estrutural entre validação que descarta a prova (`validate`) e *parsing* orientado a tipos que preserva a invariante no retorno (`parse`), evitando *shotgun parsing* espalhado pelo núcleo.
+- **Martin Fowler — *BoundedContext*** ([martinfowler.com/bliki/BoundedContext.html](https://martinfowler.com/bliki/BoundedContext.html)) — **Lido**: fronteira explícita de significado para modelos grandes em vez de modelo unificado frágil, com tradução explícita entre contextos.
+- **Martin Fowler — *DDD_Aggregate*** ([martinfowler.com/bliki/DDD_Aggregate.html](https://martinfowler.com/bliki/DDD_Aggregate.html)) — **Lido**: agregado como unidade de consistência transacional acessada pela raiz e referenciada externamente apenas por identidade.
+- **Ian Robinson / Martin Fowler — *Consumer-Driven Contracts: A Service Evolution Pattern*** ([martinfowler.com/articles/consumerDrivenContracts.html](https://martinfowler.com/articles/consumerDrivenContracts.html)) — **Lido**: contratos guiados pelas expectativas verificáveis de cada consumidor para permitir evolução independente sem acoplamento oculto.

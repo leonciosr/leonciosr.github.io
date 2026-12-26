@@ -1,0 +1,270 @@
+---
+title: 'Invariantes e fronteiras transacionais: onde a consistência é inegociável'
+description: 'Como desenhar o menor limite transacional que protege invariantes reais: um agregado por transação, UPDATE condicional vs. versão otimista em pontos quentes e padrão de 3 fases sem rede na transação em Go.'
+date: 2026-12-22
+updated: 2026-12-26
+tags: ['Arquitetura', 'Bancos de Dados', 'Engenharia Staff']
+series: modelagem-de-dominio-e-padroes-2027
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Num e-commerce em crescimento, o time "escala cedo" e transforma reserva de estoque, cobrança e pontos de fidelidade em eventos assíncronos soltos. Na primeira promoção real, cem pessoas compram as últimas cinco unidades: as cem recebem confirmação antes de a fila drenar o estoque, e noventa e cinco clientes recebem cancelamento no dia seguinte.
+
+No extremo oposto, outro time coloca cálculo de frete, envio de e-mail, auditoria, métricas e baixa de estoque dentro da **mesma** transação SQL gigante. Quando o provedor de e-mail fica lento por quatro segundos, o pool de conexões esgota e o país inteiro para de comprar.
+
+**A tese que fecha esta série é prática: encolha a transação até caber exatamente a invariante de negócio que nunca pode ser violada — tire toda chamada de rede para fora da trava e escolha o controle de concorrência pela taxa real de colisão.**
+
+Este artigo aplica a camada de modelagem sobre [Consistência por operação, não por banco](/blog/consistencia-por-operacao/) e [Isolamento e anomalias](/blog/isolamento-e-anomalias/).
+
+## O que é uma invariante real (e o teste de negócio)
+
+Uma **invariante** é uma promessa que o sistema garante que **nunca** ficará falsa após uma operação — mesmo sob concorrência, queda de rede ou reenvio de mensagem. O teste honesto é de negócio: *"se duas requisições violarem essa regra no mesmo segundo, quanto custa reconciliar depois?"*
+
+| Regra típica | É invariante forte? | Custo se violar por 2s | Onde deve morar |
+| --- | --- | --- | --- |
+| Saldo de carteira não fica negativo além do limite | **Sim** | Prejuízo financeiro direto | **Dentro da transação** (ou `UPDATE` condicional atômico) |
+| Última unidade de estoque não pode ser vendida duas vezes | **Sim** (se não aceita venda excedente) | Cancelamento caro e perda de confiança | **Dentro da transação** da reserva |
+| Usuário de um cliente não acessa dado de outro | **Sim** | Incidente grave de segurança | **Autorização + restrição do banco** |
+| Contador de visualizações ou ranking | **Não** | Imperceptível | **Fora da transação** (lote assíncrono) |
+| E-mail de confirmação ou índice de busca | **Não** | Chega em segundos com retry | **Fora da transação** (fila / *outbox*) |
+
+<StepDiagram
+  caption="Quatro passos para definir fronteiras transacionais saudáveis: isolar invariantes fortes, encolher o agregado para a menor unidade atômica, tirar toda chamada de rede de dentro da trava e reconciliar pendências."
+  steps={[
+    {
+      title: '1. Separar invariante de efeito',
+      text: 'Separe as poucas regras que não aceitam violação (saldo, reserva, unicidade) de notificações, buscas e métricas que toleram segundos de atraso.',
+    },
+    {
+      title: '2. Encolher o agregado',
+      text: 'Seguindo Martin Fowler (DDD_Aggregate), modifique apenas um agregado por transação e referencie outros apenas por ID — evitando travar objetos inteiros sem necessidade.',
+    },
+    {
+      title: '3. Tirar a rede da transação',
+      text: 'Use 3 fases curtas: (a) tx curta grava reserva PENDING; (b) chamada HTTP externa com timeout fora do banco; (c) tx curta confirma ou estorna condicionalmente.',
+    },
+    {
+      title: '4. Reconciliar pendências',
+      text: 'Um processo periódico verifica reservas PENDING vencidas e consulta o destino para fechar estados interrompidos por queda no meio do passo externo.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 235"
+    role="img"
+    aria-label="Quatro passos para fronteiras transacionais: separar invariantes fortes de efeitos eventuais, encolher o agregado para uma única raiz por transação, retirar chamadas de rede de dentro da transação em três fases e reconciliar pendências vencidas"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-ift"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="16" y="66" width="144" height="74" rx="6" />
+    <text class="dg-text" x="88" y="96" text-anchor="middle">1. Invariante</text>
+    <text class="dg-text dg-text--soft" x="88" y="118" text-anchor="middle">só o inegociável</text>
+
+    <g data-from="2">
+      <path class="dg-line" d="M160 103 L184 103" marker-end="url(#dg-arrow-ift)" />
+      <rect class="dg-box" x="188" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="260" y="96" text-anchor="middle">2. Agregado mín.</text>
+      <text class="dg-text dg-text--soft" x="260" y="118" text-anchor="middle">1 raiz por tx</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M332 103 L356 103" marker-end="url(#dg-arrow-ift)" />
+      <rect class="dg-box" x="360" y="66" width="144" height="74" rx="6" />
+      <text class="dg-text" x="432" y="96" text-anchor="middle">3. Sem rede na tx</text>
+      <text class="dg-text dg-text--soft" x="432" y="118" text-anchor="middle">3 fases curtas</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M504 103 L528 103" marker-end="url(#dg-arrow-ift)" />
+      <rect class="dg-box" x="532" y="66" width="132" height="74" rx="6" />
+      <text class="dg-text" x="598" y="96" text-anchor="middle">4. Reconciliar</text>
+      <text class="dg-text dg-text--soft" x="598" y="118" text-anchor="middle">fecha PENDING</text>
+    </g>
+
+    <text class="dg-text dg-text--mono" x="340" y="186" text-anchor="middle">transação curta protege o banco · 3 fases protegem contra rede lenta</text>
+  </svg>
+</StepDiagram>
+
+## Pontos quentes (*hot spots*): controle otimista vs. `UPDATE` condicional
+
+Use o banco relacional a seu favor (`UNIQUE`, `CHECK`, `EXCLUDE` para evitar conflito de intervalos de agenda, e atualização condicional) — mas **escolha a estratégia de concorrência pela taxa real de colisão**:
+
+| Cenário de contenção | Estratégia ideal | Por quê |
+| --- | --- | --- |
+| Baixa colisão (ex.: usuário editando o próprio perfil ou rascunho) | **Versão otimista** (`WHERE id = $1 AND version = $2`) | Zero bloqueio durante leitura; conflitos são raros e fáceis de reexecutar |
+| Alta colisão numa única linha (promoção relâmpago com 500 compradores no mesmo SKU!) | **`UPDATE` condicional atômico** (`SET available = available - $2 WHERE sku = $1 AND available >= $2`) | Com versão otimista, **499 requisições dão rollback e retentam em cascata**! O `UPDATE` condicional delega a fila de microssegundos ao motor do banco sem segurar ida-e-volta de aplicação |
+| Escala extrema (dezenas de milhares de débitos/s no mesmo item) | **Contadores fatiados (*slotted counters*) ou reserva em lotes** | Divide o SKU em `16` ou `32` sublinhas independentes (`sku, slot`) reduzindo contenção na mesma linha física em `16×–32×` |
+
+<Callout variant="tip" title="Nunca deixe uma chamada HTTP ou LLM dentro de uma transação SQL aberta">
+  Uma consulta lenta de `2 segundos` a um gateway de pagamento ou modelo de linguagem dentro de `BEGIN ... COMMIT` mantém a conexão presa e todas as travas de linha ativas durante dois segundos inteiros. Com `50 req/s`, um pool de `100` conexões seca instantaneamente e derruba até endpoints de leitura que não dependem daquele parceiro.
+</Callout>
+
+<DetailModal
+  variant="code"
+  trigger="Ver padrão de 3 fases sem rede na transação em Go"
+  title="Reserva PENDING curta, chamada externa isolada e confirmação condicional"
+>
+  <p>Estrutura prática para pagamentos ou reservas externas: a transação 1 dura poucos milissegundos e libera a conexão antes da rede; a chamada externa roda com <em>timeout</em> próprio e chave de idempotência; a transação 2 fecha o estado condicionalmente. Falhas indeterminadas ficam em <code>PENDING</code> para reconciliação.</p>
+
+```go
+package checkout
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+var (
+	ErrInsufficientStock = errors.New("insufficient stock")
+	ErrInvalidOrderInput = errors.New("qty and amountCents must be positive")
+	ErrOrderStateChanged = errors.New("order is no longer PENDING; inspect via reconciler")
+)
+
+type ExternalCharger interface {
+	Charge(ctx context.Context, orderID string, amountCents int64, idemKey string) error
+}
+
+// ErrTemporaryUnknown marks network timeouts where the external charge might have succeeded.
+var ErrTemporaryUnknown = errors.New("external outcome unknown; keep PENDING for reconciliation")
+
+func PlaceOrder(ctx context.Context, db *sql.DB, charger ExternalCharger, orderID, sku string, qty int, amountCents int64, idemKey string) error {
+	if qty <= 0 || amountCents <= 0 {
+		return ErrInvalidOrderInput
+	}
+	// Phase 1: short local transaction — reserve stock + insert PENDING order.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE inventory
+		SET available = available - $1
+		WHERE sku = $2 AND available >= $1
+	`, qty, sku)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrInsufficientStock
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO orders (id, sku, qty, amount_cents, state, idempotency_key, expires_at)
+		VALUES ($1, $2, $3, $4, 'PENDING', $5, $6)
+	`, orderID, sku, qty, amountCents, idemKey, time.Now().UTC().Add(10*time.Minute))
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	// Phase 2: external call strictly OUTSIDE any database transaction.
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	chargeErr := charger.Charge(callCtx, orderID, amountCents, idemKey)
+	if errors.Is(chargeErr, ErrTemporaryUnknown) {
+		return chargeErr // do NOT release stock blindly; reconciler will resolve
+	}
+
+	// Phase 3: short transaction to finalize or compensate conditionally.
+	if chargeErr != nil {
+		return compensateOrder(ctx, db, orderID, sku, qty)
+	}
+	confRes, err := db.ExecContext(ctx, `
+		UPDATE orders SET state = 'CONFIRMED' WHERE id = $1 AND state = 'PENDING'
+	`, orderID)
+	if err != nil {
+		return err
+	}
+	confRows, err := confRes.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if confRows != 1 {
+		return ErrOrderStateChanged
+	}
+	return nil
+}
+
+func compensateOrder(ctx context.Context, db *sql.DB, orderID, sku string, qty int) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE orders SET state = 'FAILED' WHERE id = $1 AND state = 'PENDING'
+	`, orderID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 1 {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE inventory SET available = available + $1 WHERE sku = $2
+		`, qty, sku); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+```
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Use transação local forte** sempre que os dados da invariante couberem numa única raiz/banco relacional — é mais simples e seguro que qualquer coordenação distribuída.
+- **Use o padrão de 3 fases** sempre que um fluxo precisar chamar API externa, gateway de pagamento ou modelo de linguagem.
+- **Evite `SELECT` → cálculo na app → `UPDATE`** com versão otimista em pontos quentes de alta disputa: prefira `UPDATE` condicional direto ou contadores fatiados.
+
+## Como falha
+
+- **Agregado gordo:** colocar cliente, todos os pedidos e endereços sob a mesma trava faz ações independentes disputarem o mesmo registro.
+- **Estornar estoque em *timeout* incerto:** se o gateway cobrou mas a resposta caiu, devolver o estoque vende duas vezes a mesma peça e ainda cobra o primeiro cliente.
+- **Esquecer restrições no banco:** confiar só na aplicação permite que um script ou migração quebre a invariante silenciosamente.
+
+## Do tamanho do seu problema
+
+- **Time pequeno com um PostgreSQL:** aproveite transações locais curtas, restrições `UNIQUE`/`CHECK`/`EXCLUDE`, `UPDATE` condicional para estoque/saldo e o padrão de 3 fases para chamadas externas.
+- **Alto volume:** adicione contadores fatiados onde houver contenção real medida, *outbox* para eventos pós-commit e reconciliador contínuo para pendências vencidas.
+
+## Como decidir (visão staff)
+
+1. **Quais são as três únicas verdades que nunca podem ficar falsas neste fluxo?** Escreva em português antes de escolher banco ou fila.
+2. **Qual é a taxa esperada de colisão simultânea na mesma linha?** Define se você usa versão otimista, `UPDATE` condicional ou contador fatiado.
+3. **Existe qualquer chamada de rede dentro de um `BEGIN ... COMMIT`?** Se sim, separe em 3 fases antes do próximo pico.
+
+## Para aprofundar
+
+- **Martin Fowler — *DDD_Aggregate*** ([martinfowler.com/bliki/DDD_Aggregate.html](https://martinfowler.com/bliki/DDD_Aggregate.html)): fronteira de consistência transacional e referência entre agregados apenas por identidade.
+- **Na série:** [Máquinas de estado explícitas](/blog/maquinas-de-estado-explicitas/) e [Contratos primeiro e evolução compatível](/blog/contratos-primeiro-e-evolucao-compativel/).
+- **Em séries vizinhas:** [Consistência por operação, não por banco](/blog/consistencia-por-operacao/), [Isolamento e anomalias](/blog/isolamento-e-anomalias/) e [Transações distribuídas (2PC) e reconciliação](/blog/transacoes-distribuidas-2pc-e-reconciliacao/).
