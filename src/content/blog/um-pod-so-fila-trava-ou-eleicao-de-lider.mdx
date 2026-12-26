@@ -1,0 +1,229 @@
+---
+title: 'Só um pod pode rodar isso: fila, trava no banco ou eleição de líder'
+description: 'Quando o serviço escala de um para dez pods e a rotina agendada ou o coordenador começa a rodar em duplicidade. Quando eliminar o líder com SKIP LOCKED, quando usar CronJob ou trava no Postgres (cuidado com o PgBouncer) e quando um Lease de eleição de líder realmente se paga.'
+date: 2026-12-25
+tags: ['Sistemas Distribuídos', 'Arquitetura', 'Concorrência', 'Bancos de Dados']
+series: padroes-de-dados-distribuidos
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Quase todo serviço começa com uma única instância (**pod**, a unidade de execução no Kubernetes) e um agendador interno que roda a cada minuto para fechar cobranças, enviar lembretes ou sincronizar um parceiro externo. Funciona perfeitamente por meses. No dia em que o time escala para oito pods para suportar mais tráfego na API, a virada do minuto vira incidente: os oito pods acordam juntos, disparam a mesma rotina ao mesmo tempo, geram cobranças duplicadas e estouram o limite de chamadas do parceiro.
+
+A reação automática na reunião de arquitetura costuma ser: "vamos implementar eleição de líder". Só que eleição de líder é uma das soluções mais mal compreendidas do dia a dia — **ela é útil em poucos cenários específicos e costuma ser o jeito mais frágil de resolver um problema que uma fila simples resolveria melhor.**
+
+A tese deste artigo:
+
+**O melhor líder único é aquele que você elimina, fatiando o trabalho em itens idempotentes consumidos por todos os pods. Quando apenas um processo realmente pode agir por vez, suba a escada pelo que você já opera — disparo isolado (`CronJob`), trava ou linha de concessão por tempo (*lease*) no Postgres e, só para coordenadores contínuos em memória, `Lease` de eleição de líder no Kubernetes — sabendo que nenhuma concessão por tempo garante exclusão absoluta sem idempotência ou ficha de bloqueio monotônica (*fencing token*) na escrita.**
+
+## Os quatro degraus da decisão prática
+
+Em vez de mergulhar em teoria de consenso que você quase nunca vai implementar, percorra os quatro caminhos do mais simples e escalável ao mais especializado.
+
+### Degrau 1 — Eliminar o líder com fila e `FOR UPDATE SKIP LOCKED`
+
+Antes de escolher *quem* vai ser o líder, pergunte se o trabalho realmente precisa ser feito por **um processo só**. Na grande maioria dos casos de negócio — enviar lembretes, gerar faturas, reconciliar pagamentos pendentes, processar notificações externas (*webhooks*) atrasadas — a resposta é **não**. O que você precisa é que **cada item** seja processado por um pod de cada vez, não que um único pod processe o lote inteiro.
+
+Eleger um líder para uma rotina de negócio tem dois custos escondidos: você desperdiça as outras sete réplicas e cria um gargalo silencioso que um dia deixa de caber na janela da madrugada.
+
+A saída padrão é transformar a rotina numa fila de trabalho: cada linha pendente representa um item, e qualquer pod livre pega o próximo lote disponível usando `FOR UPDATE SKIP LOCKED` no Postgres (ou um grupo de consumidores numa fila gerenciada). Se um pod morrer no meio, apenas os itens dele voltam para a fila após o prazo de reserva — zero eleição, zero troca de líder. O desenho completo dessa tabela está em [Assíncrono com pouco dinheiro, parte 1: fila no Postgres](/blog/fila-no-postgres/).
+
+### Degrau 2 — Isolar o disparo periódico (`CronJob`)
+
+Se a tarefa é curta e realmente não se divide por registro (por exemplo, limpar partições antigas, rodar uma agregação leve ou apenas **enfileirar** os itens que os pods do Degrau 1 vão consumir), tirar o agendador de dentro da API e colocá-lo num `CronJob` do Kubernetes ou agendador gerenciado já elimina o problema dos oito pods acordando juntos.
+
+Só leia a letra miúda da [documentação oficial de `CronJob` do Kubernetes](https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/):
+
+- Configurar `concurrencyPolicy: Forbid` evita que uma execução nova comece enquanto a anterior ainda está ativa na operação normal.
+- Mesmo assim, a própria documentação alerta explicitamente que **em certas circunstâncias um único `CronJob` pode criar múltiplos `Job`s concorrentes** (por falhas ou atrasos no plano de controle).
+- Se o controlador ficar fora e acumular mais de 100 disparos perdidos (sem `startingDeadlineSeconds` ajustado), ele registra o aviso `TooManyMissedTimes` e dispara apenas o mais recente, pulando os anteriores.
+
+Conclusão prática: `CronJob` reduz drasticamente a sobreposição, mas **não dispensa que a tarefa seja idempotente** (segura para rodar duas vezes sem duplicar efeito).
+
+### Degrau 3 — Coordenar pelo Postgres que você já opera (*advisory locks* vs. tabela de `leases`)
+
+Quando você precisa garantir que um bloco de código contínuo ou periódico rode em apenas um pod sem sair do banco relacional, existem duas opções no Postgres — e uma armadilha clássica que derruba sistemas em produção.
+
+#### Travas consultivas (*advisory locks*)
+
+O Postgres oferece [travas consultivas](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS) guardadas em memória compartilhada (sem gerar sujeira em tabela para a rotina de limpeza `VACUUM`), em duas modalidades:
+
+- **Nível de transação (`pg_try_advisory_xact_lock`):** adquirida dentro de uma transação e liberada automaticamente na confirmação (`COMMIT`) ou no desfazimento (`ROLLBACK`). Excelente para tarefas curtas que cabem dentro de uma única transação.
+- **Nível de sessão (`pg_try_advisory_lock`):** **não obedece `ROLLBACK`**. Fica presa até alguém chamar `pg_advisory_unlock` explicitamente ou a conexão física cair.
+
+O pool de travas é compartilhado com o restante do banco (definido por `max_locks_per_transaction` × `max_connections`). E há uma incompatibilidade grave que quase todo time descobre do jeito difícil:
+
+<Callout variant="warning" title="Armadilha de produção: pg_try_advisory_lock atrás de PgBouncer">
+
+Na [matriz oficial de recursos do PgBouncer](https://www.pgbouncer.org/features.html), travas consultivas em nível de sessão (**session-level advisory locks**) são explicitamente incompatíveis (**Never**) com o modo de reaproveitamento de conexões por transação (*transaction pooling*) — justamente o modo mais usado em produção atrás de vários pods. Como cada transação (ou comando avulso em *autocommit*) pode cair em uma conexão física diferente do banco, a trava de sessão sobrevive ao fim da transação na conexão A enquanto o `pg_advisory_unlock` posterior cai na conexão B: ela fica presa para sempre (ou é herdada por outro cliente) até reiniciar ou matar a sessão órfã. Use travas de sessão apenas numa conexão dedicada fora do *pooler* de transação.
+
+</Callout>
+
+#### Tabela pequena de concessão por tempo (`leases`) com `epoch`
+
+Para evitar depender de conexão fixa e ainda sobreviver a qualquer *pooler* de transação, o padrão mais confiável é uma tabela enxuta de `leases` com uma linha por coordenador, contendo:
+
+- **`name`** (identificador da rotina);
+- **`holder_id`** (nome único do pod atual);
+- **`expires_at`** (calculado pelo **relógio do próprio banco**, nunca pelo relógio dos pods);
+- **`epoch`** (inteiro monotônico que sobe em `1` apenas quando um **novo** pod assume a posse — **não** nas renovações do mesmo dono).
+
+Um único `INSERT ... ON CONFLICT DO UPDATE` atômico adquire ou renova a concessão e devolve o `epoch`. Melhor ainda: esse `epoch` funciona como **ficha de bloqueio monotônica (*fencing token*)**. Se o pod antigo congelar durante 40 segundos, perder a concessão e acordar tentando gravar um resultado atrasado, a tabela de destino recusa qualquer escrita cujo `epoch` seja menor que o último já aceito.
+
+### Degrau 4 — Eleição de líder contínua no Kubernetes (`Lease`)
+
+Existe um caso legítimo em que o líder ativo no cluster brilha: **coordenadores contínuos com estado em memória**, como operadores do Kubernetes, *controllers* internos ou integrações obrigatórias que só aceitam uma conexão única aberta com um sistema legado ou equipamento.
+
+No Kubernetes, isso é feito com o objeto [`Lease`](https://kubernetes.io/docs/concepts/architecture/leases/) (no grupo de API `coordination.k8s.io`), consumido em Go pelo pacote oficial [`k8s.io/client-go/tools/leaderelection`](https://pkg.go.dev/k8s.io/client-go/tools/leaderelection). Os outros pods ficam em espera e só assumem quando o campo de renovação deixa de ser atualizado dentro da janela configurada (`LeaseDuration`, `RenewDeadline`, `RetryPeriod`).
+
+O ponto crítico que a própria documentação do pacote `leaderelection` deixa escrito em letras claras: **essa implementação não garante exclusão absoluta (*fencing*)**. Ela avalia o tempo decorrido usando o relógio local de cada pod apenas para inferir se outro cliente renovou a concessão. Se o líder sofrer pausa longa (coleta de lixo pesada, limite de CPU estrangulando o *container* ou lentidão na rede), outro pod pode assumir antes que o líder antigo perceba que perdeu a vez — a mesma linha do tempo de dois donos detalhada em [Lock distribuído com Redis: eficiência ou correção?](/blog/redis-lock-distribuido/).
+
+Além disso, prazos agressivos demais (`LeaseDuration` curto) somados a picos de latência no servidor de API do Kubernetes provocam **troca frenética de líder (*flapping*)**: toda vez que o líder troca, o cache quente em memória é perdido e o sistema oscila sem terminar o trabalho.
+
+<StepDiagram
+  caption="Escada prática para decidir o que fazer quando apenas um pod deveria executar uma rotina ou coordenação."
+  steps={[
+    {
+      title: '1. Dá para fatiar por item? Elimine o líder',
+      text: 'Para faturas, lembretes, webhooks e reconciliação de registros, todos os pods consomem uma fila (ex.: FOR UPDATE SKIP LOCKED no Postgres) ou tópico particionado. Mais vazão e zero eleição.',
+    },
+    {
+      title: '2. É só um disparo periódico curto? Use CronJob',
+      text: 'Retire o agendador de dentro da API. Use CronJob com concurrencyPolicy: Forbid para disparar a rotina — ou apenas enfileirar itens — sempre mantendo execução idempotente.',
+    },
+    {
+      title: '3. Um coordenador e já existe Postgres? Tabela de lease',
+      text: 'Uma linha por rotina com expires_at pelo relógio do banco e epoch monotônico funciona atrás de PgBouncer em transaction pooling e entrega fencing token para proteger escritas.',
+    },
+    {
+      title: '4. Estado contínuo em memória? Lease do Kubernetes',
+      text: 'Para operadores ou conexão única obrigatória, use coordination.k8s.io Lease com cancelamento imediato ao perder renovação, prazos folgados e monitoramento de trocas de líder.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 740 220"
+    role="img"
+    aria-label="Diagrama em quatro passos mostrando a escada prática de coordenação entre pods: fila sem líder, CronJob, tabela de lease no Postgres e Lease de eleição de líder no Kubernetes."
+  >
+    <defs>
+      <marker id="dg-arrow-le" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <rect class="dg-box dg-box--solid" x="16" y="54" width="164" height="96" rx="6" />
+      <text class="dg-text dg-text--on" x="98" y="84" text-anchor="middle">1. Sem líder</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="98" y="108" text-anchor="middle">SKIP LOCKED</text>
+      <text class="dg-text dg-text--on" x="98" y="130" text-anchor="middle">Todos trabalham</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line" d="M180 102 L196 102" marker-end="url(#dg-arrow-le)" />
+      <rect class="dg-box" x="196" y="54" width="164" height="96" rx="6" />
+      <text class="dg-text" x="278" y="84" text-anchor="middle">2. CronJob</text>
+      <text class="dg-text dg-text--mono" x="278" y="108" text-anchor="middle">Forbid + idemp.</text>
+      <text class="dg-text dg-text--soft" x="278" y="130" text-anchor="middle">Disparo curto</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M360 102 L376 102" marker-end="url(#dg-arrow-le)" />
+      <rect class="dg-box" x="376" y="54" width="164" height="96" rx="6" />
+      <text class="dg-text" x="458" y="84" text-anchor="middle">3. Lease Postgres</text>
+      <text class="dg-text dg-text--mono" x="458" y="108" text-anchor="middle">expires + epoch</text>
+      <text class="dg-text dg-text--soft" x="458" y="130" text-anchor="middle">Via PgBouncer</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M540 102 L556 102" marker-end="url(#dg-arrow-le)" />
+      <rect class="dg-box dg-box--ghost" x="556" y="54" width="164" height="96" rx="6" />
+      <text class="dg-text" x="638" y="84" text-anchor="middle">4. Lease K8s</text>
+      <text class="dg-text dg-text--mono" x="638" y="108" text-anchor="middle">client-go + ctx</text>
+      <text class="dg-text dg-text--soft" x="638" y="130" text-anchor="middle">Estado em memória</text>
+    </g>
+
+    <text class="dg-text dg-text--soft" x="370" y="186" text-anchor="middle">Da esquerda para a direita: menos paralelismo, mais cuidado com expiração e fencing</text>
+  </svg>
+</StepDiagram>
+
+<DetailModal variant="code" trigger="Ver exemplo em Go: lease no Postgres compatível com PgBouncer + fencing token" title="Concessão por tempo (lease) com epoch monotônico em Go" eyebrow="Exemplo em Go">
+
+Suponha uma tabela `leases` com colunas `name` (chave primária), `holder_id`, `expires_at` e `epoch`. O ponto fino é manter o `epoch` estável enquanto o **mesmo** pod renova, e incrementá-lo somente quando um novo dono assume. Assim, toda escrita no destino pode conferir `WHERE last_epoch <= $epoch` (ficha de bloqueio monotônica) e recusar um líder antigo que congelou e acordou atrasado:
+
+```go
+package leader
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+const upsertLeaseSQL = `
+INSERT INTO leases (name, holder_id, expires_at, epoch)
+VALUES ($1, $2, now() + ($3 * interval '1 millisecond'), 1)
+ON CONFLICT (name) DO UPDATE
+SET holder_id  = EXCLUDED.holder_id,
+    expires_at = EXCLUDED.expires_at,
+    epoch      = CASE
+                   WHEN leases.holder_id = EXCLUDED.holder_id THEN leases.epoch
+                   ELSE leases.epoch + 1
+                 END
+WHERE leases.holder_id = EXCLUDED.holder_id
+   OR leases.expires_at < now()
+RETURNING epoch`
+
+// AcquireOrRenew tenta adquirir ou renovar a concessão.
+// Retorna (epoch, true, nil) se este pod for o líder atual.
+func AcquireOrRenew(ctx context.Context, db *sql.DB, name, holderID string, ttl time.Duration) (int64, bool, error) {
+	if ttl <= 0 {
+		return 0, false, errors.New("ttl deve ser maior que zero")
+	}
+	var epoch int64
+	err := db.QueryRowContext(ctx, upsertLeaseSQL, name, holderID, ttl.Milliseconds()).Scan(&epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return epoch, true, nil
+}
+```
+
+Se a chamada falhar ou retornar `false` durante o laço de renovação (por exemplo, a cada `ttl / 3`), o pod **cancela imediatamente o contexto do trabalho ativo** e encerra o papel de líder antes de iniciar qualquer nova ação.
+
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Use `SKIP LOCKED` ou fila (Degrau 1)** sempre que a unidade de trabalho for um registro independente. É o caminho que escala junto com o número de pods e reduz o risco de um único líder atrasar o lote inteiro.
+- **Evite eleição de líder** para rotinas que rodam uma vez por hora ou uma vez por dia: manter um processo parado esperando a vez consome memória e aumenta a chance de um erro silencioso de renovação deixar a rotina sem rodar.
+- **Use `Lease` do Kubernetes (Degrau 4)** quando houver estado quente contínuo em memória, reconciliação de recursos do próprio cluster ou integração que exija explicitamente uma única sessão ativa — e **sempre** monitore a taxa de transições de líder.
+
+## Como falha em produção
+
+1. **Dois líderes ativos após pausa de CPU ou rede:** tanto no `Lease` do Kubernetes quanto em travas por tempo no banco ou no Redis, um líder congelado continua achando que manda quando volta. Só idempotência ou verificação de `epoch` no destino impede dado corrompido.
+2. **Trava de sessão órfã atrás do PgBouncer:** misturar `pg_try_advisory_lock` com *transaction pooling* deixa a rotina parada até alguém intervir manualmente nas conexões do banco.
+3. **Troca frenética de líder (*flapping*):** configurar `LeaseDuration` de poucos segundos faz picos curtos de latência na rede ou no `kube-apiserver` derrubarem o líder saudável sem parar, reiniciando o trabalho repetidamente.
+4. **Líder virando ponto único de lentidão:** quando o volume cresce, o único pod eleito não dá conta do lote dentro da janela esperada, enquanto as outras réplicas ficam ociosas — sinal claro de que é hora de descer para o Degrau 1.
+
+## Como decidir (visão staff)
+
+1. **Comece pela pergunta de negócio:** se dois pods processarem isto ao mesmo tempo, qual é o dano? Se for apenas trabalho dobrado (eficiência), um `CronJob` ou trava simples basta. Se corromper dado ou cobrar em dobro (correção), o destino precisa de idempotência ou `epoch`.
+2. **Tente quebrar em fila primeiro:** quase toda "rotina única" é na verdade um conjunto de tarefas independentes disfarçado de lote.
+3. **Se realmente precisar de um único dono, reutilize sua infraestrutura:** tabela de `leases` no Postgres se o time já vive no banco (lembrando do PgBouncer); `Lease` do Kubernetes se já opera controladores no cluster — sempre com alerta para trocas anormais de líder e **zero execução sem dono por mais de uma janela esperada**.
+
+## Para aprofundar
+
+- PostgreSQL 19 Documentation, [13.3.5. Advisory Locks](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS) (documentação viva): diferença entre travas de sessão e de transação e limites de memória compartilhada.
+- PgBouncer Documentation, [Features — SQL feature map for pooling modes](https://www.pgbouncer.org/features.html) (documentação viva): por que travas consultivas de sessão não funcionam em *transaction pooling*.
+- Kubernetes Documentation, [CronJob](https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/) (atualizado em out. 2026): `concurrencyPolicy: Forbid`, disparos perdidos e o aviso sobre `Job`s concorrentes.
+- Kubernetes Documentation, [Leases](https://kubernetes.io/docs/concepts/architecture/leases/) (documentação viva): como o objeto `Lease` coordena sinais de vida (*heartbeats*) e eleição de líder de componentes.
+- Go Packages, [`k8s.io/client-go/tools/leaderelection`](https://pkg.go.dev/k8s.io/client-go/tools/leaderelection) (`v0.38.0`, dez. 2026): o aviso explícito sobre ausência de *fencing* e deriva de relógio.
+- Em séries vizinhas: [Assíncrono com pouco dinheiro, parte 1: fila no Postgres](/blog/fila-no-postgres/), [Lock distribuído com Redis: eficiência ou correção?](/blog/redis-lock-distribuido/) e [Consistência por operação, não por banco](/blog/consistencia-por-operacao/).

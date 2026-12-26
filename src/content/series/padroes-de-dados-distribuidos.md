@@ -1,6 +1,6 @@
 ---
 title: 'Padrões de Dados Distribuídos'
-description: 'O núcleo inédito de dados distribuídos sem repetir bancos, mensageria ou CAP: particionamento consistente com nós virtuais, 2PC e reconciliação, CQRS pragmático e Event Sourcing em produção.'
+description: 'O núcleo prático de dados distribuídos e coordenação sem repetir bancos, mensageria ou CAP: particionamento consistente com nós virtuais, 2PC e reconciliação, CQRS pragmático, Event Sourcing em produção e o dilema diário entre fila, trava no banco e eleição de líder.'
 items:
   - title: 'Consistent Hashing e nós virtuais: distribuir sem remanejar tudo'
     level: S+
@@ -18,6 +18,10 @@ items:
     level: Staff
     summary: 'Onde a história imutável brilha e as quatro armadilhas que aparecem no segundo ano.'
     slug: event-sourcing-em-producao
+  - title: 'Só um pod pode rodar isso: fila, trava no banco ou eleição de líder'
+    level: Staff
+    summary: 'Quando eliminar o líder com SKIP LOCKED, usar CronJob ou tabela de lease compatível com PgBouncer e quando um Lease do Kubernetes se paga.'
+    slug: um-pod-so-fila-trava-ou-eleicao-de-lider
 ---
 
-Esta série fecha a base de dados distribuídos cobrindo exatamente os quatro padrões que não se repetem nas séries de Bancos de Dados, Mensageria ou System Design: particionamento consistente, confirmação em duas fases versus reconciliação, CQRS pragmático e Event Sourcing em produção.
+Esta série fecha a base de dados distribuídos e coordenação prática cobrindo os padrões que não se repetem nas séries de Bancos de Dados, Mensageria ou System Design: particionamento consistente, confirmação em duas fases versus reconciliação, CQRS pragmático, Event Sourcing em produção e o problema diário de garantir que apenas um pod execute uma rotina ou coordenação.

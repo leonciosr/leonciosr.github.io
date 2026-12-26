@@ -1,30 +1,74 @@
 ---
-title: 'Cache, CDN e o efeito manada na expiração (cache stampede)'
-description: 'Por que o cache que salvou o sistema na média pode derrubar o banco no exato segundo em que expira — invalidação segura, CDN na borda e coalescência de requisições (singleflight).'
+title: 'Cache, CDN, despejo (LRU vs. LFU) e o efeito manada na expiração'
+description: 'Os dois jeitos mais comuns de um cache derrubar a produção — quando uma chave quente expira (cache stampede) e quando a memória enche com a política errada (noeviction, poluição do LRU e mistura de cache com estado). CDN segura, LFU, coalescência (singleflight) e o teste do cache frio.'
 date: 2026-12-22
-tags: ['Resiliência', 'Performance', 'Sistemas Distribuídos']
+updated: 2026-12-25
+tags: ['Resiliência', 'Performance', 'Sistemas Distribuídos', 'Redis']
 series: escala-e-resiliencia
 ---
 
 import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
 
-A página inicial de um grande e-commerce guarda a vitrine principal em cache por cinco minutos. Tudo roda tranquilo com 99% de taxa de acerto e o banco em 15% de uso. Às 12h05min00s, a chave expira. Nos próximos duzentos milissegundos, três mil requisições simultâneas chegam, veem o cache vazio e disparam **a mesma consulta pesada** direto contra o banco. Em três segundos, o banco satura, o cache não consegue ser preenchido a tempo porque as consultas expiram e o sistema entra em colapso.
+Quase todo incidente de cache em produção nasce de uma de duas cenas. Na primeira, a vitrine principal de uma loja fica em cache por cinco minutos com 99% de acerto e o banco tranquilo em 15% de CPU. Às 12h05min00s, a chave expira; nos duzentos milissegundos seguintes, três mil requisições chegam juntas, encontram o cache vazio e disparam a mesma consulta pesada direto no banco. Em três segundos o banco satura, as consultas passam a vencer por tempo limite e o cache não consegue nem ser preenchido de novo. Esse colapso tem nome: **efeito manada na expiração** (*cache stampede* ou *thundering herd*).
 
-Esse incidente clássico tem nome: **efeito manada na expiração** (*cache stampede* ou *thundering herd*). Ele mostra por que cache não é apenas "guardar numa memória rápida": **é um compromisso explícito entre frescor, latência e proteção do banco.**
+Na segunda cena, nenhuma chave expirou ao mesmo tempo — o problema foi **memória cheia**. Um serviço deixou o Redis na configuração padrão que recusa novas escritas ao bater no teto; ou ligou uma política de despejo global numa instância compartilhada com sessões e chaves de idempotência; ou sofreu uma rotina noturna que varreu meio milhão de registros frios uma única vez e empurrou todas as chaves quentes para fora da memória (**poluição de cache**, ou *cache pollution*).
 
-Este artigo foca em cache tradicional e **rede de entrega de conteúdo (CDN)** para tráfego síncrono. Para cache por similaridade em modelos de IA, veja [Cache semântico: quando parecido não é igual](/blog/cache-semantico/).
+A tese deste artigo:
 
-**A tese é direta: o cache protege o banco no dia comum, mas só sobrevive ao pico se tiver proteção contra expiração simultânea e um plano claro para o dia em que estiver vazio.**
+**Cache não é apenas guardar uma resposta numa memória rápida. É um contrato de capacidade e frescor que só sobrevive ao pico com três decisões explícitas: separar cache descartável de dado crítico, escolher a política de despejo compatível com o padrão de leitura (geralmente por frequência, `LFU`, em vez de apenas recência, `LRU`, quando há varreduras) e impedir que centenas de requisições reconstruam juntas a mesma chave expirada.**
 
-## As três decisões que definem um cache seguro
+Este artigo foca em cache tradicional, **rede de entrega de conteúdo (CDN)** e memória para tráfego síncrono. Para cache por similaridade em modelos de IA, veja [Cache semântico: quando parecido não é igual](/blog/cache-semantico/); para janelas de perda em replicação e persistência do Redis, veja [O que o Redis promete quando cai](/blog/redis-quando-cai/).
 
-| Decisão | Erro comum | Escolha madura |
+## Onde o dado mora: três camadas com papéis diferentes
+
+Um erro comum é empurrar toda leitura repetida para o Redis como se ele fosse a única opção. Cada camada resolve um gargalo diferente:
+
+| Camada | O que resolve melhor | Risco principal |
 | --- | --- | --- |
-| **Onde o dado mora** | Ir sempre até o banco/aplicação para arquivos e páginas públicas que mudam pouco | **Rede de entrega de conteúdo (CDN)** na borda perto do usuário, absorvendo tráfego antes de chegar aos servidores centrais |
-| **Como invalidar** | Depender só de apagar chaves manualmente em dez pontos diferentes (sempre alguém esquece) | Tempo de vida curto (*TTL*) aceito pelo negócio + invalidação explícita apenas onde o atraso realmente dói |
-| **O que acontece quando expira** | Mil requisições correm juntas ao banco ao mesmo tempo | **Coalescência (*singleflight*)**, expiração antecipada probabilística ou servir valor levemente vencido enquanto atualiza em segundo plano |
+| **CDN na borda** | Arquivos estáticos e respostas públicas idênticas para muitos usuários, absorvendo tráfego antes da sua infraestrutura | Vazar resposta privada de um usuário para outro se o cabeçalho de cache não marcar explicitamente como privada |
+| **Memória local do pod** *(unidade de execução no Kubernetes; 1 a 5 s)* | Chaves celebridade (configuração global, vitrine de campanha, bandeira de recurso) lidas dezenas de milhares de vezes por segundo, que saturariam até a rede de um único primário do Redis | Pequena diferença entre réplicas durante alguns segundos até expirar |
+| **Cache distribuído (Redis / Valkey)** | Resultados caros compartilhados entre dezenas de pods sem multiplicar a consulta ao banco por número de réplicas | Memória cheia com política errada, chave quente concentrada num nó ou queda derrubando o banco frio |
 
-## Quebrando o efeito manada com coalescência (*singleflight*)
+Quando o atraso de alguns segundos é aceitável — o que vale para muito mais telas do que o time costuma admitir —, combinar memória local curtíssima para as chaves mais quentes com Redis para o restante corta a maior parte da pressão de rede e simplifica a operação.
+
+## Memória cheia no Redis: `noeviction`, `volatile-*` e `LRU` vs. `LFU`
+
+Em sistemas de 64 bits, o padrão do Redis é `maxmemory 0` — ou seja, **sem teto**, crescendo até o sistema operacional matar o processo por falta de memória (*out of memory*, `OOM`). Ao definir um limite em `maxmemory`, dois cuidados vêm direto da [documentação oficial de despejo de chaves do Redis](https://redis.io/docs/latest/develop/reference/eviction/):
+
+1. **Deixe folga para os *buffers* internos.** Quando há replicação ou persistência em arquivo de registro (**AOF**, *append-only file*), o Redis usa memória adicional que não entra na conta do `maxmemory` (reportada em `mem_not_counted_for_evict` no comando `INFO memory`). O motivo é evitar um ciclo vicioso em que cada chave apagada gera uma escrita no *buffer*, que aumentaria a memória usada e dispararia ainda mais despejos.
+2. **Entenda o que acontece ao bater no teto (`maxmemory-policy`).** As famílias mais relevantes no dia a dia:
+
+| Política | O que o Redis faz ao atingir `maxmemory` | Quando usar |
+| --- | --- | --- |
+| **`noeviction`** *(padrão)* | Não apaga nada e **retorna erro em comandos que adicionam dados** (leituras continuam funcionando) | **Apenas** em instâncias dedicadas a estado que não pode sumir (filas, chaves de idempotência, sessões críticas, travas) |
+| **`allkeys-lru`** | Despeja entre **todas** as chaves as menos recentemente usadas (**LRU**, *Least Recently Used*) | Cache puro quando o acesso segue lei de potência clara e não há varreduras grandes de itens frios |
+| **`allkeys-lfu`** | Despeja entre **todas** as chaves as menos frequentemente usadas (**LFU**, *Least Frequently Used*, disponível desde o Redis 4.0) | **Cache puro** exposto a rotinas em lote, relatórios ou buscas esporádicas que poderiam expulsar o conjunto quente |
+| **`volatile-lru` / `volatile-lfu` / `volatile-ttl`** | Despeja somente chaves que possuem prazo de validade (**TTL**, *time to live*) | Quebra-galho em instâncias herdadas; se encher de chaves sem `TTL`, **volta a recusar escritas como `noeviction`** |
+| **`allkeys-lrm` / `volatile-lrm`** | Despeja as menos recentemente **modificadas** (**LRM**, desde o Redis 8.6 — só atualiza o relógio em escritas, não em leituras) | Cargas em que dado velho sem atualização deve sair mesmo que continue sendo lido |
+
+<Callout variant="warning" title="Nunca misture cache descartável e dado crítico sob allkeys-*">
+
+Um dos incidentes mais silenciosos em sistemas em crescimento acontece quando alguém liga `allkeys-lru` ou `allkeys-lfu` no mesmo Redis que guarda cache de catálogo **e** filas, sessões ou chaves de idempotência. Quando a memória enche, o Redis não sabe o que é descartável: ele apaga uma chave de idempotência ou uma tarefa pendente achando que é cache. (Desde o Redis 8.12 existe `BLESS SET chave NO-EVICT` para blindar chaves individuais, com tolerância de até `1,25× maxmemory` antes de voltar a dar erro de memória, mas a fronteira mais limpa e previsível continua sendo **separar uma instância de cache descartável de uma instância de estado com `noeviction`**.)
+
+</Callout>
+
+### Por que o `LRU` puro sofre com poluição de cache
+
+O Redis não mantém uma lista exata de recência porque isso gastaria memória demais; ele usa uma aproximação por amostragem configurada em `maxmemory-samples` (padrão `5`; subir para `10` aproxima o comportamento do LRU teórico ao custo de um pouco mais de CPU).
+
+O defeito estrutural do **LRU**, porém, não é a amostragem — é o critério. Imagine um cache com 10 mil produtos muito vendidos, acessados centenas de vezes por hora. De repente, um robô de busca, uma rotina em lote ou um [vizinho barulhento](/blog/vizinho-barulhento/) lê 500 mil produtos antigos **uma única vez**. Para o LRU, cada um desses 500 mil itens "acabou de ser usado" — eles entram na frente e expulsam os 10 mil produtos mais quentes. A taxa de acerto despenca e o banco sente o tranco imediatamente.
+
+O **LFU** resolve exatamente essa distorção: ele rastreia frequência de acesso (com decaimento ao longo do tempo para não prender chaves famosas do mês passado). Uma chave lida uma única vez perde a disputa contra uma chave lida centenas de vezes na última hora, protegendo o conjunto quente contra varreduras ocasionais. O mesmo princípio vale para caches em memória dentro de serviços em Go ou Java, que costumam combinar admissão por frequência com despejo enxuto em vez de LRU ingênuo.
+
+## Quebrando o efeito manada na expiração (*cache stampede*)
+
+Mesmo com a memória dimensionada e `allkeys-lfu` configurado no cache dedicado, a expiração simultânea de chaves quentes continua sendo um risco real. Três defesas se complementam:
+
+1. **Atraso aleatório no `TTL` (*jitter*):** se mil chaves são carregadas juntas às 12h00 com prazo fixo de 300 segundos, todas vencem às 12h05min00s. Somar ou subtrair uma variação aleatória (por exemplo, de 10% a 20%) espalha a recarga ao longo de uma janela.
+2. **Coalescência de requisições (`singleflight`):** quando dezenas de chamadas simultâneas pedem a mesma chave fria dentro do mesmo processo, apenas **uma** vai ao banco; as demais aguardam e compartilham o resultado. (Para coordenar entre vários pods no mesmo segundo em consultas extremamente caras, a trava curta de eficiência ou atualização antecipada em segundo plano completa o quadro.)
+3. **Servir levemente vencido enquanto atualiza (*stale-while-revalidate*):** quando o negócio tolera alguns segundos de atraso, a requisição devolve o valor recém-vencido na hora e dispara uma atualização assíncrona em segundo plano. O usuário nunca paga a latência de reconstrução do cache.
 
 <StepDiagram
   caption="Com coalescência de requisições (singleflight), apenas uma chamada vai ao banco quando a chave expira; as demais aguardam o mesmo resultado em memória e evitam a manada."
@@ -84,21 +128,73 @@ Este artigo foca em cache tradicional e **rede de entrega de conteúdo (CDN)** p
   </svg>
 </StepDiagram>
 
-> **Trade-off honesto:** o cache cria uma dependência silenciosa de capacidade. Se o seu banco **não sobrevive** nem por dois minutos com o cache frio, você não tem apenas uma otimização — tem uma bomba metastática armada (veja [Pensamento científico e falhas de segunda ordem](/blog/pensamento-cientifico-e-falhas-de-segunda-ordem/)).
+<DetailModal variant="code" trigger="Ver exemplo em Go: singleflight sem derrubar quem espera quando o primeiro cliente cancela" title="Coalescência em Go com contexto desacoplado" eyebrow="Exemplo em Go">
 
-## Do tamanho do seu problema
+Um erro sutil com o pacote [`golang.org/x/sync/singleflight`](https://pkg.go.dev/golang.org/x/sync/singleflight) é passar o contexto da primeira requisição HTTP direto para a consulta ao banco. Se esse primeiro usuário fechar a aba em 50 ms, o cancelamento derruba a consulta compartilhada para todas as outras requisições que estavam esperando. Desacoplar com `context.WithoutCancel`, fixar um prazo próprio e usar `DoChan` deixa cada chamador desistir no próprio prazo sem sabotar o voo único:
 
-- **Aplicação enxuta:** use CDN para ativos estáticos e respostas públicas, adicione um pequeno atraso aleatório (*jitter*) no tempo de expiração para chaves não vencerem juntas e só adicione camada distribuída (como Redis) quando o banco realmente sentir leitura repetida.
-- **Tráfego intenso:** aplique coalescência de requisições (*singleflight*) em chaves quentes, modo *servir vencido enquanto revalida* (*stale-while-revalidate*) e chaves versionadas na CDN para invalidação segura sem varredura cara.
+```go
+package catalog
+
+import (
+	"context"
+	"time"
+
+	"golang.org/x/sync/singleflight"
+)
+
+type Store struct {
+	group singleflight.Group
+	load  func(ctx context.Context, key string) ([]byte, error)
+}
+
+func (s *Store) Get(ctx context.Context, key string) ([]byte, error) {
+	ch := s.group.DoChan(key, func() (any, error) {
+		// O voo compartilhado sobrevive se o primeiro cliente desistir,
+		// mas sempre tem prazo máximo próprio para não travar em cascata.
+		sharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		return s.load(sharedCtx, key)
+	})
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.([]byte), nil
+	}
+}
+```
+
+</DetailModal>
+
+## Quando usar e quando evitar
+
+- **Separe cache de estado desde o início** se usar Redis/Valkey para mais de uma finalidade: instância de cache puro com `allkeys-lfu` e sem persistência cara; instância de coordenação/sessão/idempotência com `noeviction` e monitoramento de memória.
+- **Evite adicionar cache distribuído cedo demais** se o banco ainda responde com folga e o gargalo é falta de índice ou consulta trazendo colunas desnecessárias. Cache não conserta modelo de dados ruim — apenas esconde o defeito até o dia em que expira.
+
+## Como falha em produção
+
+Quatro falhas recorrentes fora do `cache stampede` clássico:
+
+1. **Bomba metastática do cache frio:** o banco aguenta a carga média porque 98% das leituras moram no cache, mas **não sobrevive** nem dois minutos se o Redis reiniciar vazio. A solução não é rezar para o cache nunca cair: é dimensionar e testar o sistema com cache frio (tema aprofundado em [Pensamento científico e falhas de segunda ordem](/blog/pensamento-cientifico-e-falhas-de-segunda-ordem/)).
+2. **Vazamento de resposta privada na CDN:** esquecer `Cache-Control: private, no-store` ou não incluir cabeçalhos de isolamento numa rota autenticada faz a CDN entregar os dados da conta A para a conta B.
+3. **Poluição do LRU por varredura periódica:** uma rotina de conciliação ou exportação usa o mesmo caminho de cache da aplicação e empurra os registros quentes para fora da memória.
+4. **Cache negativo longo demais:** guardar por vários minutos a resposta "não encontrado" ou um erro transitório do banco/parceiro impede que o cliente veja o registro mesmo depois de ele ter sido criado ou do serviço voltar ao normal. Se usar cache negativo, dê prazo curtíssimo (poucos segundos) e **nunca** cacheie erro de infraestrutura como se fosse ausência de dado.
 
 ## Como decidir (visão staff)
 
-1. **Qual é o impacto real se o cache ficar 100% frio agora?** Teste em ambiente controlado antes da data crítica.
-2. **O que quebra se o dado aparecer com trinta segundos de atraso?** Quase sempre muito menos coisa do que o time imagina — e aceitar esse atraso corta metade da complexidade de invalidação.
-3. **Como você impede que um dado privado de um usuário entre na CDN pública?** Nunca confie só no caminho da URL; cabeçalhos de controle de cache e chave de isolamento precisam ser revisados como segurança.
+1. **Qual é o impacto real se o cache ficar 100% frio agora?** Se a resposta for "o banco morre", priorize capacidade, índices e *singleflight* antes de aumentar o tamanho do Redis.
+2. **Suas chaves de cache dividem memória com dado crítico?** Se sim, planeje a separação de instâncias e confira `maxmemory`, `maxmemory-policy` e a folga de `mem_not_counted_for_evict`.
+3. **Como é a taxa de acerto durante rotinas em lote?** Se houver queda periódica sem queda de tráfego real, suspeite de poluição do `LRU` e avalie trocar o cache dedicado para `allkeys-lfu`.
+4. **Qual é o atraso que o negócio aceita sem perceber?** Quase sempre trinta segundos de tolerância eliminam metade da complexidade de invalidação manual em múltiplos serviços.
 
 ## Para aprofundar
 
-- **Cloudflare Blog** ([blog.cloudflare.com](https://blog.cloudflare.com/)): guias práticos e lições reais sobre CDN, cache na borda e proteção contra rajadas.
-- **Amazon Builders' Library** ([aws.amazon.com/builders-library/](https://aws.amazon.com/builders-library/)): estratégias de cache seguro e proteção contra sobrecarga.
-- **Em séries vizinhas:** [Cache semântico](/blog/cache-semantico/) e [Pensamento científico e falhas de segunda ordem](/blog/pensamento-cientifico-e-falhas-de-segunda-ordem/).
+- Redis Documentation, [Key eviction](https://redis.io/docs/latest/develop/reference/eviction/) (documentação viva): políticas `noeviction`, `LRU`, `LFU`, `LRM`, `mem_not_counted_for_evict` e `BLESS SET`.
+- Go Packages, [`golang.org/x/sync/singleflight`](https://pkg.go.dev/golang.org/x/sync/singleflight) (documentação viva): supressão de chamadas duplicadas em processo.
+- Cloudflare Blog ([blog.cloudflare.com](https://blog.cloudflare.com/)): guias práticos e lições reais sobre CDN, cache na borda e proteção contra rajadas.
+- Amazon Builders' Library ([aws.amazon.com/builders-library/](https://aws.amazon.com/builders-library/)): estratégias de cache seguro e proteção contra sobrecarga.
+- Em séries vizinhas: [O que o Redis promete quando cai](/blog/redis-quando-cai/), [O vizinho barulhento](/blog/vizinho-barulhento/), [Cache semântico](/blog/cache-semantico/) e [Pensamento científico e falhas de segunda ordem](/blog/pensamento-cientifico-e-falhas-de-segunda-ordem/).

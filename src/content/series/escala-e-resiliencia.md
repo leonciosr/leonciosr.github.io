@@ -2,9 +2,9 @@
 title: 'Escala e Resiliência'
 description: 'Proteções práticas do caminho síncrono em sistemas distribuídos: cache e efeito manada, prazos e anteparas, disjuntores adaptativos, balanceamento, malha de serviços e degradação graciosa.'
 items:
-  - title: 'Cache, CDN e o efeito manada na expiração (cache stampede)'
+  - title: 'Cache, CDN, despejo (LRU vs. LFU) e o efeito manada na expiração'
     level: S+
-    summary: 'Invalidação pragmática, CDN na borda e coalescência de requisições para evitar derrubar o banco quando a chave expira.'
+    summary: 'Memória cheia (noeviction vs. allkeys-*), poluição do LRU, LFU, CDN segura e coalescência (singleflight) para evitar derrubar o banco.'
     slug: cache-cdn-e-cache-stampede
   - title: 'Timeouts, retries, bulkhead e load shedding no caminho síncrono'
     level: S+
