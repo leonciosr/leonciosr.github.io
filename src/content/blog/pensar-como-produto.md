@@ -13,7 +13,7 @@ O cenário é inventado, mas o padrão não é. Ronny Kohavi e colegas, do time 
 
 Um cuidado com um número que circula muito: "64% das funcionalidades são raramente ou nunca usadas" (às vezes citado só como "45% nunca usadas"), atribuído ao Standish Group. Ele vem de uma palestra de 2002 baseada em [quatro aplicações internas](https://www.mountaingoatsoftware.com/blog/are-64-of-features-really-rarely-or-never-used), nenhum produto comercial. Não serve como estatística da indústria.
 
-O [artigo anterior](/blog/do-codigo-ao-problema/) tratou de começar pelo problema. Este dá o passo seguinte: com o problema claro, a engenharia continua responsável pelo que a pessoa vive ao usar a solução, e por saber se ela funcionou.
+O [artigo anterior](/blog/do-codigo-ao-problema/) tratou de começar pelo problema. Este dá o passo seguinte: com o problema claro, a engenharia continua responsável pelo que a pessoa vive ao usar a solução, e por saber se ela funcionou. E o [próximo artigo da série](/blog/experiencia-do-usuario-e-o-novo-design-na-engenharia/) aprofunda como o encolhimento das vagas de UX de repasse trouxe o zelo diário pela experiência para a parceria entre Engenharia e Produto rumo a 2027.
 
 ## Toda decisão técnica é uma decisão de produto
 

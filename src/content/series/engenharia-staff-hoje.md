@@ -10,6 +10,10 @@ items:
     level: S
     summary: Valor, experiência e métricas como parte do trabalho de engenharia.
     slug: pensar-como-produto
+  - title: 'Zelar pela experiência: engenharia, produto e a reinvenção do design'
+    level: S+
+    summary: Com menos vagas de UX de repasse e times mais enxutos, como engenheiros e PMs assumem a experiência real em 2027 — e onde o design especialista continua vital.
+    slug: experiencia-do-usuario-e-o-novo-design-na-engenharia
   - title: Decidir sob incerteza
     level: S+
     summary: Trade-offs, reversibilidade, ADRs e RFCs.

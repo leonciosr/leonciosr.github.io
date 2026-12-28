@@ -1,6 +1,7 @@
 ---
 title: 'APIs e Comunicação'
 description: 'Contratos claros na borda e entre serviços: REST/gRPC/GraphQL, tempo real sem exagero, idempotência HTTP, paginação e versionamento, limites de taxa, webhooks assinados e BFF.'
+cover: ../../assets/series/apis-e-comunicacao.jpeg
 items:
   - title: 'REST, gRPC e GraphQL: escolher pela fronteira, não pelo modismo'
     level: S

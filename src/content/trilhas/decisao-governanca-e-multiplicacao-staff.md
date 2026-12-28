@@ -6,7 +6,7 @@ cover: ../../assets/trilhas/decisao-governanca-e-multiplicacao-staff.jpeg
 steps:
   - title: 'Engenharia Staff+ Hoje'
     seriesId: engenharia-staff-hoje
-    unlocks: 'Desenvolve visão de produto, decisão sob incerteza, escrita de RFCs/ADRs, influência sem autoridade, conversas difíceis e liderança técnica sem politicagem.'
+    unlocks: 'Desenvolve visão de produto, zelo pela experiência do usuário em times enxutos, decisão sob incerteza, escrita de RFCs/ADRs, influência sem autoridade, conversas difíceis e liderança técnica sem politicagem.'
   - title: 'Observabilidade, Plataforma e Operação Moderna'
     seriesId: observabilidade-plataforma-e-operacao
     unlocks: 'Completa a alavanca de multiplicação organizacional com condução madura de incidentes, caminhos pavimentados enxutos e governança automatizada no pipeline.'
