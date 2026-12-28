@@ -1,13 +1,13 @@
 export const SITE = {
   title: 'Leôncio Rodrigues',
   description:
-    'System Design, Arquitetura de Software e Liderança Técnica, com profundidade e na prática.',
+    'System Design, Arquitetura de Software, Produtos Digitais na Era da IA e Liderança Técnica, com profundidade e na prática.',
   url: 'https://leonciosr.github.io',
   lang: 'pt-BR',
   author: {
     name: 'Leôncio Rodrigues',
     role: 'Engenheiro de software · Staff Engineer · Empreendedor',
-    bio: 'Escrevo sobre System Design, Arquitetura de Software, Engenharia na Era da IA e Liderança Técnica, compartilhando o que aprendo no caminho.',
+    bio: 'Escrevo sobre System Design, Arquitetura de Software, Produtos Digitais na Era da IA e Liderança Técnica, compartilhando o que aprendo no caminho.',
   },
   nav: [
     { label: 'Início', href: '/' },
