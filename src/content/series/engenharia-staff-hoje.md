@@ -22,6 +22,10 @@ items:
     level: S+
     summary: Documentos que alinham times e destravam decisões.
     slug: escrever-para-decidir
+  - title: 'A coragem da própria voz: insegurança, identidade e senso crítico na era da IA'
+    level: S+
+    summary: Por que terceirizar até comentários e opiniões por insegurança achata sua identidade e enfraquece sua argumentação — e como manter protagonismo, essência e confiança sendo humano e imperfeito.
+    slug: a-coragem-da-propria-voz-na-era-da-ia
   - title: 'Ler a organização sem entrar no teatro: incentivos, vetos silenciosos e diagnóstico'
     level: Staff
     summary: Observabilidade de sistemas humanos para não apostar trimestres em caminhos mortos nem cair em politicagem.

@@ -109,7 +109,7 @@ O **staff** escreve para vários times e para a liderança, e o texto precisa fu
 
 Uma ressalva honesta: as fontes deste artigo vêm de big tech e de praticantes, e nenhuma mede efeito. O mini design doc como padrão é a minha adaptação para times menores.
 
-Escrever bem é metade do caminho. Como fazer o documento ser lido e levado a sério sem ter autoridade sobre quem lê é o tema do próximo artigo.
+Escrever bem é metade do caminho. O próximo artigo da série olha para o outro lado dessa escrita: [A coragem da própria voz](/blog/a-coragem-da-propria-voz-na-era-da-ia/), sobre vencer a insegurança de escrever sem muleta e não soar como todo mundo quando a IA entra na rotina diária.
 
 Perguntas para levar ao seu time no próximo documento:
 
