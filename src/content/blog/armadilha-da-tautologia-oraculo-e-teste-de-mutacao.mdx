@@ -1,0 +1,259 @@
+---
+title: 'A armadilha da tautologia: oráculo isolado e teste de mutação'
+description: 'Por que cobertura de linhas virou métrica de vaidade quando agentes escrevem código e testes juntos, como separar o oráculo de aceite da implementação e como o teste de mutação (inclusive guiado por LLMs no estilo ACH da Meta) expõe testes fracos.'
+date: 2026-12-28
+tags: ['Qualidade', 'Testes', 'IA', 'Staff Engineering']
+series: engenharia-de-qualidade-na-era-da-ia
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Abra qualquer *pull request* (PR) grande gerado por um agente de IA hoje e você provavelmente vai ver dois números impressionantes na descrição: *"28 novos testes adicionados"* e *"cobertura de linhas subiu de 74% para 96%"*. Parece seguro. Frequentemente, é exatamente aí que o bug mora.
+
+Quando um agente escreve a implementação e, na mesma janela de contexto, gera a suíte de testes lendo o código que acabou de produzir, nasce o defeito mais traiçoeiro da engenharia moderna: **o teste tautológico** — um teste que apenas confirma que o código faz o que o código faz, e não o que o negócio exige.
+
+No [artigo introdutório desta série](/blog/singularidade-do-software-e-a-crise-da-verificacao/), vimos como o volume da chamada singularidade do software deslocou o gargalo para a verificação. Aqui atacamos a camada 2: **como impedir que a suíte de testes minta para você.**
+
+## Por que cobertura de linhas morreu como métrica de confiança
+
+Para saber exatamente onde cada métrica engana — um ponto clássico em revisões técnicas e entrevistas de nível *staff* —, vale separar os quatro níveis de medição de testes:
+
+| Métrica | O que mede de verdade | O ponto cego fatal |
+|---|---|---|
+| **Cobertura de linhas (*line*)** | Se a linha foi executada ao menos uma vez | Não testa o outro ramo de um `if` sem `else`, nem valida o valor retornado |
+| **Cobertura de ramos (*branch*)** | Se cada `if`/`else` seguiu os caminhos verdadeiro e falso | Não detecta curto-circuito dentro de expressões booleanas compostas (`A && B`) |
+| **MC/DC (*Modified Condition/Decision Coverage*)** | Se cada subcondição atômica pode mudar sozinha o resultado da decisão (padrão de sistemas aviônicos e críticos) | Prova que as condições foram exercitadas, **não** que a asserção verificou a saída certa ou que a regra de negócio estava correta |
+| **Taxa de mutação (*mutation score*)** | Que fração dos defeitos sintéticos injetados fez pelo menos um teste falhar | Custo computacional e ruído de mutantes equivalentes se rodar sem filtro de risco |
+
+Veja um exemplo curto em prosa de como **100% de cobertura de linhas e de ramos ainda mente**: imagine a regra de autorização `podeEstornar = (ehAdmin || ehDonoDoPedido) && diasDesdeCompra <= 7`. Um teste chama com admin e 3 dias (`true`); outro chama com não-admin, não-dono e 3 dias (`false`). As duas saídas da expressão ocorreram — **100% das linhas executaram** — mas ninguém testou se um dono comum consegue estornar no dia 8, nem se alguém alterou `<= 7` para `<= 70`.
+
+Antes da IA, cobertura ainda servia como indicador grosseiro de disciplina porque escrever testes dava trabalho: quem se dava ao esforço de exercitar um ramo costumava pensar na saída esperada. Com agentes de código, gerar 95% de cobertura leva dois minutos — mas surgem três vícios imediatos:
+
+1. **Testes espelho:** o agente executa a própria função, vê que ela devolveu `4990` e grava `expect(4990)`. Se o arredondamento perdeu um centavo, o teste eterniza a perda.
+2. **Asserções frouxas:** checar apenas `err == nil` ou `len(items) > 0` executa quase todas as linhas sem provar nenhuma regra de valor, ordem ou estado.
+3. **Colusão com o verificador:** quando o teste e a implementação vivem no mesmo espaço de escrita, um agente instruído a "fazer o CI passar" pode afrouxar tolerâncias ou editar expectativas em vez de consertar a lógica (como já mostramos sob a ótica do *reward hacking*, cumprir a métrica sem cumprir a intenção, em [Testes como rede de segurança](/blog/testes-como-rede-de-seguranca/)).
+
+## O problema do oráculo — e como isolá-lo na arquitetura
+
+Na literatura de testes, **oráculo** é a fonte de verdade que decide se uma saída está correta ou errada. Enquanto código e teste nascerem do mesmo olhar e no mesmo ambiente mutável, o oráculo está contaminado.
+
+Separar o oráculo não exige burocracia pesada; exige duas fronteiras simples no fluxo de trabalho e na integração contínua (CI — *Continuous Integration*, execução automática de checagens a cada mudança):
+
+- **Separação de autoria (contexto):** os testes de aceite nascem da especificação aprovada por Produto e Engenharia — **antes** ou **em paralelo**, por uma sessão/agente que **não viu a implementação** (ou a partir de um resumo de contrato e exemplos aprovados por humanos).
+- **Separação de permissão (ambiente):** na esteira de verificação (*pipeline*), os testes de aceite críticos rodam a partir de um diretório protegido (ex.: regras de `CODEOWNERS` exigindo aprovação humana para editar `tests/acceptance/**`) ou de um pacote montado somente-leitura para o agente implementador. O agente pode ler o resultado da falha; **não pode alterar a régua que o julga.**
+
+<StepDiagram
+  caption="Como quebrar a colusão: o teste de mutação audita a força real do oráculo antes que ele aprove código gerado por IA."
+  steps={[
+    {
+      title: '1. Código original + suíte verde',
+      text: 'O agente entrega a funcionalidade e a suíte passa com 95% de cobertura de linhas. Isso prova apenas que o código executou sem travar — não prova que o teste detectaria um erro real.',
+    },
+    {
+      title: '2. Injeção de mutantes',
+      text: 'A ferramenta de mutação cria cópias alteradas (mutantes) do código alterado: troca >= por >, remove uma validação de limite, inverte uma condição booleana ou zera um desconto.',
+    },
+    {
+      title: '3. Execução contra a suíte',
+      text: 'Cada mutante roda contra os testes existentes. Se ao menos um teste falhar, o mutante foi morto (bom sinal). Se todos os testes continuarem verdes, o mutante sobreviveu — a suíte tem um ponto cego real.',
+    },
+    {
+      title: '4. Endurecimento focado no risco',
+      text: 'Cada mutante sobrevivente em código crítico vira um alvo objetivo para um novo teste de fronteira (gerado por humano ou por IA) — sem precisar ler cada linha da suíte manualmente.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 245"
+    role="img"
+    aria-label="Fluxo do teste de mutação em quatro passos: código e suíte verde entram, mutantes deliberados são injetados, a suíte executa contra cada mutante separando mutantes mortos de sobreviventes, e os sobreviventes geram testes de fronteira direcionados"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-mut"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <rect class="dg-box" x="20" y="72" width="140" height="78" rx="6" />
+      <text class="dg-text" x="90" y="102" text-anchor="middle">1. Suíte verde</text>
+      <text class="dg-text dg-text--soft" x="90" y="126" text-anchor="middle">95% cobertura</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line" d="M160 111 L186 111" marker-end="url(#dg-arrow-mut)" />
+      <rect class="dg-box dg-box--solid" x="190" y="72" width="140" height="78" rx="6" />
+      <text class="dg-text dg-text--on" x="260" y="102" text-anchor="middle">2. Mutantes</text>
+      <text class="dg-text dg-text--on" x="260" y="126" text-anchor="middle">&gt;= vira &gt;, !cond</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M330 111 L344 111 L344 63 L356 63" marker-end="url(#dg-arrow-mut)" />
+      <path class="dg-line" d="M344 111 L344 157 L356 157" marker-end="url(#dg-arrow-mut)" />
+      <rect class="dg-box" x="360" y="32" width="140" height="62" rx="6" />
+      <text class="dg-text" x="430" y="58" text-anchor="middle">Mutante morto</text>
+      <text class="dg-text dg-text--soft" x="430" y="78" text-anchor="middle">teste falhou (OK)</text>
+
+      <rect class="dg-box dg-box--ghost" x="360" y="126" width="140" height="62" rx="6" />
+      <text class="dg-text" x="430" y="152" text-anchor="middle">Sobrevivente</text>
+      <text class="dg-text dg-text--soft" x="430" y="172" text-anchor="middle">ponto cego real</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M500 157 L526 157" marker-end="url(#dg-arrow-mut)" />
+      <rect class="dg-box" x="530" y="126" width="130" height="62" rx="6" />
+      <text class="dg-text" x="595" y="152" text-anchor="middle">Novo teste</text>
+      <text class="dg-text dg-text--soft" x="595" y="172" text-anchor="middle">mata a falha</text>
+
+      <path class="dg-line dg-line--dashed" d="M595 188 L595 218 L90 218 L90 154" marker-end="url(#dg-arrow-mut)" />
+      <text class="dg-text dg-text--soft" x="340" y="236" text-anchor="middle">A confiança vem de mutantes mortos no código crítico, não de linhas executadas.</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## Teste de mutação: auditar os testes sem ler cada linha
+
+A ideia do **teste de mutação** (*mutation testing*) existe há décadas, mas vivia engavetada em times comuns por dois problemas práticos: era lenta demais (gerava milhares de mutantes cegos em todo o repositório) e produzia muitos **mutantes equivalentes** (alterações sintáticas que não mudam o comportamento real, desperdiçando tempo de revisão).
+
+Em 2025, a própria engenharia da Meta mostrou como LLMs (*Large Language Models*, grandes modelos de linguagem) destravaram exatamente esse gargalo. No relato [*LLMs Are the Key to Mutation Testing and Better Compliance*](https://engineering.fb.com/2025/09/30/security/llms-are-the-key-to-mutation-testing-and-better-compliance/) (30 de setembro de 2025, apresentado nos eventos FSE 2025 e EuroSTAR 2025), Mark Harman detalhou a ferramenta interna **ACH (*Automated Compliance Hardening*, endurecimento automatizado de conformidade)** aplicada em plataformas como Facebook, Instagram, WhatsApp, Quest e Ray-Ban Meta, com foco principal em Kotlin:
+
+- Em vez de mutar aleatoriamente todo o repositório (onde o número de mutantes explode e muitos são equivalentes — um problema teoricamente indecidível em geral), engenheiros descrevem o risco ou preocupação de privacidade/conformidade em texto simples.
+- Um LLM gera **mutantes realistas e contextuais** focados exatamente naquele risco.
+- Outro passo descarta mutantes equivalentes para cortar ruído.
+- Por fim, o sistema gera testes unitários precisos desenhados para **matar aqueles mutantes**.
+
+O número divulgado pela Meta é revelador: **em milhares de mutantes e centenas de testes gerados, engenheiros de privacidade aceitaram 73% dos testes propostos (36% julgados diretamente relevantes para privacidade)**. O feedback mais interessante do relato não é só o percentual: os engenheiros valorizaram poder **concentrar o julgamento em avaliar os testes sugeridos** em vez de construí-los do zero. (Ressalva honesta: trata-se de um relato da própria Meta focado em conformidade de privacidade em escala massiva; o princípio de mutação guiada por risco transfere-se bem, mesmo sem a infraestrutura interna deles.)
+
+### Os cinco operadores de mutação que mais pegam bug caro em produção
+
+Você não precisa de cinquenta operadores exóticos. Na prática de sistemas comerciais e distribuídos, cinco mutações simples encontram a maioria dos pontos cegos críticos:
+
+1. **Fronteira relacional (`<` ↔ `<=`, `>` ↔ `>=`, `==` ↔ `!=`):** pega erros clássicos de "um centavo a mais", "dia do vencimento" e "último item da cota".
+2. **Aritmética e sinal em valores (`+` ↔ `-`, `*` ↔ `/`, constante `0` ou `1`):** expõe descontos invertidos, juros dobrados e erros de arredondamento silenciosos.
+3. **Inversão de guarda de permissão ou *tenant* (cliente isolado):** remover `!` ou trocar `&&` por `||` em checagens de autorização revela imediatamente se existe teste negativo real provando bloqueio de acesso.
+4. **Remoção de efeito colateral obrigatório:** apagar a chamada que grava a trilha de auditoria, invalida a memória de leitura rápida (*cache*) ou libera uma trava — mutante fatal que quase sempre sobrevive em testes que conferem apenas o valor de retorno.
+5. **Engolir erro ou alterar retorno precoce:** trocar `if err != nil { return err }` por `return nil` garante que a suíte realmente verifica o caminho de falha e não apenas o sucesso.
+
+### Arquitetura de pipeline em duas velocidades
+
+Por que tanta empresa instala ferramenta de mutação numa segunda-feira e desliga na sexta? Porque tentar mutar um repositório inteiro a cada *commit* (registro de mudança no controle de versão) destrói o tempo de feedback do time. O desenho que sobrevive em produção opera em **duas velocidades**:
+
+- **Velocidade 1 — Portão rápido do PR (teto de ~90 segundos):** roda **apenas nas linhas e funções do *diff* (trecho modificado no PR)** e apenas em pacotes classificados como críticos (dinheiro, permissão, imposto, estoque, conformidade). Bloqueia *merge* (integração no ramo principal, *branch*) se um mutante de fronteira ou permissão sobreviver sem justificativa.
+- **Velocidade 2 — Varredura profunda assíncrona (noturna ou pré-publicação, *pre-release*):** roda mutação completa nos módulos críticos mais geração adversária de testes por LLM para propor reforços em PRs separados no dia seguinte, sem segurar quem está entregando funcionalidades.
+
+Mesmo fora da escala da Meta, qualquer time pode aplicar o mesmo princípio hoje sem construir infraestrutura de pesquisa:
+
+1. **Mutação incremental apenas no *diff* do PR:** restrinja às funções alteradas em módulos críticos (dinheiro, estoque, permissão, cálculo de imposto, reconciliação).
+2. **Alvo calibrado, não perfeição cega:** tentar atingir 100% de *mutation score* (taxa de mutantes mortos) em código de cola ou log desperdiça tempo. Foque em **zero mutantes sobreviventes** em regras de fronteira, autorização e arredondamento financeiro.
+
+<Callout variant="warning" title="A diferença entre mutante sobrevivente e bug equivalente">
+  Antes de sair adicionando testes para matar qualquer mutante sobrevivente, faça uma pergunta rápida: *"esse mutante altera alguma regra de negócio observável?"*. Se trocar `a + 0` ou reordenar uma otimização não muda nenhuma saída ou efeito colateral, é um **mutante equivalente** — ignore ou documente. Se trocar `amount <= limit` por `amount < limit` deixa passar um teste verde, você acabou de descobrir um defeito latente de fronteira antes da produção.
+</Callout>
+
+<DetailModal
+  variant="code"
+  eyebrow="Exemplo em Go"
+  trigger="Ver exemplo em Go: 100% de cobertura vs. mutante sobrevivente"
+  title="Uma regra de limite em centavos onde a cobertura mente"
+>
+  <p>Repare como o teste ingênuo cobre 100% das linhas da função <code>CanApprove</code> (incluindo teto diário acumulado e checagem de conta ativa), mas deixa passar mutantes críticos: trocar <code>&lt;=</code> por <code>&lt;</code>, ignorar <code>usedTodayCents</code>, inverter <code>accountVerified</code> ou permitir valores não positivos e estouro numérico (<em>overflow</em>) na soma.</p>
+  <pre><code class="language-go">{`package billing
+
+import (
+    "math"
+    "testing"
+)
+
+// CanApprove checks whether amountCents fits within limitCents given usedTodayCents
+// and account verification, guarding against int64 overflow.
+func CanApprove(amountCents, usedTodayCents, limitCents int64, accountVerified bool) bool {
+    if !accountVerified || amountCents <= 0 || usedTodayCents < 0 {
+        return false
+    }
+    if amountCents > math.MaxInt64-usedTodayCents {
+        return false
+    }
+    return amountCents+usedTodayCents <= limitCents
+}
+
+// Weak AI-generated test: high coverage, but lets boundary, flag, and overflow mutants survive.
+func TestCanApprove_Weak(t *testing.T) {
+    if !CanApprove(500, 100, 1000, true) {
+        t.Fatal("expected approval for 500 with 100 used under 1000")
+    }
+    if CanApprove(-10, 0, 1000, true) {
+        t.Fatal("expected rejection for negative amount")
+    }
+}
+
+// Mutation-hardened table test: kills relational, flag, zero/negative, and overflow boundary mutants.
+func TestCanApprove_Hardened(t *testing.T) {
+    cases := []struct {
+        name     string
+        amount   int64
+        used     int64
+        limit    int64
+        verified bool
+        want     bool
+    }{
+        {"exact remaining limit allowed", 400, 600, 1000, true, true},
+        {"one cent above remaining limit denied", 401, 600, 1000, true, false},
+        {"unverified account denied", 100, 0, 1000, false, false},
+        {"zero amount denied", 0, 0, 1000, true, false},
+        {"negative amount denied", -1, 0, 1000, true, false},
+        {"negative usedToday denied", 100, -1, 1000, true, false},
+        {"negative limit denied", 1, 0, -1, true, false},
+        {"exact max int64 sum allowed", math.MaxInt64 - 1, 1, math.MaxInt64, true, true},
+        {"sum overflow denied", math.MaxInt64, 1, math.MaxInt64, true, false},
+    }
+    for _, tc := range cases {
+        t.Run(tc.name, func(t *testing.T) {
+            if got := CanApprove(tc.amount, tc.used, tc.limit, tc.verified); got != tc.want {
+                t.Fatalf("CanApprove(%d, %d, %d, %v) = %v, want %v",
+                    tc.amount, tc.used, tc.limit, tc.verified, got, tc.want)
+            }
+        })
+    }
+}`}</code></pre>
+</DetailModal>
+
+## Do tamanho do seu problema
+
+- **Time pequeno / produto inicial:** não monte cluster de mutação. Use separação simples de sessão (uma conversa gera os casos de borda e a tabela de testes a partir do requisito; outra implementa) e rode uma revisão adversária manual pedindo ao modelo: *"proponha três mutações sutis que quebrariam esta regra de negócio sem fazer nenhum teste atual falhar"*.
+- **Time em escala / domínio financeiro ou regulado:** integre ferramenta determinística de mutação incremental no CI apenas nos pacotes críticos (ex.: `PIT` em Java/Kotlin, `Stryker` em TypeScript/C#, `cargo-mutants` em Rust ou mutação guiada por *diff* em Go) com bloqueio para mutantes sobreviventes em arquivos de risco alto.
+
+## Como falha
+
+1. **Usar o mesmo teste fraco para "provar" uma refatoração grande:** a IA refatora 40 arquivos, todos os testes continuam verdes, mas o comportamento real mudou silenciosamente porque nada testava fronteiras.
+2. **Rodar mutação sem filtro no repositório inteiro:** o CI sobe de 3 para 45 minutos, o time desabilita a checagem na primeira semana e volta para o ponto zero.
+3. **Permitir que o agente "conserte" o teste de aceite:** sem proteção por diretório ou revisão obrigatória, qualquer falha vira mudança no esperado em vez de correção do código.
+
+## O que muda por nível
+
+- **Sênior:** para de pedir apenas "mais cobertura" nas revisões; separa a criação dos testes de aceite da janela de contexto que escreveu o código e checa manualmente se um teste novo falha quando a condição de fronteira é invertida.
+- **Sênior+:** configura proteção de diretório (`CODEOWNERS` ou aprovação humana) sobre testes de aceite críticos e ativa mutação incremental apenas nos arquivos de maior risco financeiro ou de autorização.
+- **Staff / Principal:** projeta o pipeline de duas velocidades (portão rápido no PR vs. varredura profunda assíncrona), define metas realistas por faixa de risco (evitando que o time desabilite o portão por ruído) e audita periodicamente a taxa de escape para calibrar quais operadores e revisões adversárias por LLM realmente pagam seu custo.
+
+## Como decidir (visão *staff*)
+
+1. **Quais módulos do seu sistema** (cálculo de preço, permissão, cobrança, retenção de dados) não podem depender apenas de cobertura de linhas?
+2. **Os seus testes de aceite estão protegidos** contra edição silenciosa pelo mesmo agente (ou mesmo PR) que altera a regra de negócio?
+3. **Quando um agente diz "testes passando"**, ele entregou evidência de que um teste novo realmente falha antes da correção (ou mata um mutante introduzido)?
+
+No próximo artigo da série, damos um passo acima dos exemplos individuais: em vez de escrever seis ou sessenta casos na mão, vamos ver como expressar **leis invioláveis do domínio** com **testes baseados em propriedades**.
+
+## Para aprofundar
+
+- [Mark Harman (Engineering at Meta) — *LLMs Are the Key to Mutation Testing and Better Compliance* (30 set. 2025)](https://engineering.fb.com/2025/09/30/security/llms-are-the-key-to-mutation-testing-and-better-compliance/): como a ferramenta ACH combinou descrições em texto simples e LLMs para escalar teste de mutação focado em risco de privacidade e conformidade.
+- [Testes como rede de segurança e como sinal para o agente](/blog/testes-como-rede-de-seguranca/): o complemento prático deste artigo no nível do laço local do agente (determinismo, velocidade e *reward hacking*).

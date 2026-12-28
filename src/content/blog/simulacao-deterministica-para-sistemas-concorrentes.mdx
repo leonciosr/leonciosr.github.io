@@ -1,0 +1,271 @@
+---
+title: 'Simulação determinística para sistemas concorrentes'
+description: 'Como a técnica usada por FoundationDB, TigerBeetle e Antithesis elimina testes intermitentes (flaky) e revela condições de corrida raras — e como trazê-la para o dia a dia no Go 1.25+ com testing/synctest.'
+date: 2026-12-28
+tags: ['Qualidade', 'Concorrência', 'Go', 'Staff Engineering']
+series: engenharia-de-qualidade-na-era-da-ia
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Todo engenheiro experiente já viveu este pesadelo: um teste falha aleatoriamente na terça-feira à noite, passa quando você roda de novo na quarta de manhã e ninguém investiga. É o famoso *flaky test* (teste intermitente). Pior ainda: o mesmo não determinismo que causa falsos vermelhos na integração contínua (CI) também **esconde condições de corrida reais** — aquele bug que só aparece quando o pacote de rede atrasa 40 milissegundos exatamente no meio da renovação de uma trava (*lease*).
+
+Quando agentes de IA entram nesse fluxo, o problema explode: o agente não sabe se uma falha veio do código que acabou de escrever ou do escalonador do sistema operacional. Ele passa dez rodadas "consertando" código correto ou colocando `time.Sleep(500 * time.Millisecond)` para mascarar o sintoma.
+
+A solução de engenharia de nível Staff/Principal vem de uma ideia que saiu dos bancos de dados mais rigorosos do mundo e chegou agora à programação cotidiana: **Simulação Determinística (*Deterministic Simulation Testing*, DST).**
+
+## O princípio por trás de FoundationDB, TigerBeetle e Antithesis
+
+Em um teste comum, quatro fontes de caos fogem do seu controle:
+
+1. **Relógio real** (`time.Now()`, timers, `sleep`).
+2. **Escalonador de *threads*/goroutines** do sistema operacional.
+3. **Aleatoriedade não semeada** (geração de identificadores — IDs — ou variação aleatória de atraso, chamada de *jitter*, nas retentativas).
+4. **Rede e disco reais** (ordem de chegada de pacotes, partições, atraso variável, falha parcial de gravação).
+
+A **Simulação Determinística** coloca todas essas fontes sob uma única **semente numérica (*seed*)**. Quando a plataforma executa o programa inteiro dentro de um ambiente controlado — como explica a documentação da [Antithesis](https://antithesis.com/docs/introduction/how_antithesis_works/) (que roda sistemas distribuídos num hipervisor determinístico injetando falhas de rede, disco e relógio) ou a cultura de segurança e reprodutibilidade do [TigerBeetle](https://docs.tigerbeetle.com/concepts/safety/) (focado em serializabilidade estrita, relógio de cluster tolerante a falhas e injeção agressiva de falhas) —, três propriedades extraordinárias aparecem:
+
+- **O tempo voa:** simular 24 horas de expiração de tokens, retentativas e quedas de réplica leva milissegundos de CPU, não 24 horas reais.
+- **Reprodução bit a bit:** encontrou um bug raríssimo na rodada 48.219? Basta passar a mesma `seed` e o erro acontece **exatamente no mesmo microssegundo**, todas as vezes.
+- **Combustível perfeito para agentes de IA:** em vez de adivinhar no escuro, o agente escreve o código, deixa o simulador injetar centenas de falhas hostis, recebe a `seed` exata da quebra (ou rebobina a execução no depurador) e itera até a invariante nunca mais quebrar.
+
+### A anatomia das quatro costuras (*seams*) de um simulador
+
+Como construir um simulador determinístico próprio sem comprar um hipervisor? Todo sistema distribuído ou concorrente precisa isolar quatro costuras atrás de interfaces simples:
+
+1. **Relógio:** nenhuma função de domínio ou coordenação chama o relógio de parede direto; prazos, expirações e *leases* (concessões temporárias de liderança) leem de um relógio injetável (ou do relógio virtual do `testing/synctest`).
+2. **Rede:** mensagens não saem por *sockets* (conexões de rede) reais durante a simulação; passam por uma fila em memória capaz de atrasar, duplicar, reordenar, descartar pacotes e criar **partições assimétricas** (o nó A alcança o nó B, mas o nó B não alcança o nó A — o cenário que mais quebra algoritmos de *quorum*, maioria mínima de réplicas, ingênuos).
+3. **Armazenamento:** o disco simulado permite simular gravação parcial (apenas metade do bloco persistida antes de uma queda) e perda de dados que não passaram por `fsync` (comando que força a descarga do *cache* do sistema operacional para o disco físico).
+4. **Entropia e escalonamento:** todo sorteio de ID, partição ou *jitter* nasce de um único gerador pseudoaleatório inicializado por uma semente (`seed`) gravada no log antes do primeiro passo.
+
+### Por que falhas aleatórias simples não bastam: *swizzle-clogging* e *Sometimes Assertions*
+
+Uma lição clássica popularizada pelo time do FoundationDB (ver referência ao artigo de 2021 no final) e refinada pela Antithesis é que **injetar 1% de perda uniforme de pacotes quase nunca derruba um algoritmo distribuído bem escrito**: a retentativa mascara o problema.
+
+O que quebra produção de verdade são **falhas correlacionadas em rajada** — técnica conhecida como ***swizzle-clogging*** (alternar janelas de entupimento e desentupimento da rede): o simulador bloqueia a comunicação de um nó tempo suficiente para o *lease* dele expirar e outro nó assumir, e **então solta os pacotes atrasados de uma só vez**, provocando *split-brain* (dois nós acreditando simultaneamente que são o líder válido) caso falte um *fencing token* (número monotônico crescente que invalida escritas do líder antigo).
+
+E aqui entra o segundo conceito decisivo documentado pela [Antithesis em *Sometimes Assertions*](https://antithesis.com/docs/best_practices/sometimes_assertions/): como ter certeza de que o simulador realmente provocou uma troca de líder ou partição durante 50.000 ciclos, e não ficou apenas rodando em círculos? Ao combinar **asserções do tipo "sempre"** (ex.: *nunca há duas escritas com o mesmo número de sequência em nós diferentes*) com **asserções do tipo "ao menos uma vez"** (ex.: *ao menos uma eleição de líder aconteceu durante uma partição assimétrica*), a ferramenta prova que o caos testou as situações perigosas — e não só executou linhas fáceis.
+
+## Do hipervisor caro ao dia a dia: `testing/synctest` no Go 1.25+
+
+Você não precisa contratar um hipervisor determinístico no primeiro dia para colher 80% do benefício de DST em código concorrente. No **Go 1.25**, o pacote padrão **`testing/synctest`** saiu de experimental para estável — como detalhou Damien Neil no blog oficial do Go em [*Testing Time (and other asynchronicities)*](https://go.dev/blog/testing-time) (26 de agosto de 2025) e na documentação de [`pkg.go.dev/testing/synctest`](https://pkg.go.dev/testing/synctest).
+
+A ideia é elegante e exige **zero modificação no código de produção**:
+
+- `synctest.Test(t, func(t *testing.T) { ... })` executa o teste dentro de uma **bolha isolada (*bubble*)**. Todas as goroutines criadas ali dentro pertencem à bolha.
+- **Relógio virtual instantâneo:** dentro da bolha, o pacote `time` começa sempre em **`2000-01-01 00:00:00 UTC`** e **só avança quando todas as goroutines da bolha estão *durably blocked*** (bloqueadas de forma que só outra goroutine da própria bolha pode acordá-las — ex.: canal criado na bolha, `time.Sleep`, `select`, `sync.WaitGroup`). Um teste com `time.Sleep(30 * time.Minute)` termina instantaneamente.
+- **`synctest.Wait()`:** bloqueia até que todas as outras goroutines da bolha fiquem paradas em espera durável. Isso permite fazer **asserções negativas determinísticas** — provar com 100% de certeza que *um retorno agendado (callback) ainda não disparou* antes do tempo limite (*timeout*), sem rezar com `time.Sleep`.
+
+### A pegadinha de produção e entrevista: o que NÃO é *durably blocked* em Go
+
+Segundo a especificação oficial de [`pkg.go.dev/testing/synctest`](https://pkg.go.dev/testing/synctest), apenas cinco operações bloqueiam uma goroutine de forma durável dentro da bolha: envio ou recebimento em canal **criado dentro da bolha**; `select` cujos casos sejam todos canais da bolha; `sync.Cond.Wait`; `sync.WaitGroup.Wait` (desde que `Add` tenha sido chamado dentro da bolha); e `time.Sleep`.
+
+O que **não** conta como bloqueio durável (porque pode ser acordado por evento externo à bolha):
+
+- **Travar em `sync.Mutex` ou `sync.RWMutex`:** se uma goroutine está esperando um `mutex` enquanto outra segura o bloqueio, o relógio virtual não considera aquilo espera durável — prefira canais da bolha para coordenação temporal testada sob `synctest`.
+- **I/O de rede real** (leitura em *socket* real) e **chamadas de sistema (*syscalls*)**.
+- **Canal, `time.Timer` ou `time.Ticker` operado fora da bolha** (dispara erro fatal / *panic* imediato) e **`var wg sync.WaitGroup` declarado em escopo de pacote** (limitação técnica documentada: use `var wg = new(sync.WaitGroup)` se precisar compartilhar por pacote).
+
+<StepDiagram
+  caption="Como a simulação determinística (em nível de processo com synctest ou de cluster com DST) troca sorte por reprodutibilidade exata."
+  steps={[
+    {
+      title: '1. Ambiente normal (não determinístico)',
+      text: 'Testes comuns dependem do relógio da máquina, escalonamento real do sistema operacional (SO) e atrasos reais de rede. Isso produz testes lentos, falhas fantasmas (flaky) e bugs de concorrência que somem ao depurar.',
+    },
+    {
+      title: '2. Isolamento de tempo e caos sob semente',
+      text: 'Colocamos a execução em uma bolha controlada (ex.: synctest.Test em Go ou hipervisor DST): relógio vira virtual e toda falha de rede/ordem de pacote passa a sair de um gerador guiado por uma seed fixa.',
+    },
+    {
+      title: '3. Injeção hostil acelerada',
+      text: 'O simulador força atrasos, duplicações, quedas e avanços de horas em milissegundos de CPU, caçando exatamente as janelas raras em que travas expiram ou retentativas se cruzam.',
+    },
+    {
+      title: '4. Falha reproduzível (ouro para humanos e agentes)',
+      text: 'Quando uma invariante quebra, o log registra a seed exata. Qualquer pessoa — ou agente de IA — reexecuta o mesmo cenário milissegundo por milissegundo até provar que a correção eliminou a corrida.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 296"
+    role="img"
+    aria-label="Duas faixas empilhadas comparando o teste assíncrono comum não determinístico acima com a simulação determinística abaixo: bolha isolada com relógio virtual e seed, injeção hostil acelerada e reprodução exata da falha"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-dst"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <text class="dg-text dg-text--soft" x="24" y="26">1. TESTE ASSÍNCRONO COMUM (NÃO DETERMINÍSTICO)</text>
+      <rect class="dg-box dg-box--ghost" x="24" y="40" width="190" height="66" rx="6" />
+      <text class="dg-text" x="119" y="68" text-anchor="middle">Relógio + SO real</text>
+      <text class="dg-text dg-text--soft" x="119" y="90" text-anchor="middle">time.Sleep(500ms)</text>
+      <path class="dg-line dg-line--dashed" d="M214 73 L246 73" marker-end="url(#dg-arrow-dst)" />
+      <rect class="dg-box dg-box--ghost" x="250" y="40" width="190" height="66" rx="6" />
+      <text class="dg-text" x="345" y="68" text-anchor="middle">Corrida rara</text>
+      <text class="dg-text dg-text--soft" x="345" y="90" text-anchor="middle">falha 1 em 500</text>
+      <path class="dg-line dg-line--dashed" d="M440 73 L472 73" marker-end="url(#dg-arrow-dst)" />
+      <rect class="dg-box dg-box--ghost" x="476" y="40" width="180" height="66" rx="6" />
+      <text class="dg-text" x="566" y="68" text-anchor="middle">Irreproduzível</text>
+      <text class="dg-text dg-text--soft" x="566" y="90" text-anchor="middle">ninguém corrige</text>
+    </g>
+
+    <g data-from="2">
+      <text class="dg-text dg-text--soft" x="24" y="148">SIMULAÇÃO DETERMINÍSTICA (DST / SYNCTEST)</text>
+      <rect class="dg-box dg-box--solid" x="24" y="162" width="196" height="72" rx="6" />
+      <text class="dg-text dg-text--on" x="122" y="192" text-anchor="middle">2. Bolha isolada</text>
+      <text class="dg-text dg-text--on" x="122" y="216" text-anchor="middle">relógio virtual + seed</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M220 198 L242 198" marker-end="url(#dg-arrow-dst)" />
+      <rect class="dg-box" x="246" y="162" width="196" height="72" rx="6" />
+      <text class="dg-text" x="344" y="192" text-anchor="middle">3. Falhas hostis</text>
+      <text class="dg-text dg-text--soft" x="344" y="216" text-anchor="middle">horas em &lt; 1 ms</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M442 198 L464 198" marker-end="url(#dg-arrow-dst)" />
+      <rect class="dg-box" x="468" y="162" width="188" height="72" rx="6" />
+      <text class="dg-text" x="562" y="192" text-anchor="middle">4. Replay exato</text>
+      <text class="dg-text dg-text--soft" x="562" y="216" text-anchor="middle">mesma seed, mesmo bug</text>
+
+      <text class="dg-text dg-text--soft" x="340" y="268" text-anchor="middle">O agente verifica e corrige corridas reais sem depender de sorte no escalonador.</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+<Callout variant="warning" title="O que NÃO cabe dentro de uma bolha synctest">
+  Como avisa a documentação oficial do Go, uma bolha `testing/synctest` **não** deve acessar rede real, processos externos nem goroutines criadas fora dela (pois não ficam *durably blocked* sob controle da bolha). Use `synctest` para lógica de tempo, cancelamento, *backoff* (espera progressiva entre retentativas), filas em memória e protocolos de rede simulados com `net.Pipe()` ou interfaces falsas determinísticas.
+</Callout>
+
+<DetailModal
+  variant="code"
+  eyebrow="Exemplo em Go 1.25+ (testing/synctest)"
+  trigger="Ver exemplo em Go 1.25+: testar backoff e cancelamento em menos de 1 ms"
+  title="Retentativas com tempo virtual e zero time.Sleep real"
+>
+  <p>O teste abaixo exercita uma rotina assíncrona de retentativa com <em>backoff</em> exponencial e <em>jitter</em> determinístico usando a API estável <code>testing/synctest</code> do Go 1.25+ e <code>math/rand/v2</code>. Mesmo esperando vários segundos virtuais, ele executa em menos de um milissegundo e nunca varia entre execuções.</p>
+  <pre><code class="language-go">{`package retry_test
+
+import (
+    "context"
+    "errors"
+    "math/rand/v2"
+    "testing"
+    "testing/synctest"
+    "time"
+)
+
+func runWithRetry(ctx context.Context, rng *rand.Rand, attempts int, fn func() error) error {
+    if attempts <= 0 {
+        return errors.New("attempts must be positive")
+    }
+    const maxBackoff = 30 * time.Second
+    var err error
+    for i := range attempts {
+        if err = fn(); err == nil {
+            return nil
+        }
+        if i == attempts-1 {
+            return err
+        }
+        shift := min(i, 5) // prevents int64 overflow for large attempts
+        base := min(time.Duration(1<<shift)*time.Second, maxBackoff)
+        jitter := time.Duration(rng.Int64N(int64(base / 2)))
+        timer := time.NewTimer(base + jitter)
+        select {
+        case <-ctx.Done():
+            timer.Stop()
+            return ctx.Err()
+        case <-timer.C:
+        }
+    }
+    return err
+}
+
+func TestRunWithRetry_DeterministicTimeout(t *testing.T) {
+    synctest.Test(t, func(t *testing.T) {
+        ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+        defer cancel()
+
+        // Fixed PCG seed: identical jitter on every run and machine.
+        rng := rand.New(rand.NewPCG(42, 7))
+        calls := 0
+        done := make(chan error, 1)
+
+        go func() {
+            done <- runWithRetry(ctx, rng, 5, func() error {
+                calls++
+                return errors.New("temporary outage")
+            })
+        }()
+
+        // Wait until the worker goroutine is durably blocked on timer/ctx.
+        synctest.Wait()
+        if calls != 1 {
+            t.Fatalf("after initial attempt, calls = %d, want 1", calls)
+        }
+
+        // Advance virtual clock instantly past the 5s deadline.
+        time.Sleep(5 * time.Second)
+        synctest.Wait()
+
+        err := <-done
+        if !errors.Is(err, context.DeadlineExceeded) {
+            t.Fatalf("got err = %v, want context.DeadlineExceeded", err)
+        }
+        if calls < 2 || calls > 4 {
+            t.Fatalf("unexpected retry count under seeded jitter: %d", calls)
+        }
+    })
+}`}</code></pre>
+</DetailModal>
+
+## Do tamanho do seu problema
+
+- **Maioria dos times de produto (nível 1):** adote tempo virtual na biblioteca padrão (como `testing/synctest` no Go 1.25+ ou `vi.useFakeTimers()` em TypeScript) e exija **proibição de `time.Sleep` real** em testes unitários via revisão ou *lint* (checagem estática automática). Custo: zero.
+- **Sistemas com filas, *leases*, *outbox* ou protocolo próprio (nível 2):** escreva um pequeno simulador em memória com transporte falso guiado por `math/rand/v2` (semente fixa), capaz de reordenar, atrasar e duplicar mensagens enquanto confere invariantes.
+- **Bancos de dados, livros-razão financeiros, consenso ou infraestrutura crítica (nível 3):** aí sim vale investir em simulação determinística de sistema completo (modelo TigerBeetle ou plataforma comercial como Antithesis), com injeção de falha no nível de rede/disco e depuração por viagem no tempo.
+
+## Como falha
+
+1. **Injetar aleatoriedade sem imprimir a semente:** o teste falha uma vez, ninguém sabe qual `seed` gerou a corrida e o erro volta a ser um *flaky test*.
+2. **Testar só o relógio e esquecer o estado compartilhado:** `synctest` garante determinismo de tempo e bloqueio, mas não substitui o detector de corridas de memória (`go test -race`). Rode os dois.
+3. **Abusar de simulação onde um teste simples de contrato bastaria:** não construa um simulador de rede inteiro para testar um cadastro simples (CRUD — criar, ler, atualizar e apagar).
+
+## O que muda por nível
+
+- **Sênior:** elimina `time.Sleep` real de testes unitários e usa tempo virtual nativo (`testing/synctest` em Go 1.25+, *fake timers* em TypeScript) sempre que testa expiração, *backoff*, cancelamento ou *timeouts*, rodando sempre junto com o detector de corridas (`-race`).
+- **Sênior+:** abstrai relógio e transporte de rede em fluxos críticos (filas, *leases*, renovação de tokens) e cria simuladores em memória guiados por `seed` fixa impressa no log de erro — com asserções de alcance (*sometimes*) provando que cenários de falha realmente ocorreram.
+- **Staff / Principal:** decide onde o custo de simulação determinística de sistema completo (estilo TigerBeetle ou plataforma como Antithesis) realmente se paga (consenso, ledger financeiro, motor de coordenação) versus onde tempo virtual simples basta — e integra a execução determinística no laço dos agentes de IA para corrigir corridas reais sem intervenção humana.
+
+## Como decidir (visão *staff*)
+
+1. **Quantos testes intermitentes (*flaky*)** o seu time reexecuta por semana no CI — e quanto dessa instabilidade vem de `sleep` real em código assíncrono?
+2. **Se um agente de IA precisar consertar uma condição de corrida** no seu serviço de pagamentos, ele tem um comando rápido e determinístico que reproduz a falha 100% das vezes?
+3. **Onde mora a lógica temporal mais crítica da empresa** (expiração de *lease*, renovação de token, retentativa com *backoff*, liquidação)? Esse é o primeiro candidato para tempo virtual e simulação por semente.
+
+Mesmo com oráculo isolado, mutação, propriedades, contêineres reais e simulação determinística, **nenhuma bateria pré-merge reproduz 100% da realidade de produção**. No artigo final desta série, fechamos a camada 6: **qualidade depois do deploy** com tráfego sombra, jornadas sintéticas contínuas e reconciliação ativa de invariantes.
+
+## Para aprofundar
+
+- [Damien Neil (The Go Blog) — *Testing Time (and other asynchronicities)* (26 ago. 2025)](https://go.dev/blog/testing-time): explicação oficial de como o `testing/synctest` se tornou estável no Go 1.25 para eliminar testes assíncronos frágeis.
+- [Go Standard Library — `testing/synctest`](https://pkg.go.dev/testing/synctest): contrato exato de bolhas isoladas, relógio virtual (`2000-01-01 00:00:00 UTC`), *durably blocked* e `synctest.Wait()`.
+- [Antithesis Docs — *How Antithesis works*](https://antithesis.com/docs/introduction/how_antithesis_works/) e [*Sometimes Assertions*](https://antithesis.com/docs/best_practices/sometimes_assertions/): visão de plataforma comercial de simulação determinística, depuração por viagem no tempo e como provar alcance de situações raras.
+- [FoundationDB — *SIGMOD 2021 Paper*](https://www.foundationdb.org/files/fdb-paper.pdf): referência histórica da arquitetura de simulação determinística que inspirou o padrão moderno em bancos distribuídos.
+- [TigerBeetle Docs — *Safety*](https://docs.tigerbeetle.com/concepts/safety/): princípios de serializabilidade estrita, *cluster time* e engenharia orientada à verificação exaustiva em banco financeiro.

@@ -1,0 +1,319 @@
+---
+title: 'Qualidade depois do deploy: tráfego sombra, sintéticos e reconciliação'
+description: 'Como proteger o negócio quando nenhuma revisão pré-merge pega tudo: tráfego sombra isolado (shadow traffic), jornadas sintéticas contínuas, reconciliação ativa de invariantes e o volante que transforma toda falha em trava permanente.'
+date: 2026-12-28
+tags: ['Qualidade', 'SRE', 'Observabilidade', 'Staff Engineering']
+series: engenharia-de-qualidade-na-era-da-ia
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Voltemos ao ponto de partida desta série — o [*postmortem* da Anthropic de 23 de abril de 2026](https://www.anthropic.com/research/april-23-postmortem), citado no [primeiro artigo](/blog/singularidade-do-software-e-a-crise-da-verificacao/). Três mudanças independentes entraram em fatias diferentes do tráfego, em datas diferentes, e nenhuma avaliação pré-merge disparou imediatamente o alarme.
+
+Essa é a verdade desconfortável de sistemas que mudam várias vezes por dia com auxílio de IA: **a produção não é mais um destino "testado e aprovado"; é a continuação da verificação.** Se a sua estratégia de qualidade termina no botão de *merge*, o cliente continua sendo o seu último detector de regressão.
+
+Aqui não vamos repetir métricas de canário e orçamentos de erro — isso já está bem coberto na Série 10 em [SLO e error budget na liberação](/blog/slo-e-error-budget-na-liberacao/). Nosso foco nesta **camada 6** são três sensores de **correção semântica em produção** e o volante cultural que fecha o ciclo.
+
+## Os três sensores que detectam bugs invisíveis antes do cliente reclamar
+
+Métricas de CPU, memória e taxa de erro do protocolo web (HTTP `5xx`) detectam quando o serviço **caiu**. Elas raramente detectam quando o serviço responde **`HTTP 200 OK` com o cálculo errado, o campo vazio ou o desconto duplicado**. Para pegar regressão silenciosa, times maduros combinam três mecanismos complementares:
+
+### 1. Tráfego sombra (*shadow traffic*)
+
+Em reescritas grandes, migrações de banco, trocas de motor de preço ou mudanças de prompt/algoritmo, você duplica uma amostra do tráfego real de **leitura** (ou de cálculo sem efeito colateral) para a versão candidata em segundo plano. O usuário continua recebendo apenas a resposta da versão estável — enquanto um comparador assíncrono registra diferenças semânticas entre as duas saídas.
+
+Quatro travas tornam o *shadow traffic* seguro em produção:
+
+- **Nunca execute efeitos colaterais duplicados** (não cobre o cartão duas vezes, não envie e-mail real pela rota sombra).
+- **Descarte excesso em vez de enfileirar** (semáforo não bloqueante: se a sombra atrasar, a requisição real não pode sentir 1 milissegundo de impacto).
+- **Ignore campos legitimamente voláteis:** carimbos de data/hora (*timestamps*), identificadores aleatórios (IDs) e ordem não determinística de listas sem `ORDER BY` para não afogar o time em falso positivo.
+- **Proteja dados pessoais (LGPD — Lei Geral de Proteção de Dados):** compare *hashes* (resumos criptográficos) ou resumos estruturados e **nunca** despeje corpos completos com PII (dados pessoais identificáveis) em logs de divergência.
+
+#### O problema que derruba 90% dos projetos de sombra: *skew* temporal e rotas de escrita
+
+A causa número um para times desligarem *shadow traffic* na primeira semana não é lentidão — é **ruído por *skew* (defasagem) temporal**. Imagine: a rota estável lê o saldo de R$ 100 em `t = 0 ms`; um pagamento legítimo grava R$ 80 em `t = 4 ms`; a rota sombra lê R$ 80 em `t = 7 ms`. O comparador grita divergência falsa, e depois de duzentos falsos alarmes ninguém olha mais o painel.
+
+Três técnicas reais eliminam quase todo esse ruído:
+
+1. **Ancoragem por versão ou *snapshot*:** inclua no resumo comparado o número de versão da linha (`updated_at`/versão lógica) ou, no Postgres, o identificador de visibilidade (`xmin`/LSN — *Log Sequence Number*, posição do registro de transações). Só classifique como divergência real quando ambos leram **o mesmo estado de origem** e produziram saídas diferentes.
+2. **Revalidação atrasada só nos desacordos (*double-check on mismatch*):** em vez de pagar custo alto em 100% das chamadas, quando a saída divergir, espere algumas centenas de milissegundos e compare novamente apenas aquela chave; divergências transitórias de cache ou réplica desaparecem na hora.
+3. **Modo *dry-run* (simulação sem gravação) para caminhos de escrita:** quando precisar validar um novo motor de cálculo de imposto ou elegibilidade dentro de uma rota `POST`, execute a versão sombra até montar a intenção final de escrita — **comparando o comando planejado**, sem gravar nada em tabela real nem publicar evento no *broker* (intermediário de mensageria).
+
+### 2. Jornadas sintéticas contínuas (*canaries* transacionais)
+
+Como descreve Clare Liguori no clássico da *AWS Builders' Library*, [*Automating safe, hands-off deployments*](https://builder.aws.com/content/3ErTKQOTKc5NIw031UePBPxTQ6I/automating-safe-hands-off-deployments) (junho de 2020 — referência mantida deliberadamente porque define o padrão ainda dominante de *pipelines* autônomos sem vigília humana), a confiança para publicar dezenas de vezes por dia vem de **clientes sintéticos** que exercitam as jornadas críticas continuamente em produção — mesmo às 3h da manhã, quando quase nenhum cliente real está usando aquela rota específica.
+
+Em vez de um `GET /health` que só devolve `"ok"`, o teste sintético percorre a jornada real em produção e alimenta diretamente o critério de reversão automática (*rollback*) da liberação. Para fazer isso sem criar desastres colaterais, times maduros isolam uma ***tenancy* (inquilinato/contas) sintética dedicada**:
+
+- **Contas e cabeçalhos assinados explícitos:** usuários e cartões de teste pertencem a um *tenant* sintético marcado (`is_synthetic = true`) com limites baixíssimos e verificação de origem autenticada (para que um atacante não forje o cabeçalho e pule regras reais!).
+- **Efeitos externos desviados na borda:** e-mails, cobranças reais e *webhooks* (notificações automáticas) de parceiros identificam o *tenant* sintético e roteiam para um receptor de verificação interno (*sink*) em vez de incomodar bancos, adquirentes ou antifraude.
+- **Exclusão garantida de BI (*Business Intelligence*, inteligência de negócio) e faturamento:** todas as visões analíticas e fechamentos contábeis filtram `is_synthetic = false` na origem, evitando picos falsos de venda e comissões indevidas.
+- **Sonda por zona ou célula:** em arquiteturas replicadas, rode o sintético apontado para **cada zona de disponibilidade ou célula**, pois um balanceador saudável pode esconder uma única instância podre.
+
+### 3. Reconciliação ativa de invariantes em produção
+
+Esta é a arma mais subestimada em sistemas financeiros, de pedidos, estoque e assinaturas. As mesmas **invariantes de negócio** que você usou no Artigo 3 com testes de propriedade podem rodar como **auditores periódicos leves em produção** (a cada minuto ou hora, sobre réplica de leitura):
+
+- *"Todo pedido com status `PAID` tem exatamente um lançamento de captura no livro-razão."*
+- *"Nenhuma assinatura ativa possui `expires_at` no passado sem tarefa de renovação pendente há mais de 15 minutos."*
+- *"A soma dos saldos de uma conta bate com a soma das partidas do período."*
+
+#### O segredo contra falso alarme: janela de *watermark* (marca-d'água) e disjuntor de negócio
+
+O erro clássico ao implementar reconciliação ativa é consultar *"pedidos pagos sem nota fiscal agora"*: em sistemas com consistência eventual, o consumidor de nota fiscal leva 3 a 10 segundos para processar o evento — logo, a consulta sempre encontra dezenas de pedidos "órfãos" que estavam apenas no meio do caminho legítimo.
+
+O desenho limpo usa uma **janela indexada com marca-d'água temporal (*watermark*)**:
+
+- **Limite superior (folga da consistência eventual):** audite apenas registros cuja criação ou atualização já passou de `2×` a `3×` o SLO (*Service Level Objective*, meta de atraso) assíncrono normal (ex.: criados há mais de 2 minutos).
+- **Limite inferior (janela recente indexada):** em vez de varrer dez anos de histórico todo minuto, audite a janela recente (ex.: últimos 60 minutos, com índice em `updated_at`), deixando uma varredura completa diária ou semanal para checar registros frios.
+- **Disjuntor de negócio (*circuit breaker*):** para violações financeiras graves, defina dois limiares — **1 ocorrência** abre alerta para inspeção e correção pontual; **acima de um teto de valor ou volume** (ex.: divergência > R$ 500 ou > 5 pedidos na mesma janela), acione automaticamente a *feature flag* (chave de ativação) que pausa o fluxo novo até um humano revisar.
+
+Quando um auditor desses dispara, você não depende de um cliente irritado abrir chamado duas semanas depois: você descobre o desvio no primeiro lote de registros afetados, trava a mudança e repara antes que o erro vire passivo gigante.
+
+<StepDiagram
+  caption="O volante completo da qualidade pós-deploy: detectar regressão semântica em produção e converter cada escape em trava permanente nas camadas anteriores."
+  steps={[
+    {
+      title: '1. Tráfego sombra (shadow traffic)',
+      text: 'Para mudanças de alto impacto em leitura ou cálculo, uma amostra assíncrona compara a resposta real com a candidata sem atrasar o cliente nem disparar efeitos colaterais duplicados.',
+    },
+    {
+      title: '2. Jornadas sintéticas contínuas',
+      text: 'Transações controladas (marcadas como sintéticas) validam fluxos críticos 24/7 — inclusive rotas pouco acessadas — e acionam rollback automático se a semântica quebrar.',
+    },
+    {
+      title: '3. Reconciliação ativa de invariantes',
+      text: 'Auditores leves sobre réplica de leitura conferem continuamente leis invioláveis (ex.: saldo = soma dos lançamentos, zero pedido pago órfão), pegando divergência silenciosa em minutos.',
+    },
+    {
+      title: '4. O volante: toda falha vira trava permanente',
+      text: 'Seguindo a regra prática de Boris Cherny, nenhum bug de produção fecha só com remendo rápido (patch): ele desce para a camada pré-merge mais barata (teste de mutação, propriedade, contrato ou simulação) para nunca mais voltar.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 250"
+    role="img"
+    aria-label="Quatro passos em ciclo mostrando tráfego sombra, jornadas sintéticas contínuas, reconciliação ativa de invariantes e o volante que devolve cada falha real como teste permanente para as camadas pré-merge"
+  >
+    <defs>
+      <marker
+        id="dg-arrow-post"
+        viewBox="0 0 10 10"
+        refX="9"
+        refY="5"
+        markerWidth="7"
+        markerHeight="7"
+        orient="auto-start-reverse"
+      >
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <rect class="dg-box" x="18" y="64" width="146" height="82" rx="6" />
+      <text class="dg-text" x="91" y="96" text-anchor="middle">1. Sombra</text>
+      <text class="dg-text dg-text--soft" x="91" y="120" text-anchor="middle">HTTP 200 diff</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line" d="M164 105 L184 105" marker-end="url(#dg-arrow-post)" />
+      <rect class="dg-box" x="188" y="64" width="146" height="82" rx="6" />
+      <text class="dg-text" x="261" y="96" text-anchor="middle">2. Sintéticos</text>
+      <text class="dg-text dg-text--soft" x="261" y="120" text-anchor="middle">fluxos 24/7</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M334 105 L354 105" marker-end="url(#dg-arrow-post)" />
+      <rect class="dg-box dg-box--solid" x="358" y="64" width="146" height="82" rx="6" />
+      <text class="dg-text dg-text--on" x="431" y="96" text-anchor="middle">3. Reconciliação</text>
+      <text class="dg-text dg-text--on" x="431" y="120" text-anchor="middle">leis no banco</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--thick" d="M504 105 L524 105" marker-end="url(#dg-arrow-post)" />
+      <rect class="dg-box dg-box--ghost" x="528" y="64" width="134" height="82" rx="6" />
+      <text class="dg-text" x="595" y="96" text-anchor="middle">4. Nova trava</text>
+      <text class="dg-text dg-text--soft" x="595" y="120" text-anchor="middle">pré-merge</text>
+
+      <path class="dg-line dg-line--dashed" d="M595 146 L595 194 L91 194 L91 150" marker-end="url(#dg-arrow-post)" />
+      <text class="dg-text dg-text--soft" x="340" y="218" text-anchor="middle">Cada bug real reduz permanentemente a margem de escape das entregas futuras.</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+<Callout variant="tip" title="A diferença entre detectar rápido e só apagar incêndio">
+  No pós-incidente, adicione sempre uma linha obrigatória: **"em qual das camadas 1 a 5 este defeito deveria ter sido pego barato antes de chegar à produção?"**. Se o incidente terminar apenas com "corrigimos a linha X e pedimos desculpa", o mesmo tipo de bug voltará na próxima onda de código gerado rápido por IA.
+</Callout>
+
+<DetailModal
+  variant="code"
+  eyebrow="Exemplo em Go"
+  trigger="Ver exemplo em Go: comparador de shadow traffic que nunca atrasa o cliente"
+  title="Execução assíncrona limitada por semáforo e timeout isolado"
+>
+  <p>O erro mais comum em <em>shadow traffic</em> é deixar a rota experimental consumir todas as goroutines, conexões de banco ou tempo do usuário quando fica lenta. Este comparador usa <code>context.WithoutCancel</code> (com tempo limite, <em>timeout</em>, curto próprio), recuperação de <em>panic</em> (para nunca derrubar o processo inteiro), classificação de erro sem vazar dados pessoais e um semáforo com canal com <em>buffer</em> (fila limitada de capacidade fixa). Os <em>callbacks</em> precisam ser seguros para concorrência, e <code>candidateFn</code> deve respeitar <code>ctx.Done()</code>; no desligamento do processo, aguarde com <code>sync.WaitGroup</code>.</p>
+  <pre><code class="language-go">{`package shadow
+
+import (
+    "context"
+    "errors"
+    "time"
+)
+
+type Result struct {
+    Digest string // redacted hash/canonical summary (never raw PII)
+}
+
+type Runner struct {
+    sem     chan struct{}
+    timeout time.Duration
+    onDiff  func(route, stableDigest, candidateDigest string)
+    onError func(route, errKind string) // "timeout" | "canceled" | "panic" | "error"
+    onDrop  func(route string)
+}
+
+func NewRunner(
+    maxConcurrent int,
+    timeout time.Duration,
+    onDiff func(route, stableDigest, candidateDigest string),
+    onError func(route, errKind string),
+    onDrop func(route string),
+) *Runner {
+    if maxConcurrent <= 0 {
+        maxConcurrent = 1
+    }
+    if timeout <= 0 {
+        timeout = 250 * time.Millisecond
+    }
+    return &Runner{
+        sem:     make(chan struct{}, maxConcurrent),
+        timeout: timeout,
+        onDiff:  onDiff,
+        onError: onError,
+        onDrop:  onDrop,
+    }
+}
+
+// Compare dispatches candidate asynchronously without blocking or risking the caller.
+func (r *Runner) Compare(
+    parent context.Context,
+    route string,
+    stable Result,
+    candidateFn func(ctx context.Context) (Result, error),
+) {
+    if candidateFn == nil {
+        return
+    }
+    select {
+    case r.sem <- struct{}{}:
+    default:
+        // Load shed immediately if shadow capacity is full.
+        if r.onDrop != nil {
+            r.onDrop(route)
+        }
+        return
+    }
+
+    if parent == nil {
+        parent = context.Background()
+    }
+    // Detach from parent cancellation so finishing the client response does not abort comparison,
+    // while keeping a strict bounded timeout of its own.
+    shadowCtx := context.WithoutCancel(parent)
+    go func() {
+        defer func() {
+            if rec := recover(); rec != nil && r.onError != nil {
+                r.onError(route, "panic")
+            }
+            <-r.sem
+        }()
+        ctx, cancel := context.WithTimeout(shadowCtx, r.timeout)
+        defer cancel()
+
+        cand, err := candidateFn(ctx)
+        if err != nil {
+            if r.onError != nil {
+                kind := "error"
+                switch {
+                case errors.Is(err, context.DeadlineExceeded):
+                    kind = "timeout"
+                case errors.Is(err, context.Canceled):
+                    kind = "canceled"
+                }
+                r.onError(route, kind)
+            }
+            return
+        }
+        if cand.Digest != stable.Digest && r.onDiff != nil {
+            r.onDiff(route, stable.Digest, cand.Digest)
+        }
+    }()
+}
+
+// ReconcileWindow evaluates an invariant across a bounded watermark window
+// (from..to, where "to" leaves grace period for eventual consistency) and trips
+// the circuit breaker if violations exceed maxAllowed.
+func ReconcileWindow(
+    ctx context.Context,
+    now time.Time,
+    gracePeriod, lookback time.Duration,
+    maxAllowed int,
+    countViolations func(ctx context.Context, from, to time.Time) (int, error),
+    tripBreaker func(violations int),
+) (int, error) {
+    if gracePeriod < 0 || lookback <= 0 {
+        return 0, errors.New("invalid watermark window")
+    }
+    to := now.Add(-gracePeriod)
+    from := to.Add(-lookback)
+    count, err := countViolations(ctx, from, to)
+    if err != nil {
+        return 0, err
+    }
+    if maxAllowed >= 0 && count > maxAllowed && tripBreaker != nil {
+        tripBreaker(count)
+    }
+    return count, nil
+}`}</code></pre>
+</DetailModal>
+
+## Do tamanho do seu problema
+
+- **Produto enxuto / baixo volume:** comece por **reconciliação ativa** — três consultas agendadas (a cada 15 min) verificando as três piores violações de negócio possíveis (pedido pago sem nota, saldo negativo impossível, tarefa em segundo plano — *job* — travada há horas) entregam mais segurança do que uma pilha cara de *shadow traffic*.
+- **Plataforma de receita alta / migração crítica:** some **jornadas sintéticas 24/7** ligadas ao *rollback* automático e **tráfego sombra limitado por semáforo** apenas durante janelas de troca de motor ou reescrita.
+
+## Como falha
+
+1. **Esquecer de isolar o impacto da rota sombra:** sem semáforo não bloqueante e *timeout* curto, uma falha no código experimental derruba a produção inteira.
+2. **Sintéticos que sujam métricas de negócio:** se os testes sintéticos não são explicitamente marcados e filtrados em painéis de produto (*analytics*), faturamento e alertas, alguém acaba comemorando "pico de vendas" falso ou pagando comissão indevida.
+3. **Auditores de reconciliação que gritam por falso positivo:** um alerta que dispara dez vezes por semana sem impacto real é silenciado pelo plantão — e falha exatamente no dia em que o dinheiro some.
+4. **Logs de divergência com dado pessoal (LGPD):** salvar corpos crus de requisição e resposta (*payloads*) comparados no *shadow traffic* cria um vazamento silencioso de conformidade.
+
+## O que muda por nível
+
+- **Sênior:** recusa encerrar um incidente apenas com "corrigimos a linha"; adiciona o teste de regressão na camada mais barata e instrumenta métricas semânticas da funcionalidade (não só CPU e `HTTP 5xx`).
+- **Sênior+:** escreve reconciliadores ativos com janela de *watermark* para as regras críticas do próprio serviço e isola chamadas *shadow* com semáforo, *timeout* próprio, `recover()` e higienização contra PII.
+- **Staff / Principal:** projeta a *tenancy* sintética segura da empresa (sem risco de cobrança real nem contaminação de BI), liga jornadas sintéticas por célula ao *rollback* automático dos *pipelines* e estabelece disjuntores de negócio para limitar o raio de estrago de qualquer regressão silenciosa gerada em alta velocidade.
+
+## Como decidir (visão *staff*)
+
+Encerrando toda a série, cinco perguntas resumem se o seu time já opera engenharia de qualidade compatível com a velocidade da IA em 2027:
+
+1. **Se uma entrega passar com `HTTP 200 OK` e regra de negócio errada hoje**, qual sensor avisa vocês antes do cliente?
+2. **As invariantes mais caras do negócio** existem apenas na cabeça dos engenheiros antigos ou rodam automaticamente tanto na integração contínua (CI, Artigo 3) quanto na réplica de leitura em produção?
+3. **Se você desligar o *deploy* manual e a vigília humana por uma semana**, o pipeline consegue exercitar jornadas sintéticas e reverter sozinho uma regressão real?
+4. **Quantos defeitos que escaparam nos últimos 90 dias** viraram uma nova trava permanente em alguma camada anterior (mutação, propriedade, contrato ou simulação)?
+5. **Onde ainda estamos dependendo de revisão humana linha a linha** para algo que uma máquina verificaria melhor, mais rápido e com mais consistência?
+
+Na era em que escrever código deixou de ser o gargalo, a vantagem competitiva não é do time que gera *pull requests* (pedidos de integração de código) mais rápido. É do time que **reduz continuamente a margem para bugs** — antes do código, no teste, no ambiente real, na simulação e em produção.
+
+## Para aprofundar
+
+- [Clare Liguori (AWS Builders' Library) — *Automating safe, hands-off deployments* (jun. 2020)](https://builder.aws.com/content/3ErTKQOTKc5NIw031UePBPxTQ6I/automating-safe-hands-off-deployments): o clássico sobre como combinar jornadas sintéticas contínuas, implantação em ondas e *rollback* automático sem vigília humana.
+- [Anthropic — *An update on recent Claude Code quality reports* (23 abr. 2026)](https://www.anthropic.com/research/april-23-postmortem): o caso real que abre e fecha esta série, mostrando como mudanças independentes se somam em produção sem disparo pré-merge.
+- [SLO e error budget na liberação](/blog/slo-e-error-budget-na-liberacao/): complemento direto sobre quando travar ou reverter entregas a partir de métricas de confiabilidade.
+- [Degradação silenciosa e observabilidade](/blog/degradacao-silenciosa-e-observabilidade/): como estender o raciocínio de detecção pós-deploy para sistemas com LLMs (grandes modelos de linguagem) em produção.
