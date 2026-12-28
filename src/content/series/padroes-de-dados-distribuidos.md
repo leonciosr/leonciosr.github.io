@@ -1,6 +1,7 @@
 ---
 title: 'Padrões de Dados Distribuídos'
 description: 'O núcleo prático de dados distribuídos e coordenação sem repetir bancos, mensageria ou CAP: particionamento consistente com nós virtuais, 2PC e reconciliação, CQRS pragmático, Event Sourcing em produção e o dilema diário entre fila, trava no banco e eleição de líder.'
+cover: ../../assets/series/padroes-de-dados-distribuidos.jpeg
 items:
   - title: 'Consistent Hashing e nós virtuais: distribuir sem remanejar tudo'
     level: S+

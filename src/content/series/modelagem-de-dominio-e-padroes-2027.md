@@ -1,6 +1,7 @@
 ---
 title: 'Modelagem de Domínio, Estados e Padrões que Sobrevivem em 2027'
 description: 'Padrões GoF clássicos viraram peso morto na era da IA. O que realmente diferencia um engenheiro Staff+/Principal é modelar fronteiras semânticas, máquinas de estado explícitas, contratos compatíveis e invariantes transacionais.'
+cover: ../../assets/series/modelagem-de-dominio-e-padroes-2027.jpeg
 items:
   - title: 'Padrões de projeto que ainda pagam aluguel em 2027 (e os que viraram peso morto com IA)'
     level: S+

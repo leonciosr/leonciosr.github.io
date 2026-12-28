@@ -1,6 +1,7 @@
 ---
 title: 'Estilos e Evolução de Arquitetura'
 description: 'Escolher e evoluir fronteiras macro sem dogma nem básico 101: camadas e Hexagonal sem cerimônia, monolito modular com testes de arquitetura, microsserviços autônomos, serverless e decisão evolutiva.'
+cover: ../../assets/series/estilos-e-evolucao-de-arquitetura.jpeg
 items:
   - title: 'Camadas, Hexagonal e Clean Architecture: separar domínio sem cerimônia'
     level: S+

@@ -1,6 +1,7 @@
 ---
 title: 'Padrões de Agentes de IA'
 description: 'Arquitetura prática de agentes em produção na régua de 2027: quando ficar no fluxo determinístico, desenho de ferramentas MCP, execução durável, memória e privacidade, organização de repositório e quando um agente único vence multiagente.'
+cover: ../../assets/series/padroes-de-agentes-de-ia.jpeg
 items:
   - title: 'Workflow determinístico ou loop autônomo?'
     level: S+

@@ -1,6 +1,7 @@
 ---
 title: 'Entrega Segura em Produção'
 description: 'Como reduzir o risco de cada mudança que vai ao ar sem virar burocracia: feature flags com validade, rolling/blue-green/canary, migração expand/contract, rollback vs. roll forward e SLO com orçamento de erro.'
+cover: ../../assets/series/entrega-segura-em-producao.jpeg
 items:
   - title: 'Feature flags e a dívida que elas deixam'
     level: S

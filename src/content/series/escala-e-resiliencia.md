@@ -1,6 +1,7 @@
 ---
 title: 'Escala e Resiliência'
 description: 'Proteções práticas do caminho síncrono em sistemas distribuídos: cache e efeito manada, prazos e anteparas, disjuntores adaptativos, balanceamento, malha de serviços e degradação graciosa.'
+cover: ../../assets/series/escala-e-resiliencia.jpeg
 items:
   - title: 'Cache, CDN, despejo (LRU vs. LFU) e o efeito manada na expiração'
     level: S+

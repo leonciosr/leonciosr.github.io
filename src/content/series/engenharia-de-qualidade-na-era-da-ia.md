@@ -1,6 +1,7 @@
 ---
 title: 'Engenharia de Qualidade e Verificação na Era da IA'
 description: 'Quando construir software fica mais rápido do que planejar, qualidade deixa de ser fila manual no fim da esteira e vira arquitetura de verificação: oráculos isolados, mutação, propriedades, ambientes reais, simulação determinística e reconciliação ativa.'
+cover: ../../assets/series/engenharia-de-qualidade-na-era-da-ia.jpeg
 items:
   - title: 'Singularidade do software e a crise da verificação'
     level: S+
