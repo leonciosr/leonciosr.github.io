@@ -1,6 +1,7 @@
 ---
 title: Empreender e Construir Produtos na Era da IA
 description: Como construir produtos digitais defensáveis rumo a 2027 quando gigantes de IA engolem camadas de aplicação pelo topo, times internos constroem ferramentas pela base e agentes pessoais redefinem a interface e a precificação.
+cover: ../../assets/series/empreender-na-era-da-ia.jpeg
 items:
   - title: O fenômeno "matador de apps" e a compressão pelos dois lados
     level: S+

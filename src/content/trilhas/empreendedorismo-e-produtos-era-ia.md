@@ -2,6 +2,7 @@
 title: 'Empreendedorismo e Produtos Digitais na Era da IA (2027)'
 description: 'Como conceber, defender, precificar e escalar produtos digitais quando os gigantes de IA engolem aplicações rasas, agentes pessoais mediam a interface e o mercado muda mais rápido que um roadmap tradicional.'
 order: 6
+cover: ../../assets/trilhas/empreendedorismo-e-produtos-era-ia.jpeg
 steps:
   - title: 'Empreender e Construir Produtos na Era da IA'
     seriesId: empreender-na-era-da-ia
