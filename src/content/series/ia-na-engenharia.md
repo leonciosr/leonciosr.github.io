@@ -75,6 +75,10 @@ items:
     level: S+
     summary: O aviso de casa e o áudio vazado de Alexandr Wang no NYT (dez. 2026) revelam como a profecia do "sifão" se cumpre dez minutos por vez — e como usar dificuldades desejáveis e o Modo Andaime para não perder o tutano.
     slug: a-ia-nos-deixa-mais-burros-persistencia-e-dificuldade
+  - title: 'O mito do último programador: por que a IA não vai pular direto para o binário e aparência não é prova'
+    level: S+
+    summary: Dijkstra, Fred Brooks e o caso FLAMINGONE explicam por que código formal tipado, auditoria determinística e proveniência ficam mais valiosos em 2027 — e por que ideia nunca foi o gargalo.
+    slug: o-mito-do-ultimo-programador-codigo-formal-e-realidade
   - title: 'Contexto apodrece: manutenção, conflito e precedência'
     level: S+
     summary: Arquivo completo contra arquivo atual, e regras que brigam entre si.
