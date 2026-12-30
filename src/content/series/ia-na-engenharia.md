@@ -71,6 +71,10 @@ items:
     level: S+
     summary: Da economia da execução à economia do direcionamento, o duplo paradoxo da confiança (Wharton 2026 + Microsoft/CMU 2025) e um protocolo socrático para manter o julgamento afiado.
     slug: contra-a-rendicao-cognitiva
+  - title: 'A IA está nos deixando mais burros? Persistência cognitiva, o áudio da Meta e o músculo da dificuldade'
+    level: S+
+    summary: O aviso de casa e o áudio vazado de Alexandr Wang no NYT (dez. 2026) revelam como a profecia do "sifão" se cumpre dez minutos por vez — e como usar dificuldades desejáveis e o Modo Andaime para não perder o tutano.
+    slug: a-ia-nos-deixa-mais-burros-persistencia-e-dificuldade
   - title: 'Contexto apodrece: manutenção, conflito e precedência'
     level: S+
     summary: Arquivo completo contra arquivo atual, e regras que brigam entre si.

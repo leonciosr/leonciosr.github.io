@@ -43,6 +43,10 @@ items:
     level: Staff
     summary: Por que modelo aberto não é grátis, roteamento econômico em camadas e quando a soberania de dados decide a arquitetura.
     slug: modelos-abertos-e-economia-da-inferencia
+  - title: 'Nem toda IA é LLM: modelos clássicos em milissegundos, risco e dinheiro em jogo'
+    level: Staff
+    summary: Por que LLM síncrono quebra latência e margem no checkout, como o Stripe Radar decide em menos de 100 ms, a armadilha do rótulo atrasado e onde agentes entram fora do caminho quente.
+    slug: nem-toda-ia-e-llm-modelos-classicos-e-risco
   - title: Degradação silenciosa e observabilidade
     level: S+
     summary: Quando o problema não aparece no painel, e o que medir em produção.

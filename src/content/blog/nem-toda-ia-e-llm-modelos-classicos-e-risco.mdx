@@ -1,0 +1,357 @@
+---
+title: 'Nem toda IA é LLM: modelos clássicos em milissegundos, risco e dinheiro em jogo'
+description: 'Por que colocar um LLM síncrono na autorização de pagamento quebra latência e margem, como sistemas como o Stripe Radar decidem sobre mais de mil sinais em menos de 100 ms, a armadilha do rótulo atrasado e onde agentes realmente entram fora do caminho quente.'
+date: 2026-12-30
+tags: ['System Design', 'IA em Produção', 'Performance', 'Arquitetura', 'Pagamentos']
+series: system-design-era-ia
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Imagine uma revisão de arquitetura no final de 2026. O time de pagamentos precisa reduzir chargebacks (contestações de compra no cartão por fraude) e alguém sugere a ideia mais intuitiva do momento: *"e se, antes de aprovar a compra, chamarmos um modelo de linguagem (LLM) para analisar os dados do pedido, o endereço, o histórico do cliente e devolver um score de risco em JSON?"*.
+
+Na demonstração local com cinco exemplos bonitinhos, funciona às mil maravilhas. O problema é que, em um checkout de verdade com dinheiro em jogo, **esse desenho quebra física, margem e segurança ao mesmo tempo**.
+
+A lição vem direto dos sistemas de risco mais exigentes do planeta — e explica por que engenheiros experientes estudam a arquitetura do [*Stripe Radar*](https://stripe.com/blog/how-we-built-stripe-radar) com muito mais atenção do que o lançamento de chatbot da semana:
+
+**A tese deste artigo é objetiva: nem toda inteligência artificial em produção é um modelo de linguagem generativo. Quando cada decisão tem menos de 100 milissegundos de orçamento, acontece milhões de vezes por dia e envolve dinheiro real em risco, o caminho quente síncrono pertence a regras determinísticas e modelos discriminativos rápidos (árvores ou redes tabulares compactas), alimentados por atributos consistentes e limiares financeiros claros. Já os LLMs e agentes entregam valor extraordinário *fora* do caminho quente — acelerando experimentos, lendo texto não estruturado de forma assíncrona e montando dossiês de investigação.**
+
+*(Fronteira com a série: em [Da curva ao chão](/blog/da-curva-ao-chao/) tratamos a quebra da garantia determinística; em [Modelos abertos e locais vs. APIs de fronteira](/blog/modelos-abertos-e-economia-da-inferencia/) dissecamos prefill, decode e GPU para LLMs; e em [Pagamentos](/blog/pagamentos/) cobrimos livro-razão e liquidação. Aqui olhamos exclusivamente para a camada de decisão de risco em tempo real e a arquitetura de duas velocidades.)*
+
+## Quatro razões físicas que desqualificam um LLM síncrono no checkout
+
+Antes de discutir qual biblioteca usar, vale olhar para os quatro limites duros que derrubam um modelo generativo no meio da autorização de cartão:
+
+1. **Latência de cauda incompatível:** uma chamada síncrona a um LLM costuma levar de `800 ms` a mais de `2,5 s` no percentil `p95` (o tempo abaixo do qual ficam 95% das respostas). Na compra online, a bandeira e o adquirente disputam frações de segundo; gastar dois segundos só no antifraude faz o cliente abandonar o carrinho e explode o risco de *timeout* em cascata no pico.
+2. **Economia unitária negativa:** em pagamentos de ticket baixo (digamos, uma compra de R$ 20 com margem líquida de R$ 0,40), pagar alguns centavos de inferência generativa por tentativa — inclusive em compras que seriam recusadas ou reenviadas — corrói o lucro da operação inteira. Um modelo tabular compacto roda na casa de frações mínimas de centavo por mil requisições.
+3. **Não determinismo em retentativas e auditoria:** se a mesma transação for reavaliada por causa de uma oscilação de rede ou questionada numa auditoria de compliance, você precisa saber exatamente *qual peso e qual atributo* geraram o bloqueio. Modelos discriminativos calibrados devolvem uma probabilidade reproduzível; LLMs podem variar a saída com pequenas mudanças de contexto ou versão.
+4. **Superfície de ataque adversária por injeção de instruções maliciosas (*prompt injection*):** golpistas testam milhares de compras automáticas com textos maliciosos em campos livres (`nome_da_loja`, `observacao_entrega`, `email`). Entregar texto não confiável direto ao prompt de um LLM com poder de aprovar dinheiro abre brecha para manipulação direta da decisão.
+
+## Como funciona uma decisão de risco em `< 100 ms` (o caso Stripe Radar)
+
+No artigo técnico [*How we built it: Stripe Radar*](https://stripe.com/blog/how-we-built-stripe-radar), a engenharia da Stripe descreve a restrição exata do mundo real: enquanto o comprador espera a rodinha girar no botão "Pagar", o sistema avalia **mais de 1.000 sinais** — localização, impressão digital do dispositivo, histórico do cartão em toda a rede, horário, moeda e valor — e devolve uma decisão em **menos de 100 milissegundos**.
+
+O detalhe de *System Design* que faz isso funcionar não está apenas no algoritmo — está em **como os dados chegam prontos a tempo**:
+
+- **Orçamento fatiado por etapa:** se o teto total da decisão de risco é `100 ms`, a busca de atributos online em cache/memória tem uma fatia curta (algo como `15–25 ms`), a inferência do modelo leva poucos milissegundos (`5–15 ms`), as regras determinísticas finais e gravação de trilha consomem o restante — deixando folga real para variações de rede.
+- **Mesma definição de atributos no treino e na produção (*training-serving skew*):** um erro silencioso clássico em sistemas de ML é calcular *"média de compras nas últimas 24h"* de um jeito no SQL noturno de treino e de outro jeito no código de produção. A Stripe resolveu isso construindo o [*Shepherd*](https://stripe.com/blog/shepherd-how-stripe-adapted-chronon-to-scale-ml-feature-development) (baseado no *Chronon*, criado no Airbnb): uma plataforma única de atributos (*feature store*) que garante a mesma lógica nos dois mundos com leitura rápida em produção.
+- **Arquitetura escolhida pela velocidade de inferência e treino:** historicamente, o Radar combinava árvores de decisão impulsionadas (*XGBoost*) com redes neurais profundas (*DNN*) num arranjo híbrido (*Wide & Deep*). Ao evoluir para uma rede neural profunda pura em múltiplos ramos paralelos — inspirada na arquitetura *ResNeXt* —, a equipe processou subconjuntos de atributos em paralelo e **reduziu o tempo de retreinamento em mais de 85% (para menos de duas horas)**, reagindo muito mais depressa a novas ondas de fraude.
+
+*(Nota honesta de escala: esse relato vem do blog de engenharia de um fornecedor operando centenas de milhões de transações por dia. Para a imensa maioria das empresas médias, um bom modelo de árvore como XGBoost ou LightGBM sobre atributos limpos já vence anos de complexidade de rede neural profunda.)*
+
+## Assimetria financeira do erro: por que "99,9% de acurácia" pode quebrar a empresa
+
+Na fraude real, apenas cerca de **1 em cada 1.000 pagamentos** costuma ser fraudulento. Esse desequilíbrio extremo destrói métricas ingênuas: um sistema burro que simplesmente **aprova tudo** acerta `99,9%` das vezes — e ainda assim pode falir o negócio por *chargebacks* e bloqueio da bandeira.
+
+Por isso, em risco com dinheiro em jogo, ninguém decide olhando apenas *"acurácia"*. Toda decisão é traduzida em **valor esperado em reais**, pesando os dois erros opostos:
+
+- **Falso negativo (deixar fraude passar):** você perde o valor do pedido, a taxa de contestação da rede (*chargeback fee*, que costuma ser fixa e salgada em cima do valor perdido) e sofre desgaste de índice de fraude junto às bandeiras.
+- **Falso positivo (bloquear cliente bom):** você perde imediatamente a margem líquida daquela venda e corre o risco de perder **todo o valor futuro daquele cliente** (*churn* por frustração no checkout).
+
+A saída madura não é binária ("aprova ou recusa"). Uma conta rápida mostra por quê: em um pedido hipotético de **R$ 200** com margem líquida de **2,5%** (**R$ 5**) e taxa fixa de *chargeback* de **R$ 75**, deixar passar uma fraude custa **R$ 275** (pedido + taxa). O ponto de empate ocorre quando a perda esperada se iguala ao ganho esperado — aqui, com apenas **`1,79%` de chance de fraude** (`5 ÷ 280`). Por isso, usa-se uma **política de três faixas calibrada por dinheiro em risco**:
+
+1. **Risco baixo → Aprovar direto** (experiência invisível para a enorme maioria dos clientes legítimos).
+2. **Zona cinza → Desafio adaptativo** (autenticação adicional como `3DS` — *3-D Secure*, confirmação no aplicativo ou banco emissor — ou revisão humana assíncrona apenas para pedidos de alto valor).
+3. **Risco crítico → Bloquear** (quando a perda esperada supera com folga a margem + fricção).
+
+## A armadilha do rótulo atrasado e a arquitetura de duas velocidades
+
+Se há um estudo recente que todo arquiteto de sistemas de IA deveria ler em 2026–2027 é [*Scaling Radar: Fighting fraud with agent-assisted machine learning*](https://stripe.com/blog/scaling-stripe-radar-agent-assisted-machine-learning), de Ryan Drapeau e Sai Samant.
+
+A equipe escalou o treino de aproximadamente **800 milhões para 11 bilhões de transações** (reduzindo o tempo de cada época de `24h` para `4,8h`). Mas ao colocar o modelo novo para rodar com mais dados frescos, aconteceu algo contraintuitivo: **ele se saiu *pior* em produção do que o modelo antigo.**
+
+O motivo foi uma das dores mais traiçoeiras de IA aplicada a risco real — a **armadilha do rótulo atrasado (*delayed-label trap*)**:
+
+- Uma compra fraudulenta acontece hoje.
+- O dono legítimo do cartão só nota na fatura semanas depois, abre a contestação no banco emissor, e o *chargeback* leva **30 a 90 dias** para voltar no seu banco de dados.
+- Logo, **os dados mais recentes do seu histórico estão cheios de fraudes ainda rotuladas como "legítimas"**. Quando você remove filtros antigos e alimenta o treino com toneladas de rótulos imaturos, o modelo aprende com ruído e relaxa exatamente nos padrões de golpe que acabaram de nascer.
+
+E foi aqui — **longe do caminho quente de `< 100 ms`** — que os agentes de IA mostraram seu poder real: os engenheiros priorizaram **38 ideias de experimento**, e agentes conduziram o ciclo pesado de implementação, treino, depuração de execuções que falharam e avaliação. O loop acelerado ajudou a encontrar a correção vencedora — média estocástica de pesos (*stochastic weight averaging*, técnica que suaviza os parâmetros ao longo do treino) desde o início —, **elevando a captura de fraude (*recall*) em mais de 8%** em comparações controladas.
+
+*(Limite honesto do estudo de caso: trata-se de relato técnico de fornecedor; o ganho de `> 8%` em recall dependeu da escala de 11 bilhões de transações, da janela de maturação dos chargebacks e de engenheiros humanos definindo com rigor as 38 hipóteses e os critérios de avaliação.)*
+
+<StepDiagram
+  caption="Arquitetura de risco em duas velocidades: o plano síncrono decide em milissegundos sem depender de LLM; o plano assíncrono usa maturação de rótulos e agentes para evoluir sinais, experimentos e dossiês."
+  steps={[
+    {
+      title: '1. Regras duras + leitura de atributos (< 25 ms)',
+      text: 'Listas explícitas de bloqueio/liberação e leitura em memória de agregações já prontas (mesma lógica usada no treino para evitar training-serving skew).',
+    },
+    {
+      title: '2. Modelo clássico calibrado (< 45 ms total)',
+      text: 'Árvore impulsionada ou rede tabular paralela devolve probabilidade de fraude p; uma política de valor esperado decide entre aprovar, desafiar (3DS) ou bloquear.',
+    },
+    {
+      title: '3. Contingência estática se houver lentidão',
+      text: 'Se o servidor de modelo estourar o prazo, o fluxo não devolve 503 nem abre tudo às cegas: pedidos recorrentes baixos passam com teto e pedidos altos vão para desafio 3DS.',
+    },
+    {
+      title: '4. Plano assíncrono com LLMs e agentes',
+      text: 'Fora do checkout, agentes resumem evidências de disputa, extraem sinais de texto para o depósito de atributos e aceleram experimentos de ML respeitando a janela de maturação dos rótulos.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 268"
+    role="img"
+    aria-label="Arquitetura de duas velocidades: linha superior síncrona abaixo de 100 ms com regras duras, feature store, modelo tabular clássico e contingência estática; linha inferior assíncrona com janela de maturação de chargebacks e agentes de IA"
+  >
+    <defs>
+      <marker id="dg-arrow-radar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <text class="dg-text dg-text--mono dg-text--soft" x="20" y="24">PLANO QUENTE · SÍNCRONO (&lt; 100 ms)</text>
+
+    <rect class="dg-box" x="18" y="38" width="190" height="76" rx="6" />
+    <text class="dg-text" x="113" y="68" text-anchor="middle">1. Regras + Atributos</text>
+    <text class="dg-text dg-text--soft dg-text--mono" x="113" y="90" text-anchor="middle">cache online · &lt; 25 ms</text>
+
+    <g data-from="2">
+      <line class="dg-line dg-line--thick" x1="208" y1="76" x2="240" y2="76" marker-end="url(#dg-arrow-radar)" />
+      <rect class="dg-box dg-box--solid" x="244" y="38" width="190" height="76" rx="6" />
+      <text class="dg-text dg-text--on" x="339" y="68" text-anchor="middle">2. Modelo Clássico</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="339" y="90" text-anchor="middle">árvore / DNN · R$ esperado</text>
+    </g>
+
+    <g data-from="3">
+      <line class="dg-line" x1="434" y1="76" x2="466" y2="76" marker-end="url(#dg-arrow-radar)" />
+      <rect class="dg-box" x="470" y="38" width="192" height="76" rx="6" />
+      <text class="dg-text" x="566" y="68" text-anchor="middle">3. Saída / Fallback</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="566" y="90" text-anchor="middle">aprova · 3DS · bloqueia</text>
+    </g>
+
+    <line class="dg-line dg-line--dashed" x1="18" y1="138" x2="662" y2="138" />
+
+    <g data-from="4">
+      <text class="dg-text dg-text--mono dg-text--soft" x="20" y="164">PLANO FRIO · ASSÍNCRONO E OFFLINE</text>
+      <rect class="dg-box dg-box--ghost" x="18" y="176" width="644" height="72" rx="6" />
+      <text class="dg-text" x="340" y="206" text-anchor="middle">4. Agentes de IA + Maturação de Rótulos (30–90 dias)</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="340" y="228" text-anchor="middle">experimentos de ML · sinais de texto · dossiês de disputa</text>
+      <path class="dg-line dg-line--dashed" d="M 339 176 L 339 120" marker-end="url(#dg-arrow-radar)" />
+    </g>
+  </svg>
+</StepDiagram>
+
+## Matriz prática: qual inteligência cabe em cada lugar
+
+| Abordagem | Latência típica | Custo por milhão de chamadas | Onde brilha | Onde é erro grave |
+| --- | --- | --- | --- | --- |
+| **Regras determinísticas** | `< 1 ms` | Desprezível | Sancões, limites contratuais, listas explícitas, travas de segurança | Tentar acompanhar sozinho padrões complexos de fraude que mudam toda semana |
+| **ML tabular / DNN compacta síncrona** | `5–40 ms` | Baixíssimo | Antifraude, crédito, recomendação, *ranking* e classificação de alto volume | Interpretar contratos jurídicos abertos ou justificar decisões complexas em texto natural |
+| **LLM / Agente assíncrono** | Segundos a minutos | Moderado (só em fatia menor) | Dossiês de disputa, enriquecimento offline de texto, automação de experimentos de ML | Ficar no caminho síncrono da compra esperando resposta |
+| **LLM síncrono** | `0,8–3+ s` | Alto | Conversa direta com humano, assistência interativa e fluxos de baixo volume | Autorização de pagamento, leilão em tempo real ou validação determinística crítica |
+
+<Callout variant="tip" title="Nunca substitua seu modelo em produção sem avaliação sombra (shadow scoring)">
+  Ao subir uma nova versão do classificador de risco, rode o modelo candidato **em paralelo sobre o tráfego real sem deixar que ele bloqueie ninguém**. Compare a distribuição de notas, a taxa de bloqueio por faixa de valor e a estabilidade de latência antes de virar qualquer percentual — e mantenha um caminho estático simples pronto para quando o servidor de modelo degradar.
+</Callout>
+
+<DetailModal
+  variant="code"
+  eyebrow="Go stdlib · Caminho quente de risco"
+  trigger="Ver porta de decisão de risco em Go com prazo de 45 ms, valor esperado e fallback estático"
+  title="Porta síncrona de decisão com dinheiro em risco (Go)"
+>
+  <p>Este exemplo usa apenas a biblioteca padrão do Go para ilustrar os quatro princípios discutidos no artigo: (1) regras duras determinísticas antes do modelo, (2) prazo estrito (<code>45 ms</code>) para não travar o checkout, (3) política de valor esperado em centavos inteiros (<code>int64</code>, nunca <code>float64</code> para dinheiro) e (4) <strong>degradação estática segura</strong> se o servidor de modelo falhar — evitando tanto abrir tudo às cegas (<em>fail-open</em>) quanto derrubar toda a receita com erro <code>503</code>.</p>
+
+```go
+package riskgate
+
+import (
+	"context"
+	"errors"
+	"math"
+	"time"
+)
+
+// Decision represents the three-band risk policy output.
+type Decision string
+
+const (
+	DecisionApprove      Decision = "APPROVE"
+	DecisionChallenge3DS Decision = "CHALLENGE_3DS"
+	DecisionBlock        Decision = "BLOCK"
+)
+
+// PaymentRequest carries only pre-validated fields and integer cents.
+type PaymentRequest struct {
+	OrderID         string
+	CustomerID      string
+	AmountCents     int64
+	MarginBps       int64 // e.g., 250 = 2.50% net margin
+	ChargebackCents int64 // fixed network dispute fee in cents
+	TrustedRepeat   bool
+	OnDenylist      bool
+}
+
+// Features represents pre-aggregated online signals from the feature store.
+type Features struct {
+	CardsSeen24h      int
+	DeclinesLastHour  int
+	VelocityScoreNorm float64
+}
+
+// FeatureStore fetches low-latency signals aligned with offline training.
+type FeatureStore interface {
+	Fetch(ctx context.Context, customerID string) (Features, error)
+}
+
+// FraudScorer runs a fast discriminative model (tree ensemble or compact DNN).
+type FraudScorer interface {
+	ScoreProbability(ctx context.Context, req PaymentRequest, f Features) (float64, error)
+}
+
+// Policy defines timeouts and static degradation guardrails.
+type Policy struct {
+	Budget          time.Duration // e.g., 45 * time.Millisecond
+	FallbackMaxCent int64         // max amount allowed on trusted repeat during outage
+	ChallengeFactor float64       // e.g., 0.35 of expected loss threshold
+}
+
+// Result records the outcome and reason for full auditability.
+type Result struct {
+	Decision         Decision
+	FraudProbability float64
+	UsedFallback     bool
+	Reason           string
+}
+
+type Gate struct {
+	store  FeatureStore
+	scorer FraudScorer
+	policy Policy
+}
+
+func NewGate(store FeatureStore, scorer FraudScorer, policy Policy) *Gate {
+	if policy.Budget <= 0 {
+		policy.Budget = 45 * time.Millisecond
+	}
+	if policy.ChallengeFactor <= 0 || policy.ChallengeFactor >= 1 {
+		policy.ChallengeFactor = 0.35
+	}
+	return &Gate{store: store, scorer: scorer, policy: policy}
+}
+
+func (g *Gate) Evaluate(parent context.Context, req PaymentRequest) (Result, error) {
+	if err := parent.Err(); err != nil {
+		return Result{}, err
+	}
+	if req.AmountCents <= 0 || req.MarginBps < 0 || req.ChargebackCents < 0 {
+		return Result{}, errors.New("monetary values must be positive amount and non-negative margin/fee")
+	}
+
+	// 1. Deterministic hard rules always execute first (sub-millisecond).
+	if req.OnDenylist {
+		return Result{
+			Decision: DecisionBlock,
+			Reason:   "hard_denylist",
+		}, nil
+	}
+	if g.store == nil || g.scorer == nil {
+		return g.staticFallback(req, "dependencies_unconfigured"), nil
+	}
+
+	// 2. Enforce strict hot-path deadline so risk never cascades into checkout outages.
+	ctx, cancel := context.WithTimeout(parent, g.policy.Budget)
+	defer cancel()
+
+	features, err := g.store.Fetch(ctx, req.CustomerID)
+	if err != nil {
+		if parent.Err() != nil {
+			return Result{}, parent.Err()
+		}
+		return g.staticFallback(req, "feature_store_unavailable"), nil
+	}
+
+	prob, err := g.scorer.ScoreProbability(ctx, req, features)
+	if err != nil {
+		if parent.Err() != nil {
+			return Result{}, parent.Err()
+		}
+		return g.staticFallback(req, "scorer_unavailable"), nil
+	}
+	if math.IsNaN(prob) || math.IsInf(prob, 0) || prob < 0 || prob > 1 {
+		return g.staticFallback(req, "scorer_invalid_output"), nil
+	}
+
+	// 3. Expected monetary value comparison (cast before adding to avoid int64 overflow).
+	// float64 is used strictly for threshold comparison, never for storing ledger balances.
+	expectedLoss := prob * (float64(req.AmountCents) + float64(req.ChargebackCents))
+	marginCents := float64(req.AmountCents) * (float64(req.MarginBps) / 10000.0)
+	expectedGain := (1.0 - prob) * marginCents
+
+	if expectedLoss > expectedGain {
+		return Result{
+			Decision:         DecisionBlock,
+			FraudProbability: prob,
+			Reason:           "expected_loss_exceeds_margin",
+		}, nil
+	}
+
+	if expectedLoss >= expectedGain*g.policy.ChallengeFactor {
+		return Result{
+			Decision:         DecisionChallenge3DS,
+			FraudProbability: prob,
+			Reason:           "gray_zone_adaptive_challenge",
+		}, nil
+	}
+
+	return Result{
+		Decision:         DecisionApprove,
+		FraudProbability: prob,
+		Reason:           "low_expected_risk",
+	}, nil
+}
+
+// staticFallback avoids both blind fail-open and full checkout outage.
+func (g *Gate) staticFallback(req PaymentRequest, reason string) Result {
+	if g.policy.FallbackMaxCent > 0 && req.TrustedRepeat && req.AmountCents <= g.policy.FallbackMaxCent {
+		return Result{
+			Decision:     DecisionApprove,
+			UsedFallback: true,
+			Reason:       reason + "_trusted_low_value_allow",
+		}
+	}
+	return Result{
+		Decision:     DecisionChallenge3DS,
+		UsedFallback: true,
+		Reason:       reason + "_challenge_high_or_new",
+	}
+}
+```
+</DetailModal>
+
+## Como isso falha em produção
+
+1. **Treinar com rótulos recentes imaturos:** colocar transações dos últimos dias como "legítimas" porque ainda não deu tempo de chegar *chargeback* corrói o modelo silenciosamente a cada retreinamento. Respeite a janela de maturação (ou pondere explicitamente a incerteza das semanas recentes).
+2. **Divergência entre treino e produção (*training-serving skew*):** alguém ajusta o cálculo de *"compras na última hora"* no serviço online sem atualizar o pipeline offline; a métrica no laboratório continua linda enquanto o *recall* real despenca.
+3. **Contingência *fail-open* cega:** quando o serviço de risco cai, aprovar absolutamente tudo durante dez minutos atrai ataques automatizados de teste de cartão em escala. Limite sempre o *fallback* a clientes confiáveis e teto de valor; envie o restante para desafio `3DS`.
+4. **Esquecer de medir falsos positivos:** é fácil celebrar que os *chargebacks* caíram para zero depois de apertar o limiar — enquanto ninguém olha que 8% dos clientes bons foram bloqueados no checkout e foram comprar no concorrente.
+
+## Do tamanho do seu problema
+
+- **Operação inicial (até dezenas de milhares de transações/mês):** você não precisa construir o *Shepherd* nem treinar uma rede neural multi-ramo. Regras determinísticas bem calibradas, autenticação `3DS` seletiva e o antifraude nativo do seu provedor de pagamentos resolvem por uma fração do custo de manter um time de ML.
+- **Escala intermediária (crescimento acelerado, margem apertada ou produto próprio de crédito/risco):** adicione um modelo tabular compacto (*XGBoost/LightGBM*) com atributos pré-agregados no banco existente ou cache rápido, decisão em três faixas por valor esperado e avaliação sombra obrigatória antes de cada atualização.
+- **Escala massiva / alto risco regulatório:** invista numa plataforma unificada de atributos, monitoramento rigoroso de maturação de rótulos e times usando agentes de IA **fora do caminho quente** para multiplicar a velocidade de experimentação e análise de disputas.
+
+## Como decidir (visão *staff*)
+
+Antes de aprovar qualquer proposta com "IA" no caminho crítico do produto, coloque quatro perguntas na mesa:
+
+1. **Qual é o orçamento real de latência (`p95`/`p99`) e a margem líquida por decisão?** Se for menor que `200 ms` ou a margem for de centavos, descarte LLM síncrono imediatamente.
+2. **Qual é o custo financeiro real de um falso positivo contra um falso negativo?** Sem essa conta, qualquer limiar de corte é chute.
+3. **Quanto tempo leva para a realidade confirmar se a decisão de hoje estava certa?** Se o rótulo demora semanas (fraude, inadimplência, *churn*), blinde seu treino contra rótulos imaturos.
+4. **Onde um agente realmente multiplica esse sistema sem tocar no caminho quente?** Quase sempre em experimentos offline, enriquecimento assíncrono e apoio à decisão humana.
+
+Engenharia madura com IA em 2027 não é enfiar o maior modelo da moda em cada endpoint. É colocar **a inteligência certa na velocidade certa** — deixando o caminho quente previsível, barato e rápido, e usando modelos generativos exatamente onde a leitura aberta e a exploração compensam o custo.
+
+## Para aprofundar
+
+- **Stripe Engineering — [*How we built it: Stripe Radar*](https://stripe.com/blog/how-we-built-stripe-radar):** orçamento de `< 100 ms`, mais de 1.000 sinais e a transição de *Wide & Deep* para DNN paralela inspirada em *ResNeXt*.
+- **Ryan Drapeau & Sai Samant (Stripe Engineering) — [*Scaling Radar: Fighting fraud with agent-assisted machine learning*](https://stripe.com/blog/scaling-stripe-radar-agent-assisted-machine-learning):** o salto de `800M` para `11B` transações, a armadilha do rótulo atrasado e o uso de agentes offline em 38 experimentos (`> 8%` em *recall*).
+- **Stripe Engineering — [*Shepherd: How Stripe adapted Chronon to scale ML feature development*](https://stripe.com/blog/shepherd-how-stripe-adapted-chronon-to-scale-ml-feature-development):** como evitar *training-serving skew* mantendo definições únicas entre treino offline e serviço online.
+- **No acervo:** [Da curva ao chão](/blog/da-curva-ao-chao/), [Modelos abertos e locais vs. APIs de fronteira](/blog/modelos-abertos-e-economia-da-inferencia/), [Degradação silenciosa e observabilidade](/blog/degradacao-silenciosa-e-observabilidade/) e [Pagamentos](/blog/pagamentos/).
