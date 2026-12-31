@@ -253,3 +253,4 @@ Perguntas para levar ao seu time:
 - [Pete Resnick: RFC 7282, On Consensus and Humming in the IETF](https://www.rfc-editor.org/rfc/rfc7282.html)
 - [Sociocracia 3.0: Consent Decision-Making](https://patterns.sociocracy30.org/consent-decision-making.html)
 - Camille Fournier, *The Manager's Path* (livro; não lido para este texto)
+- Neste acervo: série [Liderança e Gestão de Engenharia na Era da IA](/series/lideranca-e-gestao-na-era-da-ia/) — a visão sem romantização da cadeira consolidada do Gerente de Engenharia técnico em 2027.

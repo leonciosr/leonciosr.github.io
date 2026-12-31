@@ -2,6 +2,7 @@
 title: 'Carreira Staff+ e Principal: escopo, arquétipos e patrocínio'
 description: 'Acima de sênior, a carreira deixa de ser uma escada de tempo e vira uma troca de trabalho. O que muda de sênior para staff, principal e além, as formas do papel, o pêndulo entre gestão e técnica, o pacote de promoção e o que fazer quando a empresa não tem a trilha.'
 date: 2026-12-19
+updated: 2026-12-31
 tags: ['Carreira', 'Staff Engineering', 'Liderança']
 series: engenharia-staff-hoje
 cover: ../../assets/blog/carreira-staff-e-principal.jpeg
@@ -80,6 +81,8 @@ Dois textos posteriores dela dão o que o original não tinha, que é o custo no
 Larson completa pelo outro lado. A maioria das pessoas que chegam a staff, segundo as conversas dele, não passou pela gestão, e tentar não é uma decisão tão dramática quanto parece: a maioria das empresas, diz ele, aceita que a pessoa volte para a engenharia. Ele cita a engenheira Joy Ebertz, para quem a passagem pela gestão talvez tenha atrasado a chegada a staff, embora ela não se arrependa do que aprendeu. E faz uma ressalva que vale levar a sério: gestão não é atalho para staff. Quem gere tem efeito profundo sobre as pessoas do time, e quem assume o papel pelo motivo errado vai se arrepender, mas não tanto quanto o time.
 
 Há ainda uma assimetria que pesa na decisão e quase nunca é dita. Majors, no texto de 2020, observa que a trilha de gestão tem mais vagas e uma espécie de escada rolante: o efeito de um gestor cresce com o tempo de casa, porque depende de relações. A trilha técnica acima de sênior não tem nada parecido; ali, diz ela, é preciso ser excepcional ou ter sorte. Ou seja: a gestão costuma ser o caminho de crescimento mais previsível, e a técnica, o de menor custo para voltar atrás. Nenhuma das duas é a escolha certa em abstrato. A pergunta é qual trabalho você quer fazer nos próximos dois ou três anos, sabendo quanto custa mudar de ideia depois.
+
+*(Atualização de 2026–2027: aquela leitura de "escada rolante com mais vagas na gestão" mudou consideravelmente desde 2020. Com o achatamento das camadas médias, o fim de papéis como Scrum Master e Team Leader dedicados e a concentração de pessoas, entrega, técnica e produto numa única cadeira de Gerente de Engenharia, a trilha de gestão ficou mais estreita e emocionalmente mais pesada. Quem faz o pêndulo de volta para `Staff+` não deixa de liderar — escolhe onde investir sua melhor energia trazendo vivência humana rara. O aprofundamento sem romantização está na série [Liderança e Gestão de Engenharia na Era da IA](/series/lideranca-e-gestao-na-era-da-ia/).)*
 
 ## Escopo demonstrado, não tempo
 

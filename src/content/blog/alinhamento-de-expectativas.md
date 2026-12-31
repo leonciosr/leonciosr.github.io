@@ -202,3 +202,4 @@ Alinhar é metade do caminho. A outra metade é que quem decide veja o que você
 - [Lara Hogan: Questions for our first 1:1](https://larahogan.me/blog/first-one-on-one-questions/)
 - [Will Larson: Staying aligned with authority](https://staffeng.com/guides/staying-aligned-with-authority/)
 - [Gergely Orosz: Performance Reviews for Software Developers](https://blog.pragmaticengineer.com/performance-reviews-for-software-engineers/)
+- Neste acervo: [A grande consolidação no Gerente de Engenharia](/blog/consolidacao-no-gerente-de-engenharia-e-sobrecarga-real/) e [Agilidade sem Scrum Master e avaliação justa em 2027](/blog/agilidade-sem-scrum-master-ritos-e-avaliacao-em-2027/).

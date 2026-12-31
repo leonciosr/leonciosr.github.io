@@ -1,12 +1,15 @@
 ---
 title: 'Decisão, Governança e Multiplicação Staff+'
-description: 'Do código ao impacto de negócio: como um Staff+ decide sob incerteza, desenha fronteiras e estratégias de saída, conduz migrações plurianuais, governa qualidade na era da IA e escala boas decisões via plataforma sem burocracia.'
+description: 'Do código ao impacto de negócio e pessoas: como um Staff+ ou líder técnico decide sob incerteza, sobrevive à consolidação de papéis e ao paradoxo da delegação na era da IA, desenha fronteiras e estratégias de saída, conduz migrações plurianuais e escala boas decisões via plataforma sem burocracia.'
 order: 5
 cover: ../../assets/trilhas/decisao-governanca-e-multiplicacao-staff.jpeg
 steps:
   - title: 'Engenharia Staff+ Hoje'
     seriesId: engenharia-staff-hoje
     unlocks: 'Desenvolve visão de produto, zelo pela experiência do usuário em times enxutos, decisão sob incerteza, escrita de RFCs/ADRs, preservação da própria voz na era da IA, influência sem autoridade, conversas difíceis e liderança técnica sem politicagem.'
+  - title: 'Liderança e Gestão de Engenharia na Era da IA'
+    seriesId: lideranca-e-gestao-na-era-da-ia
+    unlocks: 'Enfrenta sem romantização a consolidação de papéis no Gerente de Engenharia técnico, a sobrecarga psicológica e os soft skills de 2027, o paradoxo entre delegar e formar time forte (TRM) e a agilidade e avaliação justas sem Scrum Master.'
   - title: 'Estilos e Evolução de Arquitetura'
     seriesId: estilos-e-evolucao-de-arquitetura
     unlocks: 'Alinha fronteiras macro à Lei de Conway, mantém evolução incremental sem reescritas totais e protege soberania digital com lock-in assimétrico e estratégias de saída testáveis.'
