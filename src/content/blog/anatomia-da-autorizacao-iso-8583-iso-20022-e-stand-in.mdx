@@ -1,0 +1,455 @@
+---
+title: 'Por trás da maquininha e do Pix: mensageria ISO 8583, ISO 20022, multiplexação TCP e Stand-In'
+description: 'Como redes de cartões trafegam milhares de autorizações em 50–150 ms com quadros binários ISO 8583 sobre conexões TCP/WebSocket persistentes multiplexadas, como evitar limite bloqueado por resposta tardia com desfazimento automático (0420), como opera o Stand-In Processing (STIP) e o contraste arquitetural com o ISO 20022 do Pix/SPI.'
+date: 2026-12-31
+tags: ['Pagamentos', 'APIs e Comunicação', 'Sistemas Distribuídos', 'Arquitetura']
+series: pagamentos-livros-razao-e-trilhos-em-escala
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Quando alguém aproxima o cartão na maquininha do café, o terminal precisa responder "aprovada" ou "recusada" antes que o cliente fique desconfortável olhando para a tela. Nesse intervalo — frequentemente de **`50 a 150 milissegundos`** em uma rede saudável, com teto rígido de poucos segundos antes do *timeout* — a mensagem atravessa pelo menos quatro fronteiras institucionais: **terminal → credenciadora → bandeira (*switch*) → banco emissor**, passando por antifraude, HSM (*Hardware Security Module*) e reserva de limite na volta.
+
+Engenheiros que nunca saíram de APIs REST/JSON costumam estranhar duas escolhas desse mundo: *"por que vocês ainda não usam HTTP/JSON simples em tudo?"* e *"por que uma bandeira mantém conexões TCP persistentes (ou túneis WebSocket) abertas o dia inteiro?"*.
+
+A tese deste artigo:
+
+**Protocolos de pagamento não são relíquias arbitrárias; eles refletem restrições físicas distintas. O mundo de cartões escolheu quadros binários compactos (`ISO 8583`) sobre conexões persistentes multiplexadas para cortar latência, serialização e abertura de conexão em milhares de TPS; o Pix/SPI escolheu `ISO 20022` (XML estruturado) com liquidação bruta em tempo real (LBTR) no Banco Central, trocando compacidade binária por riqueza semântica e conciliação nativa. Em ambos, o bug mais traiçoeiro mora na fronteira temporal: quando a resposta chega depois que o cliente já desistiu.**
+
+## Anatomia do `ISO 8583` em 3 minutos (e por que ele voa)
+
+Uma mensagem `ISO 8583` tem três blocos sequenciais sobre um quadro TCP prefixado pelo tamanho (tipicamente 2 ou 4 bytes em ordem *big-endian*):
+
+1. **`MTI` (*Message Type Indicator*):** quatro dígitos que definem versão, classe, função e origem da mensagem:
+   - **`0100` / `0110`:** pedido e resposta de **autorização** (reserva limite no emissor, sem mover dinheiro ainda).
+   - **`0200` / `0210`:** transação financeira imediata (comum em débito ou saque em caixa eletrônico).
+   - **`0400` / `0410` e `0420`:** **desfazimento (*reversal*)** — pedido síncrono ou aviso repetível (*advice*) dizendo *"esqueça a autorização anterior; o terminal caiu ou o tempo estourou"*.
+   - **`0800` / `0810`:** gerência de rede e *echo test* (batimento cardíaco mantendo o canal TCP vivo e medindo saúde sem passar dinheiro).
+2. ***Bitmap* (mapa de bits primário e secundário):** 64 bits (8 bytes) — ou 128 bits quando o bit mais significativo está ligado — indicando exatamente **quais campos (*Data Elements*) estão presentes**. Zero nomes de chave repetidos milhões de vezes por minuto, zero *parsing* de JSON com reflexão e alocação mínima de memória.
+3. **Campos de dados (*Data Elements*):** valores posicionais e prefixados por tamanho (`LLVAR`, `LLLVAR`). Para sistemas distribuídos e diagnóstico, três campos são sagrados: **`DE 11` (`STAN`, *System Trace Audit Number*)**, sequência de 6 dígitos que identifica a troca local; **`DE 37` (`RRN`, *Retrieval Reference Number*)**, chave de 12 caracteres que acompanha a compra da maquininha até uma contestação meses depois; e **`DE 39`**, código de resposta (`00` aprovada, `51` saldo insuficiente, `91` emissor indisponível).
+
+## O contraste com o Pix/SPI (`ISO 20022`)
+
+No **Sistema de Pagamentos Instantâneos (SPI)** do Banco Central do Brasil, o Pix adotou o padrão internacional **`ISO 20022`**, baseado em mensagens XML fortemente tipadas e validadas por esquema (`XSD`). As duas mensagens centrais do fluxo são:
+
+- **`pacs.008`** (*Financial Institution Customer Credit Transfer*): ordem de transferência enviada pelo participante do pagador com dados estruturados do pagador, recebedor, valor e identificadores de conciliação (`txid` e `endToEndId`).
+- **`pacs.002`** (*Payment Status Report*): relatório devolvido pelo SPI atestando **liquidação definitiva** na Conta PI (Conta de Pagamento Instantâneo) ou rejeição com código padronizado.
+
+| Dimensão | Rede de Cartões (`ISO 8583`) | Pix / SPI (`ISO 20022`) |
+| --- | --- | --- |
+| **Formato** | Binário compacto + *bitmaps* (dezenas a poucas centenas de bytes) | XML estruturado e extensível (kilobytes por mensagem) |
+| **Transporte típico** | TCP persistente *full-duplex* (ou túnel WebSocket/TLS dedicado) multiplexado | Canal primário dedicado do SPI com filas assíncronas e validação de esquema |
+| **Orçamento temporal** | `50–150 ms` típicos; *timeout* de poucos segundos | Teto de `40 s` no canal primário (rejeitado após isso) |
+| **O que "aprovada" significa** | **Promessa/reserva** de limite (liquidação vem dias depois) | **Liquidação bruta em tempo real (LBTR)** nas reservas do Banco Central |
+| **Queda do outro lado** | *Stand-In Processing* (`STIP`) pode assumir sob risco controlado | Sem *Stand-In*: se o SPI não liquidar no prazo, não existe Pix confirmado |
+
+## Multiplexação *full-duplex* e o fantasma da resposta tardia (`0420`)
+
+Numa conexão TCP persistente e multiplexada (o mesmo conceito que explicamos em [WebSockets, SSE e long polling](/blog/websockets-sse-e-long-polling/)), a credenciadora não abre uma conexão por compra nem espera a resposta da transação `A` antes de enviar a `B`. **Centenas ou milhares de transações voam simultaneamente no mesmo *socket***, e as respostas voltam **fora de ordem**, conforme cada banco emissor termina a sua validação.
+
+É exatamente aqui que nasce o bug mais caro da integração de pagamento síncrona: **a resposta tardia pós-*timeout***.
+
+Reconstrua a cena:
+1. Em `t = 0 ms`, o *switch* envia `0100` (compra de `R$ 850,00`) para o emissor com *timeout* de `1.800 ms`.
+2. Em `t = 1.800 ms`, sem resposta, o *switch* desiste, devolve erro de *timeout* (`91`/`68`) para a maquininha e o cliente paga de novo com outro cartão.
+3. Em `t = 2.050 ms`, o emissor — que só estava passando por um soluço de *garbage collection* — **termina de aprovar** e devolve `0110` com código `00` (aprovada)!
+
+Se o seu multiplexador apagou a entrada da tabela em `t = 1.800 ms` e jogou a resposta tardia fora com um log `"unknown STAN, ignoring"`, **o cliente acabou de ter `R$ 850,00` bloqueados no limite para uma compra que nunca aconteceu**.
+
+A arquitetura correta **não apaga a chave imediatamente no *timeout***: ela muda o estado da entrada para `timedOut` (uma lápide temporária, *tombstone*, com validade de poucos minutos). Se uma aprovação `0110`/`0210` chegar enquanto a lápide existir, o *switch* reconhece imediatamente a divergência e **enfileira automaticamente um aviso de desfazimento (`0420` *Reversal Advice*)** idempotente, repetindo até receber confirmação (`0430`) do emissor.
+
+## *Stand-In Processing* (`STIP`): decidir quando o banco cai
+
+Em um domingo de Dia das Mães, o host autorizador de um grande banco emissor sai do ar por `22 minutos`. Se a bandeira simplesmente recusar todas as compras daquele banco, milhões de brasileiros ficam com a compra negada no caixa do supermercado e a confiança na bandeira despenca.
+
+É para isso que existe o **`STIP` (*Stand-In Processing*, processamento substituto em contingência)** dentro do *switch* da bandeira:
+
+1. **Detecção rápida por circuito (*circuit breaker* específico por emissor):** taxa de *timeout* ou respostas `91` cruza o limiar configurado — o *switch* desvia o tráfego daquele emissor para o motor *Stand-In* sem derrubar os demais emissores.
+2. **Decisão sob regras de risco pré-acordadas com o emissor:** o *STIP* não conhece o saldo vivo da conta, então aplica limites conservadores: listas positivas/negativas (*hot-card list*), **limites de piso (*floor limits*)** por compra, contadores de velocidade acumulados (ex.: máximo de 3 compras ou `R$ 600` enquanto o emissor estiver fora) e verificação criptográfica do chip/PIN no HSM.
+3. **Sincronização assíncrona na volta:** cada transação aprovada em *Stand-In* gera um aviso durável (`0120` / `0220` *Authorization/Financial Advice*). Quando o emissor volta, a bandeira drena os avisos com controle de taxa para não derrubar novamente o banco recém-reiniciado.
+
+<StepDiagram
+  caption="Fluxo completo no switch de cartões: correlação multiplexada, lápide para resposta tardia disparando desfazimento automático (0420) e ativação do Stand-In Processing quando o emissor degrada."
+  steps={[
+    {
+      title: '1. Envio multiplexado sobre TCP/WebSocket',
+      text: 'A credenciadora envia um quadro binário ISO 8583 (MTI 0100) pelo socket persistente. O switch registra a chave composta (AcquirerID, STAN, RRN) na tabela de voo e encaminha ao emissor com prazo estrito.',
+    },
+    {
+      title: '2. Caminho feliz fora de ordem',
+      text: 'O emissor devolve 0110 antes do prazo — mesmo fora da ordem de envio. O switch correlaciona pela chave, remove da tabela de voo e devolve o código 00 à maquininha em ~50–150 ms.',
+    },
+    {
+      title: '3. Resposta tardia e desfazimento (0420)',
+      text: 'Se o prazo estourou, a chave vira lápide temporária em vez de sumir. Caso o emissor aprove atrasado (0110 com 00), o multiplexador detecta a lápide e dispara automaticamente um 0420 Reversal Advice idempotente.',
+    },
+    {
+      title: '4. Queda do emissor: Stand-In Processing (STIP)',
+      text: 'Com timeouts em rajada, o switch assume a decisão usando limites de piso, velocidade por cartão e verificação criptográfica, gravando avisos (0120/0220) para drenar com calma quando o emissor voltar.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 740 245"
+    role="img"
+    aria-label="Diagrama de quatro passos mostrando credenciadora enviando ISO 8583 0100 ao switch multiplexado, resposta 0110 fora de ordem, lápide pós-timeout disparando 0420 e desvio para Stand-In Processing quando o emissor cai."
+  >
+    <defs>
+      <marker id="dg-arrow-iso" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <rect class="dg-box" x="18" y="80" width="132" height="68" rx="6" />
+      <text class="dg-text" x="84" y="109" text-anchor="middle">Credenciadora</text>
+      <text class="dg-text dg-text--mono" x="84" y="131" text-anchor="middle">TCP / WS</text>
+      <path class="dg-line" d="M150 104 L232 104" marker-end="url(#dg-arrow-iso)" />
+      <text class="dg-text dg-text--mono" x="191" y="95" text-anchor="middle">0100</text>
+      <rect class="dg-box dg-box--solid" x="236" y="64" width="190" height="100" rx="6" />
+      <text class="dg-text dg-text--on" x="331" y="98" text-anchor="middle">Switch / PendingMux</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="331" y="122" text-anchor="middle">chave: STAN + RRN</text>
+      <text class="dg-text dg-text--on" x="331" y="146" text-anchor="middle">lápide pós-timeout</text>
+    </g>
+
+    <g data-from="1" data-to="2">
+      <path class="dg-line" d="M426 104 L544 104" marker-end="url(#dg-arrow-iso)" />
+      <text class="dg-text dg-text--mono" x="485" y="95" text-anchor="middle">0100</text>
+      <rect class="dg-box" x="548" y="74" width="170" height="74" rx="6" />
+      <text class="dg-text" x="633" y="105" text-anchor="middle">Banco Emissor</text>
+      <text class="dg-text dg-text--soft" x="633" y="128" text-anchor="middle">autorizador online</text>
+    </g>
+
+    <g data-from="2" data-to="2">
+      <path class="dg-line dg-line--thick" d="M548 128 L430 128" marker-end="url(#dg-arrow-iso)" />
+      <text class="dg-text dg-text--mono" x="489" y="148" text-anchor="middle">0110 (00)</text>
+      <path class="dg-line dg-line--thick" d="M236 128 L154 128" marker-end="url(#dg-arrow-iso)" />
+      <text class="dg-text dg-text--mono" x="195" y="148" text-anchor="middle">0110</text>
+    </g>
+
+    <g data-from="3" data-to="3">
+      <path class="dg-line dg-line--dashed" d="M548 128 L430 128" marker-end="url(#dg-arrow-iso)" />
+      <text class="dg-text dg-text--mono" x="489" y="148" text-anchor="middle">0110 tardia</text>
+      <path class="dg-line dg-line--thick" d="M426 164 L544 198" marker-end="url(#dg-arrow-iso)" />
+      <text class="dg-text dg-text--mono" x="478" y="200" text-anchor="middle">auto 0420</text>
+      <rect class="dg-box" x="548" y="176" width="170" height="48" rx="6" />
+      <text class="dg-text" x="633" y="205" text-anchor="middle">Desfazimento 0420</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--dashed" d="M331 64 L331 38 L544 38" marker-end="url(#dg-arrow-iso)" />
+      <rect class="dg-box dg-box--ghost" x="548" y="16" width="170" height="48" rx="6" />
+      <text class="dg-text" x="633" y="38" text-anchor="middle">Motor STIP</text>
+      <text class="dg-text dg-text--soft" x="633" y="55" text-anchor="middle">limites + fila 0120</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+<DetailModal
+  variant="code"
+  trigger="Abrir exemplo em Go: bitmap ISO 8583 e multiplexador com auto-0420"
+  title="Pacote isoswitch (Go stdlib): bitmap de 64 bits e correlação segura para respostas tardias"
+  eyebrow="Código em Go (biblioteca padrão)"
+>
+
+O pacote abaixo implementa em biblioteca padrão do Go: (1) codificação e decodificação do *bitmap* primário de 64 bits da `ISO 8583` em ordem *big-endian* (onde o bit `1` — mais significativo — sinaliza a presença de *bitmap* secundário); e (2) um `PendingMux` concorrente que correlaciona respostas fora de ordem por `(AcquirerID, STAN, RRN)`, mantém lápides limitadas após *timeout* e enfileira automaticamente um `ReversalAdvice` (`0420`) se uma aprovação chegar tarde demais.
+
+```go
+package isoswitch
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var (
+	ErrInvalidField   = errors.New("isoswitch: field number must be between 1 and 64")
+	ErrInvalidBitmap  = errors.New("isoswitch: bitmap must be exactly 8 bytes")
+	ErrDuplicateKey   = errors.New("isoswitch: correlation key already in flight")
+	ErrMuxClosed      = errors.New("isoswitch: mux is closed")
+	ErrUnknownKey     = errors.New("isoswitch: correlation key not found")
+)
+
+// EncodeBitmap sets ISO 8583 primary bitmap bits (1..64), where field 1 is the MSB.
+func EncodeBitmap(fields []int) ([8]byte, error) {
+	var mask uint64
+	for _, f := range fields {
+		if f < 1 || f > 64 {
+			return [8]byte{}, ErrInvalidField
+		}
+		mask |= uint64(1) << (64 - f)
+	}
+	var out [8]byte
+	binary.BigEndian.PutUint64(out[:], mask)
+	return out, nil
+}
+
+// DecodeBitmap returns the present field numbers in ascending order (1..64).
+func DecodeBitmap(raw []byte) ([]int, error) {
+	if len(raw) != 8 {
+		return nil, ErrInvalidBitmap
+	}
+	mask := binary.BigEndian.Uint64(raw)
+	fields := make([]int, 0, 16)
+	for f := 1; f <= 64; f++ {
+		if mask&(uint64(1)<<(64-f)) != 0 {
+			fields = append(fields, f)
+		}
+	}
+	return fields, nil
+}
+
+type CorrelationKey struct {
+	AcquirerID string
+	STAN       string // DE 11
+	RRN        string // DE 37
+}
+
+type Response struct {
+	MTI          string // e.g., "0110" or "0210"
+	ResponseCode string // DE 39: "00" means approved
+	AmountCents  int64
+}
+
+type ReversalAdvice struct {
+	Key         CorrelationKey
+	OriginalMTI string
+	AmountCents int64
+	Reason      string
+	DetectedAt  time.Time
+}
+
+type entry struct {
+	ch          chan Response
+	originalMTI string
+	amountCents int64
+	timedOut    bool
+	expiresAt   time.Time
+}
+
+type Stats struct {
+	InFlight         int
+	Tombstones       int
+	Matched          int64
+	TimedOut         int64
+	LateApprovals    int64
+	ReversalsQueued  int64
+	ReversalsDropped int64
+}
+
+type PendingMux struct {
+	mu           sync.Mutex
+	entries      map[CorrelationKey]*entry
+	closed       bool
+	tombstoneTTL time.Duration
+	reversals    chan ReversalAdvice
+	now          func() time.Time
+
+	matched         atomic.Int64
+	timedOut        atomic.Int64
+	lateApprovals   atomic.Int64
+	reversalsQueued atomic.Int64
+	reversalsDrop   atomic.Int64
+}
+
+func NewPendingMux(tombstoneTTL time.Duration, reversalBuf int) *PendingMux {
+	if tombstoneTTL <= 0 {
+		tombstoneTTL = 2 * time.Minute
+	}
+	if reversalBuf <= 0 {
+		reversalBuf = 1024
+	}
+	return &PendingMux{
+		entries:      make(map[CorrelationKey]*entry),
+		tombstoneTTL: tombstoneTTL,
+		reversals:    make(chan ReversalAdvice, reversalBuf),
+		now:          time.Now,
+	}
+}
+
+func (m *PendingMux) Reversals() <-chan ReversalAdvice {
+	return m.reversals
+}
+
+// Wait registers key, invokes sendFn once registered, and waits until response or ctx deadline.
+func (m *PendingMux) Wait(ctx context.Context, key CorrelationKey, originalMTI string, amountCents int64, sendFn func() error) (Response, error) {
+	ch := make(chan Response, 1)
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return Response{}, ErrMuxClosed
+	}
+	if _, exists := m.entries[key]; exists {
+		m.mu.Unlock()
+		return Response{}, ErrDuplicateKey
+	}
+	m.entries[key] = &entry{
+		ch:          ch,
+		originalMTI: originalMTI,
+		amountCents: amountCents,
+	}
+	m.mu.Unlock()
+
+	if err := sendFn(); err != nil {
+		m.mu.Lock()
+		delete(m.entries, key)
+		m.mu.Unlock()
+		return Response{}, err
+	}
+
+	select {
+	case resp, ok := <-ch:
+		if !ok {
+			return Response{}, ErrMuxClosed
+		}
+		return resp, nil
+	case <-ctx.Done():
+		m.mu.Lock()
+		// Check ch even if Resolve already deleted the entry before ctx.Done() won the outer select.
+		select {
+		case resp, ok := <-ch:
+			delete(m.entries, key)
+			m.mu.Unlock()
+			if !ok {
+				return Response{}, ErrMuxClosed
+			}
+			return resp, nil
+		default:
+			if e, exists := m.entries[key]; exists {
+				e.timedOut = true
+				e.expiresAt = m.now().Add(m.tombstoneTTL)
+				m.timedOut.Add(1)
+			}
+		}
+		m.mu.Unlock()
+		return Response{}, ctx.Err()
+	}
+}
+
+// Resolve correlates an incoming issuer response, emitting an automatic 0420 reversal
+// if an approval arrives after the caller already timed out.
+func (m *PendingMux) Resolve(key CorrelationKey, resp Response) error {
+	m.mu.Lock()
+	e, exists := m.entries[key]
+	if !exists {
+		m.mu.Unlock()
+		return ErrUnknownKey
+	}
+	delete(m.entries, key)
+	if !e.timedOut {
+		e.ch <- resp
+		m.matched.Add(1)
+		m.mu.Unlock()
+		return nil
+	}
+	origMTI := e.originalMTI
+	amt := e.amountCents
+	m.mu.Unlock()
+
+	if resp.ResponseCode == "00" {
+		m.lateApprovals.Add(1)
+		adv := ReversalAdvice{
+			Key:         key,
+			OriginalMTI: origMTI,
+			AmountCents: amt,
+			Reason:      "late_approval_after_timeout",
+			DetectedAt:  m.now(),
+		}
+		select {
+		case m.reversals <- adv:
+			m.reversalsQueued.Add(1)
+		default:
+			m.reversalsDrop.Add(1)
+		}
+	}
+	return nil
+}
+
+// SweepExpired purges tombstones older than tombstoneTTL to bound memory usage.
+func (m *PendingMux) SweepExpired() int {
+	now := m.now()
+	removed := 0
+	m.mu.Lock()
+	for k, e := range m.entries {
+		if e.timedOut && !now.Before(e.expiresAt) {
+			delete(m.entries, k)
+			removed++
+		}
+	}
+	m.mu.Unlock()
+	return removed
+}
+
+func (m *PendingMux) Close() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.closed = true
+	for k, e := range m.entries {
+		if !e.timedOut {
+			close(e.ch)
+		}
+		delete(m.entries, k)
+	}
+	m.mu.Unlock()
+}
+
+func (m *PendingMux) Snapshot() Stats {
+	m.mu.Lock()
+	inFlight, tombstones := 0, 0
+	for _, e := range m.entries {
+		if e.timedOut {
+			tombstones++
+		} else {
+			inFlight++
+		}
+	}
+	m.mu.Unlock()
+	return Stats{
+		InFlight:         inFlight,
+		Tombstones:       tombstones,
+		Matched:          m.matched.Load(),
+		TimedOut:         m.timedOut.Load(),
+		LateApprovals:    m.lateApprovals.Load(),
+		ReversalsQueued:  m.reversalsQueued.Load(),
+		ReversalsDropped: m.reversalsDrop.Load(),
+	}
+}
+```
+
+*Nota crítica:* `m.reversals` em memória serve apenas como ilustração do gatilho instantâneo. Em produção real, o aviso `0420` precisa ser **gravado de forma durável** antes de confirmar o descarte da lápide, um *ticker* periódico precisa chamar `SweepExpired()` para limitar a memória (o leitor de `Reversals()` encerra via `context.Context` próprio, já que `Close()` não fecha `m.reversals` para evitar corrida com `Resolve`), e qualquer `ReversalsDropped > 0` dispara alerta crítico imediato para o plantão financeiro.
+
+</DetailModal>
+
+## Como falha em produção
+
+1. **Correlacionar só pelo `STAN` (`DE 11`):** o `STAN` tem apenas 6 dígitos e repete a cada `1 milhão` de transações (ou reinicia à meia-noite em terminais antigos). Sem combinar `AcquirerID` + `STAN` + `RRN` (ou data de transmissão), uma resposta lenta de ontem casa com a compra de outro cliente hoje.
+2. **Esquecer o *heartbeats / echo test* (`0800`):** firewalls intermediários e balanceadores `NAT` (tradução de endereços de rede) derrubam conexões TCP ociosas silenciosamente sem enviar pacote `RST` (sinal TCP de encerramento imediato da conexão). Sem `0800` periódico com detecção rápida de falha, o *switch* só descobre que o cabo lógico morreu quando os clientes começam a dar *timeout*.
+3. **Voltar do *Stand-In* despejando todos os avisos `0120` de uma vez:** o banco emissor acabou de subir frio e recebe um tsunami de milhares de avisos acumulados — e cai de novo. A drenagem exige **controle de vazão gradual (*rate limiting*)** combinado com prioridade para transações novas.
+4. **Confundir `Reversal` (`0420`) síncrono com idempotência infinita:** a rede pode duplicar o próprio `0420` quando a resposta `0430` se perde; tanto o emissor quanto a credenciadora precisam tratar o desfazimento de forma estritamente idempotente (nunca creditar o limite duas vezes).
+
+## Do tamanho do seu problema
+
+- **Se você consome uma credenciadora ou PSP moderno:** não implemente `ISO 8583` nem *socket* TCP manual — use a API HTTPS idempotente do provedor (como em [Pagamentos](/blog/pagamentos/)). O custo de certificação e plantão 24/7 não se paga.
+- **Se você integra como emissor, credenciadora, subcredenciadora grande ou bandeira:** o canal persistente com `PendingMux`, lápide pós-*timeout*, fila durável de `0420` e lógica de *echo* `0800` é obrigatório — sempre isolado em um processo de borda com protocolo interno limpo para o resto dos serviços.
+
+## Como decidir (visão staff)
+
+1. **Quando a compra dá *timeout* entre dois sistemas seus, quem garante que o resultado tardio não deixa limite preso?** Exija a prova de fluxo para resposta tardia em teste de integração com atraso injetado.
+2. **A chave de correlação sobrevive a reinício do processo e a mais de um pod?** Se houver vários pods conectados ao mesmo emissor, cada pod precisa do seu próprio túnel/sessão ou de uma faixa distinta de `STAN`/`RRN`.
+3. **Quanto risco financeiro máximo seu *Stand-In* pode assumir em 30 minutos de queda de um emissor?** Esse número precisa estar assinado pelo time de Risco e Fraude, não escondido numa constante de configuração.
+
+## Para aprofundar
+
+- Banco Central do Brasil, [Manual de Tempos do Pix](https://www.bcb.gov.br/content/estabilidadefinanceira/pix/Regulamento_Pix/IX_ManualdeTemposdoPix.pdf): limites temporais do canal primário do SPI (`pacs.008` / `pacs.002`).
+- Neste blog: [WebSockets, SSE e long polling](/blog/websockets-sse-e-long-polling/) (multiplexação sobre conexões persistentes), [Circuit Breaker e limites adaptativos](/blog/circuit-breaker-e-limites-adaptativos/) e o próximo artigo da série sobre captura, compensação multilateral e liquidação.

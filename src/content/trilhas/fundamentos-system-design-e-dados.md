@@ -25,6 +25,9 @@ steps:
   - title: 'System Design na Prática: Projetos Clássicos'
     seriesId: projetos-classicos
     unlocks: 'Aplica todo o repertório anterior em arquiteturas reais de ponta a ponta, da versão inicial simples ao desenho em larga escala.'
+  - title: 'Engenharia de Pagamentos, Livros-Razão e Trilhos em Alta Escala'
+    seriesId: pagamentos-livros-razao-e-trilhos-em-escala
+    unlocks: 'Atravessa a porta do PSP para dominar contas quentes em livros-razão de soma zero, protocolos ISO 8583/ISO 20022, Stand-In, compensação multilateral e criptografia com HSM em milhares de TPS.'
 ---
 
 Esta trilha reúne o núcleo estrutural de **System Design, comunicação e persistência**. Em vez de decorar nomes de produtos, a sequência constrói camada por camada: primeiro o método para pensar e estimar sob restrições; depois como os dados são guardados, indexados e coordenados entre memória, banco relacional e mensageria; e, por fim, como essas peças se encaixam em sistemas completos.

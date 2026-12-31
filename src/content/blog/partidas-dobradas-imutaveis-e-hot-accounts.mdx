@@ -1,0 +1,603 @@
+---
+title: 'Partidas dobradas imutáveis e hot accounts: quando a conta do grande lojista derrete o banco'
+description: 'Por que a coluna saldo mutável falha sob concorrência, como separar saldo pendente de efetivado, as três técnicas reais contra contas quentes (hot accounts) em livros-razão de soma zero e por que motores financeiros de alta vazão frequentemente dispensam a tabela clássica de Outbox.'
+date: 2026-12-31
+tags: ['Pagamentos', 'Bancos de Dados', 'Sistemas Distribuídos', 'Arquitetura']
+series: pagamentos-livros-razao-e-trilhos-em-escala
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Quase todo sistema que começa a mexer com dinheiro nasce com uma tabela chamada `accounts` e uma coluna numérica `balance`. Em homologação, com dois usuários testando, funciona às mil maravilhas. No primeiro mês de operação real, um estorno parcial deixa o saldo inexplicável; uma auditoria pergunta quem autorizou o débito de R$ 42,17 na terça-feira passada e não há rastro imutável — apenas o número atual sobrescrito por `UPDATE`.
+
+O passo seguinte que engenheiros maduros dão é adotar um **livro-razão de partidas dobradas imutáveis** (*append-only double-entry ledger*): nenhuma linha é editada ou apagada; cada movimento cria ao menos duas entradas (crédito e débito) cujos valores inteiros em centavos somam exatamente zero. Foi o caminho descrito publicamente pela Square no [*Books*](https://developer.squareup.com/blog/books-an-immutable-double-entry-accounting-database-service), pela Stripe no [*Ledger*](https://stripe.dev/blog/ledger-stripe-system-for-tracking-and-validating-money-movement) e pela Uber em [*Zero-Sum by Design*](https://www.uber.com/us/en/blog/ubers-payments-platform/).
+
+Só que aí aparece o problema que os tutoriais pulam — e que aparece assim que você sai do lado do lojista (`< 1 RPS`, requisições por segundo) e entra no motor de uma credenciadora, carteira digital ou marketplace gigante na Black Friday: **a conta quente (*hot account*)**.
+
+Quando `5.000 TPS` (transações por segundo) creditam simultaneamente a conta de liquidação do maior varejista do país — ou tocam a mesma conta interna de **receita de tarifas** presente em 100% das compras —, o banco relacional não cai por falta de disco nem de memória. Ele derrete na **fila invisível de travas de linha (*row locks*)**.
+
+A tese deste artigo:
+
+**Um livro-razão correto protege a integridade do dinheiro; um livro-razão escalável precisa respeitar a física da contenção. Em vez de tentar travar a mesma linha milhares de vezes por segundo, você separa a invariante (exige piso de saldo `>= 0` ou aceita crédito livre?), fragmenta contas quentes em subcontas (*striped sub-accounts*), agrupa lançamentos em micro-lotes para amortizar consenso e disco — e pensa duas vezes antes de duplicar cada escrita numa tabela de *Outbox* clássica.**
+
+## O modelo mínimo: soma zero em inteiros e duas fases
+
+Antes de falar em escala, duas fundações não se negociam em nenhum livro financeiro:
+
+1. **Inteiros em unidade mínima, nunca ponto flutuante.** Valores monetários são armazenados como `int64` (ou `int128` em moedas de baixíssimo valor unitário ou volume extremo), representando centavos ou a menor fração da moeda. Ponto flutuante (`float64`) acumula erros binários invisíveis que quebram conciliações por `R$ 0,01`.
+2. **Separação entre valor reservado (*pending*) e valor efetivado (*posted*).** Inspirado no desenho de transferências em duas fases (*two-phase transfers*) do [TigerBeetle](https://docs.tigerbeetle.com/coding/two-phase-transfers/), cada conta mantém quatro contadores cumulativos separados — `debits_pending`, `credits_pending`, `debits_posted` e `credits_posted` — em vez de um único número. Quando o cartão é autorizado na maquininha, você cria uma transferência pendente (reserva limite, mas o dinheiro não saiu); na captura, ela vira efetivada (*post*); no cancelamento ou expiração, é estornada (*void*). Isso elimina `UPDATE` destrutivo no histórico e impede que duas autorizações simultâneas gastem o mesmo limite duas vezes.
+
+A invariante central de uma transação válida cabe em uma linha:
+
+- Para toda transferência com `n` lançamentos na mesma moeda, **soma(valor₁ + valor₂ + … + valorₙ) = 0** (onde créditos e débitos carregam sinais opostos).
+- Toda correção é um **lançamento compensatório novo** apontando para a transferência original (`reverses_id`), jamais um `UPDATE` ou `DELETE`.
+
+## Por que `SELECT ... FOR UPDATE` bate no teto da Lei de Amdahl
+
+Imagine um banco relacional saudável com tempo de resposta de `2 ms` por transação simples (incluindo rede, execução e gravação durável no log de escrita antecipada, o *WAL* — *Write-Ahead Log*). Se cada compra precisa atualizar o saldo da conta `platform_fees` (receita de tarifas) com trava exclusiva (`SELECT ... FOR UPDATE`), **uma única transação ocupa aquela linha por `2 ms`**.
+
+Faça a conta:
+
+**Teto teórico = 1.000 ms ÷ 2 ms = 500 TPS**
+
+Com `8 ms` de latência de replicação síncrona entre zonas de disponibilidade (típica em nuvem), o teto cai para **`125 TPS`** — mesmo que você compre uma máquina com `128 vCPUs` e `1 TB` de RAM. Os outros `127` núcleos ficam parados esperando a mesma trava de linha (a Lei de Amdahl na sua forma mais cruel). Pior: conforme a fila cresce, os *timeouts* dos clientes disparam retentativas e o tempo de espera explode antes de a CPU passar de `15%`.
+
+## As três técnicas reais para vencer *hot accounts*
+
+Não existe truque universal; a solução certa depende de uma única pergunta de negócio: **essa conta exige verificação síncrona de saldo mínimo (`saldo >= 0`) a cada escrita?**
+
+### 1. Contas sem piso de saldo: inserção pura + subcontas fragmentadas (*striping*)
+
+Contas internas de **receita de tarifas**, **compensação em trânsito (*clearing*)** ou **crédito de grande varejista** (quando o recebimento só será sacado horas ou dias depois) **não precisam travar a linha para validar se há saldo**. Elas aceitam duas saídas simples e poderosas:
+
+- **Inserção *append-only* sem linha de saldo síncrona:** cada transação apenas grava linhas imutáveis na tabela de lançamentos (sem `UPDATE` na conta pai). Um processo assíncrono consolida saldos em janelas de segundos ou minutos (*materialized rollup*).
+- **Fragmentação em subcontas (*striped sub-accounts*):** quando relatórios ou regras precisam de saldo atualizado rapidamente, você divide a conta lógica `merchant_X` em `N` subcontas físicas (`merchant_X#00` até `merchant_X#31`). Cada crédito cai em um *stripe* escolhido pelo hash da transação (ou em rodízio), multiplicando o teto de contenção por `N`. Para consultar o saldo consolidado do lojista, soma-se o valor das `N` subcontas (um número pequeno e previsível).
+
+### 2. Contas com piso rígido (`saldo >= 0`): cotas por *shard* e drenagem ordenada
+
+Mais difícil é quando uma conta quente sofre **débitos concorrentes** e nunca pode ficar negativa (por exemplo, a carteira de reembolso imediato de um grande marketplace ou uma conta de reserva pré-paga).
+
+A técnica clássica é distribuir o saldo disponível entre `N` *shards* internos de saldo:
+- No caminho rápido, cada débito escolhe um *shard* preferencial e verifica apenas se aquele *shard* tem cota suficiente (`shard_balance >= amount`). Sem tocar nos outros `N-1` *shards*, a vazão multiplica por `N`.
+- Quando um *shard* não tem saldo sozinho, mas a soma total da conta cobre o débito, entra o caminho lento: adquirir travas nos *shards* **em ordem crescente de índice** (evitando *deadlock*, impasse circular entre duas transações), drenar os *shards* necessários e concluir o lançamento mantendo a invariante global `>= 0`.
+- Periodicamente, um processo em segundo plano rebalanceia cotas de *shards* cheios para *shards* quase vazios.
+
+### 3. Coalescência em micro-lotes (*micro-batching*): como o TigerBeetle chega a centenas de milhares de TPS
+
+A mudança de paradigma que explica a performance extrema de bancos financeiros especializados como o [TigerBeetle](https://docs.tigerbeetle.com/coding/two-phase-transfers/) é abandonar o modelo *"1 requisição de rede = 1 trava + 1 `fsync` (descarga síncrona de dados para o disco) no disco"* em favor de **lotes (*batches*) processados por uma máquina de estados em *thread* única**:
+
+- Até **`8.190` transferências** entram em um único lote de rede e gravação.
+- O custo do consenso replicado (*Viewstamped Replication*) e da escrita física em disco é **pago uma única vez para o lote inteiro**, em vez de `8.190` vezes.
+- Sem disputa entre múltiplas *threads* sobre a mesma memória, não existe *lock thrashing* nem salto de cache entre núcleos. O processador processa estruturas fixas e compactas (128 bytes por transferência) quase na velocidade de um mapa em memória.
+
+<StepDiagram
+  caption="Da contenção serializada em uma única linha até o fluxo de alta vazão com subcontas fragmentadas e escrita em micro-lote."
+  steps={[
+    {
+      title: '1. O gargalo clássico: linha única travada',
+      text: 'Milhares de transações concorrentes executam SELECT ... FOR UPDATE na mesma linha da conta de tarifas ou do grande lojista. A latência da rede e do WAL serializa tudo em poucas centenas de TPS.',
+    },
+    {
+      title: '2. Subcontas fragmentadas (striping)',
+      text: 'A conta quente lógica vira N subcontas físicas independentes (#0..#N-1). Créditos espalham-se por hash sem disputar trava; débitos com piso >= 0 usam o shard local primeiro e drenam outros em ordem fixa quando necessário.',
+    },
+    {
+      title: '3. Coalescência em micro-lote',
+      text: 'Em vez de pagar um fsync e um ciclo de replicação por lançamento, um escritor dedicado agrupa dezenas ou centenas de partidas de soma zero numa única gravação durável, multiplicando a vazão útil.',
+    },
+    {
+      title: '4. Consolidação e leitura sequencial',
+      text: 'Saldos exibidos e relatórios leem a soma das subcontas ou projeções materializadas; consumidores a jusante leem direto da sequência imutável do diário, sem duplicar escrita numa tabela de Outbox extra.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 740 240"
+    role="img"
+    aria-label="Comparação em quatro passos: linha única travada serializando transações, fragmentação em subcontas striped, agrupamento em micro-lote de soma zero e leitura sequencial pelo próprio diário imutável."
+  >
+    <defs>
+      <marker id="dg-arrow-hl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1" data-to="1">
+      <rect class="dg-box" x="24" y="64" width="130" height="36" rx="5" />
+      <text class="dg-text dg-text--mono" x="89" y="87" text-anchor="middle">tx #1..#5000</text>
+      <path class="dg-line dg-line--thick" d="M154 82 L270 82" marker-end="url(#dg-arrow-hl)" />
+      <rect class="dg-box dg-box--solid" x="274" y="48" width="210" height="106" rx="6" />
+      <text class="dg-text dg-text--on" x="379" y="84" text-anchor="middle">conta_lojista_A</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="379" y="108" text-anchor="middle">ROW LOCK (2–8 ms)</text>
+      <text class="dg-text dg-text--on" x="379" y="134" text-anchor="middle">teto: 125–500 TPS</text>
+    </g>
+
+    <g data-from="2">
+      <rect class="dg-box" x="24" y="84" width="122" height="58" rx="6" />
+      <text class="dg-text" x="85" y="109" text-anchor="middle">Partidas</text>
+      <text class="dg-text dg-text--mono" x="85" y="129" text-anchor="middle">soma = 0</text>
+      <path class="dg-line" d="M146 113 L194 60" marker-end="url(#dg-arrow-hl)" />
+      <path class="dg-line" d="M146 113 L194 113" marker-end="url(#dg-arrow-hl)" />
+      <path class="dg-line" d="M146 113 L194 166" marker-end="url(#dg-arrow-hl)" />
+
+      <rect class="dg-box" x="198" y="38" width="150" height="40" rx="5" />
+      <text class="dg-text dg-text--mono" x="273" y="63" text-anchor="middle">lojista_A#0</text>
+      <rect class="dg-box" x="198" y="93" width="150" height="40" rx="5" />
+      <text class="dg-text dg-text--mono" x="273" y="118" text-anchor="middle">lojista_A#1</text>
+      <rect class="dg-box" x="198" y="148" width="150" height="40" rx="5" />
+      <text class="dg-text dg-text--mono" x="273" y="173" text-anchor="middle">lojista_A#N-1</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line" d="M348 58 L394 113" marker-end="url(#dg-arrow-hl)" />
+      <path class="dg-line" d="M348 113 L394 113" marker-end="url(#dg-arrow-hl)" />
+      <path class="dg-line" d="M348 168 L394 113" marker-end="url(#dg-arrow-hl)" />
+      <rect class="dg-box dg-box--solid" x="398" y="62" width="142" height="102" rx="6" />
+      <text class="dg-text dg-text--on" x="469" y="95" text-anchor="middle">Micro-lote</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="469" y="119" text-anchor="middle">1 fsync / N txs</text>
+      <text class="dg-text dg-text--on" x="469" y="144" text-anchor="middle">sem UPDATE</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--dashed" d="M540 113 L578 113" marker-end="url(#dg-arrow-hl)" />
+      <rect class="dg-box dg-box--ghost" x="582" y="56" width="136" height="114" rx="6" />
+      <text class="dg-text" x="650" y="88" text-anchor="middle">Diário = Log</text>
+      <text class="dg-text dg-text--mono" x="650" y="114" text-anchor="middle">seq monotônico</text>
+      <text class="dg-text dg-text--soft" x="650" y="140" text-anchor="middle">sem tabela</text>
+      <text class="dg-text dg-text--soft" x="650" y="158" text-anchor="middle">Outbox extra</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## Por que muitos motores transacionais pesados não usam *Outbox* clássica
+
+No artigo [Publicar sem perder: dual write, Outbox e CDC](/blog/outbox-e-cdc/), defendemos o padrão *Transactional Outbox* (caixa de saída transacional) como antídoto honesto contra escrita dupla em serviços comuns. Mas é comum engenheiros transformarem o padrão em dogma e colocarem uma tabela `outbox` no caminho crítico de **todo** serviço financeiro.
+
+Em sistemas de pagamento de altíssima vazão, há três razões concretas pelas quais muitos times **dispensam a tabela de *Outbox* clássica**:
+
+1. **Dobro de escrita, índices e pressão de `VACUUM` (rotina do PostgreSQL que limpa registros antigos e recicláveis):** cada pagamento que grava 4 lançamentos contábeis + 1 `INSERT` na `outbox` + 1 `UPDATE`/`DELETE` do relé multiplica geração de WAL e tuplas mortas no banco. Se o relé cair na Black Friday, a tabela cresce gigabytes e degrada o cache do primário.
+2. **O próprio livro-razão já é um log imutável ordenado:** se cada lançamento recebe um identificador sequencial ou marca-d'água de confirmação confiável, consumidores internos (notificações, projeções de extrato, motor analítico) podem **ler em lote diretamente da tabela de lançamentos** a partir do último cursor confirmado, mantendo idempotência pelo `transfer_id` — sem criar nem limpar uma segunda tabela cópia.
+3. **Quando a confiabilidade vem de estado idempotente + reconciliação:** em motores síncronos de autorização, o caminho quente prioriza gravar o fato contábil com menor latência possível e deixar uma varredura determinística periódica garantir que qualquer aviso assíncrono perdido seja republicado com a mesma chave.
+
+<Callout variant="tip" title="Quando a Outbox clássica volta a valer em pagamentos">
+  Não jogue fora a *Outbox* onde ela brilha: em serviços periféricos de baixa a média vazão (ex.: envio de webhook para lojistas, emissão de nota fiscal, e-mail de recibo) em que você **não** tem um diário contábil sequencial imutável e precisa manter limpeza agressiva (particionamento diário com `DROP TABLE` em vez de `DELETE` linha a linha).
+</Callout>
+
+<DetailModal
+  variant="code"
+  trigger="Abrir exemplo em Go: livro-razão de soma zero com stripes e micro-batcher"
+  title="Pacote hotledger (Go stdlib): partidas dobradas, subcontas fragmentadas e escrita em lote"
+  eyebrow="Código em Go (biblioteca padrão)"
+>
+
+O código abaixo ilustra, em Go puro, as três peças centrais discutidas no artigo: (1) validação estrita de soma zero e proteção contra *overflow* de `int64`; (2) subcontas fragmentadas (*stripes*) que distribuem créditos e executam débitos determinísticos com piso `>= 0`; e (3) um `Batcher` concorrente seguro que agrupa transferências até `MaxBatch` ou `FlushInterval` antes de chamar a função de persistência em lote.
+
+```go
+package hotledger
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"sync"
+	"time"
+)
+
+var (
+	ErrEmptyTransferID  = errors.New("hotledger: transfer id is required")
+	ErrTooFewPostings   = errors.New("hotledger: at least two postings are required")
+	ErrNonZeroSum       = errors.New("hotledger: postings must sum to zero")
+	ErrInvalidAmount    = errors.New("hotledger: posting amount must be non-zero")
+	ErrAmountOverflow   = errors.New("hotledger: int64 overflow detected")
+	ErrDuplicateID      = errors.New("hotledger: duplicate transfer id")
+	ErrInsufficientFund = errors.New("hotledger: insufficient balance")
+	ErrAccountNotFound  = errors.New("hotledger: account not found")
+	ErrBatcherClosed    = errors.New("hotledger: batcher is closed")
+)
+
+type Posting struct {
+	AccountID string
+	Amount    int64 // > 0 credit, < 0 debit (in minor units / cents)
+}
+
+type Transfer struct {
+	ID       string
+	Postings []Posting
+}
+
+type AccountConfig struct {
+	Stripes        int
+	AllowOverdraft bool
+}
+
+type account struct {
+	allowOverdraft bool
+	stripes        []int64
+}
+
+type Ledger struct {
+	mu       sync.Mutex
+	accounts map[string]*account
+	seen     map[string]struct{}
+	seq      uint64
+}
+
+func NewLedger() *Ledger {
+	return &Ledger{
+		accounts: make(map[string]*account),
+		seen:     make(map[string]struct{}),
+	}
+}
+
+func (l *Ledger) CreateAccount(id string, cfg AccountConfig) error {
+	if id == "" {
+		return errors.New("hotledger: account id is required")
+	}
+	if cfg.Stripes <= 0 {
+		cfg.Stripes = 1
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, exists := l.accounts[id]; exists {
+		return fmt.Errorf("hotledger: account %q already exists", id)
+	}
+	l.accounts[id] = &account{
+		allowOverdraft: cfg.AllowOverdraft,
+		stripes:        make([]int64, cfg.Stripes),
+	}
+	return nil
+}
+
+func safeAdd(a, b int64) (int64, bool) {
+	if b > 0 && a > (1<<63-1)-b {
+		return 0, false
+	}
+	if b < 0 && a < (-1<<63)-b {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func stripeIndex(transferID string, n int) int {
+	if n <= 1 {
+		return 0
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(transferID))
+	return int(h.Sum64() % uint64(n))
+}
+
+func Validate(t Transfer) error {
+	if t.ID == "" {
+		return ErrEmptyTransferID
+	}
+	if len(t.Postings) < 2 {
+		return ErrTooFewPostings
+	}
+	var sum int64
+	for _, p := range t.Postings {
+		if p.Amount == 0 {
+			return ErrInvalidAmount
+		}
+		if p.Amount == -1<<63 {
+			return ErrAmountOverflow
+		}
+		var ok bool
+		sum, ok = safeAdd(sum, p.Amount)
+		if !ok {
+			return ErrAmountOverflow
+		}
+	}
+	if sum != 0 {
+		return ErrNonZeroSum
+	}
+	return nil
+}
+
+// ApplyBatch commits all transfers atomically (all-or-nothing) in a single critical section,
+// modeling the single-writer micro-batch pattern used by high-throughput ledger engines.
+func (l *Ledger) ApplyBatch(batch []Transfer) (uint64, error) {
+	for _, t := range batch {
+		if err := Validate(t); err != nil {
+			return 0, err
+		}
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	// Stage per-account stripe deltas so a single failure rolls back cleanly without partial writes.
+	staged := make(map[string][]int64)
+	batchSeen := make(map[string]struct{}, len(batch))
+
+	cloneStripes := func(id string) ([]int64, *account, error) {
+		acc, ok := l.accounts[id]
+		if !ok {
+			return nil, nil, ErrAccountNotFound
+		}
+		s, exists := staged[id]
+		if !exists {
+			s = make([]int64, len(acc.stripes))
+			copy(s, acc.stripes)
+			staged[id] = s
+		}
+		return s, acc, nil
+	}
+
+	for _, t := range batch {
+		if _, dup := l.seen[t.ID]; dup {
+			return 0, ErrDuplicateID
+		}
+		if _, dup := batchSeen[t.ID]; dup {
+			return 0, ErrDuplicateID
+		}
+		batchSeen[t.ID] = struct{}{}
+
+		for _, p := range t.Postings {
+			stripes, acc, err := cloneStripes(p.AccountID)
+			if err != nil {
+				return 0, err
+			}
+			pref := stripeIndex(t.ID, len(stripes))
+			if p.Amount > 0 || acc.allowOverdraft {
+				next, ok := safeAdd(stripes[pref], p.Amount)
+				if !ok {
+					return 0, ErrAmountOverflow
+				}
+				stripes[pref] = next
+				continue
+			}
+
+			// Debit with non-negative floor: try preferred stripe first, then drain in deterministic order.
+			need := -p.Amount
+			if stripes[pref] >= need {
+				stripes[pref] -= need
+				continue
+			}
+			var total int64
+			for _, bal := range stripes {
+				var ok bool
+				total, ok = safeAdd(total, bal)
+				if !ok {
+					return 0, ErrAmountOverflow
+				}
+			}
+			if total < need {
+				return 0, ErrInsufficientFund
+			}
+			rem := need
+			if stripes[pref] > 0 {
+				rem -= stripes[pref]
+				stripes[pref] = 0
+			}
+			for i := 0; i < len(stripes) && rem > 0; i++ {
+				if stripes[i] == 0 {
+					continue
+				}
+				if stripes[i] >= rem {
+					stripes[i] -= rem
+					rem = 0
+				} else {
+					rem -= stripes[i]
+					stripes[i] = 0
+				}
+			}
+		}
+	}
+
+	for id, s := range staged {
+		l.accounts[id].stripes = s
+	}
+	for id := range batchSeen {
+		l.seen[id] = struct{}{}
+	}
+	l.seq += uint64(len(batch))
+	return l.seq, nil
+}
+
+func (l *Ledger) Balance(accountID string) (int64, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	acc, ok := l.accounts[accountID]
+	if !ok {
+		return 0, ErrAccountNotFound
+	}
+	var sum int64
+	for _, bal := range acc.stripes {
+		var ok bool
+		sum, ok = safeAdd(sum, bal)
+		if !ok {
+			return 0, ErrAmountOverflow
+		}
+	}
+	return sum, nil
+}
+
+type batchItem struct {
+	tx  Transfer
+	res chan error
+}
+
+// Batcher coalesces concurrent submissions into micro-batches committed by commitFn.
+type Batcher struct {
+	maxBatch int
+	interval time.Duration
+	commitFn func([]Transfer) error
+
+	mu        sync.RWMutex
+	closed    bool
+	ch        chan batchItem
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func NewBatcher(maxBatch, queueSize int, interval time.Duration, commitFn func([]Transfer) error) *Batcher {
+	if maxBatch <= 0 {
+		maxBatch = 128
+	}
+	if queueSize < maxBatch {
+		queueSize = maxBatch * 4
+	}
+	if interval <= 0 {
+		interval = 2 * time.Millisecond
+	}
+	b := &Batcher{
+		maxBatch: maxBatch,
+		interval: interval,
+		commitFn: commitFn,
+		ch:       make(chan batchItem, queueSize),
+		done:     make(chan struct{}),
+	}
+	go b.loop()
+	return b
+}
+
+func (b *Batcher) Submit(ctx context.Context, tx Transfer) error {
+	res := make(chan error, 1)
+	b.mu.RLock()
+	if b.closed {
+		b.mu.RUnlock()
+		return ErrBatcherClosed
+	}
+	select {
+	case b.ch <- batchItem{tx: tx, res: res}:
+		b.mu.RUnlock()
+	case <-ctx.Done():
+		b.mu.RUnlock()
+		return ctx.Err()
+	}
+
+	select {
+	case err := <-res:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (b *Batcher) runCommit(txs []Transfer) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("hotledger: commit panic: %v", r)
+		}
+	}()
+	return b.commitFn(txs)
+}
+
+func (b *Batcher) loop() {
+	defer close(b.done)
+	items := make([]batchItem, 0, b.maxBatch)
+	txs := make([]Transfer, 0, b.maxBatch)
+	timer := time.NewTimer(b.interval)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timerActive := false
+
+	flush := func() {
+		if len(items) == 0 {
+			return
+		}
+		err := b.runCommit(txs)
+		for _, it := range items {
+			it.res <- err
+		}
+		items = items[:0]
+		txs = txs[:0]
+		if timerActive {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timerActive = false
+		}
+	}
+
+	for {
+		var tick <-chan time.Time
+		if timerActive {
+			tick = timer.C
+		}
+		select {
+		case it, ok := <-b.ch:
+			if !ok {
+				flush()
+				return
+			}
+			items = append(items, it)
+			txs = append(txs, it.tx)
+			if len(items) >= b.maxBatch {
+				flush()
+			} else if !timerActive {
+				timer.Reset(b.interval)
+				timerActive = true
+			}
+		case <-tick:
+			flush()
+		}
+	}
+}
+
+func (b *Batcher) Close(ctx context.Context) error {
+	b.closeOnce.Do(func() {
+		b.mu.Lock()
+		b.closed = true
+		close(b.ch)
+		b.mu.Unlock()
+	})
+	select {
+	case <-b.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+```
+
+*Nota de produção:* em bancos reais, a persistência de `seen` precisa ser particionada por janela de tempo (ou indexada com chave composta por data/idempotência) e o lote que contiver um único lançamento inválido deve isolar apenas o item ruim em vez de abortar os outros `127` itens saudáveis — caso contrário, um registro malformado gera negação de serviço ao lote inteiro.
+
+</DetailModal>
+
+## Como falha em produção
+
+1. **Estorno de uma transferência que foi fragmentada sem chave de correlação:** se o crédito caiu em `lojista_A#07` e você tenta estornar em `lojista_A#00`, o saldo consolidado fecha, mas os *shards* ficam permanentemente distorcidos até que um *shard* negativo quebre o piso. Todo estorno deve apontar para o *shard* original (ou passar pelo rebalanceador).
+2. **Um item venenoso travando o micro-lote inteiro:** no modo *all-or-nothing* ingênuo, uma única conta inexistente ou saldo insuficiente faz o lote de `500` transferências falhar junto. Em produção, valide item a item *dentro* da transação de lote e devolva um vetor de status individual (exatamente como faz o TigerBeetle).
+3. **Saldo consultado sem janela de corte consistente:** somar `N` subcontas com leituras separadas sob alta taxa de escrita gera leituras rasgadas (*skew*). Ou leia sob um único *snapshot* consistente (`REPEATABLE READ`), ou mantenha projeção materializada identificada pela sequência monotônica (`as_of_seq`).
+4. **Esquecer que `Batcher` troca latência mínima por vazão:** com `FlushInterval = 20 ms` sob tráfego baixo, toda compra paga `20 ms` de espera artificial. Sob baixa carga, reduza o lote automaticamente para `1` e só coalesce quando houver fila formada.
+
+## Do tamanho do seu problema
+
+| Cenário de vazão | Desenho recomendado | Infraestrutura típica | Sinal de troca |
+| --- | --- | --- | --- |
+| **Até ~50 TPS** (SaaS, e-commerce médio, marketplace regional) | PostgreSQL com tabela de lançamentos *append-only*, soma zero validada em aplicação/gatilho e trava ordenada por `account_id` apenas em contas com piso `>= 0`. | Mesmo Postgres gerenciado do produto. | Contas internas de tarifa ou grande cliente começam a aparecer em `pg_stat_activity` com esperas de *lock*. |
+| **`50` a `1.000 TPS`** com contas quentes claras | Remover trava em contas *credit-only*, aplicar **subcontas fragmentadas (`8–32` *stripes*)** para grandes lojistas e leitura sequencial por cursor no próprio diário. | Postgres bem dimensionado + particionamento mensal das tabelas de lançamentos. | O gargalo passa a ser latência de `fsync`/replicação ou manutenção de bilhões de tuplas e índices. |
+| **Acima de `1.000–5.000+ TPS` sustentados** | Escritor único particionado por conta com **micro-lotes** ou motor financeiro dedicado (ex.: TigerBeetle / arquitetura inspirada em *Books* sobre banco distribuído linearizável). | Cluster dedicado de livro-razão com *quorum* em 3+ zonas e reconciliação contínua. | Custo operacional e latência de escrita em `p99` (tempo abaixo do qual ficam 99% das escritas) justificam time dedicado de infraestrutura financeira. |
+
+## Quando usar e quando evitar
+
+- **Use subcontas fragmentadas e micro-lotes** quando a contenção estiver medida em **uma ou poucas contas** e o restante do banco estiver folgado.
+- **Evite** fragmentar todas as contas de todos os clientes desde o dia 1: `99%` das contas individuais recebem menos de uma transação por dia e só pagariam custo extra de leitura e complexidade.
+
+## Como decidir (visão staff)
+
+1. **Qual é a lista exata de contas que aparecem em mais de `5%` das transações?** Em `90%` dos sistemas financeiros, a contenção vem de menos de dez contas internas (tarifas, *clearing*, *float*, dois ou três grandes lojistas).
+2. **A conta realmente precisa validar piso `>= 0` na escrita síncrona?** Separar contas *credit-only* de contas com débito concorrente resolve metade da contenção antes de escrever uma linha de *sharding*.
+3. **Se o consumo assíncrono parar por duas horas, podemos reler direto do diário imutável sem perder nem duplicar efeitos?** Se sim, você provavelmente não precisa de uma tabela de *Outbox* extra no caminho quente.
+4. **O erro em uma única transferência dentro de um lote rejeita só ela ou derruba as outras `N-1`?** Em produção, nunca deixe um único cliente bloquear o lote inteiro.
+
+## Para aprofundar
+
+- Square Developer Blog, [Books, an immutable double-entry accounting database service](https://developer.squareup.com/blog/books-an-immutable-double-entry-accounting-database-service): contabilidade imutável em escala e os desafios reais de *sharding* e contas quentes.
+- Stripe Engineering, [Ledger: Stripe's system for tracking and validating money movement](https://stripe.dev/blog/ledger-stripe-system-for-tracking-and-validating-money-movement) (2024): contas de compensação e qualidade medida contra extratos.
+- Uber Engineering, [Zero-Sum by Design](https://www.uber.com/us/en/blog/ubers-payments-platform/) (2026): dez anos evoluindo ordens imutáveis de soma zero e mitigando entidades quentes.
+- TigerBeetle Docs, [Two-Phase Transfers](https://docs.tigerbeetle.com/coding/two-phase-transfers/): modelo nativo de `pending` vs. `posted` e lotes de até `8.190` eventos amortizando consenso e I/O.
+- Neste blog: [Pagamentos](/blog/pagamentos/) (o lado do lojista) e [Publicar sem perder: dual write, Outbox e CDC](/blog/outbox-e-cdc/) (quando a *Outbox* clássica continua valendo).
