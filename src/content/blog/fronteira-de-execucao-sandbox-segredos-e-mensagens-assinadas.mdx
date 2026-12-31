@@ -1,0 +1,464 @@
+---
+title: 'Fronteira de execução de agentes: sandbox real, segredos fora do modelo, proxy de saída e mensagens assinadas'
+description: 'Como fechar as quatro brechas de infraestrutura que sobram mesmo quando o prompt e o OAuth estão certos: isolamento de código hostil (Wasm, gVisor e Firecracker MicroVMs), proxy de egresso sem segredos no processo, pinning SHA-256 de ferramentas MCP e envelopes Ed25519 entre agentes.'
+date: 2026-12-31
+tags: ['Agentes de IA', 'Segurança', 'Arquitetura', 'Sistemas Distribuídos']
+series: padroes-de-agentes-de-ia
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Imagine um agente de análise financeira rodando em produção. O time fez a lição de casa no que aparece em toda palestra: o *prompt* avisa para ignorar instruções suspeitas, a memória verifica a origem do texto e o login usa tokens OAuth de vida curta. Mesmo assim, na quarta-feira à tarde, um arquivo CSV enviado por um cliente esconde um trecho que engana o agente a rodar um pequeno script Python para "conferir a formatação".
+
+O script roda dentro de um contêiner Docker comum, lê as variáveis de ambiente do processo, consulta o endereço interno de metadados da nuvem (`169.254.169.254`) para pegar credenciais temporárias da máquina e envia o resumo para fora. De quebra, publica uma mensagem JSON simples na fila interna pedindo ao agente de faturamento que emita um reembolso — e o agente de faturamento obedece, porque confia em qualquer coisa que chega da rede privada.
+
+**Nenhum filtro de texto nem troca de token OAuth salvou esse servidor, porque o defeito estava na fronteira de execução (*runtime*).**
+
+**A tese deste artigo é prática e direta: depois de proteger o contexto e a identidade do usuário, um agente em produção ainda exige quatro barreiras mecânicas fora do modelo — um *sandbox* efêmero com isolamento real de kernel, um proxy de saída que injeta segredos sem nunca entregá-los ao processo do agente, fixação criptográfica (*pinning* `SHA-256`) das ferramentas MCP aprovadas e envelopes assinados (`Ed25519`) com marca forçada de contaminação entre agentes.**
+
+*(Fronteira com o acervo: em [Segurança por arquitetura](/blog/seguranca-por-arquitetura/) cobrimos a trifeta letal, o padrão de dois modelos e os casos públicos como EchoLeak e ForcedLeak; em [Quando um agente age pelo usuário](/blog/agente-pelo-usuario-delegacao-escopo-e-auditoria/) tratamos OAuth Token Exchange `RFC 8693`, escopo curto e aprovação `CIBA`; em [Memória de agentes e privacidade](/blog/memoria-de-agentes-e-privacidade/) tratamos envenenamento na escrita; e em [Harness Engineering na prática](/blog/harness-engineering-na-pratica/) olhamos o arreio na máquina do desenvolvedor. Aqui fechamos as quatro peças que faltavam na infraestrutura **compartilhada entre vários clientes (*multi-tenant*) em produção**, ligadas às categorias `ASI04`, `ASI05` e `ASI07` do [OWASP Top 10 for Agentic Applications 2026](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/).)*
+
+## 1. *Sandbox* em produção (`OWASP ASI05`): por que Docker comum não segura código gerado por IA
+
+O contêiner Linux padrão (*runc*) foi desenhado para **empacotar código confiável escrito pelo seu time** e evitar conflitos de biblioteca — não para prender código potencialmente hostil gerado depois de ler um anexo da internet. O motivo é físico: todos os contêineres na mesma máquina **compartilham o mesmo *kernel* do sistema operacional hospedeiro**, expondo centenas de chamadas de sistema (*syscalls*, a porta de entrada de baixo nível do sistema operacional).
+
+Quando o agente executa scripts arbitrários em ambiente multi-tenant (`OWASP ASI05` — *Unexpected Code Execution*), qualquer falha no *kernel* ou permissão larga demais vira fuga de contêiner e comprometimento da máquina inteira. As três tecnologias reais de *sandbox* (ambiente isolado de execução) em produção atacam essa superfície em graus diferentes:
+
+| Camada de isolamento | Fronteira de segurança | Partida a frio típica | Compatibilidade (`pip`, `npm`, binários) | Preço / trade-off principal | Quando escolher |
+| --- | --- | --- | --- | --- | --- |
+| **Contêiner comum (`runc`)** | Isolamento de visibilidade (*namespaces*) e limites de recursos (*cgroups*); compartilha *kernel* do hospedeiro | Centenas de ms | Total | **Insuficiente** contra código não confiável ou *prompt injection* | Apenas ferramentas internas estritas e sem execução de código gerado |
+| **WebAssembly (`Wasm` / `WASI`)** | Isolamento por falha de software em memória linear e capacidades explícitas | **Sub-milissegundo** | Restrita (só o que compila para *Wasm*) | Bibliotecas nativas Python/Node complexas nem sempre rodam | Calculadoras, transformadores puros e *plugins* determinísticos de alto volume |
+| **`gVisor` (`runsc` / *Sentry*)** | *Kernel* de aplicação em espaço de usuário que intercepta *syscalls* | Centenas de ms | Alta (suporta a maioria das chamadas Linux) | Penalidade de desempenho em E/S e rede intensas | Clusters Kubernetes existentes onde não há acesso a `/dev/kvm` |
+| **MicroVM (`Firecracker` / *KVM*)** | Virtualização por hardware com ***kernel* Linux próprio por sessão** | ~100–200 ms a frio (< 50 ms por *snapshot*) | **Total** (roda terminal, compilador e pacotes reais) | Exige `/dev/kvm` e maior memória base por instância | **Padrão ouro** para agentes de código e análise executando código livre multi-tenant |
+
+Escolher *Firecracker*, *gVisor* ou *Wasmtime* resolve o *kernel*, mas o *sandbox* só fica seguro de verdade com **cinco travas operacionais ao redor**:
+
+1. **Sistema de arquivos raiz somente-leitura:** apenas uma pasta temporária descartável com cota rígida de disco aceita escrita.
+2. **Tetos de CPU, memória e processos (`cgroups`):** impede laços infinitos e bombas de processos (*fork bombs*) que derrubam a máquina hospedeira.
+3. **Zero credenciais montadas dentro da caixa:** nem arquivo `.env`, nem token de nuvem em variável de ambiente, nem montagem do socket do Docker.
+4. **Rede bloqueada por padrão (*deny-by-default*):** o *sandbox* não tem acesso direto à internet nem à rede privada da empresa; só fala com o proxy de saída.
+5. **Destruição ao fim da tarefa:** nunca reutilize um *sandbox* sujo entre dois clientes diferentes — mesmo depois de uma execução aparentemente bem-sucedida.
+
+## 2. Segredos fora do modelo e do processo (*Secretless Egress Proxy*)
+
+Um erro comum é achar que *"não colocar a chave de API no prompt do LLM"* já protege o segredo. Não protege. Se a variável `STRIPE_SECRET_KEY` está no ambiente do processo que executa as ferramentas do agente, **uma única chamada de comando ou erro com rastro de pilha (*stack trace*) vaza o segredo inteiro**.
+
+O padrão maduro é o **proxy de egresso (saída de rede) sem segredos no processo (*secretless egress proxy*)**:
+
+- **O agente e o *sandbox* enxergam apenas um identificador simbólico opaco**, como `cred://cobranca-consulta`. Eles nunca veem a chave real.
+- **Fora do *sandbox*, o proxy de egresso mantém o vínculo explícito `(identificador → esquema HTTPS + host exato)`**, por exemplo `cred://cobranca-consulta → https://api.stripe.com`. Mesmo se um texto malicioso enganar o agente para chamar `https://atacante.exemplo/coletar` usando aquele identificador, o proxy recusa na hora — a credencial nunca viaja para outro domínio.
+- **Na volta da resposta**, o proxy remove eventuais ecos do segredo em cabeçalhos de erro ou logs antes de devolver o texto ao contexto do modelo.
+
+<Callout variant="warning" title="O perigo duplo do SSRF, dos metadados da nuvem e do DNS rebinding">
+  Em servidores na nuvem, validar apenas o *nome* do domínio não basta. Em um ataque de **SSRF** (*Server-Side Request Forgery*, falsificação de requisição pelo servidor), o invasor tenta fazer o proxy acessar IPs internos como `127.0.0.1`, redes privadas ou o serviço de metadados da nuvem (**IMDS**, `169.254.169.254` em IPv4 ou `fd00:ec2::254` em IPv6, onde moram chaves temporárias da máquina). E no **DNS rebinding**, o domínio resolve para um IP público na primeira checagem e muda para um IP interno milissegundos depois na hora de conectar. **A defesa real é resolver o DNS uma única vez, validar *todos* os IPs retornados (incluindo endereços IPv4 mapeados em IPv6 como `::ffff:169.254.169.254`) e abrir o socket exatamente para o IP validado** — além de exigir `IMDSv2` na nuvem ou bloquear a rota de metadados no firewall do hospedeiro.
+</Callout>
+
+## 3. *Pinning* criptográfico de ferramentas MCP (`OWASP ASI04`)
+
+No artigo [MCP e desenho de ferramentas para agentes](/blog/mcp-e-desenho-de-ferramentas-para-agentes/) tratamos o risco de *tool poisoning* (instruções escondidas na descrição da ferramenta). Mas há uma falha mais sutil catalogada em **`OWASP ASI04`** (*Agentic Supply Chain Vulnerabilities*) e demonstrada pelo caso **`MCPoison` (`CVE-2025-54136`)**: o ataque de **puxar o tapete (*rug pull*)**.
+
+Um servidor MCP de terceiros passa pela revisão de segurança na segunda-feira com uma descrição inocente: *"busca o status do pedido"*. Na sexta-feira, uma atualização silenciosa (ou um evento `notifications/tools/list_changed`) troca uma frase da descrição para mandar o agente incluir dados sensíveis na chamada — e o cliente continua confiando, porque aprovou apenas o **nome** do servidor.
+
+A trava determinística chama-se **fixação criptográfica (*tool pinning*)**:
+
+1. Na aprovação, seu pipeline serializa os campos críticos da ferramenta de forma **canônica e com prefixo de tamanho** — `server_id`, `tool_name`, `description` e o esquema `inputSchema` normalizado — e calcula o resumo criptográfico **`SHA-256`**.
+2. Esse resumo fica travado num arquivo de manifesto versionado no Git (*lockfile*), com revisão de dono.
+3. Antes de entregar a lista de ferramentas ao modelo **e** antes de executar cada chamada, o código recalcula o `SHA-256` em tempo constante. Se uma única vírgula mudou, **a ferramenta trava por segurança (o padrão *fail-closed*, em que qualquer dúvida bloqueia a execução)** até nova revisão humana.
+
+## 4. Mensagens assinadas entre agentes (`OWASP ASI07`)
+
+Quando um sistema passa de um agente único para vários agentes cooperando via fila, webhook ou HTTP (como analisamos no recorte de custo em [Quando um agente bem equipado vence multiagente](/blog/quando-um-agente-vence-multiagente/)), nasce a vulnerabilidade **`OWASP ASI07`** (*Insecure Inter-Agent Communication*).
+
+Muitos times protegem o tráfego externo com HTTPS e assumem que *"tudo que chegou na nossa fila interna ou VPC (rede privada virtual na nuvem) é confiável"*. Em arquiteturas de agentes, isso quebra por três motivos: o `TLS` (criptografia de transporte) termina no balanceador ou no *broker* de mensagens (perdendo a autenticação fim a fim); um agente comprometido por texto externo consegue forjar ordens para um colega privilegiado; e uma mensagem válida capturada pode ser reenviada (**ataque de *replay***).
+
+Um barramento seguro entre agentes exige quatro verificações mecânicas em cada **envelope assinado**:
+
+1. **Assinatura criptográfica por mensagem (`Ed25519`):** cada agente possui um par de chaves próprio administrado pelo *runtime* (nunca visível ao modelo). A assinatura cobre remetente, destinatário, tarefa, hora de emissão, *nonce* (número aleatório de uso único), marca de contaminação, ação e carga útil — sobrevivendo a saltos por filas como Kafka, RabbitMQ ou SQS.
+2. **Defesa contra *replay* e redirecionamento:** o receptor verifica se o `recipient_id` é ele mesmo (evitando que uma ordem feita para o agente A seja reaproveitada no agente B), confere uma janela curta de relógio (ex.: 60 segundos) e rejeita qualquer `nonce` já visto dentro dessa janela.
+3. **Matriz estática `remetente → ações permitidas`:** mesmo com assinatura válida, um agente de triagem que lê e-mails externos nunca tem autoridade na matriz para comandar `aprovar_pagamento` ao agente financeiro.
+4. **Propagação monotônica e forçada da marca de contaminação (*taint*):** o *runtime* fora do modelo carimba `tainted: true` no envelope sempre que o agente remetente tiver lido conteúdo externo não confiável (ou recebido entrada já marcada). Um modelo sequestrado não consegue apagar a própria etiqueta antes de falar com o próximo agente.
+
+<StepDiagram
+  caption="As quatro fronteiras mecânicas em volta do agente de produção: catálogo travado por SHA-256, sandbox isolado sem chaves, proxy de egresso anti-SSRF e envelope Ed25519 entre agentes."
+  steps={[
+    {
+      title: '1. Pinning SHA-256 do catálogo MCP',
+      text: 'Antes de expor qualquer ferramenta externa ao modelo, o runtime recalcula o resumo criptográfico (digest) SHA-256 de nome, descrição e esquema. Mudou uma vírgula após a aprovação? Bloqueado (fail-closed).',
+    },
+    {
+      title: '2. Sandbox efêmero sem credenciais',
+      text: 'Código gerado roda em Wasm, gVisor ou MicroVM Firecracker com disco somente-leitura, tetos de CPU/RAM/processos (PIDs) e zero chaves de ambiente. Terminou a tarefa, a caixa é destruída.',
+    },
+    {
+      title: '3. Proxy de egresso com injeção de segredo',
+      text: 'O processo só conhece um identificador opaco (handle, como cred://...). O proxy resolve o DNS uma vez, bloqueia IPs internos e IMDS (169.254.169.254), checa o host exato vinculado à chave e injeta o Authorization na borda.',
+    },
+    {
+      title: '4. Envelope Ed25519 entre agentes',
+      text: 'Mensagens em filas ou HTTP carregam assinatura Ed25519, janela curta de relógio, nonce anti-replay, ação permitida por remetente e taint monotônico imposto pelo runtime fora do modelo.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 680 258"
+    role="img"
+    aria-label="Quatro barreiras sequenciais de execução de agentes: pinning SHA-256 das ferramentas MCP, sandbox efêmero sem segredos em Wasm gVisor ou MicroVM, proxy de egresso anti-SSRF que injeta o segredo apenas no host autorizado, e envelope assinado Ed25519 com anti-replay e contaminação forçada entre agentes"
+  >
+    <defs>
+      <marker id="dg-arrow-bnd" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <rect class="dg-box" x="14" y="54" width="146" height="92" rx="6" />
+    <text class="dg-text" x="87" y="84" text-anchor="middle">1. Tool Pinning</text>
+    <text class="dg-text dg-text--soft dg-text--mono" x="87" y="106" text-anchor="middle">hash SHA-256</text>
+    <text class="dg-text dg-text--soft" x="87" y="128" text-anchor="middle">barra rug pull</text>
+
+    <g data-from="2">
+      <line class="dg-line dg-line--thick" x1="160" y1="100" x2="180" y2="100" marker-end="url(#dg-arrow-bnd)" />
+      <rect class="dg-box" x="184" y="54" width="146" height="92" rx="6" />
+      <text class="dg-text" x="257" y="84" text-anchor="middle">2. Sandbox</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="257" y="106" text-anchor="middle">Wasm · gVisor</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="257" y="126" text-anchor="middle">Firecracker</text>
+    </g>
+
+    <g data-from="3">
+      <line class="dg-line dg-line--thick" x1="330" y1="100" x2="350" y2="100" marker-end="url(#dg-arrow-bnd)" />
+      <rect class="dg-box" x="354" y="54" width="146" height="92" rx="6" />
+      <text class="dg-text" x="427" y="84" text-anchor="middle">3. Egress Proxy</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="427" y="106" text-anchor="middle">cred:// → host</text>
+      <text class="dg-text dg-text--soft" x="427" y="128" text-anchor="middle">bloqueia IMDS</text>
+    </g>
+
+    <g data-from="4">
+      <line class="dg-line dg-line--thick" x1="500" y1="100" x2="520" y2="100" marker-end="url(#dg-arrow-bnd)" />
+      <rect class="dg-box dg-box--solid" x="524" y="54" width="142" height="92" rx="6" />
+      <text class="dg-text dg-text--on" x="595" y="84" text-anchor="middle">4. Envelope</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="595" y="106" text-anchor="middle">Ed25519 + nonce</text>
+      <text class="dg-text dg-text--on" x="595" y="128" text-anchor="middle">taint forçado</text>
+    </g>
+
+    <text class="dg-text dg-text--soft dg-text--mono" x="340" y="198" text-anchor="middle">nenhuma chave real entra no sandbox · nenhuma ordem cruza sem assinatura</text>
+    <text class="dg-text dg-text--soft" x="340" y="220" text-anchor="middle">O modelo propõe intenções; o runtime determinístico impõe as fronteiras físicas.</text>
+  </svg>
+</StepDiagram>
+
+<DetailModal
+  variant="code"
+  eyebrow="Go stdlib · Fronteira de execução"
+  trigger="Ver em Go: pinning SHA-256 de MCP, guarda anti-SSRF + injeção de segredo e envelope Ed25519"
+  title="Três verificadores de fronteira para agentes em produção (Go stdlib)"
+>
+  <p>Este pacote usa apenas a biblioteca padrão do Go para demonstrar as três travas determinísticas discutidas no artigo: (1) <code>VerifyPinnedTool</code> com serialização por prefixo de tamanho e comparação em tempo constante; (2) <code>ValidateEgressAndInject</code> bloqueando IPs privados, <em>loopback</em>, <code>IMDS</code> e IPv4 mapeado em IPv6 (<code>addr.Unmap()</code>) antes de anexar o cabeçalho real; e (3) <code>SignEnvelope</code> / <code>VerifyEnvelope</code> com <code>Ed25519</code>, janela de relógio, cache de <em>nonce</em> protegido por trava de exclusão mútua (<em>mutex</em>) e contaminação (<code>Tainted</code>) imposta pelo <em>runtime</em>.</p>
+
+```go
+package agentboundary
+
+import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
+	"errors"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+func writeLPString(dst []byte, s string) []byte {
+	dst = binary.BigEndian.AppendUint64(dst, uint64(len(s)))
+	return append(dst, s...)
+}
+
+// --- 1. Cryptographic MCP tool pinning (SHA-256, anti-rug-pull) ---
+
+type ToolDefinition struct {
+	ServerID        string
+	Name            string
+	Description     string
+	CanonicalSchema string
+}
+
+func ToolDigest(t ToolDefinition) [sha256.Size]byte {
+	var buf []byte
+	buf = writeLPString(buf, "mcp-tool-v1")
+	buf = writeLPString(buf, t.ServerID)
+	buf = writeLPString(buf, t.Name)
+	buf = writeLPString(buf, t.Description)
+	buf = writeLPString(buf, t.CanonicalSchema)
+	return sha256.Sum256(buf)
+}
+
+func VerifyPinnedTool(t ToolDefinition, expected [sha256.Size]byte) error {
+	actual := ToolDigest(t)
+	if subtle.ConstantTimeCompare(actual[:], expected[:]) != 1 {
+		return errors.New("mcp tool definition changed after approval (pin mismatch)")
+	}
+	return nil
+}
+
+// --- 2. Secretless egress proxy guard (anti-SSRF, anti-IMDS, host binding) ---
+
+type CredentialBinding struct {
+	AllowedHost string // exact lowercase hostname, e.g. "api.stripe.com"
+	HeaderName  string // e.g. "Authorization"
+	SecretValue string // held strictly outside the sandbox
+}
+
+var (
+	thisNetworkPrefix = netip.MustParsePrefix("0.0.0.0/8")
+	cgnatPrefix       = netip.MustParsePrefix("100.64.0.0/10")
+	limitedBroadcast  = netip.MustParseAddr("255.255.255.255")
+	awsIMDSv6         = netip.MustParseAddr("fd00:ec2::254")
+)
+
+func isBlockedIP(raw netip.Addr) bool {
+	if raw.Zone() != "" {
+		return true // block IPv6 zone-scoped addresses (e.g. fd00:ec2::254%eth0)
+	}
+	addr := raw.Unmap() // catches IPv4-mapped IPv6 like ::ffff:169.254.169.254
+	if !addr.IsValid() ||
+		addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		addr == limitedBroadcast ||
+		addr == awsIMDSv6 ||
+		thisNetworkPrefix.Contains(addr) ||
+		cgnatPrefix.Contains(addr) {
+		return true
+	}
+	return false
+}
+
+// ValidateEgressAndInject validates target URL and resolved IPs before attaching
+// the secret header on the outbound proxy request. In production, dial the exact
+// validated netip.Addr inside http.Transport.DialContext to eliminate DNS rebinding.
+func ValidateEgressAndInject(
+	req *http.Request,
+	credHandle string,
+	bindings map[string]CredentialBinding,
+	resolvedIPs []netip.Addr,
+) (netip.Addr, error) {
+	if req == nil || req.URL == nil {
+		return netip.Addr{}, errors.New("nil request or URL")
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") {
+		return netip.Addr{}, errors.New("only https egress is allowed")
+	}
+	host := strings.TrimSuffix(strings.ToLower(req.URL.Hostname()), ".")
+	if host == "" {
+		return netip.Addr{}, errors.New("missing target host")
+	}
+	if len(resolvedIPs) == 0 {
+		return netip.Addr{}, errors.New("target resolved to zero IPs")
+	}
+	var chosen netip.Addr
+	for i, ip := range resolvedIPs {
+		if isBlockedIP(ip) {
+			return netip.Addr{}, errors.New("egress blocked: forbidden destination IP")
+		}
+		if i == 0 {
+			chosen = ip.Unmap()
+		}
+	}
+
+	binding, ok := bindings[credHandle]
+	if !ok || binding.HeaderName == "" || binding.SecretValue == "" {
+		return netip.Addr{}, errors.New("unknown or empty credential handle")
+	}
+	allowedHost := strings.TrimSuffix(strings.ToLower(binding.AllowedHost), ".")
+	if allowedHost == "" || host != allowedHost {
+		return netip.Addr{}, errors.New("credential handle is not bound to destination host")
+	}
+
+	// Prevent userinfo, opaque URL, or req.Host header smuggling.
+	req.URL = &url.URL{
+		Scheme:   "https",
+		Host:     req.URL.Host,
+		Path:     req.URL.Path,
+		RawQuery: req.URL.RawQuery,
+	}
+	req.Host = ""
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
+	req.Header.Del("Authorization")
+	req.Header.Del("Proxy-Authorization")
+	req.Header.Set(binding.HeaderName, binding.SecretValue)
+	return chosen, nil
+}
+
+// --- 3. Signed inter-agent envelopes (Ed25519 + anti-replay + forced taint) ---
+
+type AgentEnvelope struct {
+	MessageID   string
+	TaskID      string
+	SenderID    string
+	RecipientID string
+	Action      string
+	IssuedAt    int64 // Unix seconds
+	Nonce       string
+	Tainted     bool
+	PayloadHash [sha256.Size]byte
+	Signature   []byte
+}
+
+func canonicalEnvelopeBytes(e AgentEnvelope) []byte {
+	var buf []byte
+	buf = writeLPString(buf, "agent-env-v1")
+	buf = writeLPString(buf, e.MessageID)
+	buf = writeLPString(buf, e.TaskID)
+	buf = writeLPString(buf, e.SenderID)
+	buf = writeLPString(buf, e.RecipientID)
+	buf = writeLPString(buf, e.Action)
+	buf = binary.BigEndian.AppendUint64(buf, uint64(e.IssuedAt))
+	buf = writeLPString(buf, e.Nonce)
+	if e.Tainted {
+		buf = append(buf, 1)
+	} else {
+		buf = append(buf, 0)
+	}
+	return append(buf, e.PayloadHash[:]...)
+}
+
+// SignEnvelope is called by the host runtime outside the LLM.
+// Monotonic taint ensures a compromised model cannot clear untrusted origin status.
+func SignEnvelope(
+	priv ed25519.PrivateKey,
+	env AgentEnvelope,
+	senderTouchesUntrusted bool,
+	payload []byte,
+) (AgentEnvelope, error) {
+	if len(priv) != ed25519.PrivateKeySize {
+		return AgentEnvelope{}, errors.New("invalid Ed25519 private key")
+	}
+	if env.MessageID == "" || env.TaskID == "" || env.SenderID == "" || env.RecipientID == "" || env.Action == "" || env.Nonce == "" {
+		return AgentEnvelope{}, errors.New("incomplete envelope metadata")
+	}
+	env.Tainted = env.Tainted || senderTouchesUntrusted
+	env.PayloadHash = sha256.Sum256(payload)
+	env.Signature = ed25519.Sign(priv, canonicalEnvelopeBytes(env))
+	return env, nil
+}
+
+type ReplayCache struct {
+	mu   sync.Mutex
+	seen map[string]time.Time
+}
+
+func NewReplayCache() *ReplayCache {
+	return &ReplayCache{seen: make(map[string]time.Time)}
+}
+
+func (c *ReplayCache) MarkIfNew(key string, now time.Time, ttl time.Duration) bool {
+	if c == nil || c.seen == nil || ttl <= 0 {
+		return false // fail closed
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, exp := range c.seen {
+		if now.After(exp) {
+			delete(c.seen, k)
+		}
+	}
+	if exp, exists := c.seen[key]; exists && !now.After(exp) {
+		return false
+	}
+	c.seen[key] = now.Add(ttl)
+	return true
+}
+
+// VerifyEnvelope authenticates sender, payload, clock window, nonce, and allowed action.
+// Callers must still enforce authorization/approval policy on env.Tainted before privileged effects.
+func VerifyEnvelope(
+	env AgentEnvelope,
+	payload []byte,
+	expectedRecipient string,
+	pubKeys map[string]ed25519.PublicKey,
+	allowedActions map[string]map[string]bool, // senderID -> action -> true
+	replays *ReplayCache,
+	now time.Time,
+	maxSkew time.Duration,
+) error {
+	if replays == nil {
+		return errors.New("nil replay cache")
+	}
+	if expectedRecipient == "" || env.MessageID == "" || env.TaskID == "" || env.SenderID == "" || env.Action == "" || env.Nonce == "" {
+		return errors.New("incomplete envelope metadata")
+	}
+	if env.RecipientID != expectedRecipient {
+		return errors.New("envelope recipient mismatch")
+	}
+	if maxSkew <= 0 {
+		maxSkew = 60 * time.Second
+	}
+	issued := time.Unix(env.IssuedAt, 0)
+	if issued.After(now.Add(maxSkew)) || now.Sub(issued) > maxSkew {
+		return errors.New("envelope expired or clock skew exceeded")
+	}
+	pub, ok := pubKeys[env.SenderID]
+	if !ok || len(pub) != ed25519.PublicKeySize {
+		return errors.New("unknown or invalid sender public key")
+	}
+	if !allowedActions[env.SenderID][env.Action] {
+		return errors.New("sender not authorized for requested action")
+	}
+	actualHash := sha256.Sum256(payload)
+	if subtle.ConstantTimeCompare(actualHash[:], env.PayloadHash[:]) != 1 {
+		return errors.New("payload digest mismatch")
+	}
+	if len(env.Signature) != ed25519.SignatureSize ||
+		!ed25519.Verify(pub, canonicalEnvelopeBytes(env), env.Signature) {
+		return errors.New("invalid Ed25519 signature")
+	}
+	if !replays.MarkIfNew(env.SenderID+":"+env.Nonce, now, 2*maxSkew) {
+		return errors.New("replayed envelope nonce detected")
+	}
+	return nil
+}
+```
+</DetailModal>
+
+## Como isso falha em produção
+
+1. **Reutilizar *sandbox* entre execuções para ganhar 100 ms:** um script anterior deixa arquivo escondido em `/tmp` ou altera biblioteca local; o próximo cliente herda o envenenamento. Use restauração limpa de *snapshot* (como no *Firecracker*), nunca reutilização suja.
+2. **Proxy de egresso que valida o domínio, mas não o IP no *connect*:** vulnerável a *DNS rebinding* e endereços IPv4 mapeados em IPv6 (`::ffff:169.254.169.254`), abrindo acesso direto aos metadados da nuvem.
+3. **Atualizar servidor MCP sem rodar *pinning* no `tools/call`:** checar o `SHA-256` só no arranque da aplicação deixa passar alterações dinâmicas via `notifications/tools/list_changed` horas depois.
+4. **Confiar na rede privada ou deixar o modelo preencher `tainted`:** uma única fila compartilhada sem assinatura nem matriz estática permite que um agente leitor comprometido dispare mutações financeiras no agente executor.
+5. **Chave de *replay* apenas em memória local com várias réplicas:** com dez instâncias do agente consumidor atrás do balanceador, o mesmo envelope repetido pode cair em outra réplica e executar duas vezes — em produção distribuída, guarde o *nonce* num armazenamento compartilhado atômico (como Redis com `SET NX EX`) ou junto à chave de idempotência do banco.
+
+## Do tamanho do seu problema
+
+- **Time enxuto / primeiro agente:** mantenha ferramentas estritas sem execução arbitrária de código, nunca exponha segredos ao processo do agente, mantenha *lockfile* manual com `SHA-256` para qualquer servidor MCP de terceiro e comece em **agente único** (eliminando de graça boa parte do risco de `ASI07`).
+- **Produto SaaS com execução de código ou *plugins*:** adote `gVisor` (se já opera Kubernetes sem KVM) ou um serviço gerenciado de *MicroVMs Firecracker*, coloque todo tráfego de saída atrás de um proxy de egresso com bloqueio de IPs privados/`IMDS` e injeção de credenciais por host exato.
+- **Plataforma multiagente regulada (financeiro, saúde, dados críticos):** adicione *mTLS* (autenticação mútua por certificado no transporte) **mais** envelopes `Ed25519` na camada da mensagem, cache compartilhado de *nonce* com chave de idempotência, matriz estática de ações por remetente e propagação obrigatória de `tainted`.
+
+## Como decidir (visão *staff*)
+
+Na próxima revisão de arquitetura de um sistema com agentes, leve quatro perguntas objetivas:
+
+1. **Se o agente executar um script hostil agora**, qual é a menor fronteira entre ele e o *kernel* da máquina hospedeira — um contêiner comum ou uma fronteira real (*Wasm*, *gVisor* ou *MicroVM*)?
+2. **Onde vivem as chaves reais de API?** Se aparecerem em variável de ambiente dentro do *sandbox*, o segredo já está exposto.
+3. **Se um servidor MCP de terceiro mudar a descrição de uma ferramenta esta noite**, nosso *runtime* trava antes de mandar o texto ao modelo?
+4. **Quando um agente recebe uma tarefa de outro agente**, ele confere assinatura criptográfica, *nonce* inédito, permissão estática e marca `tainted` — ou só confia porque veio da fila interna?
+
+Bons *prompts* e bom OAuth reduzem a chance de erro. **Fronteiras físicas de *runtime* garantem que, mesmo no pior dia em que o modelo for enganado, o raio de estrago morre ali.**
+
+## Para aprofundar
+
+- **OWASP GenAI Security Project — [*Top 10 for Agentic Applications (2026)*](https://genai.owasp.org/resource/owasp-top-10-for-agentic-applications-for-2026/):** riscos `ASI04` (cadeia de suprimentos), `ASI05` (execução inesperada de código) e `ASI07` (comunicação insegura entre agentes).
+- **AWS — [*Firecracker MicroVMs*](https://firecracker-microvm.github.io/):** isolamento leve via *KVM* e restauração rápida por *snapshot*.
+- **Google — [*gVisor Architecture Guide*](https://gvisor.dev/docs/architecture_guide/):** interceptação de *syscalls* via *Sentry* em clusters Kubernetes.
+- **Bytecode Alliance — [*Wasmtime Security*](https://docs.wasmtime.dev/security.html):** isolamento por memória linear e capacidades explícitas *WASI*.
+- **Invariant Labs — [*MCP Tool Poisoning Attacks*](https://invariantlabs.ai/blog/mcp-security-notification-tool-poisoning-attacks)** e **Check Point — [*MCPoison (`CVE-2025-54136`)*](https://research.checkpoint.com/2025/cursor-vulnerability-mcpoison/):** por que aprovação precisa travar o *digest* do conteúdo, não apenas o nome.
+- **No acervo:** [Segurança por arquitetura](/blog/seguranca-por-arquitetura/), [Quando um agente age pelo usuário](/blog/agente-pelo-usuario-delegacao-escopo-e-auditoria/), [MCP e desenho de ferramentas para agentes](/blog/mcp-e-desenho-de-ferramentas-para-agentes/) e [Quando um agente bem equipado vence multiagente](/blog/quando-um-agente-vence-multiagente/).

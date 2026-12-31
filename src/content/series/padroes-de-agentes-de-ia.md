@@ -27,6 +27,10 @@ items:
     level: Staff
     summary: 'O imposto oculto de enxames e os três casos estruturais em que subagentes realmente pagam o custo.'
     slug: quando-um-agente-vence-multiagente
+  - title: 'Fronteira de execução de agentes: sandbox real, segredos fora do modelo, proxy de saída e mensagens assinadas'
+    level: Staff
+    summary: 'Isolamento com Wasm, gVisor e Firecracker MicroVMs (ASI05), proxy de egresso sem segredos, pinning SHA-256 de ferramentas MCP (ASI04) e envelopes Ed25519 entre agentes (ASI07).'
+    slug: fronteira-de-execucao-sandbox-segredos-e-mensagens-assinadas
   - title: 'Como escolher e governar a arquitetura de agentes'
     level: Staff
     summary: 'Árvore de decisão prática, autonomia graduada por risco de dano, orçamento rígido e governança no pipeline.'

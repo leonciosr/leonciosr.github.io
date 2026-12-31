@@ -31,7 +31,7 @@ Load Balancing (S) · Cache, com Semantic Caching (S) · API Gateway (S) · Serv
 Observabilidade (S+) · Arquitetura de segurança (S+) · Arquitetura consciente de custo (Staff)
 
 ### 5. Padrões de Agentes de IA
-Workflow ou agente? (S) · Tool use e function calling (S) · ReAct (S) · Plan-and-Execute (S+) · Reflexão e crítica (S+) · Orquestrador e subagentes (S+) · Paralelismo (S+) · Pipeline e roteamento (S+) · Debate e revisão adversarial (Staff) · Como escolher a arquitetura de agentes (Staff)
+Workflow ou agente? (S) · Tool use e function calling (S) · ReAct (S) · Plan-and-Execute (S+) · Reflexão e crítica (S+) · Orquestrador e subagentes (S+) · Paralelismo (S+) · Pipeline e roteamento (S+) · Debate e revisão adversarial (Staff) · Fronteira de execução: sandbox, segredos fora, tool pinning e mensagens assinadas (Staff, aprovado em 2026-12-31; dossiê em `docs/curadoria/serie-5-padroes-de-agentes/08-fronteira-de-execucao-sandbox-segredos-e-mensagens-assinadas.md`) · Como escolher a arquitetura de agentes (Staff)
 
 ### 6. Operando Sistemas com IA em Produção (absorvida pela série 16)
 Avaliação, evals (S+) · Observabilidade de agentes (S+) · Guardrails e governança (Staff) · Humano no loop (S+) · Retry e autocorreção com limites (S+) · Estado durável (Staff) · Contexto e memória (S+) · Custo e latência (Staff)

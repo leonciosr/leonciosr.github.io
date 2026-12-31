@@ -8,7 +8,8 @@ Criado em **2026-12-22** como base verificada para os sete artigos do **Passo 4*
 4. `memoria-de-agentes-e-privacidade` (`S+`)
 5. `anatomia-de-repositorio-de-agentes` (`S+`)
 6. `quando-um-agente-vence-multiagente` (`Staff`)
-7. `como-escolher-e-governar-arquitetura-de-agentes` (`Staff`)
+7. `fronteira-de-execucao-sandbox-segredos-e-mensagens-assinadas` (`Staff`)
+8. `como-escolher-e-governar-arquitetura-de-agentes` (`Staff`)
 
 > **Honestidade de leitura:** fontes consultadas via síntese de pesquisa estão marcadas como **Resumo de busca**. Imagens enviadas pelo autor são registradas como **Lido (imagem)** e usadas apenas como bússola de mercado.
 
