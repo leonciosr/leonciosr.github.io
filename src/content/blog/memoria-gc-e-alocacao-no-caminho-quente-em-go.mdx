@@ -1,0 +1,279 @@
+---
+title: 'Por dentro do binário sob carga: escape analysis, pressão de GC e latência p99 em Go'
+description: 'Quando o banco e a rede estão saudáveis mas o p999 salta centenas de milissegundos ou pods morrem por OOMKill: pilha vs. heap, escape analysis, Mark Assist, GOGC e GOMEMLIMIT sem espiral de morte, o coletor Green Tea (Go 1.26) e sync.Pool com teto seguro.'
+date: 2026-12-31
+tags: ['Performance', 'Go', 'Sistemas Distribuídos', 'Staff Engineering']
+series: capacidade-e-gargalos-em-producao
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Nos primeiros sete artigos desta série, deixamos claro que a maioria das quedas em produção nasce na fronteira do serviço: concorrência sem teto, *pools* esgotados, amplificação de latência em *fan-out* e *autoscaling* atrasado. Mas chega o dia — e todo engenheiro *Principal* já viveu esse incidente — em que **o banco de dados responde em `3 ms`, a rede está limpa, a CPU (*Central Processing Unit*, unidade central de processamento) média marca `55%`**, e mesmo assim o `p999` (tempo abaixo do qual ficam `99,9%` das requisições) salta de `12 ms` para `240 ms` a cada poucos segundos — ou pods começam a morrer em silêncio com `OOMKill` (*Out-of-Memory Kill*, encerramento forçado pelo Linux por estourar o limite de memória, código `137`).
+
+A tese deste artigo:
+
+**Na cauda de latência em Go, o custo oculto quase nunca é "um ciclo lento de pausa do coletor". Quase sempre é uma taxa alta de alocações temporárias fugindo para o *heap* (memória compartilhada gerenciada), que força o *runtime* a cobrar o pedágio dentro das próprias requisições dos clientes (*Mark Assist*). Resolver isso pede disciplina de alocação onde o tráfego realmente queima, entendimento honesto de `GOGC`/`GOMEMLIMIT` e reuso limitado com `sync.Pool` — sem micro-otimização cega fora do caminho quente.**
+
+## Pilha (*stack*) vs. *heap* e o custo real do *escape analysis*
+
+Toda variável criada dentro de uma função em Go pode nascer em um de dois lugares:
+
+- **Na pilha (*stack*):** uma área privada e contígua da própria *goroutine* (linha de execução leve do Go). Alocar e liberar na pilha custa apenas mover um ponteiro de registro — **zero trabalho para o coletor de lixo (`GC`, *Garbage Collector*)**.
+- **No *heap*:** a área compartilhada onde vivem objetos cujo ciclo de vida sobrevive à função ou não pode ser provado em tempo de compilação. Cada objeto no *heap* precisa ser rastreado, marcado como vivo e recolhido pelo `GC` depois.
+
+Quem decide entre os dois é o compilador, via ***escape analysis*** (análise de fuga — inspecionável com `go build -gcflags="-m"`). Quatro hábitos cotidianos empurram megabytes por segundo para o *heap* no caminho quente de APIs em Go:
+
+1. **Retornar ponteiros para estruturas pequenas ou capturá-las em *closures* (funções anônimas):** um `return &User{...}` de 64 bytes escapa para o *heap*; retornar `User` por valor costuma ficar na pilha e custar menos na memória cache da CPU (`L1`/`L3`).
+2. **Passar valores concretos para interfaces ou `any`:** funções genéricas de log estruturado ou `fmt.Sprintf` com múltiplos argumentos frequentemente encaixotam valores inteiros e *structs* no *heap*.
+3. **Crescer *slices* (fatias dinâmicas) sem capacidade prévia:** cada `append` além da capacidade atual aloca um vetor com o dobro do tamanho e copia tudo de novo, deixando o vetor antigo como lixo.
+4. **Converter `[]byte` ↔ `string` repetidamente no *parser*:** cada conversão copia o conteúdo inteiro para manter a imutabilidade da `string` (a exceção são casos específicos que o compilador otimiza, como buscas diretas em mapas).
+
+## O imposto escondido: *Mark Assist* e o coletor *Green Tea* (Go 1.26)
+
+Engenheiros costumam ouvir que *"as pausas *stop-the-world* (parada total) do Go duram menos de `1 ms`"*. Isso é verdade para a parada síncrona global — mas **não significa que o GC seja grátis para a sua latência `p99`**.
+
+O coletor concorrente do Go usa um ritmo matemático (*pacer*) para tentar terminar de marcar todos os objetos vivos **antes** que a memória alocada atinja a meta. Se durante uma rajada o seu serviço aloca lixo mais rápido do que os trabalhadores de fundo conseguem varrer, o *runtime* aplica o freio de mão chamado ***Mark Assist***: **a própria *goroutine* da requisição do cliente é sequestrada para ajudar a marcar objetos no *heap* antes de poder continuar atendendo o usuário**.
+
+Na prática, é isso que aparece nos gráficos como micro-dentes de `80 ms` a `250 ms` no `p999` mesmo com `CPU` sobrando.
+
+Nos lançamentos recentes do Go, houve um salto importante nessa arquitetura: o **coletor *Green Tea* (*Green Tea GC*)**, introduzido como experimento no Go 1.25 (`GOEXPERIMENT=greenteagc`) e ativado por padrão no **Go 1.26**. Enquanto o algoritmo antigo perseguia ponteiros saltando de objeto em objeto aleatoriamente pela memória `DRAM` (gerando muitas falhas de cache da CPU), o *Green Tea* organiza a marcação por **blocos/*spans* de `8 KiB`**, aproveitando melhor a localidade espacial. Segundo as notas oficiais do projeto Go, isso reduz o custo de CPU gasto em coleta de lixo em cerca de **`10%` a `40%`** em cargas intensas de alocação — um ganho excelente, mas que **não** salva um serviço que aloca centenas de megabytes de JSON por segundo sem controle.
+
+## `GOGC`, `GOMEMLIMIT` e a espiral de morte perto de 100%
+
+Segundo o [Guia Oficial do Go Garbage Collector](https://go.dev/doc/gc-guide), duas alavancas governam quando o coletor dispara:
+
+- **`GOGC` (padrão `100`):** dispara um ciclo quando a memória alocada nova iguala `100%` da memória viva ao final do ciclo anterior (ou seja, dobra o *heap*). Em contêineres com memória folgada, aumentar `GOGC` para `200` reduz a frequência de coleta pela metade (trocando RAM ociosa por menos CPU de GC).
+- **`GOMEMLIMIT` (Go 1.19+):** define um **teto macio** de memória total gerenciada pelo *runtime* (por exemplo, `85%` a `90%` do limite rígido do contêiner no Kubernetes, deixando espaço para pilha de *cgroups*, bibliotecas C e memória fora do *heap*). Permite rodar com `GOGC=off` ou alto em serviços estáveis, aproveitando quase toda a RAM paga sem levar `OOMKill` em picos curtos.
+
+**Mas há uma armadilha brutal:** `GOMEMLIMIT` é teto *macio*, não mágica. Se o conjunto de objetos **realmente vivos** (ex.: um cache local em memória sem limite ou uma tabela de sessão que cresceu demais) encostar em `98%` do `GOMEMLIMIT`, o coletor entra na **espiral de morte (*GC thrashing*)**: roda ciclos de coleta quase continuamente consumindo `100%` da CPU sem conseguir liberar memória, travando o serviço inteiro antes mesmo de morrer por `OOMKill`.
+
+<StepDiagram
+  caption="Como o excesso de alocações no heap dispara Mark Assist e espiral de morte — e onde agir em ordem de retorno."
+  steps={[
+    {
+      title: '1. Alocação no caminho quente escapa para o heap',
+      text: 'Slices sem make(..., 0, cap), conversões repetidas []byte/string e JSON intermediário geram centenas de MB/s de lixo curto que poderia ficar na pilha ou em buffer reusado.',
+    },
+    {
+      title: '2. Mark Assist sequestra requisições de clientes',
+      text: 'Quando a taxa de alocação supera os workers de fundo do GC, o runtime obriga as goroutines de atendimento a ajudar na marcação de objetos — criando picos no p999.',
+    },
+    {
+      title: '3. O perigo do GOMEMLIMIT sem folga',
+      text: 'Se a memória viva real encosta em 95%–100% do limite configurado, o coletor roda sem parar tentando recuperar poucos kilobytes e satura a CPU em espiral de morte.',
+    },
+    {
+      title: '4. Corte estrutural: pré-alocação + sync.Pool limitado',
+      text: 'Antes de mexer em GOGC, meça com pprof allocs. Pré-aloque slices/mapas, use streaming no JSON e reutilize buffers com teto rígido de capacidade (descartando outliers).',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 740 238"
+    role="img"
+    aria-label="Fluxo de quatro passos: alocações escapando para o heap, Mark Assist sequestrando goroutines de requisição, risco de thrashing no GOMEMLIMIT e mitigação com pré-alocação e pool limitado."
+  >
+    <defs>
+      <marker id="dg-arrow-gc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <rect class="dg-box" x="18" y="66" width="154" height="96" rx="6" />
+      <text class="dg-text" x="95" y="98" text-anchor="middle">Escape p/ Heap</text>
+      <text class="dg-text dg-text--mono" x="95" y="122" text-anchor="middle">MB/s de lixo</text>
+      <text class="dg-text dg-text--soft" x="95" y="144" text-anchor="middle">slices / JSON / any</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line dg-line--thick" d="M172 114 L200 114" marker-end="url(#dg-arrow-gc)" />
+      <rect class="dg-box dg-box--solid" x="204" y="56" width="158" height="116" rx="6" />
+      <text class="dg-text dg-text--on" x="283" y="92" text-anchor="middle">Mark Assist</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="283" y="118" text-anchor="middle">req ajuda o GC</text>
+      <text class="dg-text dg-text--on" x="283" y="144" text-anchor="middle">picos no p999</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--dashed" d="M362 114 L390 114" marker-end="url(#dg-arrow-gc)" />
+      <rect class="dg-box" x="394" y="66" width="158" height="96" rx="6" />
+      <text class="dg-text" x="473" y="98" text-anchor="middle">GOMEMLIMIT</text>
+      <text class="dg-text dg-text--mono" x="473" y="122" text-anchor="middle">vivo ≈ 100%</text>
+      <text class="dg-text dg-text--soft" x="473" y="144" text-anchor="middle">GC thrashing</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line" d="M552 114 L580 114" marker-end="url(#dg-arrow-gc)" />
+      <rect class="dg-box dg-box--ghost" x="584" y="58" width="138" height="112" rx="6" />
+      <text class="dg-text" x="653" y="90" text-anchor="middle">Cura real</text>
+      <text class="dg-text dg-text--mono" x="653" y="116" text-anchor="middle">make(..., cap)</text>
+      <text class="dg-text dg-text--soft" x="653" y="140" text-anchor="middle">sync.Pool</text>
+      <text class="dg-text dg-text--soft" x="653" y="158" text-anchor="middle">com teto máx</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## `sync.Pool` sem a armadilha do buffer gigante
+
+O `sync.Pool` da biblioteca padrão reduz drasticamente a pressão no coletor em caminhos muito quentes (ex.: serialização de respostas, codificação de quadros binários, leitura de eventos). Mas ele esconde duas armadilhas clássicas:
+
+1. **Reter um único *outlier* de `16 MB` para sempre:** uma única requisição anômala infla um `bytes.Buffer` para `16 MB`. Se você chamar `pool.Put(buf)` sem checar `buf.Cap()`, esse buffer de `16 MB` volta para o *pool* e passa a ocupar RAM indefinidamente — multiplicado pelo número de núcleos da máquina! A regra de ouro é definir um teto máximo de devolução (ex.: `64 KiB`); acima disso, apenas descarte para o GC recolher.
+2. **Esquecer `Reset()` ou manter fatia apontando para o buffer após `Put()`:** vazar dados de um cliente para outro (**vulnerabilidade gravíssima de segurança**) ou sofrer corrupção silenciosa quando outra *goroutine* reutilizar o mesmo vetor de bytes.
+
+<Callout variant="tip" title="Ordem certa antes de tocar em variáveis de GC">
+  Ajustar `GOGC` ou `GOMEMLIMIT` é sintonia fina — não cura vazamento de alocação. Comece sempre reduzindo `alloc_objects` e `alloc_space` nas 3 funções que mais alocam no perfil `pprof`, só depois configure `GOMEMLIMIT` em `~85%` do limite de memória do contêiner com alerta em `go_memstats_heap_inuse_bytes` e fração de CPU gasta no GC.
+</Callout>
+
+<DetailModal
+  variant="code"
+  trigger="Abrir exemplo em Go: CappedBufferPool e decodificação com limite seguro"
+  title="Pacote hotalloc (Go stdlib): pool com teto de capacidade e leitura controlada"
+  eyebrow="Código em Go (biblioteca padrão)"
+>
+
+O pacote abaixo mostra o padrão seguro de `sync.Pool` em produção: (1) descarta buffers que cresceram acima de `maxCapBytes` ao devolver; (2) sempre executa `Reset()` antes de devolver e ao retirar; (3) protege contra `nil`; e (4) decodifica JSON em *streaming* limitado por `io.LimitReader`, evitando carregar `payloads` gigantes inteiros em memória intermediária antes de validar.
+
+```go
+package hotalloc
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"sync"
+)
+
+var (
+	ErrNilTarget       = errors.New("hotalloc: destination pointer must not be nil")
+	ErrPayloadTooLarge = errors.New("hotalloc: payload exceeds maximum allowed bytes")
+	ErrTrailingData    = errors.New("hotalloc: unexpected trailing data after json value")
+)
+
+// CappedBufferPool reuses bytes.Buffer instances while rejecting oversized buffers
+// so a single outlier request cannot pin megabytes inside sync.Pool forever.
+type CappedBufferPool struct {
+	pool        sync.Pool
+	initialCap  int
+	maxCapBytes int
+}
+
+func NewCappedBufferPool(initialCap, maxCapBytes int) *CappedBufferPool {
+	if initialCap <= 0 {
+		initialCap = 4 * 1024 // 4 KiB
+	}
+	if maxCapBytes <= 0 {
+		maxCapBytes = 64 * 1024 // 64 KiB
+	}
+	if maxCapBytes < initialCap {
+		maxCapBytes = initialCap
+	}
+	p := &CappedBufferPool{
+		initialCap:  initialCap,
+		maxCapBytes: maxCapBytes,
+	}
+	p.pool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, p.initialCap))
+		},
+	}
+	return p
+}
+
+func (p *CappedBufferPool) Get() *bytes.Buffer {
+	buf := p.pool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func (p *CappedBufferPool) Put(buf *bytes.Buffer) {
+	if buf == nil {
+		return
+	}
+	if buf.Cap() > p.maxCapBytes {
+		return // Let the GC reclaim outlier buffers instead of pinning them.
+	}
+	buf.Reset()
+	p.pool.Put(buf)
+}
+
+// EncodeJSON marshals v into a pooled buffer and returns an owned copy ready for callers
+// to keep safely after the buffer is returned to the pool.
+func (p *CappedBufferPool) EncodeJSON(v any) ([]byte, error) {
+	buf := p.Get()
+	defer p.Put(buf)
+
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	// Strip trailing newline added by json.Encoder and clone so caller never aliases pool memory.
+	raw := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	return bytes.Clone(raw), nil
+}
+
+// DecodeJSONLimited streams JSON from r while strictly capping bytes read and rejecting trailing data.
+func DecodeJSONLimited(r io.Reader, maxBytes int64, dst any) error {
+	if dst == nil {
+		return ErrNilTarget
+	}
+	if maxBytes <= 0 {
+		maxBytes = 1 << 20 // 1 MiB default
+	}
+	if maxBytes == math.MaxInt64 {
+		maxBytes = math.MaxInt64 - 1
+	}
+	lr := &io.LimitedReader{R: r, N: maxBytes + 1}
+	dec := json.NewDecoder(lr)
+	if err := dec.Decode(dst); err != nil {
+		if lr.N <= 0 {
+			return ErrPayloadTooLarge
+		}
+		return err
+	}
+	if lr.N <= 0 {
+		return ErrPayloadTooLarge
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if lr.N <= 0 {
+			return ErrPayloadTooLarge
+		}
+		return ErrTrailingData
+	}
+	return nil
+}
+```
+
+*Nota:* no Go real de alto desempenho, você também deve evitar `EncodeJSON` copiando para `[]byte` se puder escrever direto no `http.ResponseWriter` (ou socket) — nesse caso o buffer volta ao *pool* apenas depois de `w.Write` retornar, eliminando completamente a cópia final.
+
+</DetailModal>
+
+## Como falha em produção
+
+1. **Colocar `GOMEMLIMIT` igual a `100%` do `limits.memory` do Kubernetes:** o `runtime` não enxerga memória de *cgroups*, pilhas de *threads* do sistema ou *overhead* do kernel; um pico curto leva `OOMKill` imediato. Deixe sempre `10%–15%` de folga.
+2. **Desligar `GOGC` sem `GOMEMLIMIT`:** o coletor só roda quando a máquina já está sem RAM — receita certeira para *crash* intermitente em madrugada de campanha.
+3. **Otimizar antes de medir:** trocar código claro por `sync.Pool` em rotas que recebem `2 req/s` só adiciona complexidade e risco de vazamento de estado entre usuários.
+4. **Esquecer que `bytes.Buffer` retornado por `buf.Bytes()` não é cópia:** passar `buf.Bytes()` para uma *goroutine* assíncrona e devolver `buf` via `defer p.Put(buf)` corrompe payloads aleatoriamente em produção.
+
+## Do tamanho do seu problema
+
+- **Serviço até algumas dezenas de `req/s`:** use Go padrão (`GOGC=100`, `GOMEMLIMIT` em `~85%` do contêiner) e só pré-aloque *slices* óbvios. Não introduza `sync.Pool` prematuro.
+- **API ou motor crítico acima de centenas/milhares de `req/s`:** rode `pprof allocs` após cada release relevante, elimine alocações inúteis nas 3 funções líderes, adote `CappedBufferPool` onde a medição provar ganho e mantenha o binário atualizado (aproveitando o *Green Tea GC* padrão no Go 1.26).
+
+## Como decidir (visão staff)
+
+1. **Quanto de CPU do processo hoje vai para o GC e qual é a taxa de alocação (`MB/s` por réplica)?** Sem esses dois números no painel, qualquer discussão de memória é achismo.
+2. **Se um único cliente enviar um payload 200 vezes maior que o normal**, o `sync.Pool` descarta o buffer ou prende essa memória para sempre?
+3. **Os picos de `p999` coincidem com ciclos de GC / *Mark Assist*?** Antes de dobrar réplicas e inflar a fatura da nuvem, confira se a metade do custo não está apenas criando e jogando fora o mesmo JSON quatro vezes por requisição.
+
+## Para aprofundar
+
+- Go Official Docs, [A Guide to the Go Garbage Collector](https://go.dev/doc/gc-guide): equação do *pacer*, `GOGC`, `GOMEMLIMIT` e limites práticos.
+- Notas de lançamento oficiais: [Go 1.25](https://go.dev/doc/go1.25) e [Go 1.26](https://go.dev/doc/go1.26) (coletor *Green Tea* habilitado por padrão).
+- Neste blog: [Diagnóstico sob fogo](/blog/diagnostico-sob-fogo/) e o próximo artigo da série sobre contenção interna, `pprof` e *Flight Recorder*.

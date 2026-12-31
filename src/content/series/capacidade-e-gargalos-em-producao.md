@@ -31,6 +31,14 @@ items:
     level: Staff
     summary: 'Cortar o espaço de busca com perguntas que refutam suspeitas e quebrar falhas metastáticas quando o remédio alimenta a queda.'
     slug: pensamento-cientifico-e-falhas-de-segunda-ordem
+  - title: 'Por dentro do binário sob carga: escape analysis, pressão de GC e latência p99 em Go'
+    level: Staff
+    summary: 'Pilha vs. heap, Mark Assist, GOGC e GOMEMLIMIT sem espiral de morte, Green Tea GC (Go 1.26) e sync.Pool com teto de capacidade.'
+    slug: memoria-gc-e-alocacao-no-caminho-quente-em-go
+  - title: 'Quando banco e rede estão saudáveis e o p99 explode: contenção interna, pprof e Flight Recorder'
+    level: Staff
+    summary: 'Tempo escuro off-CPU, GOMAXPROCS ciente de cgroups (Go 1.25+), os 5 perfis do pprof, eBPF contínuo e FlightRecorder em anel com resfriamento.'
+    slug: contencao-interna-e-continuous-profiling-em-producao
 ---
 
-Quando um sistema moderno fica lento ou cai num pico de tráfego, quase nunca o culpado é falta de sintonia fina no coletor de lixo ou um algoritmo lento em memória. Na prática, o que derruba serviços em produção costuma ser mais simples e mais traiçoeiro: concorrência disparada sem limite dentro do código, pool de conexões esgotado esperando uma dependência lenta, amplificação de latência de cauda entre serviços ou um autoscaling configurado para reagir quando a fila já transbordou. Esta série pula o básico de monitoramento de infraestrutura e vai direto aos gargalos que realmente aparecem no dia a dia, como provar o limite real do sistema num teste de carga honesto e onde um engenheiro experiente olha primeiro quando a latência dispara.
+Quando um sistema moderno fica lento ou cai num pico de tráfego, quase nunca o primeiro suspeito deve ser o coletor de lixo: na maioria dos incidentes, o que derruba serviços em produção está na fronteira — concorrência disparada sem limite dentro do código, pool de conexões esgotado esperando uma dependência lenta, amplificação de latência de cauda entre serviços ou um autoscaling configurado para reagir quando a fila já transbordou. Esta série começa exatamente por esses gargalos de fronteira, mostra como provar limites reais num teste de carga honesto e, nos dois artigos finais de nível *Staff*, abre a tampa do *runtime* em Go para diagnosticar o que sobra quando banco e rede estão folgados mas o `p99` explode dentro do próprio processo.

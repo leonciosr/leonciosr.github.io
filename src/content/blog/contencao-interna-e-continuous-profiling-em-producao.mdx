@@ -1,0 +1,324 @@
+---
+title: 'Quando banco e rede estão saudáveis e o p99 explode: contenção interna, pprof e Flight Recorder'
+description: 'Como caçar o tempo escuro off-CPU dentro de serviços Go em produção: throttling de CFS/cgroups e o GOMAXPROCS nativo do Go 1.25+, os cinco perfis do pprof sem adivinhação, Continuous Profiling com eBPF e a caixa-preta runtime/trace.FlightRecorder com resfriamento seguro.'
+date: 2026-12-31
+tags: ['Performance', 'Observabilidade', 'Go', 'Staff Engineering']
+series: capacidade-e-gargalos-em-producao
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Você abre o *trace* distribuído (*rastro* de uma requisição entre serviços) de um pedido lento que levou `480 ms`. A chamada ao PostgreSQL levou `4 ms`. A consulta ao Redis levou `1 ms`. Não houve chamada externa a terceiros. Onde foram parar os outros **`475 ms`**?
+
+Esse é o **tempo escuro (*dark time*)** que separa a observabilidade de superfície do diagnóstico de nível *Principal*. O seu serviço não estava gastando CPU fazendo conta pesada — ele estava **parado (*off-CPU*, fora da CPU)** esperando uma trava exclusiva (`sync.Mutex`), preso na fila do escalonador ou congelado pelo limite de cota de CPU do contêiner no Linux.
+
+A tese deste artigo, que fecha a Série 20:
+
+**Perfis de CPU tradicionais só enxergam o código que está *rodando*. Quando a latência explode sem CPU alta, a causa mora na espera — contenção interna de travas, estrangulamento de *cgroups* (*control groups*, mecanismo de isolamento de recursos do Linux) ou pausas curtas raras diluídas em médias longas. Dominar os cinco perfis certos do `pprof`, o *Continuous Profiling* com `eBPF` e o novo `runtime/trace.FlightRecorder` do Go 1.25+ troca reinício no escuro por prova cirúrgica.**
+
+## O estrangulamento invisível de contêiner e o `GOMAXPROCS` do Go 1.25+
+
+No Kubernetes, existe um culpado silencioso clássico de `p99` ruim com média de CPU baixa: **`limits.cpu` apertado demais sob o escalonador `CFS` (*Completely Fair Scheduler* do Linux)**.
+
+Quando você define `limits.cpu: "1"` (1 núcleo), o Linux não entrega 1 núcleo dedicado — ele entrega **uma cota de `100 ms` de tempo de CPU a cada janela de `100 ms`**. Se o serviço tiver `4` *goroutines* trabalhando em paralelo durante um pico, elas queimam os `100 ms` inteiros nos primeiros `25 ms` da janela — e **o contêiner inteiro é congelado pelos próximos `75 ms`** esperando a próxima cota!
+
+A boa notícia trazida pelo **[Go 1.25](https://go.dev/doc/go1.25)**: o *runtime* passou a ser **nativamente ciente de limites de *cgroup* no Linux por padrão**, ajustando `GOMAXPROCS` automaticamente (inclusive se o limite mudar em tempo de execução) — dispensando bibliotecas externas como `automaxprocs` que evitavam o antigo erro de criar dezenas de *threads* em nós grandes. Ainda assim, `GOMAXPROCS` certo não elimina *throttling* quando o `limits.cpu` é baixo demais para rajadas concorrentes: monitore sempre `container_cpu_cfs_throttled_periods_total`.
+
+## Os cinco perfis do `pprof` (e o que cada um realmente enxerga)
+
+Chutar qual perfil abrir perde tempo precioso em incidente. Use esta tabela para ir direto ao alvo:
+
+| Perfil (`pprof`) | O que mede | O que **não** enxerga | Cuidado em produção |
+| --- | --- | --- | --- |
+| **`profile` (CPU)** | Amostra *on-CPU* (padrão `100 Hz`, a cada `10 ms`) | Espera parada em `sync.Mutex`, canal, disco ou rede | Baixíssimo custo; seguro rodar sob demanda |
+| **`allocs`** | Total cumulativo de alocações desde a subida (causa real de pressão de GC) | O que ainda está preso na RAM *agora* | Use junto com o artigo anterior sobre *Mark Assist* |
+| **`inuse_space`** | Objetos vivos retidos na memória neste exato instante | Lixo temporário já coletado | Essencial para investigar vazamentos (*memory leaks*) |
+| **`mutex`** | Tempo gasto esperando travas `sync.Mutex` / `sync.RWMutex` já liberadas | CPU pura ou espera em rede | Requer `runtime.SetMutexProfileFraction(n)` (ex.: `5` a `10`) |
+| **`block`** | Espera em canais, `select` e travas bloqueantes | Código que não bloqueia | Pode adicionar custo se configurado em `1`; use taxa alta (amostragem esparsa) ou só em diagnóstico curto |
+
+**Truque de alto impacto:** raramente leia um gráfico de chamas (*flame graph*) isolado. Compare o perfil do pod saudável contra o pod degradado (ou antes/depois do deploy) usando `go tool pprof -diff_base=bom.pb.gz ruim.pb.gz` — as barras que cresceram saltam na tela em cinco segundos.
+
+E, em vez de correr para coletar perfil *depois* que o pico já passou, times maduros rodam ***Continuous Profiling*** (perfilamento contínuo, com ferramentas baseadas em **`eBPF`**, *extended Berkeley Packet Filter* — sonda segura no kernel do Linux) com sobrecarga típica de apenas `~1%` a `2%` de CPU, correlacionando cada função quente diretamente à versão do deploy.
+
+<StepDiagram
+  caption="Da zona cega de um trace lento ao diagnóstico preciso combinando pprof, eBPF contínuo e FlightRecorder em anel."
+  steps={[
+    {
+      title: '1. Sintoma: tempo escuro no trace distribuído',
+      text: 'O OpenTelemetry mostra 480 ms totais com apenas 5 ms somados em banco e cache. Os 475 ms restantes estão escondidos dentro do próprio processo.',
+    },
+    {
+      title: '2. Descartar throttling do contêiner (CFS)',
+      text: 'Verifique container_cpu_cfs_throttled_periods_total. Se o pod está congelando por consumir a cota de 100 ms rápido demais, nenhum código salva antes de ajustar CPU.',
+    },
+    {
+      title: '3. Abrir o perfil pprof certo (on-CPU vs. off-CPU)',
+      text: 'CPU alta aponta para profile (flame graph); CPU baixa com fila aponta para mutex, block ou goroutine. Compare saudável vs. degradado com -diff_base.',
+    },
+    {
+      title: '4. Capturar soluços raros com FlightRecorder (Go 1.25+)',
+      text: 'Um soluço de 250 ms em 1 a cada 5.000 requisições some na média de 30 s. O FlightRecorder mantém os últimos segundos em buffer circular e despeja tudo só quando o gatilho dispara.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 740 238"
+    role="img"
+    aria-label="Roteiro de diagnóstico interno em quatro passos: tempo escuro no trace, checagem de throttling CFS, escolha do perfil pprof adequado e captura de soluços raros com FlightRecorder em anel."
+  >
+    <defs>
+      <marker id="dg-arrow-pr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0 0 L10 5 L0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <rect class="dg-box" x="18" y="66" width="154" height="96" rx="6" />
+      <text class="dg-text" x="95" y="98" text-anchor="middle">Tempo escuro</text>
+      <text class="dg-text dg-text--mono" x="95" y="122" text-anchor="middle">480 ms total</text>
+      <text class="dg-text dg-text--soft" x="95" y="144" text-anchor="middle">só 5 ms em rede</text>
+    </g>
+
+    <g data-from="2">
+      <path class="dg-line" d="M172 114 L200 114" marker-end="url(#dg-arrow-pr)" />
+      <rect class="dg-box" x="204" y="66" width="154" height="96" rx="6" />
+      <text class="dg-text" x="281" y="98" text-anchor="middle">Cgroups / CFS</text>
+      <text class="dg-text dg-text--mono" x="281" y="122" text-anchor="middle">quota 100 ms</text>
+      <text class="dg-text dg-text--soft" x="281" y="144" text-anchor="middle">throttled?</text>
+    </g>
+
+    <g data-from="3">
+      <path class="dg-line dg-line--thick" d="M358 114 L386 114" marker-end="url(#dg-arrow-pr)" />
+      <rect class="dg-box dg-box--solid" x="390" y="54" width="160" height="120" rx="6" />
+      <text class="dg-text dg-text--on" x="470" y="90" text-anchor="middle">pprof + eBPF</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="470" y="116" text-anchor="middle">-diff_base</text>
+      <text class="dg-text dg-text--on" x="470" y="142" text-anchor="middle">CPU / mutex / alloc</text>
+    </g>
+
+    <g data-from="4">
+      <path class="dg-line dg-line--dashed" d="M550 114 L578 114" marker-end="url(#dg-arrow-pr)" />
+      <rect class="dg-box dg-box--ghost" x="582" y="58" width="140" height="112" rx="6" />
+      <text class="dg-text" x="652" y="90" text-anchor="middle">FlightRecorder</text>
+      <text class="dg-text dg-text--mono" x="652" y="116" text-anchor="middle">ring buffer</text>
+      <text class="dg-text dg-text--soft" x="652" y="140" text-anchor="middle">despeja só no</text>
+      <text class="dg-text dg-text--soft" x="652" y="158" text-anchor="middle">outlier p999</text>
+    </g>
+  </svg>
+</StepDiagram>
+
+## `runtime/trace.FlightRecorder` (Go 1.25+): caixa-preta para soluços raros
+
+Um perfil tradicional de `pprof` de 30 segundos tem um ponto cego doloroso: **se apenas `1 em 5.000` requisições sofre um travamento de `250 ms`**, a amostra global dilui o evento e o gráfico parece impecável. Já ligar `runtime/trace` contínuo em produção gera gigabytes de log por minuto e derruba a aplicação.
+
+O **Go 1.25** resolveu esse dilema com o **`runtime/trace.FlightRecorder`**, exatamente como a caixa-preta de um avião: ele mantém os últimos poucos segundos de execução (agendamento de *goroutines*, pausas de GC, *syscalls*, bloqueios de `mutex`) num **buffer circular em memória** sob teto aproximado (`MinAge` e `MaxBytes`). Tudo é descartado em silêncio — até o instante em que uma requisição ultrapassa o limite de `p999` (ex.: `> 200 ms`), momento em que o serviço chama `WriteTo()` e salva exatamente a fotografia dos segundos anteriores ao soluço para abrir em `go tool trace`.
+
+<Callout variant="warning" title="Nunca exponha /debug/pprof na borda pública">
+  Um endpoint `/debug/pprof` aberto na internet permite que qualquer atacante force coletas pesadas de CPU/heap (negação de serviço imediata) e leia nomes de funções internas e dados residuais de memória. Sirva `pprof` exclusivamente em uma porta interna ligada a `127.0.0.1` ou protegida por autenticação rígida e política de rede.
+</Callout>
+
+<DetailModal
+  variant="tip"
+  trigger="Abrir guia de bolso: qual comando rodar em cada sintoma"
+  title="Mapa rápido de diagnóstico interno em 5 minutos"
+  eyebrow="Guia prático"
+>
+
+- **CPU saturada (`90%–100%`) e latência alta:** colete `profile` de CPU (`30s`) e compare com uma linha de base saudável via `go tool pprof -diff_base`.
+- **CPU baixa (`< 40%`), mas latência explodindo com *timeouts*:** confira primeiro *throttling* de *cgroups*/`CFS`, depois abra `goroutine?debug=1` (procurando centenas paradas na mesma linha) e o perfil `mutex`.
+- **Memória crescendo em rampa sem cair:** compare dois perfis `inuse_space` espaçados em 15 minutos usando `-diff_base` para isolar exatamente quem reteve objetos vivos.
+- **Soluço raro que não se repete em ambiente de teste:** dispare `FlightRecorder.WriteTo()` apenas quando uma requisição cruzar o limiar de `p999` — com janela de resfriamento para não gravar em tempestade.
+
+</DetailModal>
+
+<DetailModal
+  variant="code"
+  trigger="Abrir exemplo em Go 1.25: FlightRecorder seguro e contador sharded"
+  title="Pacote tailrecorder (Go 1.25 stdlib): caixa-preta com cooldown e redução de contenção"
+  eyebrow="Código em Go 1.25+ (biblioteca padrão)"
+>
+
+O pacote abaixo mostra duas peças prontas para estudo em produção: (1) `Recorder` envolvendo `trace.NewFlightRecorder` (note os campos exatos da biblioteca padrão do Go 1.25: `MinAge` e `MaxBytes`), protegido por janela de resfriamento (*cooldown*) atômica e `sync.Mutex` no `WriteTo` para evitar tempestade de gravações durante um incidente; e (2) `ShardedCounter`, técnica direta para eliminar contenção quando dezenas de *goroutines* disputam uma única trava `sync.Mutex`.
+
+```go
+package tailrecorder
+
+import (
+	"errors"
+	"io"
+	"runtime/trace"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var (
+	ErrNilWriter = errors.New("tailrecorder: destination writer must not be nil")
+	ErrStopped   = errors.New("tailrecorder: flight recorder is not running")
+)
+
+// Recorder wraps Go 1.25 runtime/trace.FlightRecorder with lifecycle synchronization
+// and cooldown protection so a burst of slow requests does not trigger trace dump storms.
+type Recorder struct {
+	lifeMu   sync.RWMutex
+	fr       *trace.FlightRecorder
+	cooldown time.Duration
+	lastDump atomic.Int64 // UnixNano of last accepted snapshot
+	writeMu  sync.Mutex
+	started  bool
+}
+
+func New(minAge time.Duration, maxBytes uint64, cooldown time.Duration) *Recorder {
+	if minAge <= 0 {
+		minAge = 5 * time.Second
+	}
+	if maxBytes == 0 {
+		maxBytes = 10 << 20 // 10 MiB hint
+	}
+	if cooldown <= 0 {
+		cooldown = 30 * time.Second
+	}
+	return &Recorder{
+		fr: trace.NewFlightRecorder(trace.FlightRecorderConfig{
+			MinAge:   minAge,
+			MaxBytes: maxBytes,
+		}),
+		cooldown: cooldown,
+	}
+}
+
+func (r *Recorder) Start() error {
+	r.lifeMu.Lock()
+	defer r.lifeMu.Unlock()
+	if r.started {
+		return nil
+	}
+	if err := r.fr.Start(); err != nil {
+		return err
+	}
+	r.started = true
+	return nil
+}
+
+func (r *Recorder) Stop() {
+	r.lifeMu.Lock()
+	defer r.lifeMu.Unlock()
+	if !r.started {
+		return
+	}
+	r.started = false
+	r.fr.Stop()
+}
+
+// MaybeSnapshot writes the rolling trace window directly to dst only if the cooldown
+// period has elapsed. If WriteTo fails, the cooldown slot is rolled back for retry.
+func (r *Recorder) MaybeSnapshot(dst io.Writer) (bool, int64, error) {
+	if dst == nil {
+		return false, 0, ErrNilWriter
+	}
+	r.lifeMu.RLock()
+	if !r.started {
+		r.lifeMu.RUnlock()
+		return false, 0, ErrStopped
+	}
+	defer r.lifeMu.RUnlock()
+
+	now := time.Now().UnixNano()
+	prev := r.lastDump.Load()
+	if prev > 0 && time.Duration(now-prev) < r.cooldown {
+		return false, 0, nil
+	}
+	if !r.lastDump.CompareAndSwap(prev, now) {
+		return false, 0, nil
+	}
+
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+
+	n, err := r.fr.WriteTo(dst)
+	if err != nil {
+		r.lastDump.CompareAndSwap(now, prev)
+		return false, n, err
+	}
+	return true, n, nil
+}
+
+// counterShard is padded to isolate lock words across CPU cache lines (avoiding false sharing).
+type counterShard struct {
+	mu   sync.RWMutex
+	data map[string]int64
+	_    [64]byte
+}
+
+type ShardedCounter struct {
+	shards []counterShard
+}
+
+func NewShardedCounter(numShards int) *ShardedCounter {
+	if numShards <= 0 {
+		numShards = 32
+	}
+	sc := &ShardedCounter{shards: make([]counterShard, numShards)}
+	for i := range sc.shards {
+		sc.shards[i].data = make(map[string]int64)
+	}
+	return sc
+}
+
+// fnv1aString hashes without converting string -> []byte or allocating a hash.Hash64.
+func fnv1aString(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h
+}
+
+func (sc *ShardedCounter) shard(key string) *counterShard {
+	return &sc.shards[fnv1aString(key)%uint64(len(sc.shards))]
+}
+
+func (sc *ShardedCounter) Add(key string, delta int64) {
+	s := sc.shard(key)
+	s.mu.Lock()
+	s.data[key] += delta
+	s.mu.Unlock()
+}
+
+func (sc *ShardedCounter) Get(key string) int64 {
+	s := sc.shard(key)
+	s.mu.RLock()
+	v := s.data[key]
+	s.mu.RUnlock()
+	return v
+}
+```
+
+*Nota:* o Go permite no máximo **um** `FlightRecorder` ativo por processo no Go 1.25. Centralize a instância como componente único da aplicação e encaminhe o arquivo despejado para armazenamento assíncrono (nunca escreva direto no disco síncrono do caminho crítico de resposta ao usuário).
+
+</DetailModal>
+
+## Como falha em produção
+
+1. **Confiar apenas no perfil de CPU para caçar *deadlock* ou *mutex* quente:** uma *goroutine* dormindo esperando trava consome `0%` de CPU — ela é simplesmente invisível em `profile`.
+2. **Esquecer `SetMutexProfileFraction`:** por padrão no Go, o perfil de `mutex` vem desligado (`0`). Você abre `/debug/pprof/mutex` no meio do incidente e encontra uma tela vazia.
+3. **Disparar `FlightRecorder.WriteTo()` sem *cooldown*:** uma queda breve gera `500` requisições lentas ao mesmo tempo, e os `500` despejos simultâneos de `10 MiB` derrubam o disco e a memória do pod antes de o problema passar.
+4. **Esquecer que `limits.cpu` baixo pune picos curtos:** mesmo com `GOMAXPROCS` certo no Go 1.25+, limitar uma API de rajadas a `200m` (`0,2` núcleo) cria pausas de dezenas de milissegundos em toda janela de `100 ms`.
+
+## Como decidir (visão staff)
+
+1. **O `p99` subiu junto com o uso de banco/rede ou criou "tempo escuro" dentro do próprio serviço?** Separe primeiro antes de otimizar qualquer função.
+2. **Temos `GOMEMLIMIT`, `SetMutexProfileFraction` leve e `container_cpu_cfs_throttled_periods_total` configurados antes do próximo incidente?** Preparar o instrumento no dia calmo custa uma tarde e poupa horas na madrugada.
+3. **A contenção está numa única estrutura quente (`sync.Mutex` global)?** Trocar por fragmentação (*sharding*) ou métricas locais/atômicas costuma devolver ordem de grandeza em `p99` sem adicionar mais nenhuma máquina na nuvem.
+
+## Para aprofundar
+
+- Go Official Docs, [Diagnostics](https://go.dev/doc/diagnostics) e [Go 1.25 Release Notes](https://go.dev/doc/go1.25) (`GOMAXPROCS` ciente de contêineres e `runtime/trace.FlightRecorder`).
+- Neste blog: [Por dentro do binário sob carga: escape analysis, GC e p99](/blog/memoria-gc-e-alocacao-no-caminho-quente-em-go/), [Diagnóstico sob fogo](/blog/diagnostico-sob-fogo/) e [OpenTelemetry e eventos largos](/blog/opentelemetry-e-eventos-largos/).
