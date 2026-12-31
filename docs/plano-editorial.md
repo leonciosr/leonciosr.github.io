@@ -19,7 +19,7 @@ Fonte de verdade das séries do site. Status: **aprovado** (você validou) ou **
 ## Séries aprovadas
 
 ### 1. Estilos de Arquitetura
-N-Layer (S) · Clean Architecture (S) · Monolito modular (S+) · Microsserviços (S+) · Orientada a eventos (S+) · Serverless (S+) · Strangler Fig (Staff) · Como escolher o estilo (Staff)
+N-Layer (S) · Clean Architecture (S) · Monolito modular (S+) · Microsserviços (S+) · Orientada a eventos (S+) · Serverless (S+) · Strangler Fig (Staff) · Como escolher o estilo (Staff) · Soberania digital, lock-in assimétrico e arquitetura de saída (Staff, publicado na Onda 1 em 2026-12-31; dossiê em `docs/curadoria/serie-1-estilos-de-arquitetura/06-soberania-lock-in-assimetrico-e-estrategia-de-saida.md`)
 
 ### 2. Dados e Consistência
 Replicação (S) · Sharding (S) · Consistent Hashing (S+) · CAP e além (S+) · CQRS (S+) · Event Sourcing (S+) · Transações distribuídas (S+) · Saga (Staff) · Transactional Outbox (Staff)
