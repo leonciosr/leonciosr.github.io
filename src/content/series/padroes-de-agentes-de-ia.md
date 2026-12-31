@@ -31,6 +31,10 @@ items:
     level: Staff
     summary: 'Isolamento com Wasm, gVisor e Firecracker MicroVMs (ASI05), proxy de egresso sem segredos, pinning SHA-256 de ferramentas MCP (ASI04) e envelopes Ed25519 entre agentes (ASI07).'
     slug: fronteira-de-execucao-sandbox-segredos-e-mensagens-assinadas
+  - title: 'Interoperabilidade de agentes: MCP vs. A2A, delegação e limites'
+    level: Staff
+    summary: 'Por que MCP é vertical (ferramentas) e A2A é horizontal (agentes opacos via Agent Card e Tasks assíncronas), delegação RFC 8693/8707 e como evitar o monolito distribuído de agentes.'
+    slug: interoperabilidade-de-agentes-mcp-vs-a2a-e-delegacao
   - title: 'Como escolher e governar a arquitetura de agentes'
     level: Staff
     summary: 'Árvore de decisão prática, autonomia graduada por risco de dano, orçamento rígido e governança no pipeline.'
@@ -39,4 +43,4 @@ items:
 
 Agentes de IA em demonstração parecem scripts simples. Agentes em produção são **sistemas distribuídos com um componente probabilístico no centro**: sofrem com quedas de rede, esperam aprovações humanas por horas, chamam ferramentas com efeitos colaterais reais, acumulam contexto ruidoso e multiplicam custos quando mal coordenados.
 
-Esta série atualiza os padrões clássicos de agentes para a realidade de 2027, indo direto ao que evita incidentes e fatura fora de controle: escolher o menor grau de autonomia necessário, desenhar ferramentas MCP ergonômicas, garantir execução durável com idempotência, separar camadas de memória com privacidade, organizar o repositório do tamanho do problema e usar multiagente apenas onde ele realmente compensa.
+Esta série atualiza os padrões clássicos de agentes para a realidade de 2027, indo direto ao que evita incidentes e fatura fora de controle: escolher o menor grau de autonomia necessário, desenhar ferramentas MCP ergonômicas, separar integração vertical (`MCP`) de delegação horizontal (`A2A`), garantir execução durável com idempotência, separar camadas de memória com privacidade, organizar o repositório do tamanho do problema e usar multiagente apenas onde ele realmente compensa.

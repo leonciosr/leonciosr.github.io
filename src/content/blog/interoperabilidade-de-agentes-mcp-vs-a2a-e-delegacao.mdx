@@ -1,0 +1,382 @@
+---
+title: 'Interoperabilidade de agentes: MCP vs. A2A, delegação e limites'
+description: 'Por que MCP e A2A não competem e operam em eixos ortogonais (ferramentas verticais vs. delegação horizontal entre agentes opacos), como usar Agent Cards, tarefas assíncronas e OAuth 2.0 Token Exchange (RFC 8693/8707) e quando NÃO usar A2A para evitar um monolito distribuído de agentes.'
+date: 2026-12-31
+tags: ['IA', 'Arquitetura', 'APIs', 'Segurança', 'Staff Engineering']
+series: padroes-de-agentes-de-ia
+---
+
+import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
+
+Imagine uma fintech já madura operando dois agentes independentes. O **Agente de Atendimento** mora no time de Experiência do Cliente e conversa com usuários que contestam cobranças no cartão. O **Agente de Disputas e Risco** mora em outra diretoria, roda em outra pilha tecnológica, consulta motores antifraude confidenciais, às vezes espera aprovação humana por duas horas e responde sob regras rígidas de auditoria financeira.
+
+Na hora de ligar os dois, o reflexo mais comum é forçar o martelo que todo mundo já conhece: *"expõe o Agente de Disputas como uma ferramenta `MCP` e pluga no Atendimento"*. Em poucas semanas aparecem quatro problemas estruturais. Uma chamada síncrona de ferramenta segura a conexão enquanto o time de risco analisa o caso por vinte minutos. Para fazer o atendimento decidir o que pedir, alguém vaza parte das regras internas de fraude na descrição da ferramenta. O histórico inteiro do chat — cheio de dados pessoais e até instruções hostis — é despejado sem filtro para outro domínio de confiança. E o número de ferramentas expostas no agente de atendimento infla até o modelo começar a escolher errado.
+
+É exatamente essa fronteira que fez tanto o [relatório de IA, ML e Engenharia de Dados da InfoQ](https://www.infoq.com/articles/ai-ml-data-engineering-trends-2026) (outubro/2026) quanto o [relatório de Arquitetura e Design da InfoQ](https://www.infoq.com/articles/architecture-trends-2026/) (dezembro/2026) destacarem a consolidação conjunta de dois protocolos abertos — **`MCP`** e **`A2A`**, ambos hoje sob governança neutra na *Linux Foundation* (*Agentic AI Foundation*).
+
+A tese deste artigo:
+
+**`MCP` e `A2A` não são rivais; operam em eixos ortogonais. O `MCP` (*Model Context Protocol*) é vertical: conecta um agente às ferramentas e dados determinísticos do seu próprio domínio (caixa-transparente). O `A2A` (*Agent2Agent Protocol*) é horizontal: delega tarefas assíncronas entre agentes independentes e opacos de times ou empresas diferentes (caixa-preta), preservando prompt, memória e ferramentas internas em segredo. E a regra *Staff+* é tão importante quanto o protocolo: nunca coloque `A2A` entre dois loops do mesmo time e repositório, ou você vai reconstruir o monolito distribuído de 2018 com latência e custo de modelo multiplicados.**
+
+## Vertical vs. horizontal: a diferença real entre `MCP` e `A2A`
+
+Em vez de decorar siglas, pense em **encapsulamento**. Um agente bem desenhado precisa falar com duas classes bem diferentes de coisa:
+
+1. **No eixo vertical (`MCP` — agente → ferramenta/recurso):** você quer dar mãos determinísticas ao modelo — consultar um pedido, simular um reembolso, buscar um documento. Aqui, o modelo *precisa* enxergar o esquema exato dos parâmetros e entender o retorno enxuto. O risco e a ergonomia dessa camada foram tratados em [MCP e desenho de ferramentas para agentes](/blog/mcp-e-desenho-de-ferramentas-para-agentes/).
+2. **No eixo horizontal (`A2A` — agente cliente ↔ agente remoto opaco):** você quer **delegar um objetivo inteiro** para outro sistema autônomo que não pertence ao seu time — um agente de disputas, um agente de compras de um fornecedor, um agente jurídico interno. Você *não* deve enxergar o *prompt* de sistema dele, nem a memória dele, nem quais bancos ou ferramentas internas ele usa. Você descobre o que ele sabe fazer, envia uma tarefa estruturada e acompanha os estados até receber o artefato final.
+
+| Critério | `MCP` (eixo vertical) | `A2A` (eixo horizontal) |
+| --- | --- | --- |
+| **O que conecta** | Um agente às suas **ferramentas, dados e recursos** | Um agente a **outro agente independente** |
+| **Grau de opacidade** | Caixa-transparente (esquema de entrada/saída explícito) | Caixa-preta (prompts, memória e ferramentas internas ficam ocultos) |
+| **Descoberta** | Lista de ferramentas/recursos (`tools/list`) | *Agent Card* em `/.well-known/agent-card.json` (ou registro corporativo) |
+| **Horizonte típico** | Chamada curta e previsível (milissegundos a poucos segundos) | Tarefa com ciclo de vida longo (segundos, minutos ou horas, inclusive com pausa humana) |
+| **Retorno principal** | Dados estruturados / resultado da ação | `Task` com estado + `artifacts` (documentos, pareceres, objetos tipados) |
+| **Quando substitui o outro?** | Não substitui. Um agente usa `A2A` para delegar ao par e `MCP` para operar suas próprias ferramentas. | Não substitui. Expor consulta simples ao banco via `A2A` é burocracia pura. |
+
+## Como o protocolo `A2A` funciona por dentro (sem magia)
+
+Segundo a especificação oficial do [Agent2Agent Protocol (`a2a-protocol.org`)](https://a2a-protocol.org/) e seu repositório aberto [`a2aproject/A2A`](https://github.com/a2aproject/A2A), três primitivas carregam quase todo o desenho:
+
+- ***Agent Card* (`/.well-known/agent-card.json`):** um documento JSON público (ou restrito à rede interna/registro corporativo) funcionando como cartão de visita técnico. Declara nome, versão, URLs e *bindings* suportados (`JSON-RPC`, `HTTP/REST` ou `gRPC`), capacidades (`streaming` via *SSE* — *Server-Sent Events* — e notificações *push* por *webhook*), habilidades (*skills*) e esquemas de autenticação exigidos. *(Versões iniciais do protocolo usavam `/.well-known/agent.json`; trate o caminho `agent-card.json` como o padrão atual.)*
+- **Ciclo de vida explícito de `Task` (tarefa):** diferente de uma chamada HTTP simples que só conhece sucesso ou erro, uma delegação entre agentes atravessa estados reais: `submitted` (recebida), `working` (em execução), `input-required` (pausada esperando informação complementar ou aprovação), `completed` (concluída), `failed` (falhou) ou `canceled` (cancelada).
+- **`Artifacts` (artefatos) e notificações:** o resultado final — ou entregas parciais — volta empacotado em artefatos estruturados, entregues por resposta direta, fluxo contínuo (*SSE*) ou *webhook* assinado quando o trabalho leva minutos ou horas.
+
+<StepDiagram
+  caption="Dois eixos ortogonais num fluxo real de contestação: A2A conecta horizontalmente dois agentes opacos de domínios diferentes, enquanto MCP conecta verticalmente cada agente apenas às ferramentas do seu próprio perímetro."
+  steps={[
+    {
+      title: '1. Eixo vertical interno do Atendimento (MCP)',
+      text: 'O Agente de Atendimento usa MCP para ler o histórico da compra e simular a elegibilidade básica no seu próprio domínio — sem enxergar regras de antifraude nem bancos de outras diretorias.',
+    },
+    {
+      title: '2. Descoberta e delegação horizontal (A2A)',
+      text: 'Quando a contestação excede o limite de autoatendimento, o Atendimento consulta o Agent Card do Agente de Disputas e abre uma Task estruturada levando só os dados mínimos necessários (sem o chat inteiro).',
+    },
+    {
+      title: '3. Identidade delegada e fronteira opaca',
+      text: 'A chamada cruza o limite de confiança com token trocado (OAuth 2.0 Token Exchange, RFC 8693) preso ao destino (RFC 8707), propagando cadeia de saltos (visited) e orçamento restante para impedir ciclos infinitos.',
+    },
+    {
+      title: '4. Execução privada e artefato assíncrono',
+      text: 'O Agente de Disputas aciona suas próprias ferramentas privadas via MCP, pausa em input-required se exigir analista humano e devolve apenas o parecer final (artifact) com webhook assinado.',
+    },
+  ]}
+>
+  <svg
+    class="dg"
+    viewBox="0 0 740 280"
+    role="img"
+    aria-label="Arquitetura mostrando dois domínios independentes: à esquerda Agente de Atendimento ligado verticalmente via MCP às ferramentas de Atendimento; à direita Agente de Disputas opaco ligado verticalmente via MCP às suas ferramentas privadas de fraude e ledger; entre os dois, conexão horizontal A2A com Agent Card, Task, token On-Behalf-Of e proteção anti-loop."
+  >
+    <defs>
+      <marker id="dg-arrow-a2a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor" />
+      </marker>
+    </defs>
+
+    <g data-from="1">
+      <rect class="dg-box dg-box--ghost" x="24" y="18" width="236" height="240" rx="6" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="142" y="40" text-anchor="middle">Domínio Atendimento</text>
+      <rect class="dg-box" x="48" y="62" width="188" height="62" rx="6" />
+      <text class="dg-text" x="142" y="88" text-anchor="middle">Agente Atendimento</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="142" y="108" text-anchor="middle">contexto do cliente</text>
+      <line class="dg-line" x1="142" y1="124" x2="142" y2="168" marker-end="url(#dg-arrow-a2a)" />
+      <text class="dg-text dg-text--mono" x="168" y="152" text-anchor="start">MCP</text>
+      <rect class="dg-box" x="48" y="172" width="188" height="62" rx="6" />
+      <text class="dg-text" x="142" y="198" text-anchor="middle">Ferramentas próprias</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="142" y="218" text-anchor="middle">pedidos · FAQ · status</text>
+    </g>
+
+    <g data-from="2">
+      <rect class="dg-box dg-box--ghost" x="480" y="18" width="236" height="240" rx="6" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="598" y="40" text-anchor="middle">Domínio Risco (opaco)</text>
+      <rect class="dg-box dg-box--solid" x="504" y="62" width="188" height="62" rx="6" />
+      <text class="dg-text dg-text--on" x="598" y="88" text-anchor="middle">Agente Disputas</text>
+      <text class="dg-text dg-text--on dg-text--mono" x="598" y="108" text-anchor="middle">agent-card.json</text>
+      <line class="dg-line dg-line--thick" x1="236" y1="86" x2="500" y2="86" marker-end="url(#dg-arrow-a2a)" />
+      <text class="dg-text dg-text--mono" x="370" y="74" text-anchor="middle">A2A horizontal (Task)</text>
+    </g>
+
+    <g data-from="3">
+      <rect class="dg-box" x="282" y="114" width="176" height="58" rx="6" />
+      <text class="dg-text" x="370" y="138" text-anchor="middle">RFC 8693 / 8707</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="370" y="158" text-anchor="middle">OBO · MaxHops · prazo</text>
+      <line class="dg-line dg-line--dashed" x1="370" y1="114" x2="370" y2="88" />
+    </g>
+
+    <g data-from="4">
+      <line class="dg-line" x1="598" y1="124" x2="598" y2="168" marker-end="url(#dg-arrow-a2a)" />
+      <text class="dg-text dg-text--mono" x="624" y="152" text-anchor="start">MCP</text>
+      <rect class="dg-box" x="504" y="172" width="188" height="62" rx="6" />
+      <text class="dg-text" x="598" y="198" text-anchor="middle">Ferramentas privadas</text>
+      <text class="dg-text dg-text--soft dg-text--mono" x="598" y="218" text-anchor="middle">fraude · ledger · fila</text>
+      <line class="dg-line dg-line--dashed" x1="504" y1="106" x2="240" y2="106" marker-end="url(#dg-arrow-a2a)" />
+      <text class="dg-text dg-text--soft dg-text--mono" x="370" y="206" text-anchor="middle">artifact + webhook assinado</text>
+      <path class="dg-line dg-line--dashed" d="M 504 202 L 456 202" />
+    </g>
+  </svg>
+</StepDiagram>
+
+## Identidade delegada, minimização e o perigo do *ping-pong*
+
+Toda vez que um agente passa a chamar outro agente de outro time ou empresa, três problemas clássicos de segurança e sistemas distribuídos voltam com força total:
+
+1. **Repasse cego de credencial (*token passthrough*).** Se o Agente de Atendimento simplesmente reenviar o token completo do usuário para o Agente de Disputas, o destino ganha acesso muito além da tarefa pedida — e um agente parceiro comprometido pode reaproveitar a credencial em outra API. O padrão correto apoia-se em **OAuth 2.0 Token Exchange (*RFC 8693*)** no fluxo *On-Behalf-Of* (em nome do titular), gerando um token curto com escopo estreito (ex.: `disputes:submit`), combinado com **Resource Indicators (*RFC 8707*)**, que prende a audiência (`aud`) exatamente ao agente de destino. Na fronteira interna entre agentes, some isso aos envelopes assinados e *taint* monotônico descritos em [Fronteira de execução de agentes](/blog/fronteira-de-execucao-sandbox-segredos-e-mensagens-assinadas/).
+2. **Excesso de contexto (*context oversharing*).** Como agentes falam em linguagem natural, é tentador encaminhar a transcrição bruta de trinta mensagens do cliente para o agente remoto "ter mais contexto". Além de violar minimização de dados (LGPD), isso carrega qualquer tentativa de injeção de instrução (*prompt injection*) direto para o segundo domínio. A interface de uma `Task` `A2A` deve trafegar **campos estruturados validados**, não despejo de histórico bruto.
+3. **Loops distribuídos de delegação (`A → B → C → A`).** Sem um contrato de controle propagado no cabeçalho ou metadados da tarefa, dois agentes prestativos podem ficar pedindo "uma segunda opinião" um ao outro até estourar o orçamento da conta. Propague sempre a **cadeia de agentes visitados (`visited`)**, um **teto de saltos (`max_hops`)** e um **prazo absoluto (`deadline`) decrescente**.
+
+<Callout variant="warning" title="Quando NÃO usar A2A: o trauma dos nano-agentes">
+  Em 2018, muitos times fatiaram um CRUD simples em quinze microsserviços HTTP e ganharam o pior dos mundos: complexidade distribuída sem autonomia real (tema de [Microsserviços sem cair no monolito distribuído](/blog/microsservicos-sem-monolito-distribuido/)). Em 2027, o mesmo erro voltou fantasiado de *multiagente*: colocar `A2A`, `Agent Card` e JSON-RPC entre dois subagentes do mesmo time, que compartilham código, banco e ciclo de *deploy*. **Regra prática:** se você é dono dos dois lados e ambos mudam juntos, mantenha em processo (como reforça [Quando um agente bem equipado vence multiagente](/blog/quando-um-agente-vence-multiagente/)). `A2A` só paga o imposto quando há **fronteira real de time, empresa, segurança ou ciclo de vida longo**.
+</Callout>
+
+## Exemplo executável em Go: porta de delegação `A2A` segura
+
+O modal abaixo apresenta o pacote `a2agate` em Go (`stdlib`). Ele modela a verificação essencial de uma borda `A2A`: validação do *Agent Card* remoto, trava anti-loop com lista de agentes visitados, teto rígido de saltos e prazo restante mínimo, máquina de estados explícita da tarefa com proteção contra transições ilegais e assinatura `HMAC-SHA256` verificável para *webhooks* de conclusão assíncrona.
+
+<DetailModal variant="code" title="Código Go — Porta de delegação A2A com anti-loop, estados de Task e webhook assinado (a2agate)">
+
+Pacote Go (`stdlib`, sem dependências externas) demonstrando os controles determinísticos na fronteira horizontal entre agentes independentes: validação de `AgentCard`, prevenção de ciclos (`visited` + `MaxHops` + `deadline`), transições seguras de estado de `Task` e assinatura `HMAC-SHA256` de notificações.
+
+```go
+package a2agate
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// TaskState represents the explicit lifecycle of an A2A delegated task.
+type TaskState string
+
+const (
+	StateSubmitted     TaskState = "submitted"
+	StateWorking       TaskState = "working"
+	StateInputRequired TaskState = "input-required"
+	StateCompleted     TaskState = "completed"
+	StateFailed        TaskState = "failed"
+	StateCanceled      TaskState = "canceled"
+)
+
+var allowedTransitions = map[TaskState]map[TaskState]bool{
+	StateSubmitted: {
+		StateWorking:  true,
+		StateCanceled: true,
+		StateFailed:   true,
+	},
+	StateWorking: {
+		StateInputRequired: true,
+		StateCompleted:     true,
+		StateFailed:        true,
+		StateCanceled:      true,
+	},
+	StateInputRequired: {
+		StateWorking:  true,
+		StateCanceled: true,
+		StateFailed:   true,
+	},
+}
+
+// AgentCard summarizes the published /.well-known/agent-card.json contract.
+type AgentCard struct {
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	EndpointURL     string   `json:"endpoint_url"`
+	ProtocolBinding string   `json:"protocol_binding"` // JSONRPC, HTTP_JSON, GRPC
+	Skills          []string `json:"skills"`
+	RequireOAuth    bool     `json:"require_oauth"`
+}
+
+// ValidateCard rejects ambiguous or unauthenticated remote agent cards.
+func (c AgentCard) ValidateCard() error {
+	if strings.TrimSpace(c.ID) == "" || strings.TrimSpace(c.EndpointURL) == "" {
+		return errors.New("agent card missing id or endpoint_url")
+	}
+	if !strings.HasPrefix(c.EndpointURL, "https://") {
+		return fmt.Errorf("agent card %q must use https endpoint", c.ID)
+	}
+	if !c.RequireOAuth {
+		return fmt.Errorf("agent card %q must declare oauth requirement", c.ID)
+	}
+	if len(c.Skills) == 0 {
+		return fmt.Errorf("agent card %q must publish at least one skill", c.ID)
+	}
+	return nil
+}
+
+// HasSkill checks whether the remote agent declares the requested capability.
+func (c AgentCard) HasSkill(skill string) bool {
+	for _, s := range c.Skills {
+		if s == skill {
+			return true
+		}
+	}
+	return false
+}
+
+// DelegationEnvelope travels with every horizontal A2A task request.
+type DelegationEnvelope struct {
+	TaskID         string
+	IdempotencyKey string
+	Skill          string
+	Visited        []string
+	MaxHops        int
+	Deadline       time.Time
+	MinRemaining   time.Duration
+}
+
+// ValidateHop stops delegation cycles, runaway hops, and expired deadlines.
+func ValidateHop(now time.Time, card AgentCard, env DelegationEnvelope) error {
+	if err := card.ValidateCard(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(env.IdempotencyKey) == "" {
+		return errors.New("missing idempotency key for delegated task")
+	}
+	if !card.HasSkill(env.Skill) {
+		return fmt.Errorf("agent %q does not advertise skill %q", card.ID, env.Skill)
+	}
+	if env.MaxHops <= 0 {
+		return errors.New("max_hops must be positive")
+	}
+	if len(env.Visited) >= env.MaxHops {
+		return fmt.Errorf("hop budget exceeded: visited=%d max_hops=%d", len(env.Visited), env.MaxHops)
+	}
+	for _, seen := range env.Visited {
+		if seen == card.ID {
+			return fmt.Errorf("delegation cycle detected targeting agent %q", card.ID)
+		}
+	}
+	remaining := env.Deadline.Sub(now)
+	if remaining < env.MinRemaining {
+		return fmt.Errorf("insufficient deadline budget: remaining=%s required=%s", remaining, env.MinRemaining)
+	}
+	return nil
+}
+
+// NextVisited returns an immutable copy of the hop chain with the current agent appended.
+func NextVisited(visited []string, currentAgentID string) []string {
+	out := make([]string, len(visited)+1)
+	copy(out, visited)
+	out[len(visited)] = currentAgentID
+	return out
+}
+
+// Task tracks durable state transitions for an A2A delegation.
+type Task struct {
+	ID        string
+	State     TaskState
+	UpdatedAt time.Time
+}
+
+// Transition validates and applies a state change; terminal states reject mutations.
+func (t *Task) Transition(to TaskState, now time.Time) error {
+	if t.State == to {
+		return nil // Idempotent replay of the same state.
+	}
+	allowed, ok := allowedTransitions[t.State]
+	if !ok || !allowed[to] {
+		return fmt.Errorf("invalid task transition %q -> %q", t.State, to)
+	}
+	t.State = to
+	t.UpdatedAt = now
+	return nil
+}
+
+// SignWebhook authenticates outbound A2A push notifications using HMAC-SHA256.
+func SignWebhook(secret []byte, timestampUnix string, body []byte) string {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(timestampUnix))
+	mac.Write([]byte("."))
+	mac.Write(body)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyWebhook performs constant-time HMAC verification and enforces timestamp freshness.
+func VerifyWebhook(
+	secret []byte,
+	timestampUnix string,
+	body []byte,
+	providedHex string,
+	now time.Time,
+	maxAge time.Duration,
+) bool {
+	if len(secret) == 0 || maxAge <= 0 {
+		return false
+	}
+	tsSec, err := strconv.ParseInt(strings.TrimSpace(timestampUnix), 10, 64)
+	if err != nil {
+		return false
+	}
+	age := now.Sub(time.Unix(tsSec, 0))
+	if age < 0 {
+		age = -age
+	}
+	if age > maxAge {
+		return false
+	}
+	expected := SignWebhook(secret, strings.TrimSpace(timestampUnix), body)
+	provided, err := hex.DecodeString(providedHex)
+	if err != nil {
+		return false
+	}
+	expectedBytes, err := hex.DecodeString(expected)
+	if err != nil {
+		return false
+	}
+	return hmac.Equal(provided, expectedBytes)
+}
+```
+
+</DetailModal>
+
+## Como falha em produção
+
+- ***Agent Card* mentiroso ou defasado.** O agente remoto muda uma habilidade ou campo obrigatório, mas o JSON em `/.well-known/agent-card.json` continua anunciando a versão antiga. O cliente só descobre quando a tarefa real falha no meio. Defesa: gere o *Agent Card* automaticamente a partir do contrato registrado no código e inclua teste de compatibilidade no *CI*.
+- **Tarefas zumbis presas em `input-required`.** O agente remoto pede esclarecimento adicional, o usuário fecha o app e o registro fica aberto indefinidamente reservando estado e contexto. Defesa: TTL (tempo máximo de vida) explícito por tarefa com transição automática para `canceled` ou `failed` e liberação de recursos.
+- **Confiança cega no texto do agente remoto.** Um agente parceiro pode sofrer injeção de instrução ou alucinar um parecer otimista ("reembolso aprovado"). Defesa: trate o `artifact` devolvido por outro agente como **entrada não confiável**, valide esquema/valores contra regras determinísticas locais e respeite alçadas humanas fora do modelo.
+- **Esquecer idempotência na abertura de `Task`.** A rede cai logo depois do envio; o cliente repete o pedido e dispara duas investigações de fraude ou dois pedidos de compra. Defesa: chave de idempotência obrigatória vinculada à intenção do cliente, no mesmo espírito de [Execução durável e idempotência em agentes](/blog/execucao-duravel-e-idempotencia-em-agentes/).
+
+## Do tamanho do seu problema
+
+| Cenário | Escolha proporcional | O que você evita |
+| --- | --- | --- |
+| **Um time, um repositório, subagentes auxiliares** | Chamadas de função em memória + *loop* limitado | Latência HTTP, JSON-RPC, serialização e gestão de chaves entre partes do mesmo código |
+| **Um agente falando com APIs, bancos e serviços internos** | **`MCP`** (vertical) com ferramentas tipadas e enxutas | Confusão entre ferramenta determinística e agente autônomo |
+| **Dois domínios internos de times distintos com tarefa longa (sem conversa multi-rodada)** | **Fila de eventos / job assíncrono** com contrato tipado | Adotar um protocolo de agentes quando mensageria clássica já resolve com 5× menos incerteza |
+| **Fronteira real entre agentes opacos (outra diretoria, stack distinta ou parceiro externo `B2A`)** | **`A2A`** (horizontal) + `OAuth 2.0 RFC 8693/8707` + *webhook* assinado | Vazamento de prompts/ferramentas internas e integrações ad-hoc impossíveis de auditar |
+
+<DetailModal variant="tip" title="Checklist de 5 perguntas antes de adotar A2A">
+
+Responda antes de publicar qualquer servidor `A2A`:
+
+1. **Há dono organizacional diferente (ou empresa diferente) nos dois lados?** Se não, prefira função local ou fila interna.
+2. **O lado remoto precisa esconder seu *prompt*, sua memória ou suas ferramentas internas?** Se a interface for puramente determinística e transparente, use `MCP` ou API REST/gRPC.
+3. **A tarefa pode levar mais de alguns segundos ou exigir pausa humana (`input-required`)?** Esse é o terreno natural do ciclo de vida de `Task` do `A2A`.
+4. **Você consegue enviar apenas campos estruturados mínimos em vez do histórico inteiro da conversa?** Se ainda precisa do chat bruto, a fronteira de domínio está mal cortada.
+5. **Se o agente B tentar delegar de volta para A, quem corta o ciclo e quem paga a conta?** Garanta `visited`, `max_hops` e `deadline` desde o primeiro teste.
+
+</DetailModal>
+
+## Como decidir (visão staff)
+
+Numa revisão de arquitetura que menciona `A2A` e `MCP`, eu procuro primeiro se a equipe está respeitando **fronteiras de confiança e de responsabilidade** ou apenas colecionando protocolos da moda.
+
+Pergunte três coisas. Primeiro: **onde está a opacidade real?** Se um time precisa esconder a lógica interna para evoluir com segurança ou proteger regras proprietárias, `A2A` faz todo sentido — é a versão agêntica da encapsulação de domínio, inclusive conectando produtos de superfície dupla descritos em [Produtos prontos para humanos e agentes: B2A, MCP, Skills e identidade](/blog/produtos-para-humanos-e-agentes-b2a-mcp-e-identidade/). Segundo: **onde está a prova de identidade e alçada?** Um agente delegar tarefa com dinheiro ou dado sensível exige token trocado e reduzido (`RFC 8693`/`8707`), nunca chave global compartilhada. Terceiro: **o que acontece quando a tarefa externa falha pela metade ou leva três horas?** Sem idempotência, estados duráveis e prazo de expiração, o sistema não falha alto — ele acumula promessas penduradas até virar dor operacional.
+
+Use `MCP` para conectar cada agente às suas próprias ferramentas com precisão cirúrgica. Use `A2A` apenas nas costuras em que dois agentes realmente precisam colaborar como caixas-pretas independentes. O resto continua sendo engenharia de software simples, rápida e muito mais fácil de operar.
+
+## Para aprofundar
+
+- [Agent2Agent (A2A) Protocol — site oficial](https://a2a-protocol.org/) e [repositório `a2aproject/A2A`](https://github.com/a2aproject/A2A) — especificação aberta sob a *Linux Foundation* (`Agent Card`, `Task`, `artifacts`, *SSE* e *webhooks*).
+- [Model Context Protocol — especificação `2025-11-25`](https://modelcontextprotocol.io/specification/2025-11-25) — padrão vertical de ferramentas, recursos e autorização OAuth 2.1.
+- [InfoQ — AI, ML and Data Engineering Trends Report (out/2026)](https://www.infoq.com/articles/ai-ml-data-engineering-trends-2026) e [Architecture Trends Report (dez/2026)](https://www.infoq.com/articles/architecture-trends-2026/) — visão de adoção conjunta de `MCP` e `A2A`.
+- [MCP e desenho de ferramentas para agentes](/blog/mcp-e-desenho-de-ferramentas-para-agentes/), [Quando um agente bem equipado vence multiagente](/blog/quando-um-agente-vence-multiagente/) e [Fronteira de execução de agentes](/blog/fronteira-de-execucao-sandbox-segredos-e-mensagens-assinadas/) — os fundamentos internos que sustentam a fronteira vertical e de segurança.

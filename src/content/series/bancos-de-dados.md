@@ -55,6 +55,10 @@ items:
     level: S+
     summary: OLTP e OLAP, armazenamento colunar, ClickHouse, DuckDB e o data warehouse.
     slug: transacional-ou-analitico
+  - title: 'Contratos de dados, tabelas abertas e camada semântica: do banco analítico à IA sem envenenamento'
+    level: Staff
+    summary: Contratos semânticos (ODCS) com quarentena, Apache Iceberg (snapshots, time travel, compactação e LGPD) e camada semântica única para humanos e agentes.
+    slug: contratos-de-dados-tabelas-abertas-e-camada-semantica
   - title: 'Séries temporais, busca e grafo: os bancos de nicho'
     level: S+
     summary: Quando um banco especializado paga a operação extra.

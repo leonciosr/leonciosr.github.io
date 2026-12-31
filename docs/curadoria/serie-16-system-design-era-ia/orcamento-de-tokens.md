@@ -75,3 +75,11 @@ Revisão com nota 9 bruto (Fidelidade 1). Mudanças no artigo:
 - **OTel:** diferença de contagem (OTel inclui cache em `input_tokens`, Anthropic não); retirado "em 2026".
 - **Hipotéticos rotulados** nos modos de falha; abertura coerente com a pergunta curta (os 10 s valem para as perguntas que pensam).
 - **Links de irmãos:** `confiabilidade-composta`, `gateway-e-roteamento-de-modelos`, `o-sistema-composto`. "O modelo é uma dependência versionada" segue só pelo título (não existe ainda).
+
+## Adendo de 31/12/2026 — Sistema 1 vs. Sistema 2 e o muro da voz
+
+Incorporada a leitura crítica do [InfoQ AI, ML and Data Engineering Trends Report](https://www.infoq.com/articles/ai-ml-data-engineering-trends-2026) (out/2026, **Abstract / Síntese verificada**), que posiciona *System-One / Fast Deterministic-Action Inference Models* em *Innovators* ao lado de *Reasoning Models* e *SLMs* (*Small Language Models*) em *Early Adopters*:
+
+- **Roteamento cognitivo bidimensional:** decidir *qual modelo* chamar não basta mais; o desenho precisa decidir também *quanto orçamento de raciocínio (*test-time compute*)* cada etapa merece — reservando o *Sistema 2* (raciocínio deliberado, lento e caro) para ambiguidade real e mantendo o *Sistema 1* (resposta rápida ou modelo compacto, sem pensamento oculto) para classificação, conversa interativa e chamada determinística de ferramenta.
+- **Muro físico da voz e ação em tempo real:** em interfaces de voz, a tomada de turno humana tolera centenas de milissegundos (`~300–600 ms` de silêncio confortável). Empurrar `4–9 s` de raciocínio silencioso no caminho síncrono quebra a interação, exigindo arquitetura em duas velocidades (*front-loop* Sistema 1 + escalonamento/delegação explícita ao Sistema 2).
+- **Excesso de raciocínio (*overthinking*):** gastar milhares de tokens ocultos quando falta dado na entrada ou quando uma regra determinística resolve o caso não aumenta precisão; apenas queima margem e piora a cauda de latência.

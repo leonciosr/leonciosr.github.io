@@ -27,6 +27,10 @@ items:
     level: Staff
     summary: 'Onde abraçar o gerenciado e onde isolar costuras reais de dados, chaves e IA para atender CMN 4.893, BCB 85, DORA e EU Data Act com ensaios testáveis.'
     slug: soberania-lock-in-assimetrico-e-estrategia-de-saida
+  - title: 'Arquitetura como código: topologia verificável no CI e mapa compacto para agentes'
+    level: Staff
+    summary: 'Como transformar nós, fluxos, zonas de dados e controles em contrato formal (estilo FINOS CALM) para barrar deriva no pipeline e orientar agentes de código com contexto enxuto.'
+    slug: arquitetura-como-codigo-topologia-contratos-e-agentes
 ---
 
-Nenhum estilo arquitetural vence em todos os estágios de uma empresa. Esta série enxuta pula receitas introdutórias e foca no que realmente decide em produção: quando isolar o núcleo de negócio, como impedir um monolito modular de apodrecer, como evitar o monolito distribuído, os limites reais do modelo *serverless*, como evoluir a arquitetura de forma contínua sem reescrever tudo do zero e como proteger soberania e reversibilidade sem cair na armadilha cara do multi-cloud agnóstico.
+Nenhum estilo arquitetural vence em todos os estágios de uma empresa. Esta série enxuta pula receitas introdutórias e foca no que realmente decide em produção: quando isolar o núcleo de negócio, como impedir um monolito modular de apodrecer, como evitar o monolito distribuído, os limites reais do modelo *serverless*, como evoluir a arquitetura de forma contínua sem reescrever tudo do zero, como proteger soberania e reversibilidade sem cair na armadilha cara do multi-cloud agnóstico e como manter a topologia macro verificável no *CI* e legível por agentes.

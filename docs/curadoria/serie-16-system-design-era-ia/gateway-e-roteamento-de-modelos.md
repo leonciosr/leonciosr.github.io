@@ -69,3 +69,7 @@ Nota da revisão: 9 bruto (Fidelidade 1). Mudanças no artigo:
 3. O caso de queda usado é o do OpenRouter (gateway SaaS). Quer manter, sabendo que não há postmortem público de gateway interno?
 4. A conta do erro de rota (90 mil respostas piores por mês; mandar mais 15% do tráfego ao Sonnet 5.5 custa uns US$ 1.800 a mais e leva o roteado de US$ 1.700 a US$ 3.500) é hipotética. Mantém os números ou prefere só a forma do raciocínio?
 5. Vale um simulador de roteador (proposta no relatório) para um artigo S+?
+
+## Adendo de 31/12/2026 — Roteamento em duas dimensões (modelo × esforço cognitivo)
+
+Com a consolidação dos modelos de raciocínio (*Sistema 2*) ao lado de modelos rápidos de ação (*Sistema 1* / *SLMs*), destacada no [InfoQ AI, ML and Data Engineering Trends Report](https://www.infoq.com/articles/ai-ml-data-engineering-trends-2026) (out/2026, **Abstract / Síntese verificada**), o gateway precisa aplicar roteamento **bidimensional**: *família/tamanho do modelo* × *orçamento de raciocínio/esforço*, respeitando também o prazo restante da requisição (voz vs. texto interativo vs. lote) e o saldo acumulado da tarefa. Ver nova seção e pacote Go `cogbudget` em `orcamento-de-tokens.mdx`.

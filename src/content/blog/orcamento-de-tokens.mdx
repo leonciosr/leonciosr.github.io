@@ -2,11 +2,14 @@
 title: 'Orçamento de tokens: custo e latência como requisito'
 description: 'Por que a primeira palavra demora, por que a conta cresce na conversa e não na chamada, quanto custam o pensamento estendido e o multiagente, e como escrever um orçamento de tokens com meta, teto e degrau, medido em produção. Com preços de 19 de dezembro de 2026.'
 date: 2026-12-19
+updated: 2026-12-31
 tags: ['System Design', 'IA', 'Custo', 'Performance']
 series: system-design-era-ia
 ---
 
 import StepDiagram from '../../components/ui/StepDiagram.astro';
+import Callout from '../../components/ui/Callout.astro';
+import DetailModal from '../../components/ui/DetailModal.astro';
 
 Volte ao assistente de hóspedes da plataforma de pousadas, o exemplo hipotético de [O sistema composto](/blog/o-sistema-composto/). Ele já tem roteador, contexto com permissão, guardrails e um traço por pergunta. Agora imagine a semana seguinte. Alguém troca o modelo pelo Sonnet 5.5, porque o conjunto de avaliação mostrou respostas melhores sobre política de cancelamento. A requisição não define o nível de esforço, um parâmetro que ninguém tinha precisado conhecer até ali. Os testes passam. Na sexta, o painel mostra, nas perguntas que fazem o modelo pensar, a primeira palavra chegando à tela em uns 10 segundos, contra uns 2 da semana anterior, e a projeção da fatura do mês, com o pensamento somado, quase quadruplicou. Ninguém fez nada errado, exatamente: o padrão do Sonnet 5.5 é esforço `high`, o modelo passou a pensar antes de responder, e pensamento é cobrado como saída e gerado na velocidade da saída.
 
@@ -144,6 +147,159 @@ Quatro fatos de cobrança mudam o desenho, e valem para os dois fornecedores na 
 No exemplo das pousadas, imagine (o número é hipotético e o seu se mede) que o Sonnet 5.5 pense, em média, uns 300 tokens por pergunta em `low` e uns 1.200 em `high`; a média mistura perguntas que não pensam nada com as que pensam milhares. A pergunta que custava US$ 0,0042 passa a custar uns US$ 0,0072 em `low` e uns US$ 0,016 em `high`, quase quatro vezes mais, e, nas perguntas que pensam, a primeira palavra visível ganha de uns 2 a uns 9 segundos. A pergunta "pensar melhora a resposta?" não decide nada sozinha. A que decide é: **em quais classes de pergunta a melhora medida no conjunto de avaliação vale quatro vezes o custo e alguns segundos de espera?** "Posso levar meu cachorro?" não vale. "Se eu cancelar hoje uma reserva de grupo com pagamento parcelado, quanto recebo de volta?" talvez valha. É a mesma lógica do roteador de [O sistema composto](/blog/o-sistema-composto/), aplicada ao esforço: rotear por classe de pergunta, não ligar para todas.
 
 Rotear o esforço tem duas restrições de documentação que convém conhecer antes de desenhar. No Sonnet 5.5 sem pensamento antes da resposta (`between_tools`) e no Haiku 5.5 com o pensamento desligado, mudar o esforço mensagem a mensagem devolve erro 400; para variar por turno, é preciso o pensamento adaptativo, e o esforço por mensagem (em beta nos três modelos 5.5) é o que preserva o cache. E no Opus 5.5 o pensamento não desliga: o menor custo ali é o esforço `low`. Na prática, a classe de pergunta escolhe também a configuração, não só o nível: perguntas simples numa configuração sem pensamento, as difíceis noutra, com o cache de cada uma separado.
+
+## Sistema 1 vs. Sistema 2: rotear orçamento cognitivo e o muro da voz em tempo real
+
+O [relatório de IA, ML e Engenharia de Dados da InfoQ](https://www.infoq.com/articles/ai-ml-data-engineering-trends-2026) (outubro/2026) registra uma bifurcação clara que já muda a arquitetura de produção em 2027: de um lado, os **modelos de raciocínio** (*Sistema 2*, lentos e caros, que compram precisão com *test-time compute* — processamento adicional gasto pensando antes de responder); de outro, os **modelos rápidos de ação determinística** e modelos compactos (*Sistema 1* / *SLMs*, *Small Language Models*), desenhados para responder em poucas centenas de milissegundos com baixo custo.
+
+Em vez de escolher apenas *qual modelo* usar, o desenho maduro escolhe **uma combinação em duas dimensões**: *capacidade do modelo × orçamento de raciocínio*, guiada por duas variáveis reais de produção — o **prazo físico do canal** e o **saldo restante da tarefa**.
+
+| Canal ou etapa | Orçamento típico de espera | Perfil cognitivo adequado | Por quê |
+| --- | --- | --- | --- |
+| **Voz e interação em tempo real** | `300–600 ms` até começar a falar | **Sistema 1** (compacto, sem pensamento oculto) | No diálogo falado, `4–9 s` de silêncio pensativo quebram a tomada de turno humana e parecem queda de linha |
+| **Classificação, roteamento e chamadas determinísticas** | `< 800 ms` total | **Sistema 1** ou código puro | Uma regra ou modelo pequeno acerta a rota com margem `10×` maior e latência previsível |
+| **Chat interativo de texto** | `1–2,5 s` até a primeira palavra visível | **Sistema 1** por padrão; **Sistema 2 `low`** apenas em classes ambíguas | Permite *streaming* rápido com indicador visual antes de escalar só quando a avaliação prova ganho |
+| **Planejamento, conciliação financeira ou análise em lote** | Dezenas de segundos a minutos (ou fila assíncrona) | **Sistema 2 `medium`/`high`** (com teto por tarefa) | Aqui pagar tokens extras de raciocínio evita erros que custam ordens de grandeza mais que a chamada |
+
+Na prática, produtos de voz e agentes operacionais de baixa latência convergem para uma **arquitetura em duas velocidades**: um *front-loop* (laço frontal) rápido em *Sistema 1* sustenta a conversa, confirma o recebimento e dispara ferramentas simples; quando surge um problema genuinamente complexo (como recalcular um reembolso de grupo com múltiplas regras), ele delega em segundo plano para um fluxo *Sistema 2* ou para uma tarefa assíncrona.
+
+<Callout variant="warning" title="A armadilha do excesso de raciocínio (overthinking)">
+  Nem todo problema difícil melhora pensando mais. Quando a resposta depende de um **dado ausente na entrada** (por exemplo, a política da pousada não foi recuperada pelo pipeline) ou de uma **regra puramente determinística** (calcular juros compostos ou validar saldo), pagar `4.000` tokens ocultos de *Sistema 2* não reduz erro — apenas aumenta latência, eleva custo e cria racionalizações convincentes em volta da premissa errada. Primeiro garanta dado certo e código exato; só depois pague por raciocínio.
+</Callout>
+
+<DetailModal variant="code" title="Código Go — Orçamentador bidimensional Sistema 1 vs. Sistema 2 (cogbudget)">
+
+Pacote Go (`stdlib`, sem dependências externas) que mantém o saldo acumulado de custo/tokens por tarefa e escolhe (ou regride automaticamente) o degrau cognitivo adequado respeitando o prazo do canal (`voice`, `chat` ou `batch`) e o orçamento restante.
+
+```go
+package cogbudget
+
+import (
+	"errors"
+	"sync"
+	"time"
+)
+
+// Channel identifies the latency envelope experienced by the caller.
+type Channel string
+
+const (
+	ChannelVoice Channel = "voice"
+	ChannelChat  Channel = "chat"
+	ChannelBatch Channel = "batch"
+)
+
+// Tier represents the 2D routing decision: model class x reasoning budget.
+type Tier string
+
+const (
+	TierSystem2High          Tier = "system2-high"
+	TierSystem2Low           Tier = "system2-low"
+	TierSystem1Fast          Tier = "system1-fast"
+	TierDeterministicFallback Tier = "deterministic-fallback"
+)
+
+// TierCost estimates worst-case reservation before issuing a model call.
+type TierCost struct {
+	MaxMicroUSD int64
+	ExpectedP95 time.Duration
+}
+
+// Config binds budget limits and latency envelopes per tier.
+type Config struct {
+	MaxTaskMicroUSD int64
+	Costs           map[Tier]TierCost
+}
+
+// TaskBudget enforces a hard task-level spend ceiling across multiple model turns.
+type TaskBudget struct {
+	mu            sync.Mutex
+	cfg           Config
+	spentMicroUSD int64
+	reservedUSD   int64
+}
+
+// NewTaskBudget creates a thread-safe budget guard for one user conversation or agent task.
+func NewTaskBudget(cfg Config) (*TaskBudget, error) {
+	if cfg.MaxTaskMicroUSD <= 0 {
+		return nil, errors.New("max task budget must be positive")
+	}
+	return &TaskBudget{cfg: cfg}, nil
+}
+
+// SelectAndReserve atomically chooses the highest permitted cognitive tier that fits
+// both the remaining deadline (zero deadline means unbounded) and task spend budget,
+// reserving its worst-case cost under the same lock to eliminate TOCTOU races.
+func (b *TaskBudget) SelectAndReserve(
+	ch Channel,
+	needsDeepReasoning bool,
+	now time.Time,
+	deadline time.Time,
+) (Tier, int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	remaining := b.cfg.MaxTaskMicroUSD - (b.spentMicroUSD + b.reservedUSD)
+	if remaining <= 0 {
+		return TierDeterministicFallback, 0
+	}
+
+	var deadlineRemaining time.Duration
+	hasDeadline := !deadline.IsZero()
+	if hasDeadline {
+		deadlineRemaining = deadline.Sub(now)
+		if deadlineRemaining <= 0 {
+			return TierDeterministicFallback, 0
+		}
+	}
+
+	candidates := []Tier{TierSystem1Fast, TierDeterministicFallback}
+	if needsDeepReasoning && ch != ChannelVoice {
+		// Voice turn-taking cannot absorb multi-second hidden reasoning inline.
+		candidates = []Tier{TierSystem2High, TierSystem2Low, TierSystem1Fast, TierDeterministicFallback}
+	}
+
+	for _, tier := range candidates {
+		if tier == TierDeterministicFallback {
+			return tier, 0
+		}
+		spec, ok := b.cfg.Costs[tier]
+		if !ok {
+			continue
+		}
+		fitsDeadline := !hasDeadline || spec.ExpectedP95 <= deadlineRemaining
+		if spec.MaxMicroUSD <= remaining && fitsDeadline {
+			b.reservedUSD += spec.MaxMicroUSD
+			return tier, spec.MaxMicroUSD
+		}
+	}
+	return TierDeterministicFallback, 0
+}
+
+// Commit settles actual billed usage (including hidden thinking/reasoning tokens).
+func (b *TaskBudget) Commit(reservedMicroUSD int64, actualMicroUSD int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if reservedMicroUSD > 0 {
+		b.reservedUSD -= reservedMicroUSD
+		if b.reservedUSD < 0 {
+			b.reservedUSD = 0
+		}
+	}
+	if actualMicroUSD > 0 {
+		b.spentMicroUSD += actualMicroUSD
+	}
+}
+
+// Spent returns total settled spend in micro-dollars.
+func (b *TaskBudget) Spent() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.spentMicroUSD
+}
+```
+
+</DetailModal>
 
 ## O preço do multiagente
 
